@@ -306,6 +306,17 @@ hosts behind the gateway need no route back. Only packets that passed the
 gateway node's own policy filter reach its tunnel interface, so the
 forwarding rule never widens what the policy allows.
 
+### 8.9 Network lock
+
+The map carries the lock chain (`lock`, oldest first) and each peer's
+`lock_sig` (signer and Ed25519 signature over `"zentrust network lock device
+v1\0" | WireGuard key | discovery key`). A lock update signs `"zentrust
+network lock update v1\0" | version (u64 BE) | key count (u16 BE) | keys`.
+Devices apply the chain to the state they hold (trust on first use for the
+genesis), store it, and drop peers whose signature does not verify under
+the current keys. Admin API: `GET /api/lock`, `POST /api/lock/updates`,
+`POST /api/lock/signatures` (owner). ADR 0010.
+
 ## 9. Data plane
 
 - WireGuard protocol messages produced by `gotatun-noise` (ADR 0001), with

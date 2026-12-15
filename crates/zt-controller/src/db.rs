@@ -41,6 +41,7 @@ pub struct DeviceRow {
     pub advertised_routes: Vec<String>,
     pub approved_routes: Vec<String>,
     pub platform: String,
+    pub lock_sig: Option<serde_json::Value>,
 }
 
 impl DeviceRow {
@@ -89,7 +90,7 @@ pub async fn connect(url: &str) -> anyhow::Result<PgPool> {
 #[macro_export]
 macro_rules! device_cols {
     () => {
-        "id, name, user_id, os, wg_key, disco_key, identity_key, overlay_ip, tags, state, setup_key_id, created_at, approved_at, last_seen, quarantined, quarantine_reason, posture, posture_at, client_version, advertised_routes, approved_routes, platform"
+        "id, name, user_id, os, wg_key, disco_key, identity_key, overlay_ip, tags, state, setup_key_id, created_at, approved_at, last_seen, quarantined, quarantine_reason, posture, posture_at, client_version, advertised_routes, approved_routes, platform, lock_sig"
     };
 }
 

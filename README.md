@@ -87,6 +87,15 @@ Added in Phase 3:
   socket limited to root and the `zentrust-users` group (a local-only named
   pipe on Windows).
 
+Added in Phase 4:
+
+- **Post-quantum.** Every WireGuard handshake mixes in a pre-shared key
+  agreed with ML-KEM-768 and renewed every 5 minutes; the control channel
+  uses hybrid X25519MLKEM768 TLS only ([ADR 0009](docs/adr/0009-post-quantum.md)).
+- **Network lock.** Administrators' lock keys (`zt-lock`) must sign every
+  device, so a compromised appliance cannot add one
+  ([ADR 0010](docs/adr/0010-network-lock.md)).
+
 ## Layout
 
 | Path | What it is |
@@ -101,6 +110,7 @@ Added in Phase 3:
 | `crates/zt-keystore` | Hardware sealing of device secrets (TPM 2.0 behind the `tpm` feature, CNG on Windows) |
 | `crates/zt-winsys` | The only crate allowed `unsafe`: Windows service and CNG wrappers ([ADR 0008](docs/adr/0008-windows-and-macos-clients.md)) |
 | `crates/zt-release` | Release signing tool (`keygen`, `sign`, `verify`) |
+| `crates/zt-lock` | Network lock tool for administrators (`keygen`, `init`, `sign`, `update`) |
 | `appliance` | Appliance hardening, autoinstall, systemd units, standby scripts |
 | `packaging` | Debian, Windows and macOS packages |
 | `console` | Admin console (React, TypeScript, Vite) |

@@ -232,6 +232,7 @@ async fn run_up(args: &Args, o: UpOpts, stop: impl std::future::Future<Output = 
         advertise_local: !no_local_candidates,
         relay_only,
         status_file: Some(status_file.unwrap_or_else(|| args.state_dir.join("status.json"))),
+        lock_file: Some(args.state_dir.join("lock.json")),
     };
     let mut handle = node::spawn(cfg).await?;
     let ipc_path = args.control_socket.clone();

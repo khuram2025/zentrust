@@ -60,7 +60,7 @@ stands in this repository today.
 | T20 | Admin account takeover | Argon2id passwords (12 characters minimum), mandatory TOTP for every console user, single-use codes, lockout after 5 failures, per-address rate limits, sessions in HttpOnly Secure SameSite=Strict cookies with idle and absolute timeouts, roles with least privilege, at least one owner always kept | Done (Phase 1). Phase 2 adds passkeys (phishing resistant) and OIDC SSO |
 | T21 | Cross-site request forgery and script injection in the console | Every state change needs a custom header a cross-site page cannot send; strict CSP (no inline script or style), frame-ancestors none, nosniff, no-referrer, HSTS | Done (Phase 1) |
 | T22 | Insider covers their tracks | Audit trail hash-chained in PostgreSQL and copied to the system log; `verify` finds the first altered entry | Done (Phase 1). Phase 2 forwards every entry to a SIEM over TLS, in order, so an attacker who later takes the controller cannot erase what was already sent |
-| T23 | Compromised controller admits a rogue device | Not prevented: the controller is the root of trust | **Phase 4** network lock |
+| T23 | Compromised controller admits a rogue device | Network lock: with it on, devices accept only peers signed by administrators' lock keys, which never touch the controller; lock changes must be signed by a trusted key (ADR 0010) | Done (Phase 4), opt-in |
 | T24 | Setup key leaks | Keys expire (at most 90 days), single use by default, revocable, stored hashed, shown once | Done (Phase 1) |
 | T25 | Standing access stays open long after it is needed | Rules can have start and end times and weekly hours; just-in-time rules grant nothing until a request with a reason is approved by someone else; grants carry their end time to the device, which drops them on time even if it is cut off from the controller | Done (Phase 2) |
 | T26 | Phished console password and TOTP code | Passkeys are bound to the console's host name, need user verification and are checked for origin, challenge and signature counter; SSO lets the identity provider apply its own phishing-resistant methods | Done (Phase 2) |
@@ -85,7 +85,9 @@ stands in this repository today.
   limited to root or Administrators, not the zentrust-users group.
 - T10: on macOS the key file is protected by file permissions only until the
   signed macOS release can use the Secure Enclave.
-- T23 is the main residual risk until network lock.
+- T23: the network lock is opt-in and trusts its first state on first use;
+  a compromised controller can still deny service or change policy between
+  signed devices.
 - T27: posture is only as trustworthy as the device that reports it.
 - T28 and T26 rest on OIDC and WebAuthn verification written for ZenTrust
   rather than a widely used library (ADR 0005); it is tested against

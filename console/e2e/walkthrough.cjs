@@ -156,6 +156,10 @@ const PIN = process.env.PIN;
   await nav('Client updates');
   await p.waitForSelector('text=built without release keys');
   await p.screenshot({path:S('14-updates')});
+  await nav('Network lock');
+  await p.waitForSelector('text=never set up');
+  await p.waitForSelector('text=Download lock file');
+  await p.screenshot({path:S('15-network-lock'), fullPage: true});
 
   // the only expected error is the 401 from /api/me before signing in
   const unexpected = errs.filter((e) => !e.includes('status of 401'));

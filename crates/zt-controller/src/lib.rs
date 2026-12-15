@@ -22,6 +22,7 @@ pub mod error;
 pub mod httpc;
 pub mod hub;
 pub mod keys;
+pub mod lock;
 pub mod oidc;
 pub mod policy;
 pub mod ratelimit;

@@ -188,6 +188,9 @@ pub struct MapPeer {
     pub outbound: Vec<Access>,
     /// What the peer may open towards this device.
     pub inbound: Vec<Access>,
+    /// Network lock signature on the peer's keys, if one was given.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lock_sig: Option<crate::lock::DeviceSignature>,
 }
 
 /// Everything a device needs to take part in the mesh.
@@ -225,6 +228,9 @@ pub struct NetworkMap {
     /// into it, never against the map key.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub update: Option<crate::update::SignedManifest>,
+    /// The network lock chain from its genesis (empty: never enabled).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub lock: Vec<crate::lock::LockUpdate>,
 }
 
 /// A network map and the controller's signature over it.
@@ -542,6 +548,7 @@ mod tests {
                     until: None,
                 }],
                 inbound: vec![],
+                lock_sig: None,
             }],
             edges: vec!["192.0.2.1:3478".parse().unwrap()],
             relay_token: RelayToken::issue(signer, &Key32([1; 32]), expires_at),
@@ -554,6 +561,7 @@ mod tests {
             posture_interval_secs: 300,
             dns: None,
             update: None,
+            lock: vec![],
         }
     }
 

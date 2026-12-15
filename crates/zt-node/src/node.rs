@@ -36,6 +36,7 @@ use zt_policy::Ipv4Net;
 use zt_policy::filter::{PacketFilter, PeerAcl};
 use zt_wire::control::{DNS_IP, MapPeer, NetworkMap, PeerEndpoints};
 use zt_wire::disco::{DiscoKey, DiscoMsg};
+use zt_wire::lock::{LockState, device_allowed};
 use zt_wire::pq;
 use zt_wire::{Datagram, Key32, classify, frame_kind, relay};
 
@@ -73,6 +74,9 @@ pub struct NodeConfig {
     pub relay_only: bool,
     /// Write status JSON here every second.
     pub status_file: Option<PathBuf>,
+    /// Where the trusted network lock state is kept. Without it the lock
+    /// state lives only in memory (tests).
+    pub lock_file: Option<PathBuf>,
 }
 
 /// Status of one peer, as reported in the status file.
@@ -135,6 +139,9 @@ pub struct Status {
     pub reflexive: Option<SocketAddr>,
     /// Peers, sorted by name.
     pub peers: Vec<PeerStatus>,
+    /// The network lock this device enforces, if any.
+    #[serde(default)]
+    pub lock: Option<zt_wire::lock::LockState>,
 }
 
 /// A running node.
@@ -234,6 +241,8 @@ struct Runtime {
     dns_tx: watch::Sender<Option<String>>,
     /// Earliest time a grant in the current map ends (Unix seconds).
     next_grant_end: Option<u64>,
+    /// The network lock state this device trusts.
+    lock: Option<LockState>,
 }
 
 /// Starts a node and returns its handle.
@@ -245,6 +254,18 @@ pub async fn spawn(cfg: NodeConfig) -> Result<NodeHandle> {
     let wg_secret = StaticSecret::from(cfg.wg_secret);
     let wg_public = Key32(PublicKey::from(&wg_secret).to_bytes());
     let disco = DiscoKey::from_secret_bytes(cfg.disco_secret);
+    let lock: Option<LockState> = cfg
+        .lock_file
+        .as_ref()
+        .and_then(|p| std::fs::read(p).ok())
+        .and_then(|b| serde_json::from_slice(&b).ok());
+    if let Some(l) = &lock {
+        info!(
+            version = l.version,
+            enabled = l.enabled(),
+            "network lock state loaded"
+        );
+    }
     let local_addr = sock.local_addr()?;
 
     let (cand_tx, cand_rx) = watch::channel(local_candidates(&cfg, local_addr));
@@ -286,6 +307,7 @@ pub async fn spawn(cfg: NodeConfig) -> Result<NodeHandle> {
         routes_tx,
         dns_tx,
         next_grant_end: None,
+        lock,
     };
     let task = tokio::spawn(rt.run(from_os_rx, ctl_rx));
     info!(%local_addr, key = %wg_public.short(), "node started");
@@ -787,7 +809,34 @@ impl Runtime {
         }
     }
 
+    /// Takes any newer lock state the map's chain proves. The controller
+    /// cannot roll the lock back or replace it: only updates signed by keys
+    /// this device already trusts count.
+    fn update_lock(&mut self, map: &NetworkMap) {
+        match zt_wire::lock::apply(self.lock.as_ref(), &map.lock) {
+            Ok(next) if next != self.lock => {
+                if let Some(s) = &next {
+                    info!(
+                        version = s.version,
+                        keys = s.keys.len(),
+                        enabled = s.enabled(),
+                        "network lock state accepted"
+                    );
+                    if let Some(p) = &self.cfg.lock_file
+                        && let Err(e) = write_private(p, &serde_json::to_vec(s).unwrap_or_default())
+                    {
+                        warn!(error = %e, "could not save the network lock state");
+                    }
+                }
+                self.lock = next;
+            }
+            Ok(_) => {}
+            Err(e) => warn!(error = %e, "network lock chain refused; keeping the trusted state"),
+        }
+    }
+
     fn apply_map(&mut self, map: NetworkMap) {
+        self.update_lock(&map);
         let edge_changed = self.map.as_ref().map(|m| m.edges.first()) != Some(map.edges.first());
         let mut keep: HashMap<Key32, Peer> = std::mem::take(&mut self.peers);
         self.by_id.clear();
@@ -813,6 +862,12 @@ impl Runtime {
         let mut extra_routes: Vec<Ipv4Net> = Vec::new();
         for info in &map.peers {
             if info.wg_key == self.wg_public {
+                continue;
+            }
+            if let Some(lock) = &self.lock
+                && !device_allowed(lock, &info.wg_key, &info.disco_key, info.lock_sig.as_ref())
+            {
+                warn!(peer = %info.name, "peer not signed by a network lock key; ignored");
                 continue;
             }
             let peer = match keep.remove(&info.wg_key) {
@@ -979,6 +1034,7 @@ impl Runtime {
             local_addr: self.sock.local_addr().ok(),
             reflexive: self.reflexive,
             peers,
+            lock: self.lock.clone(),
         };
         if let Some(path) = &self.cfg.status_file {
             write_status_file(path, &status);
@@ -995,6 +1051,16 @@ fn usable(cands: &[SocketAddr], sock: &UdpSocket) -> Vec<SocketAddr> {
         .filter(|a| a.is_ipv4() == v4)
         .copied()
         .collect()
+}
+
+fn write_private(path: &std::path::Path, bytes: &[u8]) -> std::io::Result<()> {
+    let tmp = path.with_extension("tmp");
+    let mut o = std::fs::OpenOptions::new();
+    o.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut o, 0o600);
+    std::io::Write::write_all(&mut o.open(&tmp)?, bytes)?;
+    std::fs::rename(tmp, path)
 }
 
 fn write_status_file(path: &std::path::Path, status: &Status) {

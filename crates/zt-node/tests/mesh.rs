@@ -77,6 +77,7 @@ async fn join_full(
         advertise_local: true,
         relay_only,
         status_file: None,
+        lock_file: None,
     })
     .await
     .unwrap();
@@ -331,6 +332,7 @@ async fn expired_map_fails_closed() {
         advertise_local: false,
         relay_only: true,
         status_file: None,
+        lock_file: None,
     })
     .await
     .unwrap();
@@ -348,6 +350,7 @@ async fn expired_map_fails_closed() {
         allowed_ips: vec!["100.64.0.2/32".parse().unwrap()],
         outbound: vec![],
         inbound: vec![],
+        lock_sig: None,
     };
     let map = zt_wire::control::NetworkMap {
         serial: 1,
@@ -367,6 +370,7 @@ async fn expired_map_fails_closed() {
         posture_interval_secs: 300,
         dns: None,
         update: None,
+        lock: vec![],
     };
     h.control.send(Update::Map(Box::new(map))).await.unwrap();
     wait_status(&h, "map applied", |s| {
@@ -880,4 +884,143 @@ async fn signed_client_update_is_offered_and_staged() {
     }
     sleep(Duration::from_secs(2)).await;
     assert!(!staging.join("pending").exists(), "tampered file staged");
+}
+
+// ---- network lock -------------------------------------------------------------
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn network_lock_keeps_out_devices_no_lock_key_signed() {
+    use zt_wire::lock::{LockState, LockUpdate, sign_device};
+    logs();
+    let Some(db) = testing::fresh_database().await else {
+        return;
+    };
+    let ctl = testing::controller(db.clone()).await;
+    let owner = zt_controller::create_user(&db, "owner", "correct horse 123", Some("owner"))
+        .await
+        .unwrap();
+    let cookie = testing::session_cookie(&ctl.app, owner).await;
+    let k = testing::setup_key(&ctl.app, &["lab"], true).await;
+    testing::add_rule(&ctl.app, &["tag:lab"], &["tag:lab"], &["any"]).await;
+    let mut a = join(&ctl, "a", &k, false).await;
+    let mut b = join(&ctl, "b", &k, false).await;
+    wait_path(&a, "b", "direct").await;
+
+    // an administrator turns the lock on with a key the controller never sees
+    let lock_key = ed25519_dalek::SigningKey::from_bytes(&[42; 32]);
+    let lock_pub = zt_wire::control::public_key(&lock_key);
+    let genesis = LockUpdate::sign(
+        LockState {
+            version: 1,
+            keys: vec![lock_pub],
+        },
+        &lock_key,
+    );
+    let call = |m: &'static str, p: &'static str, body: Option<serde_json::Value>| {
+        let (ctl, cookie) = (&ctl, cookie.clone());
+        async move { testing::admin_call(ctl, m, p, Some(&cookie), body).await }
+    };
+    let (s, _) = call(
+        "POST",
+        "/api/lock/updates",
+        Some(serde_json::to_value(&genesis).unwrap()),
+    )
+    .await;
+    assert_eq!(s, 204);
+    // nobody is signed yet, so the devices drop each other
+    wait_status(&a.h, "a enforces the lock", |s| {
+        s.lock.as_ref().is_some_and(|l| l.enabled()) && s.peers.is_empty()
+    })
+    .await;
+
+    // the administrator signs both devices from the lock file
+    let (s, lock) = call("GET", "/api/lock", None).await;
+    assert_eq!(s, 200);
+    assert_eq!(lock["devices"].as_array().unwrap().len(), 2);
+    let sigs: Vec<serde_json::Value> = lock["devices"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|d| {
+            let wg = zt_wire::Key32::from_base64(d["wg_key"].as_str().unwrap()).unwrap();
+            let disco = zt_wire::Key32::from_base64(d["disco_key"].as_str().unwrap()).unwrap();
+            serde_json::json!({ "device_id": d["id"], "signature": sign_device(&lock_key, &wg, &disco) })
+        })
+        .collect();
+    let (s, _) = call(
+        "POST",
+        "/api/lock/signatures",
+        Some(serde_json::json!(sigs)),
+    )
+    .await;
+    assert_eq!(s, 200);
+    wait_path(&a, "b", "direct").await;
+    assert!(reaches_node(&a, &mut b).await, "signed devices talk");
+
+    // a device the controller admits on its own stays invisible
+    let c = join(&ctl, "c", &k, false).await;
+    wait_status(&c.h, "c took the lock state", |s| s.lock.is_some()).await;
+    sleep(Duration::from_secs(2)).await;
+    assert!(a.h.status.borrow().peers.iter().all(|p| p.name != "c"));
+    // c may list a and b (they are signed), but neither accepts c
+
+    // a signature made with a key the lock does not trust is refused
+    let rogue = ed25519_dalek::SigningKey::from_bytes(&[7; 32]);
+    let (_, lock) = call("GET", "/api/lock", None).await;
+    let cdev = lock["devices"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|d| d["name"] == "c")
+        .unwrap()
+        .clone();
+    let wg = zt_wire::Key32::from_base64(cdev["wg_key"].as_str().unwrap()).unwrap();
+    let disco = zt_wire::Key32::from_base64(cdev["disco_key"].as_str().unwrap()).unwrap();
+    let (s, _) = call(
+        "POST",
+        "/api/lock/signatures",
+        Some(serde_json::json!([{ "device_id": cdev["id"], "signature": sign_device(&rogue, &wg, &disco) }])),
+    )
+    .await;
+    assert_eq!(s, 400);
+    // and a compromised controller writing one into its database gains
+    // nothing: devices check signatures themselves
+    sql(
+        &ctl,
+        &format!(
+            "UPDATE devices SET lock_sig = '{}' WHERE name = 'c'",
+            serde_json::to_string(&sign_device(&rogue, &wg, &disco)).unwrap()
+        ),
+    )
+    .await;
+    // nor does replacing the lock with its own genesis
+    sql(&ctl, "DELETE FROM lock_updates").await;
+    let evil = LockUpdate::sign(
+        LockState {
+            version: 1,
+            keys: vec![zt_wire::control::public_key(&rogue)],
+        },
+        &rogue,
+    );
+    sql(
+        &ctl,
+        &format!(
+            "INSERT INTO lock_updates (version, body, created_at) VALUES (1, '{}', 0)",
+            serde_json::to_string(&evil).unwrap()
+        ),
+    )
+    .await;
+    ctl.app.hub.mark_dirty();
+    sleep(Duration::from_secs(2)).await;
+    assert!(
+        a.h.status.borrow().peers.iter().all(|p| p.name != "c"),
+        "c still kept out"
+    );
+    assert_eq!(
+        a.h.status.borrow().lock.as_ref().unwrap().keys,
+        vec![lock_pub]
+    );
+    c.h.from_os.send(ping(c.ip(), a.ip(), b"x")).await.unwrap();
+    not_delivered(&mut a).await;
+    ctl.abort();
 }

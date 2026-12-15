@@ -9,6 +9,7 @@
 pub mod control;
 pub mod disco;
 pub mod key;
+pub mod lock;
 pub mod pq;
 pub mod relay;
 pub mod update;

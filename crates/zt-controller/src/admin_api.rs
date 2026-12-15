@@ -242,6 +242,7 @@ pub fn router(app: Arc<App>) -> Router {
         .merge(crate::oidc::routes())
         .merge(crate::webauthn::routes())
         .merge(crate::updates::admin_routes())
+        .merge(crate::lock::admin_routes())
         .layer(middleware::from_fn(guard))
         .with_state(app);
     Router::new().nest("/api", api)
