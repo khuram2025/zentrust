@@ -172,7 +172,8 @@ jobs:
         run: |
           sudo apt-get install -y ./dist/zentrust-controller_*.deb ./dist/zentrust-node_*.deb
           id zentrust
-          test -f /etc/zentrust/controller.env
+          sudo test -f /etc/zentrust/controller.env
+          test "$(sudo stat -c %a:%G /etc/zentrust)" = 750:zentrust
           zt-controller --version
           zt-node --version
       - uses: actions/upload-artifact@v4
