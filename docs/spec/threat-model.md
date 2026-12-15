@@ -46,7 +46,7 @@ stands in this repository today.
 | T6 | Anyone re-registers a victim's key on the relay to capture its relayed ciphertext (denial of service) | Registrations need a relay token signed by the controller for that WireGuard key | Done (Phase 1) |
 | T7 | Rogue peer sends packets with another peer's overlay source address | Receiver drops packets whose source is not the sender's assigned address | Done |
 | T8 | Node is tricked into sending overlay traffic to an unknown destination | Only addresses of listed peers are routed; others dropped | Done |
-| T9 | Any node can join and see every other node | Enrolment needs a setup key or a user's password and TOTP; the control channel is mutually authenticated TLS 1.3 with a pinned controller key; each device gets only the peers policy allows, in a map signed with a pinned key | Done (Phase 1). SSO in Phase 2 |
+| T9 | Any node can join and see every other node | Enrolment needs a setup key or a user's password and TOTP; the control channel is mutually authenticated TLS 1.3 with a pinned controller key; each device gets only the peers policy allows, in a map signed with a pinned key | Done (Phase 1). Phase 2 adds SSO and browser enrolment by a short code that a signed-in user must confirm |
 | T10 | Stolen or copied device key file | Mode 0600 enforced; world-readable key files are refused. With `--tpm`, the file is sealed to the device's TPM and useless elsewhere (ADR 0003) | Linux TPM proven in Phase 0 (opt-in). Windows backend and default-on in **Phase 1** |
 | T11 | Recorded traffic decrypted later by a quantum computer | Hybrid ML-KEM into the WireGuard pre-shared key slot | **Phase 4** |
 | T12 | Denial of service with handshake floods | WireGuard cookie mechanism and per-device rate limiter (`gotatun-noise`) | Done in the library; load test in Phase 1 |
@@ -54,14 +54,21 @@ stands in this repository today.
 | T14 | Malicious dependency | Licence, advisory and source checks with `cargo deny` in CI; lockfile committed; toolchain pinned | Done; SBOM and signed builds in Phase 3 |
 | T15 | Local unprivileged user controls the daemon | Phase 0 has no IPC. Phase 1 IPC must authenticate the caller (lesson from NetBird advisory GHSA-qcpp-8vwj-hhwr) | **Phase 1** |
 | T16 | Coordinator learns all device addresses | Inherent to coordination; candidate addresses are kept in memory only | Phase 2 review |
-| T17 | Lateral movement from a compromised device | Default deny; peers only by rule; stateful filter on both ends, so a tampered client cannot open what its peer's map forbids; one-click revoke reaches peers in under 3 s (tested) | Done (Phase 1). Quarantine and isolation groups in Phase 2 |
+| T17 | Lateral movement from a compromised device | Default deny; peers only by rule; stateful filter on both ends, so a tampered client cannot open what its peer's map forbids; one-click revoke reaches peers in under 3 s (tested) | Done (Phase 1). Phase 2 adds isolation rules, quarantine by hand or by failing posture, and time-limited grants |
 | T18 | Forged or replayed network map | Ed25519 signature with a pinned key and a purpose prefix; device id, serial and expiry checked before use | Done (Phase 1) |
 | T19 | Controller unreachable for a long time | Cached map keeps working until expiry, then the device drops every peer | Done (Phase 1) |
-| T20 | Admin account takeover | Argon2id passwords (12 characters minimum), mandatory TOTP for every console user, single-use codes, lockout after 5 failures, per-address rate limits, sessions in HttpOnly Secure SameSite=Strict cookies with idle and absolute timeouts, roles with least privilege, at least one owner always kept | Done (Phase 1). Passkeys and SSO in Phase 2 |
+| T20 | Admin account takeover | Argon2id passwords (12 characters minimum), mandatory TOTP for every console user, single-use codes, lockout after 5 failures, per-address rate limits, sessions in HttpOnly Secure SameSite=Strict cookies with idle and absolute timeouts, roles with least privilege, at least one owner always kept | Done (Phase 1). Phase 2 adds passkeys (phishing resistant) and OIDC SSO |
 | T21 | Cross-site request forgery and script injection in the console | Every state change needs a custom header a cross-site page cannot send; strict CSP (no inline script or style), frame-ancestors none, nosniff, no-referrer, HSTS | Done (Phase 1) |
-| T22 | Insider covers their tracks | Audit trail hash-chained in PostgreSQL and copied to the system log; `verify` finds the first altered entry | Done (Phase 1). Off-box SIEM export in Phase 2 |
+| T22 | Insider covers their tracks | Audit trail hash-chained in PostgreSQL and copied to the system log; `verify` finds the first altered entry | Done (Phase 1). Phase 2 forwards every entry to a SIEM over TLS, in order, so an attacker who later takes the controller cannot erase what was already sent |
 | T23 | Compromised controller admits a rogue device | Not prevented: the controller is the root of trust | **Phase 4** network lock |
 | T24 | Setup key leaks | Keys expire (at most 90 days), single use by default, revocable, stored hashed, shown once | Done (Phase 1) |
+| T25 | Standing access stays open long after it is needed | Rules can have start and end times and weekly hours; just-in-time rules grant nothing until a request with a reason is approved by someone else; grants carry their end time to the device, which drops them on time even if it is cut off from the controller | Done (Phase 2) |
+| T26 | Phished console password and TOTP code | Passkeys are bound to the console's host name, need user verification and are checked for origin, challenge and signature counter; SSO lets the identity provider apply its own phishing-resistant methods | Done (Phase 2) |
+| T27 | Device lies about its health | Posture is self-reported. It catches drift on honest devices (firewall off, EDR stopped, old OS) and a stale report counts as failing, but a user with root and a modified client can report anything. Hardware-backed attestation (TPM quotes, platform MDM signals) is the stronger control | Partly. Attestation is future work |
+| T28 | Forged ID token or key confusion in SSO | Signature checked with the key type the algorithm requires (no `none`, no HMAC), issuer, audience, authorised party, expiry, nonce; PKCE and hashed single-use state; JWKS only over HTTPS | Done (Phase 2); external review needed (hand-written verifier, ADR 0005) |
+| T29 | Someone else's device is enrolled by tricking a user into entering its code | The console shows the device's name, OS and source address and asks for confirmation; codes expire in 15 minutes, are single use, rate limited, and bound to the device key that asked; the device appears under the user's name in the audit trail | Done (Phase 2) |
+| T30 | Gateway exposes a whole network | Routes do nothing until an administrator approves them per device; traffic to the network still needs a rule; the gateway only forwards packets its own policy filter accepted; quarantined gateways serve no one | Done (Phase 2) |
+| T31 | Private DNS leaks the device inventory | Each device only gets the names of peers it may reach; other names answer NXDOMAIN | Done (Phase 2) |
 
 ## Residual risks
 
@@ -69,5 +76,10 @@ stands in this repository today.
   its owner only. An authenticated IPC comes with the desktop client.
 - T10 is closed only on Linux with `--tpm`; the Windows TPM backend is open.
 - T23 is the main residual risk until network lock.
+- T27: posture is only as trustworthy as the device that reports it.
+- T28 and T26 rest on OIDC and WebAuthn verification written for ZenTrust
+  rather than a widely used library (ADR 0005); it is tested against
+  fixtures and a browser's virtual authenticator, but needs an external
+  review before production.
 - The controller's own keys are files with mode 0600 in its state directory;
   sealing them to the appliance TPM comes with the appliance image (Phase 3).

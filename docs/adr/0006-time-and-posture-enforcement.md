@@ -1,0 +1,47 @@
+# ADR 0006: Where time-based access and posture are enforced
+
+Date: 15 December 2026. Status: accepted.
+
+## Context
+
+Phase 2 adds rules that hold only at certain times (start and end, weekly
+hours, just-in-time approvals) and rules that depend on device health. The
+question is where each condition is evaluated, given that devices must keep
+working, and fail safe, while the controller is unreachable.
+
+## Decision
+
+1. **Time is evaluated on the controller, and its result travels with the
+   grant.** The controller evaluates schedules in the rule's IANA time zone
+   (with `jiff`, which follows the tz database for daylight saving), compiles
+   only rules that are open now, and stamps each grant with `until`, the
+   moment it closes. The node drops a grant at `until` by itself and closes
+   its flows. A cut-off device therefore never keeps access past its window,
+   while it never needs a time zone database or the rule itself. Opening a
+   window needs the controller (a cut-off device cannot gain access), which
+   is the safe direction.
+2. The controller sleeps until the next opening or closing of any window or
+   grant (at most a minute) and recompiles then, so a window opens within a
+   second of its time.
+3. **Posture is reported by the device and judged by the controller.** The
+   map lists the checks; the node runs them and reports results; the
+   controller decides which checks pass (stale results fail), applies
+   `require_posture` to rule sources and quarantines devices that fail
+   required checks. Judging on the controller keeps one place of truth for
+   the console and the audit trail, and lets administrators change checks
+   without new client releases for each threshold.
+4. **Quarantine is a policy state, not a separate mechanism.** A quarantined
+   device takes part only in rules marked `remediation`; the same compiler
+   and the same stateful filters enforce it.
+
+## Consequences
+
+- Clock skew on the device shifts when a grant ends by the size of the skew;
+  devices are expected to use NTP. Grants are also bounded by the map's
+  lifetime.
+- Posture cannot resist a user with root and a modified client (threat model
+  T27). The design leaves room for signed evidence later (TPM quotes, MDM
+  attestations) as extra check kinds.
+- A required check that a platform cannot run (for example disk encryption
+  on an unknown Linux layout) fails; administrators limit such checks to
+  platforms where they work.

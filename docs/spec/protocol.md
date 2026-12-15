@@ -148,9 +148,9 @@ identity certificate; the TLS 1.3 handshake proves it holds the key.
 ### 8.2 Enrolment
 
 `POST /v1/enrol` with JSON `{name, os, wg_key, disco_key, method, ...}` where
-`method` is `setup_key` (with `key`) or `password` (with `username`,
-`password`, `totp`). The identity key is taken from the TLS client
-certificate, never from the body.
+`method` is `setup_key` (with `key`), `password` (with `username`,
+`password`, `totp`) or `browser`. The identity key is taken from the TLS
+client certificate, never from the body.
 
 - Setup keys look like `ztsk_<id>_<secret>`; the controller stores
   SHA-256(secret), compares in constant time, and honours expiry, single use
@@ -160,6 +160,17 @@ certificate, never from the body.
   default users must have TOTP to enrol. Five failures lock the account for
   15 minutes; enrolment and sign-in are also rate limited per source address.
   User devices are approved at once or wait for an administrator (a setting).
+- `browser` is for people who sign in with SSO or a passkey and so have no
+  password to type into a terminal. The controller answers `202` with
+  `{code, expires_at}`: eight characters from a 32-letter alphabet without
+  look-alikes (`ABCD-EFGH`, 40 bits), valid for 15 minutes, bound to the TLS
+  identity key that asked. The person enters the code in the console, which
+  shows the device's name, operating system and source address and asks
+  them to confirm or refuse. Meanwhile the device polls `POST /v1/enrol/poll`
+  over the same pinned TLS identity; once the code is claimed the poll
+  returns the normal enrolment answer. Code lookups share the sign-in rate
+  limit, so guessing is bounded per address, and a refused or expired code
+  cannot be claimed.
 
 The answer carries the device id, overlay address and the map key.
 
@@ -170,7 +181,9 @@ belongs to an enrolled, unrevoked device may connect. Messages are JSON text
 frames tagged by `type`:
 
 - Device to controller: `hello` (protocol `zentrust/1`, client version, map
-  serial held, candidate addresses), then `candidates` whenever they change.
+  serial held, candidate addresses, routes it offers to serve), then
+  `candidates` whenever they change and `posture` with check results (see
+  8.6).
 - Controller to device: `map` (a signed network map), `endpoints` (candidate
   addresses of some peers), `pending` (not approved yet), `revoked`.
 
@@ -180,10 +193,16 @@ reconnects with exponential backoff (1 s to 30 s, with jitter).
 ### 8.4 Network map
 
 `{serial, issued_at, expires_at, device_id, overlay_ip, overlay_net, peers,
-edges, relay_token}`. Each peer has `id, name, wg_key, disco_key, overlay_ip,
-allowed_ips, outbound, inbound`; `outbound` and `inbound` are lists of
-`{net, ports}` saying what this device may open towards the peer and what the
-peer may open towards this device.
+edges, relay_token, posture, posture_interval_secs, dns}`. Each peer has `id,
+name, wg_key, disco_key, overlay_ip, allowed_ips, outbound, inbound`;
+`outbound` and `inbound` are lists of `{net, ports, until?}` saying what this
+device may open towards the peer and what the peer may open towards this
+device. `net` is the peer's own address or, for a gateway, a network behind
+it; `allowed_ips` then includes that network. `until` (Unix seconds) ends a
+grant that comes from a time window or a just-in-time approval: the device
+drops the grant at that moment by itself, and closes its flows, even if it
+cannot reach the controller. `posture` lists the checks the device must run
+(8.6) and `dns` the names it may resolve (8.7).
 
 The map travels as `{body, sig}`: base64 of the JSON, and an Ed25519
 signature by the map key over `"zentrust network map v1\0" || JSON`. The
@@ -208,6 +227,78 @@ owning user's groups), `tag:NAME` (setup-key devices), `user:ID` and
 traffic between them in at least one direction. Pending, revoked and
 disabled-user devices appear in no map.
 
+Destinations may also be IPv4 networks (`10.20.0.0/16`) served by a gateway
+(8.8); sources may not. A rule has these further fields:
+
+- `action`: `allow` (the default) or `isolate`. An isolation rule blocks all
+  traffic between devices that its sources and destinations match, in both
+  directions, and wins over every allow rule. It works on devices only.
+- `valid_from`, `valid_until`: the rule applies only between these times.
+- `schedule`: `{tz, windows: [{days, start, end}]}` with an IANA time zone,
+  days `mon` to `sun`, and `HH:MM` times (`end` may be `24:00`). Windows on
+  consecutive days that touch merge, so a night shift crosses midnight.
+  Daylight saving changes follow the zone's rules. The controller compiles
+  the rule only while a window is open and stamps grants with `until` set to
+  the window's close; it wakes up at the next opening or closing.
+- `require_posture`: names of posture checks the *source* device must pass.
+- `remediation`: the rule also applies to quarantined devices (on either
+  side), for patch, update and antivirus servers.
+- `requestable` and `max_request_minutes`: the rule grants nothing by itself.
+  A user its sources match asks for it in the console with a reason and a
+  duration; another administrator with the policy role approves or denies
+  it (nobody approves their own request). An approved request compiles the
+  rule for that user's devices only, with `until` at the approved end; the
+  user or an administrator can end it early. The setting
+  `max_request_minutes` caps every request.
+
+### 8.6 Device posture
+
+The map lists checks as `{name, kind, ...}`. Kinds are `client_version`
+(`min`), `os_version` (`min_windows_build`, `min_linux_kernel`), `firewall`,
+`disk_encryption`, `process` (`names`, at least one running) and `file`
+(`path`, optional `sha256`). Checks can be limited to platforms. The device
+runs them when it connects, when a new map changes the checks, and every
+`posture_interval_secs`
+(30 s to 1 hour, default 5 minutes) and sends `{type: "posture", results:
+[{name, ok, detail}]}`. Results older than three intervals plus a minute
+count as failing.
+
+A device that fails a check marked *required* is quarantined: only
+remediation rules apply to it until it passes. Administrators can also
+quarantine a device by hand, with a reason; that lasts until they release
+it. Posture is reported by the device itself, so it keeps honest devices
+honest and catches drift; it does not stop a device whose owner has root and
+a modified client (threat model T27).
+
+### 8.7 Private DNS
+
+When DNS is on, each node answers queries for names under the mesh domain
+(default `zt.internal`) at `100.100.100.100:53` inside its own tunnel
+interface. The address is reserved and never given to a device. The map
+carries only the names of peers this device may reach, so a device cannot
+list the rest of the network: a name it may not reach answers `NXDOMAIN`
+exactly like a name that does not exist. Names are the device name in lower
+case with runs of other characters turned into one `-` (at most 48
+characters); clashes get `-2`, `-3` and so on by enrolment order, so a name
+never moves to another device. The node points the operating system at this
+resolver for the mesh domain only (systemd-resolved on Linux, an NRPT rule
+on Windows); other queries are untouched, and any that reach this resolver
+get `REFUSED`.
+
+### 8.8 Gateways
+
+A node started with `--advertise-route 10.20.0.0/16` offers that network.
+The offer does nothing until an administrator approves the route for that
+device (networks must be /8 or longer and must not overlap the overlay).
+Rules then name the network as a destination. When several online devices
+serve a network the controller prefers one that is online, then the lowest
+id; a gateway that is quarantined serves no one. On Linux the gateway
+enables forwarding and adds an nftables table `zentrust_gw` that accepts
+forwarding from the tunnel to the approved networks and masquerades it, so
+hosts behind the gateway need no route back. Only packets that passed the
+gateway node's own policy filter reach its tunnel interface, so the
+forwarding rule never widens what the policy allows.
+
 ## 9. Data plane
 
 - WireGuard protocol messages produced by `gotatun-noise` (ADR 0001), with
@@ -230,7 +321,29 @@ disabled-user devices appear in no map.
   an `any` grant.
 - IPv6 inside the overlay is not carried yet.
 
-## 10. Measured behaviour (NAT lab)
+## 10. Controller integrations
+
+- **Single sign-on** to the console with OpenID Connect: authorisation code
+  flow with PKCE (S256), a `state` kept hashed and bound to a SameSite=Lax
+  cookie, and a nonce. ID tokens are checked for
+  signature (RS256, ES256 or EdDSA, with the key type matched to the
+  algorithm, so algorithm confusion is impossible), issuer, audience,
+  authorised party, expiry, issue time and nonce. Keys come from the
+  provider's JWKS over HTTPS and are refetched once when an unknown key id
+  appears. The `state` lives 10 minutes. Users are matched by a configured claim; groups can be synced
+  from a claim into existing ZenTrust groups. TOTP is still asked after SSO
+  unless the administrator says the provider enforces MFA. ADR 0005.
+- **Passkeys** (WebAuthn) for console sign-in: ES256 or EdDSA credentials,
+  user verification required, discoverable credentials, attestation `none`.
+  The controller checks the RP id hash, origin, challenge (single use,
+  5 minutes), flags and signature counter. A passkey counts as both factors.
+  The RP id is the host of the configured console URL. ADR 0005.
+- **SIEM**: every audit entry is sent, in order and without gaps, as RFC 5424
+  syslog with RFC 6587 octet counting over TCP or TLS (verified against a
+  configured CA). The position is stored, so a collector outage delays
+  entries but loses none.
+
+## 11. Measured behaviour (NAT lab)
 
 `lab/nat-lab.sh` builds two NAT routers and a controller with its edge out of
 Linux network namespaces. Both nodes enrol with a setup key and run with real

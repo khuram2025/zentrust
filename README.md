@@ -4,8 +4,10 @@ On-premises zero trust mesh networking: a self-hosted controller appliance and
 Rust clients that build direct WireGuard tunnels between devices, with a relay
 for networks where a direct path is impossible. No vendor cloud.
 
-**Status: Phase 1 (core mesh).** Enrolment, signed network maps, default-deny
-policy, an admin console with TOTP, and the NAT traversal from Phase 0. It has
+**Status: Phase 2 (zero trust controls).** On top of the Phase 1 mesh:
+time-based and just-in-time access, device health checks with quarantine,
+isolation rules, gateways to networks behind a device, private DNS, SIEM
+forwarding, single sign-on, passkeys and enrolment by code. It has
 not been through an external security review yet; see
 [the threat model](docs/spec/threat-model.md) for what is and is not covered.
 
@@ -33,6 +35,34 @@ not been through an external security review yet; see
   run it in process (`--edge-listen`).
 - Device keys sealed to the TPM 2.0 on Linux (`zt-node --tpm`, built with
   `--features tpm`).
+
+Added in Phase 2:
+
+- **Time-based access.** Rules can start and end at set times and hold only
+  during weekly hours in a time zone. Grants carry their end time to the
+  device, which closes them on time even when it cannot reach the
+  controller.
+- **Just-in-time access.** Rules marked "on request" grant nothing until a
+  user asks with a reason and a duration and another administrator
+  approves; the access then closes by itself.
+- **Device health (posture).** Checks for client and OS version, host
+  firewall, disk encryption, running processes (EDR) and files, defined on
+  the controller and pushed to devices. Rules can require checks; failing a
+  required check quarantines the device, which then reaches only
+  remediation rules. Administrators can quarantine by hand too.
+- **Isolation rules** that block all traffic between sets of devices and win
+  over every allow rule.
+- **Gateways.** `zt-node up --advertise-route 10.20.0.0/16` offers a network;
+  once an administrator approves it, rules can name it as a destination.
+- **Private DNS.** Devices resolve each other as `name.zt.internal`, but only
+  names of devices they may reach.
+- **SIEM.** The audit trail goes to a syslog collector (RFC 5424, TCP or TLS)
+  in order and without gaps.
+- **Sign-in.** OpenID Connect single sign-on (Entra ID, Okta, Keycloak and
+  others) and passkeys, beside passwords with TOTP.
+- **Enrolment by code.** `zt-node enrol` without a setup key shows a code;
+  the user enters it under *My devices* in the console and confirms the
+  device.
 
 ## Layout
 
@@ -63,6 +93,7 @@ cargo test --workspace                        # unit, controller API and mesh en
 cargo deny check                              # licences, advisories, sources
 sudo lab/nat-lab.sh all                       # NAT gate against a real controller (root, nftables, PostgreSQL)
 lab/tpm-test.sh                               # TPM sealing on two software TPMs
+console/e2e/run.sh                            # console walkthrough in Chromium (needs Playwright)
 ```
 
 Without `ZT_TEST_DATABASE_URL` the tests that need a database are skipped;
@@ -94,6 +125,9 @@ zt-node enrol --controller https://vpn.example.internal:8443 \
 zt-node up
 zt-node status
 ```
+
+Leave out `--setup-key` to enrol a person's device: it prints a code such as
+`ABCD-EFGH` to enter under *My devices* in the console.
 
 ## Licence
 
