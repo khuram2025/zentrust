@@ -1,0 +1,39 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!--
+  ZenTrust mesh client as a launch daemon (root). launchd keeps it running
+  once the device is enrolled (sudo zt-node enrol ...), that is, once
+  enrolment.json exists in /Library/Application Support/ZenTrust.
+-->
+<plist version="1.0">
+<dict>
+  <key>Label</key>
+  <string>com.zentrust.node</string>
+  <key>ProgramArguments</key>
+  <array>
+    <string>/usr/local/bin/zt-node</string>
+    <string>up</string>
+  </array>
+  <key>KeepAlive</key>
+  <dict>
+    <key>PathState</key>
+    <dict>
+      <key>/Library/Application Support/ZenTrust/enrolment.json</key>
+      <true/>
+    </dict>
+  </dict>
+  <key>ThrottleInterval</key>
+  <integer>5</integer>
+  <key>ProcessType</key>
+  <string>Interactive</string>
+  <key>Umask</key>
+  <integer>63</integer>
+  <key>StandardErrorPath</key>
+  <string>/Library/Logs/ZenTrust/node.log</string>
+  <key>EnvironmentVariables</key>
+  <dict>
+    <key>RUST_LOG</key>
+    <string>info</string>
+  </dict>
+</dict>
+</plist>

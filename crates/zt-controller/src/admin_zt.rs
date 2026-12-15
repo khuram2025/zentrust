@@ -648,12 +648,18 @@ fn check_posture(c: &PostureRow) -> ApiResult<CheckKind> {
         CheckKind::OsVersion {
             min_windows_build,
             min_linux_kernel,
+            min_macos,
         } => {
-            if min_windows_build.is_none() && min_linux_kernel.is_none() {
-                return Err(ApiError::bad("give a Windows build or a Linux kernel"));
+            if min_windows_build.is_none() && min_linux_kernel.is_none() && min_macos.is_none() {
+                return Err(ApiError::bad(
+                    "give a Windows build, a Linux kernel or a macOS version",
+                ));
             }
             if min_linux_kernel.as_deref().is_some_and(|k| !dotted(k)) {
                 return Err(ApiError::bad("kernel versions look like 6.8"));
+            }
+            if min_macos.as_deref().is_some_and(|k| !dotted(k)) {
+                return Err(ApiError::bad("macOS versions look like 14.5"));
             }
         }
         CheckKind::Process { names } => {

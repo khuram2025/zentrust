@@ -34,6 +34,8 @@ pub const GROUP: &str = "zentrust-users";
 pub fn default_path() -> &'static str {
     if cfg!(windows) {
         r"\\.\pipe\zentrust-node"
+    } else if cfg!(target_os = "macos") {
+        "/var/run/zentrust/node.sock"
     } else {
         "/run/zentrust/node.sock"
     }
@@ -208,7 +210,8 @@ mod tests {
 
     #[tokio::test]
     async fn status_over_the_socket() {
-        let dir = std::env::temp_dir().join(format!("zt-ipc-{}", uuid::Uuid::new_v4()));
+        // short: macOS limits socket paths to 104 bytes and its temp dir is long
+        let dir = std::path::PathBuf::from(format!("/tmp/zt-ipc-{}", std::process::id()));
         let path = dir.join("node.sock");
         let (_tx, rx) = watch::channel(Status::default());
         let p = path.clone();

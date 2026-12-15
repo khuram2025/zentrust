@@ -3,11 +3,12 @@
 //! with NAT when this device is a gateway.
 //!
 //! These change system state through the platform's own tools (`ip`,
-//! `resolvectl` and `nft` on Linux; `netsh` and PowerShell on Windows) and
-//! undo it on shutdown. Failures are logged, not fatal: the mesh itself
+//! `resolvectl` and `nft` on Linux; `netsh` and PowerShell on Windows;
+//! `route` and `/etc/resolver` on macOS) and undo it on shutdown. Failures are logged, not fatal: the mesh itself
 //! keeps working without them.
 
 use std::io::Write;
+use std::path::Path;
 use std::process::{Command, Stdio};
 use tracing::{debug, info, warn};
 use zt_policy::Ipv4Net;
@@ -79,6 +80,8 @@ pub fn sync_routes(tun: &str, old: &[Ipv4Net], new: &[Ipv4Net]) {
                     &format!("interface={tun}"),
                 ],
             );
+        } else if cfg!(target_os = "macos") {
+            run("route", &["-n", "delete", "-net", &net, "-interface", tun]);
         } else {
             run("ip", &["route", "del", &net, "dev", tun]);
         }
@@ -99,6 +102,8 @@ pub fn sync_routes(tun: &str, old: &[Ipv4Net], new: &[Ipv4Net]) {
                     "store=active",
                 ],
             );
+        } else if cfg!(target_os = "macos") {
+            run("route", &["-n", "add", "-net", &net, "-interface", tun]);
         } else {
             run("ip", &["route", "replace", &net, "dev", tun]);
         }
@@ -129,6 +134,8 @@ pub fn set_dns(tun: &str, domain: Option<&str>) {
                 info!(domain = d, "split DNS on (NRPT)");
             }
         }
+    } else if cfg!(target_os = "macos") {
+        set_resolver(Path::new(RESOLVER_DIR), domain);
     } else {
         match domain {
             Some(d) => {
@@ -142,6 +149,49 @@ pub fn set_dns(tun: &str, domain: Option<&str>) {
                 run("resolvectl", &["revert", tun]);
             }
         }
+    }
+}
+
+const RESOLVER_DIR: &str = "/etc/resolver";
+const RESOLVER_MARK: &str = "# managed by ZenTrust";
+
+/// Whether `d` is a plain DNS name, safe to use as a file name.
+fn dns_name(d: &str) -> bool {
+    !d.is_empty()
+        && d.len() <= 253
+        && d.split('.').all(|l| {
+            !l.is_empty()
+                && l.len() <= 63
+                && !l.starts_with('-')
+                && l.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+        })
+}
+
+/// macOS split DNS: one file per domain in `/etc/resolver`. Removes the
+/// files this client wrote before (they carry a marker line), then writes
+/// the new one.
+pub fn set_resolver(dir: &Path, domain: Option<&str>) {
+    if let Ok(rd) = std::fs::read_dir(dir) {
+        for e in rd.filter_map(|e| e.ok()) {
+            if std::fs::read_to_string(e.path()).is_ok_and(|c| c.starts_with(RESOLVER_MARK)) {
+                let _ = std::fs::remove_file(e.path());
+            }
+        }
+    }
+    let Some(d) = domain else { return };
+    if !dns_name(d) {
+        warn!(domain = d, "refusing an odd DNS domain");
+        return;
+    }
+    let path = dir.join(d);
+    if path.exists() {
+        warn!(path = %path.display(), "a resolver file not written by ZenTrust exists; leaving it");
+        return;
+    }
+    let body = format!("{RESOLVER_MARK}\nnameserver {DNS_IP}\n");
+    match std::fs::create_dir_all(dir).and_then(|_| std::fs::write(&path, body)) {
+        Ok(()) => info!(domain = d, "split DNS on (/etc/resolver)"),
+        Err(e) => warn!(error = %e, "could not write the resolver file"),
     }
 }
 
@@ -231,6 +281,31 @@ pub async fn shutdown_signal() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn resolver_files() {
+        let dir = std::env::temp_dir().join(format!("zt-resolver-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("corp.example"), "nameserver 10.0.0.53\n").unwrap();
+        set_resolver(&dir, Some("mesh.zentrust"));
+        let f = std::fs::read_to_string(dir.join("mesh.zentrust")).unwrap();
+        assert!(f.contains("nameserver 100.100.100.100"), "{f}");
+        // a new domain replaces ours and leaves foreign files alone
+        set_resolver(&dir, Some("zt.corp"));
+        assert!(!dir.join("mesh.zentrust").exists());
+        assert!(dir.join("zt.corp").exists());
+        // names that could escape the directory are refused
+        set_resolver(&dir, Some("../evil"));
+        set_resolver(&dir, Some("corp.example"));
+        assert!(!dir.join("zt.corp").exists());
+        assert_eq!(
+            std::fs::read_to_string(dir.join("corp.example")).unwrap(),
+            "nameserver 10.0.0.53\n"
+        );
+        set_resolver(&dir, None);
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
 
     #[test]
     fn ruleset_text() {

@@ -1,0 +1,4 @@
+#!/bin/sh
+# Stop the running client before files are replaced (upgrades).
+launchctl bootout system/com.zentrust.node 2>/dev/null || true
+exit 0

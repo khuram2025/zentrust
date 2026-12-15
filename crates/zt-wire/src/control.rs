@@ -106,10 +106,13 @@ pub enum CheckKind {
         /// Minimum Linux kernel, such as `6.8`.
         #[serde(default)]
         min_linux_kernel: Option<String>,
+        /// Minimum macOS version, such as `14.5`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        min_macos: Option<String>,
     },
     /// The host firewall is on.
     Firewall,
-    /// The system disk is encrypted (BitLocker, LUKS).
+    /// The system disk is encrypted (BitLocker, LUKS, FileVault).
     DiskEncryption,
     /// At least one of these processes runs (an EDR agent, for example).
     Process {

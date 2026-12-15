@@ -15,8 +15,16 @@ use zt_wire::control::EnrolMethod;
 
 #[cfg(windows)]
 const DEFAULT_STATE: &str = r"C:\ProgramData\ZenTrust";
-#[cfg(not(windows))]
+#[cfg(target_os = "macos")]
+const DEFAULT_STATE: &str = "/Library/Application Support/ZenTrust";
+#[cfg(not(any(windows, target_os = "macos")))]
 const DEFAULT_STATE: &str = "/var/lib/zentrust-node";
+
+/// macOS only has `utunN` interfaces; an empty name takes the next free one.
+#[cfg(target_os = "macos")]
+const DEFAULT_TUN: &str = "";
+#[cfg(not(target_os = "macos"))]
+const DEFAULT_TUN: &str = "zt0";
 
 #[derive(Parser, Debug)]
 #[command(version, about = "ZenTrust node")]
@@ -62,8 +70,8 @@ enum Cmd {
         /// Local UDP port (0 picks one).
         #[arg(long, default_value_t = 41641)]
         port: u16,
-        /// TUN interface name.
-        #[arg(long, default_value = "zt0")]
+        /// TUN interface name (macOS: utunN, or empty for the next free one).
+        #[arg(long, default_value = DEFAULT_TUN)]
         tun_name: String,
         /// Status JSON written every second. Defaults to status.json in the
         /// state directory.
@@ -124,7 +132,20 @@ fn prompt(label: &str) -> Result<String> {
 fn hostname() -> String {
     std::env::var("COMPUTERNAME")
         .or_else(|_| std::fs::read_to_string("/etc/hostname").map(|s| s.trim().to_string()))
-        .unwrap_or_else(|_| "device".into())
+        .ok()
+        .or_else(|| command_line("hostname", &["-s"]))
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "device".into())
+}
+
+fn command_line(program: &str, args: &[&str]) -> Option<String> {
+    let out = std::process::Command::new(program)
+        .args(args)
+        .output()
+        .ok()?;
+    out.status
+        .success()
+        .then(|| String::from_utf8_lossy(&out.stdout).trim().to_string())
 }
 
 fn os_description() -> String {
@@ -134,6 +155,10 @@ fn os_description() -> String {
         && let Some(line) = s.lines().find(|l| l.starts_with("PRETTY_NAME="))
     {
         return format!("{} ({base})", line[12..].trim_matches('"'));
+    }
+    #[cfg(target_os = "macos")]
+    if let Some(v) = command_line("sw_vers", &["-productVersion"]) {
+        return format!("macOS {v} ({base})");
     }
     base
 }
@@ -160,16 +185,20 @@ async fn run_up(args: &Args, o: UpOpts) -> Result<()> {
         no_dns,
         no_auto_update,
     } = o;
-    let tun_name = tun_name.as_str();
     let enr = Enrolment::load(&args.state_dir)?;
     let overlay_net = enr.overlay_net;
     let keys = load_keys(&args.state_dir.join("node.key"), args.tpm.as_deref())?;
-    let dev = tun_rs::DeviceBuilder::new()
-        .name(tun_name)
+    let mut builder = tun_rs::DeviceBuilder::new();
+    if !tun_name.is_empty() {
+        builder = builder.name(&tun_name);
+    }
+    let dev = builder
         .ipv4(enr.overlay_ip, enr.overlay_net.prefix_len(), None)
         .mtu(OVERLAY_MTU)
         .build_async()
         .context("creating TUN device (needs root or CAP_NET_ADMIN)")?;
+    let tun_name = dev.name().unwrap_or(tun_name);
+    let tun_name = tun_name.as_str();
     let dev = Arc::new(dev);
     info!(name = %tun_name, ip = %enr.overlay_ip, "TUN device up");
 

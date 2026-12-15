@@ -185,9 +185,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        # macOS is a Phase 3 platform. It joins this matrix then; until then
-        # hosted macOS capacity queues would only block every pull request.
-        os: [windows-latest]
+        os: [windows-latest, macos-latest]
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
@@ -197,3 +195,13 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - run: cargo build --workspace --locked
       - run: cargo test --workspace --locked --lib
+      - name: macOS installer package (unsigned)
+        if: runner.os == 'macOS'
+        run: |
+          cargo build -p zt-node --release --locked
+          packaging/macos/build-pkg.sh target/release/zt-node "$(cargo metadata --no-deps --format-version 1 | jq -r '.packages[] | select(.name=="zt-node") | .version')" zentrust-node.pkg
+      - if: runner.os == 'macOS'
+        uses: actions/upload-artifact@v4
+        with:
+          name: zentrust-node-macos
+          path: zentrust-node.pkg

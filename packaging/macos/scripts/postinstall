@@ -1,0 +1,8 @@
+#!/bin/sh
+set -e
+install -d -m 0700 -o root -g wheel "/Library/Application Support/ZenTrust"
+install -d -m 0755 -o root -g wheel /Library/Logs/ZenTrust
+chown root:wheel /Library/LaunchDaemons/com.zentrust.node.plist
+chmod 0644 /Library/LaunchDaemons/com.zentrust.node.plist
+launchctl bootstrap system /Library/LaunchDaemons/com.zentrust.node.plist 2>/dev/null || true
+exit 0
