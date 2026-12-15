@@ -47,7 +47,7 @@ stands in this repository today.
 | T7 | Rogue peer sends packets with another peer's overlay source address | Receiver drops packets whose source is not the sender's assigned address | Done |
 | T8 | Node is tricked into sending overlay traffic to an unknown destination | Only addresses of listed peers are routed; others dropped | Done |
 | T9 | Any node can join and see every other node | Enrolment needs a setup key or a user's password and TOTP; the control channel is mutually authenticated TLS 1.3 with a pinned controller key; each device gets only the peers policy allows, in a map signed with a pinned key | Done (Phase 1). Phase 2 adds SSO and browser enrolment by a short code that a signed-in user must confirm |
-| T10 | Stolen or copied device key file | Mode 0600 enforced; world-readable key files are refused. With `--tpm`, the file is sealed to the device's TPM and useless elsewhere (ADR 0003) | Linux TPM proven in Phase 0 (opt-in). Windows backend and default-on in **Phase 1** |
+| T10 | Stolen or copied device key file | Mode 0600 enforced; world-readable key files are refused. With `--tpm`, the file is sealed to the device's TPM and useless elsewhere: TSS on Linux (ADR 0003), a TPM-resident CNG key on Windows, where the installer turns it on by default and the state folder is SYSTEM and Administrators only (ADR 0008) | Done on Linux and Windows (Phase 3); macOS Secure Enclave in Phase 4 |
 | T11 | Recorded traffic decrypted later by a quantum computer | Hybrid ML-KEM into the WireGuard pre-shared key slot | **Phase 4** |
 | T12 | Denial of service with handshake floods | WireGuard cookie mechanism and per-device rate limiter (`gotatun-noise`) | Done in the library; load test in Phase 1 |
 | T13 | Malformed packets crash the parser | Rust with `unsafe_code = "forbid"` in all our crates; parsers return `None` on bad input and are unit-tested with malformed cases | Done; fuzzing in Phase 1 |
@@ -77,7 +77,8 @@ stands in this repository today.
 - T15: the control socket only answers read-only requests today. Any
   future request that changes state (a tray app's "disconnect") must be
   limited to root or Administrators, not the zentrust-users group.
-- T10 is closed only on Linux with `--tpm`; the Windows TPM backend is open.
+- T10: on macOS the key file is protected by file permissions only until the
+  signed macOS release can use the Secure Enclave.
 - T23 is the main residual risk until network lock.
 - T27: posture is only as trustworthy as the device that reports it.
 - T28 and T26 rest on OIDC and WebAuthn verification written for ZenTrust

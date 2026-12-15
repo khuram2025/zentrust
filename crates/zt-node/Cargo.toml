@@ -52,5 +52,8 @@ zt-edge.workspace = true
 ed25519-dalek.workspace = true
 sqlx.workspace = true
 
+[target.'cfg(windows)'.dependencies]
+zt-winsys.workspace = true
+
 [lints]
 workspace = true

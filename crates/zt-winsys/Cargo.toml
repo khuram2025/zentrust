@@ -1,0 +1,25 @@
+[package]
+name = "zt-winsys"
+description = "The one ZenTrust crate allowed unsafe code: small, reviewed wrappers over Windows APIs (service control, CNG key storage)"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+thiserror.workspace = true
+tokio = { workspace = true, features = ["sync"] }
+windows-service = "0.8"
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Security_Cryptography"] }
+
+# Not the workspace lints: unsafe is allowed here, and only here (ADR 0008).
+# Every unsafe block must say why it is sound.
+[lints.rust]
+unsafe_op_in_unsafe_fn = "deny"
+missing_docs = "warn"
+
+[lints.clippy]
+all = { level = "warn", priority = -1 }
+undocumented_unsafe_blocks = "deny"
+multiple_unsafe_ops_per_block = "deny"

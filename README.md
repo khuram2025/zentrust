@@ -4,10 +4,11 @@ On-premises zero trust mesh networking: a self-hosted controller appliance and
 Rust clients that build direct WireGuard tunnels between devices, with a relay
 for networks where a direct path is impossible. No vendor cloud.
 
-**Status: Phase 2 (zero trust controls).** On top of the Phase 1 mesh:
-time-based and just-in-time access, device health checks with quarantine,
-isolation rules, gateways to networks behind a device, private DNS, SIEM
-forwarding, single sign-on, passkeys and enrolment by code. It has
+**Status: Phase 3 (appliance and clients).** On top of the Phase 2 zero
+trust controls: a hardened Ubuntu appliance image, controller keys sealed to
+the TPM, Debian packages, signed client updates, encrypted backups with a
+warm standby, and Windows (service, TPM-sealed keys, MSI) and macOS (launch
+daemon, pkg) clients. It has
 not been through an external security review yet; see
 [the threat model](docs/spec/threat-model.md) for what is and is not covered.
 
@@ -25,7 +26,7 @@ not been through an external security review yet; see
   network admin, policy admin, helpdesk, auditor), lockout and rate limits,
   device approval and revocation, reusable or one-time setup keys, settings,
   and a hash-chained audit log that can be verified.
-- `zt-node` (Linux and Windows): enrols with a setup key or a user's password
+- `zt-node` (Linux, Windows and macOS): enrols with a setup key or a user's password
   and TOTP, keeps the control channel up with backoff, caches the last signed
   map, and fails closed when the map expires or the device is revoked. Finds a
   direct path through NATs with STUN and sealed discovery pings; falls back to
@@ -33,8 +34,8 @@ not been through an external security review yet; see
 - `zt-edge`: STUN responder and a relay that only sees ciphertext and only
   serves devices holding a controller-signed relay token. The controller can
   run it in process (`--edge-listen`).
-- Device keys sealed to the TPM 2.0 on Linux (`zt-node --tpm`, built with
-  `--features tpm`).
+- Device keys sealed to the TPM 2.0 (`zt-node --tpm`: on Linux built with
+  `--features tpm`, on Windows `--tpm platform`).
 
 Added in Phase 2:
 
@@ -64,6 +65,28 @@ Added in Phase 2:
   the user enters it under *My devices* in the console and confirms the
   device.
 
+Added in Phase 3:
+
+- **Appliance.** Unattended Ubuntu install with an encrypted disk unlocked
+  by the TPM, nftables host firewall, AppArmor profiles, tight systemd
+  sandboxes, SSH and kernel hardening, auditd rules
+  ([appliance/](appliance/)). Controller keys are sealed to the TPM
+  (`zt-controller --tpm`).
+- **Packages.** `zentrust-controller` and `zentrust-node` Debian packages
+  (`packaging/deb/build.sh`), a Windows MSI (`packaging/windows`) and a
+  macOS package (`packaging/macos`). See
+  [installing the clients](docs/operations/windows-and-macos-clients.md).
+- **Signed updates.** Releases signed with an offline key (`zt-release`);
+  the controller offers them and devices check signature, product,
+  platform, version, size and hash before installing ([ADR 0007](docs/adr/0007-signed-updates.md)).
+- **Backup and standby.** Encrypted backups (Argon2id and
+  ChaCha20-Poly1305), daily on a timer, and a warm standby with PostgreSQL
+  streaming replication and keepalived
+  ([runbook](docs/operations/backup-and-standby.md)).
+- **Local control socket.** `zt-node status` asks the running client over a
+  socket limited to root and the `zentrust-users` group (a local-only named
+  pipe on Windows).
+
 ## Layout
 
 | Path | What it is |
@@ -75,7 +98,11 @@ Added in Phase 2:
 | `crates/zt-node` | Node library (path manager, runtime, control loop, key store) and `zt-node` binary |
 | `crates/zt-edge` | STUN and relay library and `zt-edge` binary |
 | `crates/zt-stun` | Minimal STUN Binding codec |
-| `crates/zt-keystore` | Hardware sealing of device secrets (TPM 2.0 behind the `tpm` feature) |
+| `crates/zt-keystore` | Hardware sealing of device secrets (TPM 2.0 behind the `tpm` feature, CNG on Windows) |
+| `crates/zt-winsys` | The only crate allowed `unsafe`: Windows service and CNG wrappers ([ADR 0008](docs/adr/0008-windows-and-macos-clients.md)) |
+| `crates/zt-release` | Release signing tool (`keygen`, `sign`, `verify`) |
+| `appliance` | Appliance hardening, autoinstall, systemd units, standby scripts |
+| `packaging` | Debian, Windows and macOS packages |
 | `console` | Admin console (React, TypeScript, Vite) |
 | `docs/spec` | Protocol specification and threat model |
 | `docs/adr` | Architecture decision records |
