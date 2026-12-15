@@ -87,7 +87,11 @@ fn from_spec() -> BTreeSet<(String, String)> {
 fn openapi_lists_every_admin_route() {
     let code = from_code();
     let spec = from_spec();
-    assert!(code.len() > 60, "found only {} routes in the code", code.len());
+    assert!(
+        code.len() > 60,
+        "found only {} routes in the code",
+        code.len()
+    );
     let missing: Vec<_> = code.difference(&spec).collect();
     let extra: Vec<_> = spec.difference(&code).collect();
     assert!(

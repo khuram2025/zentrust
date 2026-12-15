@@ -193,6 +193,13 @@ async fn revoke(
     .fetch_optional(&app.db)
     .await?;
     let name = name.ok_or_else(ApiError::not_found)?;
-    audit::record(&app.db, &s.actor(), "token.revoke", &name, json!({ "id": id })).await?;
+    audit::record(
+        &app.db,
+        &s.actor(),
+        "token.revoke",
+        &name,
+        json!({ "id": id }),
+    )
+    .await?;
     Ok(StatusCode::NO_CONTENT)
 }

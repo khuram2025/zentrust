@@ -643,7 +643,11 @@ async fn api_tokens_for_automation() {
         .fetch_one(&ctl.app.db)
         .await
         .unwrap();
-    assert!(!stored.windows(8).any(|w| token.as_bytes().windows(8).any(|x| x == w)));
+    assert!(
+        !stored
+            .windows(8)
+            .any(|w| token.as_bytes().windows(8).any(|x| x == w))
+    );
 
     // the token works within its role, and still needs the CSRF header
     let mut bot = Client::with_token(&ctl, &token);
@@ -655,7 +659,10 @@ async fn api_tokens_for_automation() {
             .0,
         403
     );
-    assert_eq!(bot.post("/api/groups", json!({ "name": "ops" })).await.0, 201);
+    assert_eq!(
+        bot.post("/api/groups", json!({ "name": "ops" })).await.0,
+        201
+    );
     assert_eq!(
         bot.post("/api/users", json!({ "username": "x" })).await.0,
         403,
@@ -674,11 +681,20 @@ async fn api_tokens_for_automation() {
         403
     );
     // a made-up or mangled token gets nothing
-    assert_eq!(Client::with_token(&ctl, "ztk_nope").get("/api/rules").await.0, 401);
+    assert_eq!(
+        Client::with_token(&ctl, "ztk_nope")
+            .get("/api/rules")
+            .await
+            .0,
+        401
+    );
     let mut mangled = token.clone();
     mangled.pop();
     mangled.push(if token.ends_with('A') { 'B' } else { 'A' });
-    assert_eq!(Client::with_token(&ctl, &mangled).get("/api/rules").await.0, 401);
+    assert_eq!(
+        Client::with_token(&ctl, &mangled).get("/api/rules").await.0,
+        401
+    );
 
     // the audit log names the token
     let (_, log) = owner.get("/api/audit?limit=50").await;
@@ -695,7 +711,9 @@ async fn api_tokens_for_automation() {
     assert!(list[0].get("token").is_none() && list[0].get("token_hash").is_none());
 
     // revoking ends it at once
-    let (s, _) = owner.call("DELETE", &format!("/api/tokens/{id}"), None, true).await;
+    let (s, _) = owner
+        .call("DELETE", &format!("/api/tokens/{id}"), None, true)
+        .await;
     assert_eq!(s, 204);
     assert_eq!(bot.get("/api/rules").await.0, 401);
 
