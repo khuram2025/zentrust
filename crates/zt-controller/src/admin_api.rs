@@ -214,6 +214,7 @@ pub fn router(app: Arc<App>) -> Router {
         .route("/me/password", post(change_password))
         .route("/me/totp/begin", post(totp_begin))
         .route("/me/totp/confirm", post(totp_confirm))
+        .route("/me/totp/verify", post(totp_verify))
         .route("/me/devices", get(my_devices))
         .route("/overview", get(overview))
         .route("/devices", get(list_devices))
@@ -238,6 +239,8 @@ pub fn router(app: Arc<App>) -> Router {
         .route("/audit/verify", get(verify_audit))
         .route("/settings", get(get_settings).put(put_settings))
         .merge(crate::admin_zt::routes())
+        .merge(crate::oidc::routes())
+        .merge(crate::webauthn::routes())
         .layer(middleware::from_fn(guard))
         .with_state(app);
     Router::new().nest("/api", api)
@@ -285,6 +288,23 @@ async fn login(
     }
     let (user, mfa_ok) =
         check_password(&app, &req.username, &req.password, req.totp.as_deref()).await?;
+    let cookie = start_session(&app, &user, mfa_ok, &remote.ip().to_string(), "password").await?;
+    let mut res = Json(me_of(&user, mfa_ok)).into_response();
+    res.headers_mut().insert(
+        header::SET_COOKIE,
+        HeaderValue::from_str(&cookie).map_err(|_| ApiError::bad("cookie"))?,
+    );
+    Ok(res)
+}
+
+/// Opens a console session and returns the Set-Cookie value.
+pub(crate) async fn start_session(
+    app: &App,
+    user: &UserRow,
+    mfa_ok: bool,
+    from: &str,
+    how: &str,
+) -> ApiResult<String> {
     let settings = db::settings(&app.db).await?;
     let raw = random::<32>();
     let t = now();
@@ -303,20 +323,14 @@ async fn login(
         &Actor::User(user.username.clone()),
         "session.start",
         &user.username,
-        json!({ "from": remote.ip().to_string(), "mfa": mfa_ok }),
+        json!({ "from": from, "mfa": mfa_ok, "method": how }),
     )
     .await?;
-    let cookie = format!(
+    Ok(format!(
         "{COOKIE}={}; Path=/; HttpOnly; Secure; SameSite=Strict; Max-Age={}",
         URL_SAFE_NO_PAD.encode(raw),
         settings.session_max_secs
-    );
-    let mut res = Json(me_of(&user, mfa_ok)).into_response();
-    res.headers_mut().insert(
-        header::SET_COOKIE,
-        HeaderValue::from_str(&cookie).map_err(|_| ApiError::bad("cookie"))?,
-    );
-    Ok(res)
+    ))
 }
 
 async fn logout(State(app): State<Arc<App>>, s: PartialSession) -> ApiResult<Response> {
@@ -467,6 +481,49 @@ async fn totp_confirm(
         .await?
         .ok_or_else(ApiError::not_found)?;
     Ok(Json(me_of(&user, true)))
+}
+
+/// Completes a sign-in that did not include MFA (SSO without MFA at the
+/// provider, or a passkey without user verification) with a TOTP code.
+async fn totp_verify(
+    State(app): State<Arc<App>>,
+    Extension(RemoteAddr(remote)): Extension<RemoteAddr>,
+    s: PartialSession,
+    Json(req): Json<CodeReq>,
+) -> ApiResult<Json<MeResp>> {
+    if !app.login_limit.allow(&remote.ip()) {
+        return Err(ApiError::too_many());
+    }
+    let secret = s
+        .user
+        .totp_secret
+        .clone()
+        .ok_or_else(|| ApiError::bad("set up an authenticator app first"))?;
+    let step = auth::verify_totp(&secret, &req.code, now(), s.user.totp_last_step)
+        .ok_or_else(|| ApiError::unauthorized("that code is not right"))?;
+    let n =
+        sqlx::query("UPDATE users SET totp_last_step = $2 WHERE id = $1 AND totp_last_step < $2")
+            .bind(s.user.id)
+            .bind(step)
+            .execute(&app.db)
+            .await?
+            .rows_affected();
+    if n == 0 {
+        return Err(ApiError::unauthorized("that code was already used"));
+    }
+    sqlx::query("UPDATE sessions SET mfa_ok = TRUE WHERE token_hash = $1")
+        .bind(&s.token_hash)
+        .execute(&app.db)
+        .await?;
+    audit::record(
+        &app.db,
+        &Actor::User(s.user.username.clone()),
+        "session.mfa",
+        &s.user.username,
+        json!({ "from": remote.ip().to_string() }),
+    )
+    .await?;
+    Ok(Json(me_of(&s.user, true)))
 }
 
 // ---- devices ---------------------------------------------------------------
@@ -744,6 +801,10 @@ fn temp_password() -> String {
     URL_SAFE_NO_PAD.encode(random::<15>())
 }
 
+pub(crate) fn valid_username_pub(u: &str) -> bool {
+    valid_username(u)
+}
+
 fn valid_username(u: &str) -> bool {
     (1..=64).contains(&u.len())
         && u.chars()
@@ -996,6 +1057,10 @@ async fn reset_mfa(
     if target.admin_role.is_some() {
         s.require(Perm::Admins)?;
     }
+    sqlx::query("DELETE FROM passkeys WHERE user_id = $1")
+        .bind(id)
+        .execute(&app.db)
+        .await?;
     sqlx::query("UPDATE users SET totp_secret = NULL, totp_pending = NULL, totp_last_step = 0 WHERE id = $1")
         .bind(id)
         .execute(&app.db)
@@ -1235,7 +1300,12 @@ async fn verify_audit(
 
 async fn get_settings(State(app): State<Arc<App>>, s: Session) -> ApiResult<Json<Settings>> {
     s.require(Perm::View)?;
-    Ok(Json(db::settings(&app.db).await?))
+    let mut st = db::settings(&app.db).await?;
+    // secrets never leave; an empty secret on save keeps the stored one
+    if let Some(o) = &mut st.oidc {
+        o.client_secret.clear();
+    }
+    Ok(Json(st))
 }
 
 async fn put_settings(
@@ -1270,14 +1340,23 @@ async fn put_settings(
     if let Some(siem) = &new.siem {
         siem.validate().map_err(ApiError::bad)?;
     }
+    let mut new = new;
+    if let Some(o) = &mut new.oidc {
+        o.validate().map_err(ApiError::bad)?;
+        if o.client_secret.is_empty()
+            && let Some(old) = db::settings(&app.db).await?.oidc
+        {
+            o.client_secret = old.client_secret;
+        }
+    }
     db::save_settings(&app.db, &new).await?;
-    audit::record(
-        &app.db,
-        &s.actor(),
-        "settings.update",
-        "general",
-        serde_json::to_value(&new).unwrap_or_default(),
-    )
+    audit::record(&app.db, &s.actor(), "settings.update", "general", {
+        let mut v = serde_json::to_value(&new).unwrap_or_default();
+        if let Some(o) = v.get_mut("oidc").and_then(|o| o.as_object_mut()) {
+            o.insert("client_secret".into(), json!("(hidden)"));
+        }
+        v
+    })
     .await?;
     app.hub.mark_dirty();
     Ok(StatusCode::NO_CONTENT)

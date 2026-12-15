@@ -116,3 +116,75 @@ pub async fn set_device_state(app: &crate::App, id: uuid::Uuid, state: &str) {
         .expect("update device");
     app.hub.mark_dirty();
 }
+
+/// A complete console session for a user, without signing in. Returns the
+/// cookie header value.
+pub async fn session_cookie(app: &crate::App, user: uuid::Uuid) -> String {
+    use base64::Engine as _;
+    let raw = crate::util::random::<32>();
+    let t = crate::util::now();
+    sqlx::query(
+        "INSERT INTO sessions (token_hash, user_id, mfa_ok, created_at, last_seen, expires_at) VALUES ($1, $2, TRUE, $3, $3, $4)",
+    )
+    .bind(crate::auth::sha256(&raw))
+    .bind(user)
+    .bind(t)
+    .bind(t + 3600)
+    .execute(&app.db)
+    .await
+    .expect("insert session");
+    format!(
+        "zt_session={}",
+        base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(raw)
+    )
+}
+
+/// Calls the admin API over its pinned TLS. Returns status and JSON body.
+pub async fn admin_call(
+    ctl: &Running,
+    method: &str,
+    path: &str,
+    cookie: Option<&str>,
+    body: Option<serde_json::Value>,
+) -> (u16, serde_json::Value) {
+    use http_body_util::{BodyExt, Full};
+    use hyper::body::Bytes;
+    let pin = zt_tls::pin_of(&ctl.app.keys.admin_chain[0]).expect("pin");
+    let cfg = rustls::ClientConfig::builder_with_provider(zt_tls::provider())
+        .with_protocol_versions(&[&rustls::version::TLS13])
+        .expect("tls")
+        .dangerous()
+        .with_custom_certificate_verifier(zt_tls::PinnedServer::new(pin))
+        .with_no_client_auth();
+    let tcp = tokio::net::TcpStream::connect(ctl.admin_addr)
+        .await
+        .expect("connect");
+    let tls = tokio_rustls::TlsConnector::from(std::sync::Arc::new(cfg))
+        .connect("localhost".try_into().expect("name"), tcp)
+        .await
+        .expect("tls");
+    let (mut tx, conn) = hyper::client::conn::http1::handshake(hyper_util::rt::TokioIo::new(tls))
+        .await
+        .expect("http");
+    tokio::spawn(conn);
+    let mut req = hyper::Request::builder()
+        .method(method)
+        .uri(path)
+        .header("host", "localhost")
+        .header("content-type", "application/json")
+        .header("x-zentrust", "1");
+    if let Some(c) = cookie {
+        req = req.header("cookie", c);
+    }
+    let body = body.map(|b| b.to_string()).unwrap_or_default();
+    let res = tx
+        .send_request(req.body(Full::new(Bytes::from(body))).expect("request"))
+        .await
+        .expect("send");
+    let status = res.status().as_u16();
+    let bytes = res.into_body().collect().await.expect("body").to_bytes();
+    (
+        status,
+        serde_json::from_slice(&bytes).unwrap_or(serde_json::Value::Null),
+    )
+}

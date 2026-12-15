@@ -379,6 +379,20 @@ pub enum EnrolMethod {
         /// Current TOTP code, if the user has TOTP.
         totp: Option<String>,
     },
+    /// The device shows a code; a user signed in to the console (with SSO,
+    /// a passkey or a password and code) enters it to claim the device.
+    Browser,
+}
+
+/// Controller to device: browser enrolment waits for a user to enter this
+/// code in the console. The device polls `/v1/enrol/poll` on the same TLS
+/// identity until then.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EnrolPending {
+    /// Code to show the user, such as `K7QM-2XPA`.
+    pub code: String,
+    /// Unix seconds.
+    pub expires_at: u64,
 }
 
 /// Device to controller: please enrol me. The device's identity key is the
@@ -613,6 +627,13 @@ mod tests {
             serde_json::to_string(&c).unwrap(),
             r#"{"name":"disk","kind":"disk_encryption"}"#
         );
+        let b = EnrolRequest {
+            auth: EnrolMethod::Browser,
+            ..req
+        };
+        let s = serde_json::to_string(&b).unwrap();
+        assert!(s.contains(r#""method":"browser""#), "{s}");
+        assert_eq!(serde_json::from_str::<EnrolRequest>(&s).unwrap(), b);
         let m = serde_json::to_string(&ControllerMsg::Pending).unwrap();
         assert_eq!(m, r#"{"type":"pending"}"#);
     }

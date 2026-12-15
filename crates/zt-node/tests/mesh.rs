@@ -54,6 +54,7 @@ async fn join_with(
         name,
         "test",
         EnrolMethod::SetupKey { key: key.into() },
+        |_| {},
     )
     .await
     .expect("enrolment");
@@ -649,5 +650,101 @@ async fn mesh_dns_answers_peer_names_only() {
         3,
         "a device a cannot reach does not exist"
     );
+    ctl.abort();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn browser_enrolment_by_code() {
+    logs();
+    let Some(db) = testing::fresh_database().await else {
+        return;
+    };
+    let ctl = testing::controller(db.clone()).await;
+    let uid = zt_controller::create_user(&db, "dev", "correct horse 123", None)
+        .await
+        .unwrap();
+    let cookie = testing::session_cookie(&ctl.app, uid).await;
+    let keys = DeviceKeys::generate();
+    let url = format!("https://localhost:{}", ctl.device_addr.port());
+    let (code_tx, mut code_rx) = tokio::sync::mpsc::unbounded_channel();
+    let pin = ctl.app.keys.pin.clone();
+    let enrolment = tokio::spawn(async move {
+        control::enrol(
+            &url,
+            &pin,
+            &keys,
+            "laptop",
+            "linux test",
+            EnrolMethod::Browser,
+            |p| {
+                let _ = code_tx.send(p.code.clone());
+            },
+        )
+        .await
+    });
+    let code = timeout(Duration::from_secs(10), code_rx.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(code.len(), 9, "{code}");
+    // a wrong code finds nothing; the right one shows the device
+    let (s, _) =
+        testing::admin_call(&ctl, "GET", "/api/me/enrol/AAAA-AAAA", Some(&cookie), None).await;
+    assert_eq!(s, 404);
+    let typed = code.to_lowercase().replace('-', "");
+    let (s, d) = testing::admin_call(
+        &ctl,
+        "GET",
+        &format!("/api/me/enrol/{typed}"),
+        Some(&cookie),
+        None,
+    )
+    .await;
+    assert_eq!((s, d["name"].as_str()), (200, Some("laptop")), "{d}");
+    // without a session nothing happens
+    let (s, _) = testing::admin_call(
+        &ctl,
+        "POST",
+        &format!("/api/me/enrol/{code}/approve"),
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(s, 401);
+    let (s, r) = testing::admin_call(
+        &ctl,
+        "POST",
+        &format!("/api/me/enrol/{code}/approve"),
+        Some(&cookie),
+        None,
+    )
+    .await;
+    assert_eq!(s, 200, "{r}");
+    let enr = timeout(Duration::from_secs(10), enrolment)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert_eq!(enr.overlay_ip.to_string(), r["ip"].as_str().unwrap());
+    let owner: Option<uuid::Uuid> = sqlx::query_scalar("SELECT user_id FROM devices WHERE id = $1")
+        .bind(enr.device_id)
+        .fetch_one(&ctl.app.db)
+        .await
+        .unwrap();
+    assert_eq!(
+        owner,
+        Some(uid),
+        "the device belongs to the user who entered the code"
+    );
+    // the code cannot be used twice
+    let (s, _) = testing::admin_call(
+        &ctl,
+        "POST",
+        &format!("/api/me/enrol/{code}/approve"),
+        Some(&cookie),
+        None,
+    )
+    .await;
+    assert!(s == 404 || s == 410, "{s}");
     ctl.abort();
 }

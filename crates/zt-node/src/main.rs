@@ -45,7 +45,9 @@ enum Cmd {
         /// Enrol a server with a setup key.
         #[arg(long, conflicts_with = "user")]
         setup_key: Option<String>,
-        /// Enrol as this user (prompts for password and code).
+        /// Enrol as this user (prompts for password and code). Without
+        /// --setup-key or --user, the device shows a code to enter in the
+        /// console, where you can sign in with SSO or a passkey.
         #[arg(long)]
         user: Option<String>,
         /// Device name. Defaults to the host name.
@@ -304,12 +306,34 @@ async fn main() -> Result<()> {
                         totp: (!code.is_empty()).then_some(code),
                     }
                 }
-                _ => anyhow::bail!("give --setup-key or --user"),
+                (None, None) => EnrolMethod::Browser,
+                _ => anyhow::bail!("give --setup-key or --user, not both"),
             };
             let keys = load_keys(&args.state_dir.join("node.key"), args.tpm.as_deref())?;
             let name = name.clone().unwrap_or_else(hostname);
-            let enr =
-                control::enrol(controller, pin, &keys, &name, &os_description(), auth).await?;
+            let console = controller.clone();
+            let enr = control::enrol(
+                controller,
+                pin,
+                &keys,
+                &name,
+                &os_description(),
+                auth,
+                |p| {
+                    println!();
+                    println!(
+                        "  To add this device, sign in to the ZenTrust console, open My devices,"
+                    );
+                    println!("  choose Add a device and enter this code:");
+                    println!();
+                    println!("      {}", p.code);
+                    println!();
+                    println!(
+                        "  The code is valid for 15 minutes. Waiting... (controller {console})"
+                    );
+                },
+            )
+            .await?;
             enr.save(&args.state_dir)?;
             println!(
                 "enrolled {} as {} ({})",

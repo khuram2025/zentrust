@@ -42,6 +42,141 @@ pub fn routes() -> Router<Arc<App>> {
         .route("/requests/{id}/approve", post(approve_request))
         .route("/requests/{id}/deny", post(deny_request))
         .route("/requests/{id}/revoke", post(revoke_request))
+        .route("/me/enrol/{code}", get(enrol_lookup))
+        .route("/me/enrol/{code}/approve", post(enrol_approve))
+        .route("/me/enrol/{code}/deny", post(enrol_deny))
+}
+
+// ---- browser enrolment -----------------------------------------------------
+
+fn normal_code(code: &str) -> String {
+    let c: String = code
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric())
+        .map(|c| c.to_ascii_uppercase())
+        .collect();
+    if c.len() == 8 {
+        format!("{}-{}", &c[..4], &c[4..])
+    } else {
+        c
+    }
+}
+
+#[derive(sqlx::FromRow)]
+struct EnrolRow {
+    code: String,
+    identity_key: Vec<u8>,
+    wg_key: Vec<u8>,
+    disco_key: Vec<u8>,
+    name: String,
+    os: String,
+    from_addr: String,
+    created_at: i64,
+    expires_at: i64,
+    device_id: Option<Uuid>,
+    denied: bool,
+}
+
+async fn open_request(app: &App, remote: std::net::SocketAddr, code: &str) -> ApiResult<EnrolRow> {
+    // codes are short; limit guessing like sign-in attempts
+    if !app.login_limit.allow(&remote.ip()) {
+        return Err(ApiError::too_many());
+    }
+    let row: Option<EnrolRow> = sqlx::query_as(
+        "SELECT code, identity_key, wg_key, disco_key, name, os, from_addr, created_at, expires_at, device_id, denied FROM enrol_requests WHERE code = $1",
+    )
+    .bind(normal_code(code))
+    .fetch_optional(&app.db)
+    .await?;
+    let r = row.ok_or_else(ApiError::not_found)?;
+    if r.device_id.is_some() || r.denied || r.expires_at <= now() {
+        return Err(ApiError::new(
+            StatusCode::GONE,
+            "this code was already used or has expired",
+        ));
+    }
+    Ok(r)
+}
+
+async fn enrol_lookup(
+    State(app): State<Arc<App>>,
+    axum::Extension(crate::server::RemoteAddr(remote)): axum::Extension<crate::server::RemoteAddr>,
+    _s: Session,
+    Path(code): Path<String>,
+) -> ApiResult<Json<serde_json::Value>> {
+    let r = open_request(&app, remote, &code).await?;
+    Ok(Json(json!({
+        "code": r.code, "name": r.name, "os": r.os, "from": r.from_addr,
+        "created_at": r.created_at, "expires_at": r.expires_at,
+    })))
+}
+
+async fn enrol_approve(
+    State(app): State<Arc<App>>,
+    axum::Extension(crate::server::RemoteAddr(remote)): axum::Extension<crate::server::RemoteAddr>,
+    s: Session,
+    Path(code): Path<String>,
+) -> ApiResult<Json<serde_json::Value>> {
+    let r = open_request(&app, remote, &code).await?;
+    let settings = db::settings(&app.db).await?;
+    let key = |b: &[u8]| -> ApiResult<zt_wire::Key32> {
+        Ok(zt_wire::Key32(
+            b.try_into().map_err(|_| ApiError::bad("bad key"))?,
+        ))
+    };
+    let identity = key(&r.identity_key)?;
+    let res = crate::device_api::create_device(
+        &app,
+        &identity,
+        &crate::device_api::NewDevice {
+            name: r.name.clone(),
+            os: r.os.clone(),
+            wg_key: key(&r.wg_key)?,
+            disco_key: key(&r.disco_key)?,
+        },
+        crate::device_api::Enrollee {
+            user: Some(s.user.id),
+            tags: vec![],
+            setup_key: None,
+            approved: !settings.require_device_approval,
+            actor: s.actor(),
+        },
+        &r.from_addr,
+    )
+    .await?;
+    sqlx::query("UPDATE enrol_requests SET device_id = $2, claimed_by = $3 WHERE code = $1")
+        .bind(&r.code)
+        .bind(res.device_id)
+        .bind(s.user.id)
+        .execute(&app.db)
+        .await?;
+    Ok(Json(json!({
+        "device_id": res.device_id, "ip": res.overlay_ip.to_string(),
+        "pending_approval": res.state == zt_wire::control::DeviceState::Pending,
+    })))
+}
+
+async fn enrol_deny(
+    State(app): State<Arc<App>>,
+    axum::Extension(crate::server::RemoteAddr(remote)): axum::Extension<crate::server::RemoteAddr>,
+    s: Session,
+    Path(code): Path<String>,
+) -> ApiResult<StatusCode> {
+    let r = open_request(&app, remote, &code).await?;
+    sqlx::query("UPDATE enrol_requests SET denied = TRUE, claimed_by = $2 WHERE code = $1")
+        .bind(&r.code)
+        .bind(s.user.id)
+        .execute(&app.db)
+        .await?;
+    audit::record(
+        &app.db,
+        &s.actor(),
+        "device.enrol_refused",
+        &r.code,
+        json!({ "name": r.name, "from": r.from_addr }),
+    )
+    .await?;
+    Ok(StatusCode::NO_CONTENT)
 }
 
 // ---- rules -----------------------------------------------------------------

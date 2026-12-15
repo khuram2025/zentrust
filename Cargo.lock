@@ -3556,6 +3556,7 @@ dependencies = [
  "jiff",
  "qrcodegen",
  "rand 0.8.8",
+ "ring",
  "rpassword",
  "rustls",
  "serde",

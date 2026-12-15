@@ -28,8 +28,8 @@ use zt_policy::Ipv4Net;
 use zt_tls::rustls::pki_types::ServerName;
 use zt_wire::Key32;
 use zt_wire::control::{
-    ControllerMsg, DeviceMsg, DeviceState, EnrolMethod, EnrolRequest, EnrolResponse, NetworkMap,
-    PROTOCOL_VERSION, PostureCheck, SignedMap,
+    ControllerMsg, DeviceMsg, DeviceState, EnrolMethod, EnrolPending, EnrolRequest, EnrolResponse,
+    NetworkMap, PROTOCOL_VERSION, PostureCheck, SignedMap,
 };
 
 /// What a device remembers about its enrolment. Not secret.
@@ -130,8 +130,37 @@ async fn tls_connect(url: &str, pin: &str, identity: &[u8; 32]) -> Result<TlsStr
     Ok(tls)
 }
 
+async fn post_json(
+    url: &str,
+    pin: &str,
+    identity: &[u8; 32],
+    path: &str,
+    body: Vec<u8>,
+) -> Result<(u16, Bytes)> {
+    let (host, port) = parse_url(url)?;
+    let tls = tls_connect(url, pin, identity).await?;
+    let (mut sender, conn) = hyper::client::conn::http1::handshake(TokioIo::new(tls)).await?;
+    tokio::spawn(conn);
+    let http = hyper::Request::post(path)
+        .header(hyper::header::HOST, format!("{host}:{port}"))
+        .header(hyper::header::CONTENT_TYPE, "application/json")
+        .body(Full::new(Bytes::from(body)))?;
+    let res = sender.send_request(http).await?;
+    let status = res.status().as_u16();
+    Ok((status, res.into_body().collect().await?.to_bytes()))
+}
+
+fn error_of(status: u16, bytes: &[u8]) -> String {
+    serde_json::from_slice::<serde_json::Value>(bytes)
+        .ok()
+        .and_then(|v| v.get("error").and_then(|e| e.as_str()).map(String::from))
+        .unwrap_or_else(|| format!("HTTP {status}"))
+}
+
 /// Enrols this device. `name`, `os` and the keys describe it; `auth` is a
-/// setup key or a user's credentials.
+/// setup key, a user's credentials, or [`EnrolMethod::Browser`], in which
+/// case `on_code` gets the code to show the user and this waits until a
+/// user claims the device in the console or the code expires.
 pub async fn enrol(
     url: &str,
     pin: &str,
@@ -139,6 +168,7 @@ pub async fn enrol(
     name: &str,
     os: &str,
     auth: EnrolMethod,
+    on_code: impl Fn(&EnrolPending),
 ) -> Result<Enrolment> {
     use gotatun_crypto::x25519::{PublicKey, StaticSecret};
     let wg_key = Key32(PublicKey::from(&StaticSecret::from(keys.wg_secret)).to_bytes());
@@ -150,24 +180,33 @@ pub async fn enrol(
         disco_key,
         auth,
     };
-    let (host, port) = parse_url(url)?;
-    let tls = tls_connect(url, pin, &keys.identity_secret).await?;
-    let (mut sender, conn) = hyper::client::conn::http1::handshake(TokioIo::new(tls)).await?;
-    tokio::spawn(conn);
-    let body = serde_json::to_vec(&req)?;
-    let http = hyper::Request::post("/v1/enrol")
-        .header(hyper::header::HOST, format!("{host}:{port}"))
-        .header(hyper::header::CONTENT_TYPE, "application/json")
-        .body(Full::new(Bytes::from(body)))?;
-    let res = sender.send_request(http).await?;
-    let status = res.status();
-    let bytes = res.into_body().collect().await?.to_bytes();
-    if !status.is_success() {
-        let msg = serde_json::from_slice::<serde_json::Value>(&bytes)
-            .ok()
-            .and_then(|v| v.get("error").and_then(|e| e.as_str()).map(String::from))
-            .unwrap_or_else(|| status.to_string());
-        bail!("enrolment refused: {msg}");
+    let (mut status, mut bytes) = post_json(
+        url,
+        pin,
+        &keys.identity_secret,
+        "/v1/enrol",
+        serde_json::to_vec(&req)?,
+    )
+    .await?;
+    let mut shown = None;
+    while status == 202 {
+        let p: EnrolPending = serde_json::from_slice(&bytes)?;
+        if shown.as_ref() != Some(&p.code) {
+            on_code(&p);
+            shown = Some(p.code.clone());
+        }
+        tokio::time::sleep(Duration::from_secs(2)).await;
+        (status, bytes) =
+            match post_json(url, pin, &keys.identity_secret, "/v1/enrol/poll", vec![]).await {
+                Ok(r) => r,
+                Err(e) => {
+                    debug!(error = %e, "enrolment poll failed; retrying");
+                    (202, bytes)
+                }
+            };
+    }
+    if !(200..300).contains(&status) {
+        bail!("enrolment refused: {}", error_of(status, &bytes));
     }
     let r: EnrolResponse = serde_json::from_slice(&bytes)?;
     if r.state == DeviceState::Pending {

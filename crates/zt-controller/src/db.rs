@@ -364,6 +364,12 @@ pub struct Settings {
     pub max_request_minutes: i32,
     /// Forward the audit log to a SIEM.
     pub siem: Option<crate::siem::SiemConfig>,
+    /// Single sign-on to the console.
+    pub oidc: Option<crate::oidc::OidcConfig>,
+    /// The console's address as browsers use it, such as
+    /// `https://zentrust.example.com:9443`. Passkeys are bound to its host
+    /// name. Empty: the host each browser connects to.
+    pub console_url: String,
 }
 
 impl Default for Settings {
@@ -379,6 +385,8 @@ impl Default for Settings {
             dns_domain: "zt.internal".into(),
             max_request_minutes: 8 * 60,
             siem: None,
+            oidc: None,
+            console_url: String::new(),
         }
     }
 }
