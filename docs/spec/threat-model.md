@@ -52,7 +52,7 @@ stands in this repository today.
 | T12 | Denial of service with handshake floods | WireGuard cookie mechanism and per-device rate limiter (`gotatun-noise`) | Done in the library; load test in Phase 1 |
 | T13 | Malformed packets crash the parser | Rust with `unsafe_code = "forbid"` in all our crates; parsers return `None` on bad input and are unit-tested with malformed cases | Done; fuzzing in Phase 1 |
 | T14 | Malicious dependency | Licence, advisory and source checks with `cargo deny` in CI; lockfile committed; toolchain pinned | Done. Phase 3: release manifests signed with an offline key that clients have built in (ADR 0007); OS code signing needs certificates from outside parties |
-| T15 | Local unprivileged user controls the daemon | Phase 0 has no IPC. Phase 1 IPC must authenticate the caller (lesson from NetBird advisory GHSA-qcpp-8vwj-hhwr) | **Phase 1** |
+| T15 | Local unprivileged user controls the daemon | The local control socket (`/run/zentrust/node.sock`, 0660, group `zentrust-users`, in a 0750 directory) is refused by the kernel to everyone else, and the node checks the caller's credentials again; on Windows a named pipe that refuses remote clients and gives write access only to SYSTEM and Administrators. Only read-only requests exist; requests are size- and time-limited (lesson from NetBird GHSA-qcpp-8vwj-hhwr) | Done (Phase 3) |
 | T16 | Coordinator learns all device addresses | Inherent to coordination; candidate addresses are kept in memory only | Phase 2 review |
 | T17 | Lateral movement from a compromised device | Default deny; peers only by rule; stateful filter on both ends, so a tampered client cannot open what its peer's map forbids; one-click revoke reaches peers in under 3 s (tested) | Done (Phase 1). Phase 2 adds isolation rules, quarantine by hand or by failing posture, and time-limited grants |
 | T18 | Forged or replayed network map | Ed25519 signature with a pinned key and a purpose prefix; device id, serial and expiry checked before use | Done (Phase 1) |
@@ -74,8 +74,9 @@ stands in this repository today.
 
 ## Residual risks
 
-- T15: there is no local IPC yet; the node writes a status file readable by
-  its owner only. An authenticated IPC comes with the desktop client.
+- T15: the control socket only answers read-only requests today. Any
+  future request that changes state (a tray app's "disconnect") must be
+  limited to root or Administrators, not the zentrust-users group.
 - T10 is closed only on Linux with `--tpm`; the Windows TPM backend is open.
 - T23 is the main residual risk until network lock.
 - T27: posture is only as trustworthy as the device that reports it.

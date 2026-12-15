@@ -28,6 +28,9 @@ struct Args {
     /// `device:/dev/tpmrm0`). Requires a build with `--features tpm`.
     #[arg(long, global = true)]
     tpm: Option<String>,
+    /// Local control socket (Unix) or named pipe (Windows).
+    #[arg(long, global = true, default_value = zt_node::ipc::default_path())]
+    control_socket: PathBuf,
     #[command(subcommand)]
     cmd: Cmd,
 }
@@ -180,6 +183,13 @@ async fn run_up(args: &Args, o: UpOpts) -> Result<()> {
         status_file: Some(status_file.unwrap_or_else(|| args.state_dir.join("status.json"))),
     };
     let mut handle = node::spawn(cfg).await?;
+    let ipc_path = args.control_socket.clone();
+    let ipc_status = handle.status.clone();
+    let ipc_task = tokio::spawn(async move {
+        if let Err(e) = zt_node::ipc::serve(&ipc_path, ipc_status).await {
+            warn!(error = %e, "local control socket unavailable; `zt-node status` falls back to the status file");
+        }
+    });
     let control = tokio::spawn(control::run(
         enr,
         keys.identity_secret,
@@ -268,6 +278,9 @@ async fn run_up(args: &Args, o: UpOpts) -> Result<()> {
         }
     };
     os_task.abort();
+    ipc_task.abort();
+    #[cfg(unix)]
+    let _ = std::fs::remove_file(&args.control_socket);
     if !no_dns {
         os::set_dns(tun_name, None);
     }
@@ -387,6 +400,15 @@ async fn main() -> Result<()> {
             Ok(())
         }
         Cmd::Status => {
+            use zt_node::ipc::{Reply, Request};
+            match zt_node::ipc::request(&args.control_socket, &Request::Status).await {
+                Ok(Reply::Status(s)) => {
+                    println!("{}", serde_json::to_string_pretty(&s)?);
+                    return Ok(());
+                }
+                Ok(Reply::Error(e)) => anyhow::bail!("the node refused: {e}"),
+                Err(e) => warn!(error = %e, "control socket; reading the status file instead"),
+            }
             let p = args.state_dir.join("status.json");
             let s = std::fs::read_to_string(&p)
                 .with_context(|| format!("reading {} (is the node running?)", p.display()))?;

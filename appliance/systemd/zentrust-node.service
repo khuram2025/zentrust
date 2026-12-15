@@ -14,6 +14,10 @@ TimeoutStopSec=15s
 
 StateDirectory=zentrust-node
 StateDirectoryMode=0700
+# The control socket lives here. Members of zentrust-users may query the
+# node (zt-node status); the socket is 0660 and the directory 0750, both
+# group zentrust-users.
+Group=zentrust-users
 RuntimeDirectory=zentrust
 RuntimeDirectoryMode=0750
 UMask=0077

@@ -151,6 +151,8 @@ cat >"$n/DEBIAN/postinst" <<'EOF'
 #!/bin/sh
 set -e
 if [ "$1" = configure ]; then
+  # members may run `zt-node status` without root
+  getent group zentrust-users >/dev/null || addgroup --system zentrust-users
   if command -v apparmor_parser >/dev/null && [ -d /sys/kernel/security/apparmor ]; then
     apparmor_parser -r -W /etc/apparmor.d/usr.bin.zt-node || true
   fi
@@ -177,4 +179,4 @@ package zentrust-node \
   "ZenTrust mesh client
  Joins this machine to a ZenTrust mesh: direct WireGuard tunnels to the
  peers that policy allows, private DNS, health checks and gateway mode." \
-  "$(shlib_deps "$bin/zt-node")iproute2, nftables"
+  "$(shlib_deps "$bin/zt-node")adduser, iproute2, nftables"
