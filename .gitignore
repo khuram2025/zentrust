@@ -5,3 +5,6 @@
 /console/dist/
 console/e2e-out/
 /dist/
+
+# compiler output must never sit next to the sources (Vite would load it first)
+console/src/**/*.js
