@@ -1,0 +1,52 @@
+# Supply-chain policy, enforced in CI with `cargo deny check`.
+
+[graph]
+all-features = false
+
+[advisories]
+# Fail on any RustSec vulnerability or unmaintained/unsound notice affecting
+# the lockfile. Exceptions must be listed here with a reason and an expiry.
+version = 2
+yanked = "deny"
+ignore = []
+
+[licenses]
+version = 2
+# ZenTrust is proprietary. Allow only permissive licences, plus MPL-2.0
+# (file-level copyleft; used unmodified, see docs/adr/0001).
+allow = [
+  "Apache-2.0",
+  "Apache-2.0 WITH LLVM-exception",
+  "BSD-2-Clause",
+  "BSD-3-Clause",
+  "CC0-1.0",
+  "ISC",
+  "MIT",
+  "MPL-2.0",
+  "Unicode-3.0",
+  "Zlib",
+]
+confidence-threshold = 0.9
+unused-allowed-license = "allow"
+
+[[licenses.clarify]]
+crate = "ring"
+expression = "Apache-2.0 AND ISC"
+license-files = []
+
+[licenses.private]
+ignore = true
+
+[bans]
+multiple-versions = "warn"
+wildcards = "deny"
+allow-wildcard-paths = true
+deny = [
+  # Pulls in OpenSSL; we use rustls/ring.
+  { crate = "openssl-sys", reason = "use rustls and ring" },
+]
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"
+allow-registry = ["https://github.com/rust-lang/crates.io-index"]

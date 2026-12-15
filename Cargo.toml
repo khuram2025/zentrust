@@ -1,0 +1,47 @@
+[workspace]
+resolver = "3"
+members = ["crates/*"]
+
+[workspace.package]
+version = "0.0.1"
+edition = "2024"
+rust-version = "1.95"
+license = "LicenseRef-ZenTrust-Proprietary"
+publish = false
+
+[workspace.dependencies]
+zt-stun = { path = "crates/zt-stun" }
+zt-wire = { path = "crates/zt-wire" }
+zt-node = { path = "crates/zt-node" }
+
+# WireGuard protocol core (sans-IO Noise state machine). See docs/adr/0001-wireguard-library.md
+gotatun-noise = { version = "0.1.0", default-features = false, features = ["ring"] }
+gotatun-packet = "0.1.0"
+gotatun-crypto = { version = "0.1.0", default-features = false, features = ["ring"] }
+
+anyhow = "1"
+base64 = "0.22"
+blake2 = "0.11"
+bytes = "1"
+chacha20poly1305 = "0.11"
+clap = { version = "4.6", features = ["derive"] }
+if-addrs = "0.16"
+rand = "0.8"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+thiserror = "2"
+tokio = { version = "1.54", features = ["rt-multi-thread", "macros", "net", "time", "sync", "io-util", "signal"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+tun-rs = { version = "2.8", default-features = false, features = ["async_tokio"] }
+
+[workspace.lints.rust]
+unsafe_code = "forbid"
+
+[workspace.lints.clippy]
+all = { level = "warn", priority = -1 }
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+panic = "abort"

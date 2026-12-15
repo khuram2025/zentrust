@@ -1,0 +1,230 @@
+#!/usr/bin/env bash
+# ZenTrust Phase 0 gate test: two nodes behind separate NAT routers.
+#
+# Builds a small internet out of Linux network namespaces:
+#
+#   hosta (10.0.1.2) -- nata [NAT] 203.0.113.11 --+
+#                                                 +-- inet bridge -- edge 203.0.113.10
+#   hostb (10.0.2.2) -- natb [NAT] 203.0.113.12 --+
+#
+# The NAT routers masquerade like home routers and drop unsolicited inbound
+# packets. Scenarios:
+#   cone       port-preserving NAT on both sides  -> expect a direct path
+#   symmetric  random port per destination (both) -> expect relay, traffic flows
+#   failover   start direct, block the direct path -> relay; unblock -> direct
+#   roam       start direct, then NAT A's public IP changes (dynamic IP)
+#              -> the mesh finds A at its new address and goes direct again
+#
+# Needs root, iproute2, nftables and ping. Usage:
+#   sudo lab/nat-lab.sh [cone|symmetric|failover|roam|all]
+set -euo pipefail
+
+SCENARIO=${1:-all}
+ROOT=$(cd "$(dirname "$0")/.." && pwd)
+BIN=${ZT_BIN_DIR:-$ROOT/target/debug}
+OUT=${ZT_LAB_OUT:-$ROOT/lab/out}
+NS=(zt-inet zt-edge zt-nata zt-natb zt-hosta zt-hostb)
+PIDS=()
+
+log() { printf '[nat-lab] %s\n' "$*"; }
+die() { log "FAIL: $*"; exit 1; }
+
+cleanup() {
+  local n p
+  # `ip netns exec` may fork, so $! is not always the service itself. Kill
+  # everything still running inside the lab namespaces, then remove them.
+  for n in "${NS[@]}"; do
+    for p in $(ip netns pids "$n" 2>/dev/null); do kill "$p" 2>/dev/null || true; done
+  done
+  for p in "${PIDS[@]:-}"; do kill "$p" 2>/dev/null || true; done
+  wait 2>/dev/null || true
+  for n in "${NS[@]}"; do ip netns del "$n" 2>/dev/null || true; done
+  PIDS=()
+}
+trap '[ -n "${ZT_LAB_KEEP:-}" ] || cleanup' EXIT
+
+in_ns() { local n=$1; shift; ip netns exec "$n" "$@"; }
+
+topology() {
+  local mode_a=$1 mode_b=$2
+  cleanup
+  for n in "${NS[@]}"; do ip netns add "$n"; in_ns "$n" ip link set lo up; done
+  in_ns zt-inet ip link add br0 type bridge
+  in_ns zt-inet ip link set br0 up
+
+  # edge on the "internet"
+  ip link add eth0 netns zt-edge type veth peer name edge netns zt-inet
+  in_ns zt-edge ip addr add 203.0.113.10/24 dev eth0
+  in_ns zt-edge ip link set eth0 up
+  in_ns zt-inet ip link set edge master br0 up
+
+  local side wan lan host mode
+  for side in a b; do
+    if [ "$side" = a ]; then wan=203.0.113.11; lan=10.0.1; mode=$mode_a
+    else wan=203.0.113.12; lan=10.0.2; mode=$mode_b; fi
+    ip link add wan netns "zt-nat$side" type veth peer name "nat$side" netns zt-inet
+    in_ns zt-inet ip link set "nat$side" master br0 up
+    in_ns "zt-nat$side" ip addr add "$wan/24" dev wan
+    in_ns "zt-nat$side" ip link set wan up
+    ip link add lan netns "zt-nat$side" type veth peer name eth0 netns "zt-host$side"
+    in_ns "zt-nat$side" ip addr add "$lan.1/24" dev lan
+    in_ns "zt-nat$side" ip link set lan up
+    in_ns "zt-nat$side" sysctl -qw net.ipv4.ip_forward=1
+    in_ns "zt-host$side" ip addr add "$lan.2/24" dev eth0
+    in_ns "zt-host$side" ip link set eth0 up
+    in_ns "zt-host$side" ip route add default via "$lan.1"
+
+    local masq="masquerade"
+    [ "$mode" = symmetric ] && masq="masquerade fully-random"
+    in_ns "zt-nat$side" nft -f - <<EOF
+table ip nat {
+  chain postrouting { type nat hook postrouting priority srcnat; oifname "wan" $masq; }
+}
+table inet filter {
+  chain input { type filter hook input priority filter; policy accept; iifname "wan" ct state new drop; }
+  chain forward { type filter hook forward priority filter; policy accept; iifname "wan" ct state new drop; }
+}
+EOF
+  done
+}
+
+start_mesh() {
+  local dir=$1 extra=${2:-}
+  mkdir -p "$dir"
+  in_ns zt-edge "$BIN/zt-edge" --udp 203.0.113.10:3478 --tcp 203.0.113.10:7000 >"$dir/edge.log" 2>&1 &
+  PIDS+=($!)
+  sleep 0.5
+  local side ip
+  for side in a b; do
+    [ "$side" = a ] && ip=100.64.0.1 || ip=100.64.0.2
+    # shellcheck disable=SC2086
+    in_ns "zt-host$side" "$BIN/zt-node" --name "$side" --ip "$ip" --edge 203.0.113.10 \
+      --key-file "$dir/$side.key" --status-file "$dir/$side.json" $extra \
+      >"$dir/$side.log" 2>&1 &
+    PIDS+=($!)
+  done
+}
+
+# path_of <status.json> <peer-name>  -> prints the peer's path or "none"
+path_of() {
+  python3 -I - "$1" "$2" <<'EOF' 2>/dev/null || echo none
+import json, sys
+try:
+    st = json.load(open(sys.argv[1]))
+except Exception:
+    print("none"); sys.exit(0)
+for p in st.get("peers", []):
+    if p["name"] == sys.argv[2]:
+        print(p["path"]); sys.exit(0)
+print("none")
+EOF
+}
+
+wait_path() {
+  local dir=$1 want=$2 secs=${3:-25} pa pb
+  for _ in $(seq $((secs * 2))); do
+    pa=$(path_of "$dir/a.json" b); pb=$(path_of "$dir/b.json" a)
+    if [[ $pa == $want* && $pb == $want* ]]; then
+      log "paths: a->b [$pa], b->a [$pb]"
+      return 0
+    fi
+    sleep 0.5
+  done
+  log "paths after ${secs}s: a->b [$pa], b->a [$pb]"
+  return 1
+}
+
+overlay_ping() {
+  in_ns zt-hosta ping -n -q -c 5 -i 0.2 -W 2 100.64.0.2 | tail -2
+}
+
+block_direct() {
+  in_ns zt-nata nft -f - <<'EOF'
+table inet block {
+  chain blockfwd { type filter hook forward priority -10; ip daddr 203.0.113.12 drop; ip saddr 203.0.113.12 drop; }
+}
+EOF
+}
+unblock_direct() { in_ns zt-nata nft delete table inet block; }
+
+run_cone() {
+  local dir="$OUT/cone"; rm -rf "$dir"
+  log "== cone: port-preserving NAT on both sides, expect direct"
+  topology cone cone
+  start_mesh "$dir"
+  wait_path "$dir" direct || die "no direct path through cone NATs (logs in $dir)"
+  overlay_ping || die "overlay ping failed on direct path"
+  log "PASS cone"
+}
+
+run_symmetric() {
+  local dir="$OUT/symmetric"; rm -rf "$dir"
+  log "== symmetric: random port per destination on both sides, expect relay"
+  topology symmetric symmetric
+  start_mesh "$dir"
+  sleep 8   # give hole punching a fair chance to (wrongly) succeed
+  wait_path "$dir" relay 5 || die "expected relay through symmetric NATs (logs in $dir)"
+  overlay_ping || die "overlay ping failed on relay path"
+  log "PASS symmetric"
+}
+
+run_failover() {
+  local dir="$OUT/failover"; rm -rf "$dir"
+  log "== failover: direct, then block the direct path, then unblock"
+  topology cone cone
+  start_mesh "$dir"
+  wait_path "$dir" direct || die "no initial direct path (logs in $dir)"
+  overlay_ping || die "overlay ping failed before failover"
+  log "blocking direct path between the NATs"
+  block_direct
+  local t0=$SECONDS
+  wait_path "$dir" relay 15 || die "did not fall back to relay (logs in $dir)"
+  log "fell back to relay in about $((SECONDS - t0))s"
+  overlay_ping || die "overlay ping failed after fallback to relay"
+  log "unblocking direct path"
+  unblock_direct
+  t0=$SECONDS
+  wait_path "$dir" direct 40 || die "did not return to direct (logs in $dir)"
+  log "back to direct in about $((SECONDS - t0))s"
+  overlay_ping || die "overlay ping failed after returning to direct"
+  log "PASS failover"
+}
+
+run_roam() {
+  local dir="$OUT/roam"; rm -rf "$dir"
+  log "== roam: NAT A's public address changes mid-session"
+  topology cone cone
+  start_mesh "$dir"
+  wait_path "$dir" direct || die "no initial direct path (logs in $dir)"
+  overlay_ping || die "overlay ping failed before the address change"
+  # Like an ISP reconnect: the WAN link drops and comes back with a new
+  # address. The router forgets its NAT mappings when the link goes down.
+  log "NAT A reconnects with a new public address 203.0.113.11 -> 203.0.113.21"
+  in_ns zt-nata ip link set wan down
+  in_ns zt-nata ip addr flush dev wan
+  in_ns zt-nata ip addr add 203.0.113.21/24 dev wan
+  in_ns zt-nata ip link set wan up
+  local pa="" t0=$SECONDS
+  for _ in $(seq 80); do
+    pa=$(path_of "$dir/b.json" a)
+    [[ $pa == "direct 203.0.113.21:"* ]] && break
+    sleep 0.5
+  done
+  [[ $pa == "direct 203.0.113.21:"* ]] || die "b did not find a at its new address, path [$pa] (logs in $dir)"
+  log "b->a now [$pa], found in about $((SECONDS - t0))s"
+  overlay_ping || die "overlay ping failed after the address change"
+  log "PASS roam"
+}
+
+[ "$(id -u)" = 0 ] || die "run as root (network namespaces)"
+[ -x "$BIN/zt-node" ] && [ -x "$BIN/zt-edge" ] || die "build first: cargo build (looked in $BIN)"
+mkdir -p "$OUT"
+case $SCENARIO in
+  cone) run_cone ;;
+  symmetric) run_symmetric ;;
+  failover) run_failover ;;
+  roam) run_roam ;;
+  all) run_cone; run_symmetric; run_failover; run_roam ;;
+  *) die "unknown scenario $SCENARIO" ;;
+esac
+log "all requested scenarios passed"
