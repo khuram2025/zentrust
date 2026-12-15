@@ -24,7 +24,7 @@ use crate::error::{ApiError, ApiResult};
 use crate::server::RemoteAddr;
 use crate::util::{now, random};
 use axum::extract::{Path, State};
-use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
+use axum::http::{HeaderMap, HeaderValue, StatusCode, Uri, header};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{delete, get, post};
 use axum::{Extension, Json, Router};
@@ -356,13 +356,15 @@ pub fn routes() -> Router<Arc<App>> {
 }
 
 /// The console origin and relying party id: the configured console URL, or
-/// the host the browser used.
-async fn relying_party(app: &App, headers: &HeaderMap) -> ApiResult<(String, String)> {
+/// the host the browser used (the Host header in HTTP/1.1, the request's
+/// authority in HTTP/2, which has no Host header).
+async fn relying_party(app: &App, headers: &HeaderMap, uri: &Uri) -> ApiResult<(String, String)> {
     let s = db::settings(&app.db).await?;
     let origin = if s.console_url.is_empty() {
         let host = headers
             .get(header::HOST)
             .and_then(|h| h.to_str().ok())
+            .or_else(|| uri.authority().map(|a| a.as_str()))
             .ok_or_else(|| ApiError::bad("no host"))?;
         format!("https://{host}")
     } else {
@@ -454,10 +456,11 @@ async fn list(State(app): State<Arc<App>>, s: Session) -> ApiResult<Json<Vec<Pas
 
 async fn register_begin(
     State(app): State<Arc<App>>,
+    uri: Uri,
     headers: HeaderMap,
     s: Session,
 ) -> ApiResult<Json<Value>> {
-    let (_, rp_id) = relying_party(&app, &headers).await?;
+    let (_, rp_id) = relying_party(&app, &headers, &uri).await?;
     let challenge = new_challenge(&app, Some(s.user.id), "register").await?;
     let existing: Vec<Vec<u8>> = sqlx::query_scalar("SELECT id FROM passkeys WHERE user_id = $1")
         .bind(s.user.id)
@@ -488,6 +491,7 @@ struct RegisterFinish {
 
 async fn register_finish(
     State(app): State<Arc<App>>,
+    uri: Uri,
     headers: HeaderMap,
     s: Session,
     Json(r): Json<RegisterFinish>,
@@ -496,7 +500,7 @@ async fn register_finish(
     if !crate::util::valid_display_name(name) {
         return Err(ApiError::bad("passkey names are 1 to 64 characters"));
     }
-    let (origin, rp_id) = relying_party(&app, &headers).await?;
+    let (origin, rp_id) = relying_party(&app, &headers, &uri).await?;
     let cd = d(&r.client_data_json)?;
     let challenge = take_challenge(&app, &cd, "register", Some(s.user.id)).await?;
     let (id, key, count) =
@@ -551,12 +555,13 @@ async fn remove(
 async fn login_begin(
     State(app): State<Arc<App>>,
     Extension(RemoteAddr(remote)): Extension<RemoteAddr>,
+    uri: Uri,
     headers: HeaderMap,
 ) -> ApiResult<Json<Value>> {
     if !app.login_limit.allow(&remote.ip()) {
         return Err(ApiError::too_many());
     }
-    let (_, rp_id) = relying_party(&app, &headers).await?;
+    let (_, rp_id) = relying_party(&app, &headers, &uri).await?;
     let challenge = new_challenge(&app, None, "login").await?;
     Ok(Json(json!({
         "challenge": URL_SAFE_NO_PAD.encode(&challenge),
@@ -580,6 +585,7 @@ struct LoginFinish {
 async fn login_finish(
     State(app): State<Arc<App>>,
     Extension(RemoteAddr(remote)): Extension<RemoteAddr>,
+    uri: Uri,
     headers: HeaderMap,
     Json(r): Json<LoginFinish>,
 ) -> ApiResult<Response> {
@@ -587,7 +593,7 @@ async fn login_finish(
         return Err(ApiError::too_many());
     }
     let no = || ApiError::unauthorized("that passkey is not known here");
-    let (origin, rp_id) = relying_party(&app, &headers).await?;
+    let (origin, rp_id) = relying_party(&app, &headers, &uri).await?;
     let cd = d(&r.client_data_json)?;
     let challenge = take_challenge(&app, &cd, "login", None).await?;
     let id = d(&r.id)?;

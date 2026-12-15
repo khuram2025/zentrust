@@ -63,6 +63,32 @@ export default function Onboarding({ me, onDone }: { me: Me; onDone: (m: Me) => 
     );
   }
 
+  const verify = async (e: FormEvent) => {
+    e.preventDefault();
+    try {
+      onDone(await api.post<Me>("/me/totp/verify", { code }));
+    } catch (err) {
+      setError((err as Error).message);
+    }
+  };
+
+  if (me.totp_enabled && !me.mfa_ok) {
+    return (
+      <div className="center">
+        <form className="card login" onSubmit={verify}>
+          <h1>Authenticator code</h1>
+          <p className="muted">Enter the six digits from your authenticator app to finish signing in.</p>
+          <label>
+            Code
+            <input autoFocus inputMode="numeric" autoComplete="one-time-code" value={code} onChange={(e) => setCode(e.target.value)} />
+          </label>
+          <Err msg={error} />
+          <button disabled={code.length !== 6}>Continue</button>
+        </form>
+      </div>
+    );
+  }
+
   const qr = start ? `data:image/svg+xml;base64,${btoa(start.qr_svg)}` : null;
   return (
     <div className="center">

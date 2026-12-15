@@ -1,13 +1,22 @@
 import { useEffect, useState } from "react";
-import { api } from "../api";
+import { api, OidcConfig, Settings as S, SiemConfig } from "../api";
 import { act, Err, Page, useLoad } from "../ui";
 
-interface S {
-  require_device_approval: boolean;
-  require_mfa_for_enrolment: boolean;
-  map_ttl_secs: number;
-  session_idle_secs: number;
-  session_max_secs: number;
+const newSiem: SiemConfig = { host: "", port: 6514, tls: true, ca_pem: null };
+
+function newOidc(): OidcConfig {
+  return {
+    issuer: "",
+    client_id: "",
+    client_secret: "",
+    redirect_url: `${location.origin}/api/oidc/callback`,
+    username_claim: "preferred_username",
+    groups_claim: null,
+    auto_create: false,
+    trust_idp_mfa: false,
+    ca_pem: null,
+    label: "Sign in with SSO",
+  };
 }
 
 export default function Settings({ canEdit }: { canEdit: boolean }) {
@@ -22,31 +31,135 @@ export default function Settings({ canEdit }: { canEdit: boolean }) {
   });
   if (!s) return <Page title="Settings"><Err msg={error} /></Page>;
   const hours = (v: number) => Math.round((v / 3600) * 10) / 10;
+  const set = (p: Partial<S>) => {
+    setSaved(false);
+    setS({ ...s, ...p });
+  };
+  const siem = s.siem;
+  const oidc = s.oidc;
+  const setSiem = (p: Partial<SiemConfig>) => siem && set({ siem: { ...siem, ...p } });
+  const setOidc = (p: Partial<OidcConfig>) => oidc && set({ oidc: { ...oidc, ...p } });
+  const off = !canEdit;
+
   return (
     <Page title="Settings">
       <Err msg={error ?? err} />
       {saved && <div className="ok">Saved.</div>}
       <form className="settings" onSubmit={(e) => { e.preventDefault(); run(() => api.put("/settings", s)); }}>
-        <label className="check">
-          <input type="checkbox" disabled={!canEdit} checked={s.require_device_approval} onChange={(e) => setS({ ...s, require_device_approval: e.target.checked })} />
-          Devices that users enrol wait for an administrator to approve them
-        </label>
-        <label className="check">
-          <input type="checkbox" disabled={!canEdit} checked={s.require_mfa_for_enrolment} onChange={(e) => setS({ ...s, require_mfa_for_enrolment: e.target.checked })} />
-          Users need an authenticator before they can enrol devices
-        </label>
-        <label>
-          Network map lifetime (hours). Devices that lose the controller keep working this long, then cut all access.
-          <input type="number" disabled={!canEdit} min={0.1} step={0.1} value={hours(s.map_ttl_secs)} onChange={(e) => setS({ ...s, map_ttl_secs: Math.round(Number(e.target.value) * 3600) })} />
-        </label>
-        <label>
-          Console sign-out after inactivity (minutes)
-          <input type="number" disabled={!canEdit} min={1} value={s.session_idle_secs / 60} onChange={(e) => setS({ ...s, session_idle_secs: Math.round(Number(e.target.value) * 60) })} />
-        </label>
-        <label>
-          Console sessions end after (hours)
-          <input type="number" disabled={!canEdit} min={0.1} step={0.1} value={hours(s.session_max_secs)} onChange={(e) => setS({ ...s, session_max_secs: Math.round(Number(e.target.value) * 3600) })} />
-        </label>
+        <fieldset>
+          <legend>Devices</legend>
+          <label className="check">
+            <input type="checkbox" disabled={off} checked={s.require_device_approval} onChange={(e) => set({ require_device_approval: e.target.checked })} />
+            Devices that users enrol wait for an administrator to approve them
+          </label>
+          <label className="check">
+            <input type="checkbox" disabled={off} checked={s.require_mfa_for_enrolment} onChange={(e) => set({ require_mfa_for_enrolment: e.target.checked })} />
+            Users need an authenticator before they can enrol devices
+          </label>
+          <label>
+            Network map lifetime (hours). Devices that lose the controller keep working this long, then cut all access.
+            <input type="number" disabled={off} min={0.1} step={0.1} value={hours(s.map_ttl_secs)} onChange={(e) => set({ map_ttl_secs: Math.round(Number(e.target.value) * 3600) })} />
+          </label>
+          <label>
+            Health checks run every (minutes)
+            <input type="number" disabled={off} min={0.5} max={60} step={0.5} value={s.posture_interval_secs / 60} onChange={(e) => set({ posture_interval_secs: Math.round(Number(e.target.value) * 60) })} />
+          </label>
+          <label>
+            Longest just-in-time access anyone may approve (minutes)
+            <input type="number" disabled={off} min={5} max={10080} value={s.max_request_minutes} onChange={(e) => set({ max_request_minutes: Number(e.target.value) })} />
+          </label>
+        </fieldset>
+
+        <fieldset>
+          <legend>Private DNS</legend>
+          <label className="check">
+            <input type="checkbox" disabled={off} checked={s.dns_enabled} onChange={(e) => set({ dns_enabled: e.target.checked })} />
+            Devices resolve each other by name. Each device only learns the names of devices it may reach.
+          </label>
+          <label>
+            Domain
+            <input disabled={off || !s.dns_enabled} value={s.dns_domain} onChange={(e) => set({ dns_domain: e.target.value })} />
+          </label>
+        </fieldset>
+
+        <fieldset>
+          <legend>Console</legend>
+          <label>
+            Console address as people reach it, such as https://zentrust.example.com:9443. Passkeys are tied to its host name. Leave empty to use whatever address the browser used.
+            <input disabled={off} value={s.console_url} placeholder="https://zentrust.example.com:9443" onChange={(e) => set({ console_url: e.target.value })} />
+          </label>
+          <label>
+            Console sign-out after inactivity (minutes)
+            <input type="number" disabled={off} min={1} value={s.session_idle_secs / 60} onChange={(e) => set({ session_idle_secs: Math.round(Number(e.target.value) * 60) })} />
+          </label>
+          <label>
+            Console sessions end after (hours)
+            <input type="number" disabled={off} min={0.1} step={0.1} value={hours(s.session_max_secs)} onChange={(e) => set({ session_max_secs: Math.round(Number(e.target.value) * 3600) })} />
+          </label>
+        </fieldset>
+
+        <fieldset>
+          <legend>Single sign-on (OpenID Connect)</legend>
+          <label className="check">
+            <input type="checkbox" disabled={off} checked={!!oidc} onChange={(e) => set({ oidc: e.target.checked ? newOidc() : null })} />
+            Let people sign in to the console through your identity provider (Entra ID, Okta, Keycloak, Google and others)
+          </label>
+          {oidc && (
+            <>
+              <label>Issuer URL <input disabled={off} value={oidc.issuer} placeholder="https://login.example.com/realms/corp" onChange={(e) => setOidc({ issuer: e.target.value })} /></label>
+              <label>Client ID <input disabled={off} value={oidc.client_id} onChange={(e) => setOidc({ client_id: e.target.value })} /></label>
+              <label>
+                Client secret
+                <input type="password" disabled={off} value={oidc.client_secret} placeholder="leave blank to keep the saved one" autoComplete="new-password" onChange={(e) => setOidc({ client_secret: e.target.value })} />
+              </label>
+              <label>Redirect URL to register at the provider <input disabled={off} value={oidc.redirect_url} onChange={(e) => setOidc({ redirect_url: e.target.value })} /></label>
+              <label>Claim with the username <input disabled={off} value={oidc.username_claim} onChange={(e) => setOidc({ username_claim: e.target.value })} /></label>
+              <label>
+                Claim with group names (optional). Members are synced into ZenTrust groups with the same names.
+                <input disabled={off} value={oidc.groups_claim ?? ""} placeholder="groups" onChange={(e) => setOidc({ groups_claim: e.target.value || null })} />
+              </label>
+              <label>Button text <input disabled={off} value={oidc.label} onChange={(e) => setOidc({ label: e.target.value })} /></label>
+              <label className="check">
+                <input type="checkbox" disabled={off} checked={oidc.auto_create} onChange={(e) => setOidc({ auto_create: e.target.checked })} />
+                Create a ZenTrust user the first time someone signs in
+              </label>
+              <label className="check">
+                <input type="checkbox" disabled={off} checked={oidc.trust_idp_mfa} onChange={(e) => setOidc({ trust_idp_mfa: e.target.checked })} />
+                The provider already enforces MFA: do not ask for the ZenTrust authenticator code after SSO
+              </label>
+              <label>
+                CA certificate of the provider, if it uses a private CA (PEM)
+                <textarea disabled={off} value={oidc.ca_pem ?? ""} onChange={(e) => setOidc({ ca_pem: e.target.value || null })} />
+              </label>
+            </>
+          )}
+        </fieldset>
+
+        <fieldset>
+          <legend>SIEM forwarding</legend>
+          <label className="check">
+            <input type="checkbox" disabled={off} checked={!!siem} onChange={(e) => set({ siem: e.target.checked ? newSiem : null })} />
+            Send the audit trail to a syslog collector (RFC 5424), in order and without gaps
+          </label>
+          {siem && (
+            <>
+              <div className="grid2">
+                <label>Collector host <input disabled={off} value={siem.host} onChange={(e) => setSiem({ host: e.target.value })} /></label>
+                <label>Port <input type="number" disabled={off} value={siem.port} onChange={(e) => setSiem({ port: Number(e.target.value) })} /></label>
+              </div>
+              <label className="check">
+                <input type="checkbox" disabled={off} checked={siem.tls} onChange={(e) => setSiem({ tls: e.target.checked })} /> Use TLS (recommended)
+              </label>
+              {siem.tls && (
+                <label>
+                  CA certificate that issued the collector's certificate (PEM)
+                  <textarea disabled={off} value={siem.ca_pem ?? ""} onChange={(e) => setSiem({ ca_pem: e.target.value || null })} />
+                </label>
+              )}
+            </>
+          )}
+        </fieldset>
+
         {canEdit && <button>Save settings</button>}
         {!canEdit && <p className="muted">Only owners change settings.</p>}
       </form>

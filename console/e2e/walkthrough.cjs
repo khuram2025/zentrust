@@ -1,0 +1,161 @@
+// End-to-end walkthrough of the admin console in Chromium: sign-in and TOTP,
+// health checks, every kind of rule, just-in-time requests, settings, passkeys
+// (virtual authenticator), enrolling a device by code, quarantine.
+// Run through run.sh, which starts a controller against a scratch database.
+const { chromium } = require('playwright');
+const crypto = require('crypto');
+const { spawn } = require('child_process');
+function b32d(s){const a='ABCDEFGHIJKLMNOPQRSTUVWXYZ234567';let bits=0,v=0,out=[];for(const c of s.replace(/=+$/,'')){v=(v<<5)|a.indexOf(c);bits+=5;if(bits>=8){bits-=8;out.push((v>>bits)&255);}}return Buffer.from(out);}
+function totp(secret, off=0){const step=Math.floor(Date.now()/1000/30)+off;const b=Buffer.alloc(8);b.writeBigUInt64BE(BigInt(step));const h=crypto.createHmac('sha1',b32d(secret)).update(b).digest();const o=h[h.length-1]&15;const n=((h[o]&127)<<24|h[o+1]<<16|h[o+2]<<8|h[o+3])%1e6;return String(n).padStart(6,'0');}
+const OUT = process.env.ZT_E2E_OUT || 'e2e-out';
+require('fs').mkdirSync(OUT, { recursive: true });
+const S = (n) => `${OUT}/${n}.png`;
+const NODE_BIN = process.env.ZT_NODE_BIN;
+const NODE_STATE = process.env.ZT_NODE_STATE;
+const ADMIN_PASSWORD = process.env.ZT_ADMIN_PASSWORD;
+const PIN = process.env.PIN;
+(async()=>{
+  const b = await chromium.launch({ args: ['--ignore-certificate-errors'] });
+  const ctx = await b.newContext({ ignoreHTTPSErrors: true, viewport:{width:1360,height:900}, deviceScaleFactor: 1 });
+  const p = await ctx.newPage();
+  const errs=[]; p.on('console', m=>{ if(m.type()==='error') errs.push(m.text()); }); p.on('pageerror', e=>errs.push(String(e)));
+  p.on('dialog', d => d.accept());
+  const cdp = await ctx.newCDPSession(p);
+  await cdp.send('WebAuthn.enable');
+  await cdp.send('WebAuthn.addVirtualAuthenticator', { options: { protocol: 'ctap2', transport: 'internal', hasResidentKey: true, hasUserVerification: true, isUserVerified: true, automaticPresenceSimulation: true } });
+  const nav = (t) => p.click(`button.nav:has-text("${t}")`);
+
+  await p.goto('https://localhost:9443/');
+  await p.waitForSelector('text=Sign in to the controller');
+  await p.screenshot({path:S('01-login')});
+  await p.fill('input[autocomplete=username]','admin');
+  await p.fill('input[type=password]',ADMIN_PASSWORD);
+  await p.click('button:has-text("Sign in")');
+  await p.click('button:has-text("Show code")');
+  await p.waitForSelector('img.qr');
+  const secret = (await p.textContent('code.copy')).trim();
+  await p.fill('input[autocomplete=one-time-code]', totp(secret));
+  await p.click('button:has-text("Confirm")');
+  await p.waitForSelector('button.nav:has-text("Device health")');
+
+  // health checks
+  await nav('Device health');
+  await p.click('button:has-text("New check")');
+  await p.fill('input[placeholder="edr-running"]','firewall-on');
+  await p.fill('label:has-text("Description") input','Host firewall must be on');
+  await p.selectOption('label:has-text("What to check") select','firewall');
+  await p.check('label:has-text("Required") input');
+  await p.click('button:has-text("Add check")');
+  await p.waitForSelector('td:has-text("firewall-on")');
+  await p.click('button:has-text("New check")');
+  await p.fill('input[placeholder="edr-running"]','edr-running');
+  await p.selectOption('label:has-text("What to check") select','process');
+  await p.fill('input[placeholder^="falcon-sensor"]','falcon-sensor, MsMpEng.exe');
+  await p.check('label:has-text("windows") input');
+  await p.click('button:has-text("Add check")');
+  await p.waitForSelector('td:has-text("edr-running")');
+  await p.screenshot({path:S('02-health')});
+
+  // rules
+  await nav('Access rules');
+  await p.click('button:has-text("New rule")');
+  await p.fill('input[placeholder="Engineers to databases"]','Office-hours SSH');
+  await p.fill('input[placeholder="group:eng"]','*');
+  await p.fill('input[placeholder^="tag:db"]','tag:servers');
+  await p.fill('input[placeholder^="tcp:5432"]','tcp:22');
+  await p.check('label:has-text("Only during set hours") input');
+  await p.fill('label:has-text("Time zone") input','Asia/Riyadh');
+  await p.check('label.check:has-text("firewall-on") input');
+  await p.screenshot({path:S('03-rule-editor'), fullPage: true});
+  await p.click('button:has-text("Add rule")');
+  await p.waitForSelector('td:has-text("Office-hours SSH")');
+  await p.click('button:has-text("New rule")');
+  await p.fill('input[placeholder="Engineers to databases"]','Database on request');
+  await p.fill('input[placeholder="group:eng"]','*');
+  await p.fill('input[placeholder^="tag:db"]','tag:db');
+  await p.fill('input[placeholder^="tcp:5432"]','tcp:5432');
+  await p.check('label:has-text("Just in time") input');
+  await p.fill('label:has-text("Longest request") input','120');
+  await p.click('button:has-text("Add rule")');
+  await p.waitForSelector('td:has-text("Database on request")');
+  await p.click('button:has-text("New rule")');
+  await p.fill('input[placeholder="Engineers to databases"]','Keep guests apart');
+  await p.selectOption('label:has-text("Kind") select','isolate');
+  await p.fill('input[placeholder="group:eng"]','tag:guest');
+  await p.fill('input[placeholder^="tag:db"]','tag:guest');
+  await p.click('button:has-text("Add rule")');
+  await p.waitForSelector('td:has-text("Keep guests apart")');
+  await p.screenshot({path:S('04-rules'), fullPage: true});
+
+  // just in time
+  await nav('Request access');
+  await p.click('tr:has-text("Database on request") button:has-text("Request")');
+  await p.fill('label:has-text("For how long") input','45');
+  await p.fill('textarea','INC-1234: restore the reporting database');
+  await p.click('button:has-text("Send request")');
+  await p.waitForSelector('text=Request sent');
+  await p.screenshot({path:S('05-request-access'), fullPage: true});
+  await nav('Access requests');
+  await p.waitForSelector('td:has-text("INC-1234")');
+  await p.screenshot({path:S('06-requests')});
+
+  // settings
+  await nav('Settings');
+  await p.check('label:has-text("Let people sign in") input');
+  await p.fill('label:has-text("Issuer URL") input','https://login.example.com/realms/corp');
+  await p.fill('label:has-text("Client ID") input','zentrust-console');
+  await p.fill('label:has-text("Client secret") input','s3cret-value');
+  await p.check('label:has-text("Send the audit trail") input');
+  await p.fill('label:has-text("Collector host") input','127.0.0.1');
+  await p.uncheck('label:has-text("Use TLS") input');
+  await p.fill('label:has-text("Port") input','601');
+  await p.click('button:has-text("Save settings")');
+  await p.waitForSelector('.ok, .error');
+  await p.screenshot({path:S('07-settings'), fullPage: true});
+  console.log('settings result:', await p.textContent('.ok, .error'));
+
+  // passkey
+  await nav('Sign-in and passkeys');
+  await p.fill('input[aria-label="passkey name"]','Test laptop');
+  await p.click('button:has-text("Add a passkey")');
+  await p.waitForSelector('td:has-text("Test laptop")', { timeout: 15000 }).catch(async e => { await p.screenshot({path:S('08-passkey-fail')}); throw e; });
+  await p.screenshot({path:S('08-passkeys')});
+  await p.click('button:has-text("Sign out")');
+  await p.waitForSelector('text=Sign in with a passkey');
+  await p.screenshot({path:S('09-login-sso')});
+  await p.click('button:has-text("Sign in with a passkey")');
+  await p.waitForSelector('button.nav:has-text("Device health")');
+  console.log('passkey sign-in ok');
+
+  // device enrolment by code
+  const node = spawn(NODE_BIN, ['--state-dir',NODE_STATE,'enrol','--controller','https://127.0.0.1:8443','--pin',PIN,'--name','lab-laptop']);
+  let out = '';
+  node.stdout.on('data', d => out += d); node.stderr.on('data', d => out += d);
+  for (let i=0;i<50 && !/[A-Z0-9]{4}-[A-Z0-9]{4}/.test(out);i++) await new Promise(r=>setTimeout(r,200));
+  const code = out.match(/[A-Z0-9]{4}-[A-Z0-9]{4}/)[0];
+  await nav('My devices');
+  await p.fill('input[aria-label="code from the device"]', code);
+  await p.click('button:has-text("Look up")');
+  await p.waitForSelector('text=Yes, add it');
+  await p.screenshot({path:S('10-add-device')});
+  await p.click('button:has-text("Yes, add it")');
+  await p.waitForSelector('.ok');
+  await new Promise(r => node.on('exit', r));
+  console.log('node said:', out.trim().split('\n').slice(-2).join(' | '));
+  await p.screenshot({path:S('11-my-devices')});
+
+  await nav('Devices');
+  await p.click('button.link:has-text("lab-laptop")');
+  await p.fill('input[placeholder^="reason"]','suspected malware');
+  await p.click('button:has-text("Quarantine")');
+  await p.waitForSelector('button:has-text("Release")');
+  await p.screenshot({path:S('12-device-quarantined'), fullPage: true});
+  await p.click('button:has-text("Release")');
+  await p.waitForSelector('button:has-text("Quarantine")');
+  await p.screenshot({path:S('13-device-released'), fullPage: true});
+  // the only expected error is the 401 from /api/me before signing in
+  const unexpected = errs.filter((e) => !e.includes('status of 401'));
+  if (unexpected.length) throw new Error('console errors: ' + JSON.stringify(unexpected));
+  console.log('walkthrough passed');
+  await b.close();
+})().catch(e=>{console.error(e);process.exit(1);});

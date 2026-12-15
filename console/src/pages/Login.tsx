@@ -1,5 +1,5 @@
-import { FormEvent, useState } from "react";
-import { api, Me } from "../api";
+import { FormEvent, useEffect, useState } from "react";
+import { api, Me, passkeySignIn } from "../api";
 import { Err } from "../ui";
 
 export default function Login({ onSignedIn }: { onSignedIn: (m: Me) => void }) {
@@ -8,6 +8,31 @@ export default function Login({ onSignedIn }: { onSignedIn: (m: Me) => void }) {
   const [totp, setTotp] = useState("");
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
+  const [sso, setSso] = useState<{ enabled: boolean; label?: string } | null>(null);
+
+  useEffect(() => {
+    api.get<{ enabled: boolean; label?: string }>("/oidc/info").then(setSso).catch(() => setSso(null));
+    // the identity provider sends people back here with ?sso_error=... when sign-in fails
+    const q = new URLSearchParams(location.search);
+    const e = q.get("sso_error");
+    if (e) {
+      setError(`Single sign-on failed: ${e}`);
+      history.replaceState(null, "", location.pathname);
+    }
+  }, []);
+
+  const withPasskey = async () => {
+    setBusy(true);
+    setError(null);
+    try {
+      await passkeySignIn();
+      onSignedIn(await api.get<Me>("/me"));
+    } catch (err) {
+      setError((err as Error).message);
+    } finally {
+      setBusy(false);
+    }
+  };
 
   const submit = async (e: FormEvent) => {
     e.preventDefault();
@@ -40,6 +65,13 @@ export default function Login({ onSignedIn }: { onSignedIn: (m: Me) => void }) {
         </label>
         <Err msg={error} />
         <button disabled={busy || !username || !password}>Sign in</button>
+        <div className="or"><span>or</span></div>
+        {sso?.enabled && (
+          <a className="button secondary" href="/api/oidc/login">{sso.label || "Sign in with SSO"}</a>
+        )}
+        {"credentials" in navigator && window.PublicKeyCredential && (
+          <button type="button" className="secondary" disabled={busy} onClick={withPasskey}>Sign in with a passkey</button>
+        )}
       </form>
     </div>
   );
