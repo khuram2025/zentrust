@@ -1,0 +1,1057 @@
+openapi: 3.1.0
+info:
+  title: ZenTrust admin API
+  version: "1"
+  summary: Manage a ZenTrust appliance - devices, users, access rules, posture, updates and the network lock.
+  description: |
+    The admin API is what the console uses. Scripts, CI jobs and
+    infrastructure-as-code tools use it with an API token.
+
+    **Authentication.** Either a console session cookie (`zt_session`, set
+    by `POST /api/login` after password and TOTP, a passkey or single
+    sign-on) or an API token in `Authorization: Bearer ztk_...`. Owners
+    create tokens on the console's API tokens page. A token has its own
+    role, always expires (at most 365 days), and stops working when the
+    owner who made it is disabled or is no longer an owner. Tokens cannot
+    use `/api/me/...` endpoints or manage tokens.
+
+    **Every request that changes something** (POST, PUT, PATCH, DELETE)
+    must send `X-ZenTrust: 1`, with cookies and tokens alike. Browsers
+    cannot add this header across sites, which is the CSRF defence.
+
+    **Roles.** Each operation lists the permission it needs in
+    `x-zentrust-permission`:
+
+    | Permission | Roles that have it |
+    | --- | --- |
+    | view | every administrator role |
+    | devices | owner, network_admin, helpdesk |
+    | setup_keys | owner, network_admin |
+    | users | owner, network_admin |
+    | groups | owner, network_admin, policy_admin |
+    | rules | owner, policy_admin |
+    | admins | owner |
+    | self | any signed-in user, console session only |
+    | public | no sign-in |
+
+    **Errors** are JSON `{"error": "..."}` with 400 (invalid input), 401
+    (not signed in, or the token is unknown, revoked or expired), 403 (the
+    role does not allow it, the CSRF header is missing, or MFA is not done
+    yet), 404, 409 (conflict) or 429 (too many sign-in attempts).
+
+    Every change is written to the hash-chained audit trail with the
+    acting user, or `user (token NAME)` for a token.
+
+    The device API (`/v1/...` on the device port) is for ZenTrust clients
+    only and is described in docs/spec/protocol.md.
+servers:
+  - url: https://{appliance}:9443
+    variables:
+      appliance:
+        default: zentrust.example.internal
+security:
+  - session: []
+  - token: []
+tags:
+  - name: Sign-in
+  - name: Self-service
+  - name: Devices
+  - name: Users and groups
+  - name: Access rules
+  - name: Posture
+  - name: Access requests
+  - name: Setup keys
+  - name: Updates
+  - name: Network lock
+  - name: API tokens
+  - name: Audit and settings
+paths:
+  /api/login:
+    post:
+      tags: [Sign-in]
+      summary: Sign in with a password (and TOTP once the user has it)
+      security: []
+      x-zentrust-permission: public
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [username, password]
+              properties:
+                username: { type: string }
+                password: { type: string }
+                totp: { type: string, description: Six-digit code. Required once TOTP is set up. }
+      responses:
+        "200": { description: Signed in; sets the session cookie, content: { application/json: { schema: { $ref: "#/components/schemas/Me" } } } }
+        "401": { $ref: "#/components/responses/Error" }
+        "429": { $ref: "#/components/responses/Error" }
+  /api/logout:
+    post:
+      tags: [Sign-in]
+      summary: End the session
+      x-zentrust-permission: self
+      responses:
+        "204": { description: Signed out }
+  /api/me:
+    get:
+      tags: [Sign-in]
+      summary: The signed-in user and how far sign-in has got
+      x-zentrust-permission: self
+      responses:
+        "200": { description: The user, content: { application/json: { schema: { $ref: "#/components/schemas/Me" } } } }
+  /api/me/password:
+    post:
+      tags: [Sign-in]
+      summary: Change your password
+      x-zentrust-permission: self
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [current, new]
+              properties:
+                current: { type: string }
+                new: { type: string, minLength: 12 }
+      responses:
+        "204": { description: Changed }
+        "400": { $ref: "#/components/responses/Error" }
+  /api/me/totp/begin:
+    post:
+      tags: [Sign-in]
+      summary: Start TOTP enrolment; returns the secret and a QR code
+      x-zentrust-permission: self
+      responses:
+        "200":
+          description: Secret to confirm
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  secret: { type: string, description: Base32 }
+                  uri: { type: string }
+                  qr_svg: { type: string }
+  /api/me/totp/confirm:
+    post:
+      tags: [Sign-in]
+      summary: Confirm TOTP enrolment with a code
+      x-zentrust-permission: self
+      requestBody: { $ref: "#/components/requestBodies/Code" }
+      responses:
+        "200": { description: TOTP on, content: { application/json: { schema: { $ref: "#/components/schemas/Me" } } } }
+  /api/me/totp/verify:
+    post:
+      tags: [Sign-in]
+      summary: Complete a single sign-on session with TOTP when the identity provider's MFA is not trusted
+      x-zentrust-permission: self
+      requestBody: { $ref: "#/components/requestBodies/Code" }
+      responses:
+        "200": { description: MFA done, content: { application/json: { schema: { $ref: "#/components/schemas/Me" } } } }
+  /api/me/passkeys:
+    get:
+      tags: [Sign-in]
+      summary: Your passkeys
+      x-zentrust-permission: self
+      responses:
+        "200": { description: Passkeys, content: { application/json: { schema: { type: array, items: { type: object } } } } }
+  /api/me/passkeys/begin:
+    post:
+      tags: [Sign-in]
+      summary: Start registering a passkey (WebAuthn creation options)
+      x-zentrust-permission: self
+      responses:
+        "200": { description: Creation options, content: { application/json: { schema: { type: object } } } }
+  /api/me/passkeys/finish:
+    post:
+      tags: [Sign-in]
+      summary: Finish registering a passkey
+      x-zentrust-permission: self
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [name, client_data_json, attestation_object]
+              properties:
+                name: { type: string }
+                client_data_json: { type: string, description: base64url }
+                attestation_object: { type: string, description: base64url }
+      responses:
+        "201": { description: Registered }
+  /api/me/passkeys/{id}:
+    delete:
+      tags: [Sign-in]
+      summary: Remove one of your passkeys
+      x-zentrust-permission: self
+      parameters: [{ $ref: "#/components/parameters/Id" }]
+      responses:
+        "204": { description: Removed }
+  /api/passkeys/login/begin:
+    post:
+      tags: [Sign-in]
+      summary: Start a passkey sign-in (WebAuthn request options)
+      security: []
+      x-zentrust-permission: public
+      responses:
+        "200": { description: Request options, content: { application/json: { schema: { type: object } } } }
+  /api/passkeys/login/finish:
+    post:
+      tags: [Sign-in]
+      summary: Finish a passkey sign-in; sets the session cookie
+      security: []
+      x-zentrust-permission: public
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [id, client_data_json, authenticator_data, signature]
+              properties:
+                id: { type: string }
+                client_data_json: { type: string }
+                authenticator_data: { type: string }
+                signature: { type: string }
+                user_handle: { type: [string, "null"] }
+      responses:
+        "200": { description: Signed in, content: { application/json: { schema: { $ref: "#/components/schemas/Me" } } } }
+  /api/oidc/info:
+    get:
+      tags: [Sign-in]
+      summary: Whether single sign-on is set up, and its button label
+      security: []
+      x-zentrust-permission: public
+      responses:
+        "200": { description: SSO status, content: { application/json: { schema: { type: object } } } }
+  /api/oidc/login:
+    get:
+      tags: [Sign-in]
+      summary: Redirect the browser to the identity provider
+      security: []
+      x-zentrust-permission: public
+      responses:
+        "302": { description: Redirect }
+  /api/oidc/callback:
+    get:
+      tags: [Sign-in]
+      summary: Identity provider callback (authorization code with PKCE)
+      security: []
+      x-zentrust-permission: public
+      parameters:
+        - { name: code, in: query, schema: { type: string } }
+        - { name: state, in: query, schema: { type: string } }
+        - { name: error, in: query, schema: { type: string } }
+      responses:
+        "302": { description: "Back to the console, signed in" }
+  /api/me/devices:
+    get:
+      tags: [Self-service]
+      summary: Your own devices
+      x-zentrust-permission: self
+      responses:
+        "200": { description: Devices, content: { application/json: { schema: { type: array, items: { $ref: "#/components/schemas/Device" } } } } }
+  /api/me/enrol/{code}:
+    get:
+      tags: [Self-service]
+      summary: Look up a device waiting for you to approve its enrolment (browser enrolment)
+      x-zentrust-permission: self
+      parameters: [{ $ref: "#/components/parameters/Code" }]
+      responses:
+        "200": { description: The waiting device, content: { application/json: { schema: { type: object } } } }
+  /api/me/enrol/{code}/approve:
+    post:
+      tags: [Self-service]
+      summary: Approve the enrolment of your device
+      x-zentrust-permission: self
+      parameters: [{ $ref: "#/components/parameters/Code" }]
+      responses:
+        "200": { description: Approved; the device record, content: { application/json: { schema: { type: object } } } }
+  /api/me/enrol/{code}/deny:
+    post:
+      tags: [Self-service]
+      summary: Refuse an enrolment you did not start
+      x-zentrust-permission: self
+      parameters: [{ $ref: "#/components/parameters/Code" }]
+      responses:
+        "204": { description: Refused }
+  /api/me/requestable:
+    get:
+      tags: [Self-service]
+      summary: Rules you may request just-in-time access to
+      x-zentrust-permission: self
+      responses:
+        "200": { description: Rules, content: { application/json: { schema: { type: array, items: { type: object } } } } }
+  /api/me/requests:
+    get:
+      tags: [Self-service]
+      summary: Your access requests
+      x-zentrust-permission: self
+      responses:
+        "200": { description: Requests, content: { application/json: { schema: { type: array, items: { $ref: "#/components/schemas/AccessRequest" } } } } }
+    post:
+      tags: [Self-service]
+      summary: Request just-in-time access through a requestable rule
+      x-zentrust-permission: self
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [rule_id, minutes, reason]
+              properties:
+                rule_id: { type: string, format: uuid }
+                minutes: { type: integer, minimum: 1, description: At most the rule's and the appliance's limit }
+                reason: { type: string }
+      responses:
+        "200": { description: Requested, content: { application/json: { schema: { $ref: "#/components/schemas/IdOnly" } } } }
+  /api/me/requests/{id}/cancel:
+    post:
+      tags: [Self-service]
+      summary: Cancel your pending request, or end your active grant
+      x-zentrust-permission: self
+      parameters: [{ $ref: "#/components/parameters/Id" }]
+      responses:
+        "204": { description: Cancelled }
+  /api/overview:
+    get:
+      tags: [Devices]
+      summary: Counts and health for the dashboard
+      x-zentrust-permission: view
+      responses:
+        "200": { description: Overview, content: { application/json: { schema: { type: object } } } }
+  /api/devices:
+    get:
+      tags: [Devices]
+      summary: All devices
+      x-zentrust-permission: view
+      responses:
+        "200": { description: Devices, content: { application/json: { schema: { type: array, items: { $ref: "#/components/schemas/Device" } } } } }
+  /api/devices/{id}:
+    patch:
+      tags: [Devices]
+      summary: Rename a device or change its tags
+      x-zentrust-permission: devices
+      description: Changing tags needs the setup_keys permission too, since tags grant access.
+      parameters: [{ $ref: "#/components/parameters/Id" }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                name: { type: string }
+                tags: { type: array, items: { type: string } }
+      responses:
+        "204": { description: Changed }
+    delete:
+      tags: [Devices]
+      summary: Delete a device (it must enrol again)
+      x-zentrust-permission: devices
+      parameters: [{ $ref: "#/components/parameters/Id" }]
+      responses:
+        "204": { description: Deleted }
+  /api/devices/{id}/approve:
+    post:
+      tags: [Devices]
+      summary: Approve a pending device
+      x-zentrust-permission: devices
+      parameters: [{ $ref: "#/components/parameters/Id" }]
+      responses:
+        "204": { description: Approved }
+  /api/devices/{id}/revoke:
+    post:
+      tags: [Devices]
+      summary: Revoke a device; peers drop it within seconds
+      x-zentrust-permission: devices
+      parameters: [{ $ref: "#/components/parameters/Id" }]
+      responses:
+        "204": { description: Revoked }
+  /api/devices/{id}/access:
+    get:
+      tags: [Devices]
+      summary: What the device can reach and who can reach it, as policy compiles it now
+      x-zentrust-permission: view
+      parameters: [{ $ref: "#/components/parameters/Id" }]
+      responses:
+        "200": { description: Effective access, content: { application/json: { schema: { type: object } } } }
+  /api/devices/{id}/quarantine:
+    post:
+      tags: [Devices]
+      summary: Quarantine a device (only remediation rules apply to it)
+      x-zentrust-permission: devices
+      parameters: [{ $ref: "#/components/parameters/Id" }]
+      requestBody:
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                reason: { type: string }
+      responses:
+        "204": { description: Quarantined }
+  /api/devices/{id}/release:
+    post:
+      tags: [Devices]
+      summary: Release a device from quarantine
+      x-zentrust-permission: devices
+      parameters: [{ $ref: "#/components/parameters/Id" }]
+      responses:
+        "204": { description: Released }
+  /api/devices/{id}/routes:
+    put:
+      tags: [Devices]
+      summary: Approve networks a gateway advertises
+      description: |
+        Each must be one the device advertises. Networks must be /8 or
+        longer and outside the overlay, except `0.0.0.0/0`, which makes the
+        device an exit gateway for internet traffic.
+      x-zentrust-permission: setup_keys
+      parameters: [{ $ref: "#/components/parameters/Id" }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [approved]
+              properties:
+                approved: { type: array, items: { type: string, examples: ["10.20.0.0/16", "0.0.0.0/0"] } }
+      responses:
+        "204": { description: Approved }
+  /api/users:
+    get:
+      tags: [Users and groups]
+      summary: All users
+      x-zentrust-permission: view
+      responses:
+        "200": { description: Users, content: { application/json: { schema: { type: array, items: { $ref: "#/components/schemas/User" } } } } }
+    post:
+      tags: [Users and groups]
+      summary: Create a user; returns a temporary password to change at first sign-in
+      x-zentrust-permission: users
+      description: Giving an administrator role needs the admins permission.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [username]
+              properties:
+                username: { type: string }
+                display_name: { type: string }
+                role: { $ref: "#/components/schemas/Role" }
+                groups: { type: array, items: { type: string } }
+      responses:
+        "200":
+          description: Created
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  id: { type: string, format: uuid }
+                  temporary_password: { type: string }
+  /api/users/{id}:
+    patch:
+      tags: [Users and groups]
+      summary: Change a user's name, role, groups, or disable them
+      x-zentrust-permission: users
+      description: Changing a role needs the admins permission. The last owner cannot be demoted or disabled.
+      parameters: [{ $ref: "#/components/parameters/Id" }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                display_name: { type: string }
+                role: { type: string, description: "A role, or an empty string for none" }
+                disabled: { type: boolean }
+                groups: { type: array, items: { type: string } }
+      responses:
+        "204": { description: Changed }
+    delete:
+      tags: [Users and groups]
+      summary: Delete a user
+      x-zentrust-permission: users
+      parameters: [{ $ref: "#/components/parameters/Id" }]
+      responses:
+        "204": { description: Deleted }
+  /api/users/{id}/reset-password:
+    post:
+      tags: [Users and groups]
+      summary: Issue a new temporary password
+      x-zentrust-permission: users
+      parameters: [{ $ref: "#/components/parameters/Id" }]
+      responses:
+        "200": { description: New temporary password, content: { application/json: { schema: { type: object, properties: { temporary_password: { type: string } } } } } }
+  /api/users/{id}/reset-mfa:
+    post:
+      tags: [Users and groups]
+      summary: Remove a user's TOTP and passkeys so they enrol again
+      x-zentrust-permission: users
+      parameters: [{ $ref: "#/components/parameters/Id" }]
+      responses:
+        "204": { description: Reset }
+  /api/groups:
+    get:
+      tags: [Users and groups]
+      summary: All groups
+      x-zentrust-permission: view
+      responses:
+        "200": { description: Groups, content: { application/json: { schema: { type: array, items: { $ref: "#/components/schemas/Group" } } } } }
+    post:
+      tags: [Users and groups]
+      summary: Create a group
+      x-zentrust-permission: groups
+      requestBody:
+        required: true
+        content: { application/json: { schema: { $ref: "#/components/schemas/Group" } } }
+      responses:
+        "201": { description: Created }
+  /api/groups/{name}:
+    delete:
+      tags: [Users and groups]
+      summary: Delete a group
+      x-zentrust-permission: groups
+      parameters: [{ $ref: "#/components/parameters/Name" }]
+      responses:
+        "204": { description: Deleted }
+  /api/rules:
+    get:
+      tags: [Access rules]
+      summary: All access rules, in order
+      x-zentrust-permission: view
+      responses:
+        "200": { description: Rules, content: { application/json: { schema: { type: array, items: { $ref: "#/components/schemas/Rule" } } } } }
+    post:
+      tags: [Access rules]
+      summary: Create an access rule
+      x-zentrust-permission: rules
+      requestBody:
+        required: true
+        content: { application/json: { schema: { $ref: "#/components/schemas/RuleBody" } } }
+      responses:
+        "200": { description: Created, content: { application/json: { schema: { $ref: "#/components/schemas/IdOnly" } } } }
+  /api/rules/{id}:
+    put:
+      tags: [Access rules]
+      summary: Replace an access rule
+      x-zentrust-permission: rules
+      parameters: [{ $ref: "#/components/parameters/Id" }]
+      requestBody:
+        required: true
+        content: { application/json: { schema: { $ref: "#/components/schemas/RuleBody" } } }
+      responses:
+        "204": { description: Replaced }
+    delete:
+      tags: [Access rules]
+      summary: Delete an access rule
+      x-zentrust-permission: rules
+      parameters: [{ $ref: "#/components/parameters/Id" }]
+      responses:
+        "204": { description: Deleted }
+  /api/posture-checks:
+    get:
+      tags: [Posture]
+      summary: All device health checks
+      x-zentrust-permission: view
+      responses:
+        "200": { description: Checks, content: { application/json: { schema: { type: array, items: { $ref: "#/components/schemas/PostureCheck" } } } } }
+    post:
+      tags: [Posture]
+      summary: Create a device health check; devices run it and report
+      x-zentrust-permission: rules
+      requestBody:
+        required: true
+        content: { application/json: { schema: { $ref: "#/components/schemas/PostureCheck" } } }
+      responses:
+        "201": { description: Created }
+  /api/posture-checks/{name}:
+    put:
+      tags: [Posture]
+      summary: Replace a device health check
+      x-zentrust-permission: rules
+      parameters: [{ $ref: "#/components/parameters/Name" }]
+      requestBody:
+        required: true
+        content: { application/json: { schema: { $ref: "#/components/schemas/PostureCheck" } } }
+      responses:
+        "204": { description: Replaced }
+    delete:
+      tags: [Posture]
+      summary: Delete a device health check
+      x-zentrust-permission: rules
+      parameters: [{ $ref: "#/components/parameters/Name" }]
+      responses:
+        "204": { description: Deleted }
+  /api/requests:
+    get:
+      tags: [Access requests]
+      summary: Access requests from all users
+      x-zentrust-permission: view
+      parameters:
+        - { name: state, in: query, schema: { type: string, enum: [pending, approved, denied, cancelled] } }
+      responses:
+        "200": { description: Requests, content: { application/json: { schema: { type: array, items: { $ref: "#/components/schemas/AccessRequest" } } } } }
+  /api/requests/{id}/approve:
+    post:
+      tags: [Access requests]
+      summary: Approve a request; access opens now and ends by itself
+      description: Nobody can approve their own request.
+      x-zentrust-permission: rules
+      parameters: [{ $ref: "#/components/parameters/Id" }]
+      responses:
+        "204": { description: Approved }
+  /api/requests/{id}/deny:
+    post:
+      tags: [Access requests]
+      summary: Deny a request
+      x-zentrust-permission: rules
+      parameters: [{ $ref: "#/components/parameters/Id" }]
+      responses:
+        "204": { description: Denied }
+  /api/requests/{id}/revoke:
+    post:
+      tags: [Access requests]
+      summary: End an approved grant early
+      x-zentrust-permission: rules
+      parameters: [{ $ref: "#/components/parameters/Id" }]
+      responses:
+        "204": { description: Ended }
+  /api/setup-keys:
+    get:
+      tags: [Setup keys]
+      summary: All setup keys (never the key itself)
+      x-zentrust-permission: view
+      responses:
+        "200": { description: Keys, content: { application/json: { schema: { type: array, items: { type: object } } } } }
+    post:
+      tags: [Setup keys]
+      summary: Create a setup key for unattended enrolment; the key is shown once
+      x-zentrust-permission: setup_keys
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [name, expires_in_hours]
+              properties:
+                name: { type: string }
+                tags: { type: array, items: { type: string } }
+                reusable: { type: boolean, default: false }
+                expires_in_hours: { type: integer, minimum: 1, maximum: 2160 }
+      responses:
+        "200": { description: Created, content: { application/json: { schema: { type: object, properties: { id: { type: string, format: uuid }, key: { type: string } } } } } }
+  /api/setup-keys/{id}:
+    delete:
+      tags: [Setup keys]
+      summary: Revoke a setup key
+      x-zentrust-permission: setup_keys
+      parameters: [{ $ref: "#/components/parameters/Id" }]
+      responses:
+        "204": { description: Revoked }
+  /api/updates:
+    get:
+      tags: [Updates]
+      summary: Signed client releases stored on the appliance
+      x-zentrust-permission: view
+      responses:
+        "200": { description: Releases, content: { application/json: { schema: { type: array, items: { type: object } } } } }
+  /api/updates/{sha}/offer:
+    post:
+      tags: [Updates]
+      summary: Offer a release to devices of its platform
+      x-zentrust-permission: admins
+      parameters: [{ $ref: "#/components/parameters/Sha" }]
+      responses:
+        "204": { description: Offered }
+  /api/updates/{sha}/withdraw:
+    post:
+      tags: [Updates]
+      summary: Stop offering a release
+      x-zentrust-permission: admins
+      parameters: [{ $ref: "#/components/parameters/Sha" }]
+      responses:
+        "204": { description: Withdrawn }
+  /api/lock:
+    get:
+      tags: [Network lock]
+      summary: The lock chain, the trusted keys, and each approved device with its signature status
+      x-zentrust-permission: view
+      responses:
+        "200": { description: Lock state, content: { application/json: { schema: { type: object } } } }
+  /api/lock/updates:
+    post:
+      tags: [Network lock]
+      summary: Append a lock update signed with a current lock key (made with zt-lock)
+      x-zentrust-permission: admins
+      requestBody:
+        required: true
+        content: { application/json: { schema: { $ref: "#/components/schemas/LockUpdate" } } }
+      responses:
+        "204": { description: Appended }
+  /api/lock/signatures:
+    post:
+      tags: [Network lock]
+      summary: Store device signatures made with a lock key (zt-lock sign)
+      x-zentrust-permission: admins
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: array
+              items:
+                type: object
+                required: [device_id, signature]
+                properties:
+                  device_id: { type: string, format: uuid }
+                  signature:
+                    type: object
+                    required: [signer, sig]
+                    properties:
+                      signer: { type: string, description: "Lock public key, base64" }
+                      sig: { type: string, description: "Ed25519 signature, base64" }
+      responses:
+        "200": { description: Stored, content: { application/json: { schema: { type: object, properties: { stored: { type: integer } } } } } }
+  /api/tokens:
+    get:
+      tags: [API tokens]
+      summary: All API tokens (never the token itself)
+      x-zentrust-permission: view
+      responses:
+        "200": { description: Tokens, content: { application/json: { schema: { type: array, items: { $ref: "#/components/schemas/ApiToken" } } } } }
+    post:
+      tags: [API tokens]
+      summary: Create an API token; it is shown once
+      description: Console session only; a token cannot create tokens.
+      x-zentrust-permission: admins
+      security: [{ session: [] }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [name, role, expires_in_days]
+              properties:
+                name: { type: string, maxLength: 64 }
+                role: { $ref: "#/components/schemas/Role" }
+                expires_in_days: { type: integer, minimum: 1, maximum: 365 }
+      responses:
+        "200":
+          description: Created
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  id: { type: string, format: uuid }
+                  name: { type: string }
+                  role: { $ref: "#/components/schemas/Role" }
+                  expires_at: { type: integer, description: Unix seconds }
+                  token: { type: string, examples: ["ztk_..."] }
+  /api/tokens/{id}:
+    delete:
+      tags: [API tokens]
+      summary: Revoke an API token; it stops working at once
+      description: Console session only.
+      x-zentrust-permission: admins
+      security: [{ session: [] }]
+      parameters: [{ $ref: "#/components/parameters/Id" }]
+      responses:
+        "204": { description: Revoked }
+  /api/audit:
+    get:
+      tags: [Audit and settings]
+      summary: Audit trail, newest first
+      x-zentrust-permission: view
+      parameters:
+        - { name: before, in: query, schema: { type: integer }, description: Entries with a sequence number below this }
+        - { name: limit, in: query, schema: { type: integer, maximum: 500 } }
+      responses:
+        "200": { description: Entries, content: { application/json: { schema: { type: array, items: { $ref: "#/components/schemas/AuditEntry" } } } } }
+  /api/audit/verify:
+    get:
+      tags: [Audit and settings]
+      summary: Check the audit trail's hash chain
+      x-zentrust-permission: view
+      responses:
+        "200":
+          description: Result
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  entries: { type: integer }
+                  broken_at: { type: [integer, "null"], description: First entry whose hash does not match }
+  /api/settings:
+    get:
+      tags: [Audit and settings]
+      summary: Appliance settings (secrets are not returned)
+      x-zentrust-permission: view
+      responses:
+        "200": { description: Settings, content: { application/json: { schema: { $ref: "#/components/schemas/Settings" } } } }
+    put:
+      tags: [Audit and settings]
+      summary: Replace appliance settings
+      x-zentrust-permission: admins
+      requestBody:
+        required: true
+        content: { application/json: { schema: { $ref: "#/components/schemas/Settings" } } }
+      responses:
+        "204": { description: Saved }
+  /api/openapi.yaml:
+    get:
+      tags: [Audit and settings]
+      summary: This description
+      x-zentrust-permission: view
+      responses:
+        "200": { description: OpenAPI 3.1, content: { application/yaml: {} } }
+components:
+  securitySchemes:
+    session:
+      type: apiKey
+      in: cookie
+      name: zt_session
+    token:
+      type: http
+      scheme: bearer
+      description: An API token, `ztk_` followed by 43 base64url characters.
+  parameters:
+    Id: { name: id, in: path, required: true, schema: { type: string, format: uuid } }
+    Name: { name: name, in: path, required: true, schema: { type: string } }
+    Code: { name: code, in: path, required: true, schema: { type: string } }
+    Sha: { name: sha, in: path, required: true, schema: { type: string, description: "SHA-256 of the release file, hex" } }
+  requestBodies:
+    Code:
+      required: true
+      content:
+        application/json:
+          schema:
+            type: object
+            required: [code]
+            properties:
+              code: { type: string }
+  responses:
+    Error:
+      description: Error
+      content:
+        application/json:
+          schema:
+            type: object
+            properties:
+              error: { type: string }
+  schemas:
+    Role:
+      type: string
+      enum: [owner, network_admin, policy_admin, helpdesk, auditor]
+    Me:
+      type: object
+      properties:
+        id: { type: string, format: uuid }
+        username: { type: string }
+        display_name: { type: string }
+        role: { type: [string, "null"] }
+        mfa_ok: { type: boolean }
+        totp_enabled: { type: boolean }
+        password_reset: { type: boolean }
+    IdOnly:
+      type: object
+      properties:
+        id: { type: string, format: uuid }
+    Device:
+      type: object
+      properties:
+        id: { type: string, format: uuid }
+        name: { type: string }
+        user: { type: [string, "null"], description: Owner's username; null for tagged (server) devices }
+        os: { type: string }
+        ip: { type: string, description: Overlay address }
+        tags: { type: array, items: { type: string } }
+        state: { type: string, enum: [pending, approved, revoked] }
+        created_at: { type: integer }
+        last_seen: { type: [integer, "null"] }
+        online: { type: boolean }
+        client_version: { type: string }
+        quarantine: { type: [string, "null"], description: Why it is quarantined }
+        quarantined_by_admin: { type: boolean }
+        posture: { type: object, description: Latest result of each health check }
+        posture_at: { type: [integer, "null"] }
+        advertised_routes: { type: array, items: { type: string } }
+        approved_routes: { type: array, items: { type: string } }
+        dns_name: { type: [string, "null"] }
+    User:
+      type: object
+      properties:
+        id: { type: string, format: uuid }
+        username: { type: string }
+        display_name: { type: string }
+        role: { type: [string, "null"] }
+        groups: { type: array, items: { type: string } }
+        disabled: { type: boolean }
+        totp_enabled: { type: boolean }
+        locked: { type: boolean, description: Locked after repeated failed sign-ins }
+        created_at: { type: integer }
+    Group:
+      type: object
+      required: [name]
+      properties:
+        name: { type: string, pattern: "^[a-z0-9][a-z0-9_-]{0,62}$" }
+        description: { type: string }
+    Selector:
+      type: string
+      description: "`*`, `user:NAME`, `group:NAME`, `tag:NAME`, `device:NAME` or `net:CIDR` (`net:0.0.0.0/0` is the internet through an exit gateway)"
+    Schedule:
+      type: object
+      required: [tz, windows]
+      properties:
+        tz: { type: string, examples: [Asia/Riyadh] }
+        windows:
+          type: array
+          items:
+            type: object
+            required: [days, start, end]
+            properties:
+              days: { type: array, items: { type: string, enum: [mon, tue, wed, thu, fri, sat, sun] } }
+              start: { type: string, examples: ["08:00"] }
+              end: { type: string, examples: ["17:30", "24:00"] }
+    RuleBody:
+      type: object
+      required: [name, src, dst]
+      properties:
+        name: { type: string }
+        enabled: { type: boolean, default: true }
+        position: { type: integer, default: 0 }
+        src: { type: array, items: { $ref: "#/components/schemas/Selector" } }
+        dst: { type: array, items: { $ref: "#/components/schemas/Selector" } }
+        ports: { type: array, items: { type: string, examples: ["tcp:443", "udp:53", "tcp:8000-8100", icmp, any] } }
+        action: { type: string, enum: [allow, isolate], default: allow }
+        schedule: { oneOf: [{ $ref: "#/components/schemas/Schedule" }, { type: "null" }] }
+        valid_from: { type: [integer, "null"], description: Unix seconds }
+        valid_until: { type: [integer, "null"], description: Unix seconds }
+        require_posture: { type: array, items: { type: string }, description: Names of posture checks the source device must pass }
+        remediation: { type: boolean, default: false, description: Also applies to quarantined devices }
+        requestable: { type: boolean, default: false, description: Grants nothing until a just-in-time request is approved }
+        max_request_minutes: { type: integer, default: 60 }
+    Rule:
+      allOf:
+        - $ref: "#/components/schemas/RuleBody"
+        - type: object
+          properties:
+            id: { type: string, format: uuid }
+            status: { type: string, enum: [active, off_schedule, not_started, ended, disabled, requestable] }
+    PostureCheck:
+      type: object
+      required: [name, spec]
+      properties:
+        name: { type: string }
+        description: { type: string }
+        platforms: { type: array, items: { type: string, enum: [linux, windows, macos] }, description: Empty means all }
+        required: { type: boolean, description: Failing it quarantines the device }
+        spec:
+          oneOf:
+            - { type: object, required: [kind, min], properties: { kind: { const: client_version }, min: { type: string } } }
+            - type: object
+              required: [kind]
+              properties:
+                kind: { const: os_version }
+                min_windows_build: { type: integer }
+                min_linux_kernel: { type: string }
+                min_macos: { type: string }
+            - { type: object, required: [kind], properties: { kind: { const: firewall } } }
+            - { type: object, required: [kind], properties: { kind: { const: disk_encryption } } }
+            - { type: object, required: [kind, names], properties: { kind: { const: process }, names: { type: array, items: { type: string } } } }
+            - { type: object, required: [kind, path], properties: { kind: { const: file }, path: { type: string }, sha256: { type: [string, "null"] } } }
+    AccessRequest:
+      type: object
+      properties:
+        id: { type: string, format: uuid }
+        rule_id: { type: string, format: uuid }
+        rule_name: { type: string }
+        user_id: { type: string, format: uuid }
+        username: { type: string }
+        reason: { type: string }
+        minutes: { type: integer }
+        state: { type: string, enum: [pending, approved, denied, cancelled] }
+        created_at: { type: integer }
+        decided_by: { type: [string, "null"] }
+        decided_at: { type: [integer, "null"] }
+        expires_at: { type: [integer, "null"] }
+    LockUpdate:
+      type: object
+      required: [state, signer, sig]
+      properties:
+        state:
+          type: object
+          required: [version, keys]
+          properties:
+            version: { type: integer }
+            keys: { type: array, maxItems: 16, items: { type: string } }
+        signer: { type: string }
+        sig: { type: string }
+    ApiToken:
+      type: object
+      properties:
+        id: { type: string, format: uuid }
+        name: { type: string }
+        role: { $ref: "#/components/schemas/Role" }
+        created_by: { type: string }
+        created_at: { type: integer }
+        expires_at: { type: integer }
+        last_used_at: { type: [integer, "null"] }
+        revoked_at: { type: [integer, "null"] }
+    AuditEntry:
+      type: object
+      properties:
+        seq: { type: integer }
+        at: { type: integer }
+        actor: { type: string, examples: ["user:alice", "user:alice (token terraform)", "device:...", system] }
+        action: { type: string }
+        target: { type: string }
+        detail: { type: object }
+    Settings:
+      type: object
+      properties:
+        require_device_approval: { type: boolean, default: false }
+        require_mfa_for_enrolment: { type: boolean, default: true }
+        map_ttl_secs: { type: integer, default: 43200 }
+        session_idle_secs: { type: integer, default: 1800 }
+        session_max_secs: { type: integer, default: 43200 }
+        posture_interval_secs: { type: integer, default: 300 }
+        dns_enabled: { type: boolean, default: true }
+        dns_domain: { type: string, default: zt.internal }
+        max_request_minutes: { type: integer, default: 480 }
+        console_url: { type: string }
+        siem:
+          type: [object, "null"]
+          properties:
+            host: { type: string }
+            port: { type: integer }
+            tls: { type: boolean }
+            ca_pem: { type: [string, "null"] }
+        oidc:
+          type: [object, "null"]
+          properties:
+            issuer: { type: string }
+            client_id: { type: string }
+            client_secret: { type: string, writeOnly: true }
+            redirect_url: { type: string }
+            username_claim: { type: string, default: preferred_username }
+            groups_claim: { type: [string, "null"] }
+            auto_create: { type: boolean }
+            trust_idp_mfa: { type: boolean }
+            ca_pem: { type: [string, "null"] }
+            label: { type: string }

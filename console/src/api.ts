@@ -216,6 +216,17 @@ export interface SetupKey {
   created_at: number;
 }
 
+export interface ApiToken {
+  id: string;
+  name: string;
+  role: string;
+  created_by: string;
+  created_at: number;
+  expires_at: number;
+  last_used_at: number | null;
+  revoked_at: number | null;
+}
+
 export interface AuditEntry {
   seq: number;
   at: number;

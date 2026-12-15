@@ -160,6 +160,15 @@ const PIN = process.env.PIN;
   await p.waitForSelector('text=never set up');
   await p.waitForSelector('text=Download lock file');
   await p.screenshot({path:S('15-network-lock'), fullPage: true});
+  await nav('API tokens');
+  await p.fill('input[placeholder^="name, e.g. terraform"]','terraform');
+  await p.selectOption('label:has-text("role") select','policy_admin');
+  await p.click('button:has-text("Create token")');
+  try { await p.waitForSelector('code.copy:has-text("ztk_")', {timeout: 5000}); }
+  catch (e) { await p.screenshot({path:S('16-api-tokens-failed'), fullPage: true}); throw e; }
+  await p.click('button:has-text("Done")');
+  await p.waitForSelector('td:has-text("policy_admin")');
+  await p.screenshot({path:S('16-api-tokens')});
 
   // the only expected error is the 401 from /api/me before signing in
   const unexpected = errs.filter((e) => !e.includes('status of 401'));

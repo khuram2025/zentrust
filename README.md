@@ -99,6 +99,10 @@ Added in Phase 4:
   internet traffic for clients started with `--exit-node NAME`. Such grants
   cover public addresses only, and clients fail closed if the exit goes
   away ([protocol 8.8](docs/spec/protocol.md#88-gateways)).
+- **Automation API.** Owners issue expiring, role-scoped API tokens for
+  scripts, CI and infrastructure-as-code; the whole admin API is described
+  in [docs/api/openapi.yaml](docs/api/openapi.yaml), which a test keeps in
+  step with the code.
 
 ## Layout
 

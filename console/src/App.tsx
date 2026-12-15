@@ -7,6 +7,7 @@ import Devices from "./pages/Devices";
 import Users from "./pages/Users";
 import Rules from "./pages/Rules";
 import SetupKeys from "./pages/SetupKeys";
+import ApiTokens from "./pages/ApiTokens";
 import Audit from "./pages/Audit";
 import Settings from "./pages/Settings";
 import MyDevices from "./pages/MyDevices";
@@ -27,6 +28,7 @@ type PageId =
   | "keys"
   | "updates"
   | "lock"
+  | "tokens"
   | "audit"
   | "settings"
   | "mine"
@@ -43,6 +45,7 @@ const PAGES: { id: PageId; label: string; admin: boolean }[] = [
   { id: "keys", label: "Setup keys", admin: true },
   { id: "updates", label: "Client updates", admin: true },
   { id: "lock", label: "Network lock", admin: true },
+  { id: "tokens", label: "API tokens", admin: true },
   { id: "audit", label: "Audit trail", admin: true },
   { id: "settings", label: "Settings", admin: true },
   { id: "mine", label: "My devices", admin: false },
@@ -101,6 +104,7 @@ export default function App() {
         {page === "keys" && <SetupKeys canEdit={can(me, "keys")} />}
         {page === "updates" && <Updates canEdit={can(me, "admins")} />}
         {page === "lock" && <NetworkLock canEdit={can(me, "admins")} />}
+        {page === "tokens" && <ApiTokens canEdit={can(me, "admins")} />}
         {page === "audit" && <Audit />}
         {page === "settings" && <Settings canEdit={can(me, "admins")} />}
         {page === "posture" && <Posture canEdit={can(me, "rules")} />}

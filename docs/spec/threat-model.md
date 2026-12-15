@@ -71,6 +71,8 @@ stands in this repository today.
 | T32 | Malicious update pushed to every device | Devices accept only releases signed by release keys compiled into them, for their own product and platform, newer than what runs, with matching hash and size; the controller only stores and offers; installing happens in a separate root unit that checks everything again (ADR 0007) | Done (Phase 3) |
 | T33 | Stolen appliance disk or copied backup reveals the controller's keys | Disk encrypted with LUKS, unlocked by the TPM only while the boot chain is unchanged; controller keys sealed to the TPM, so a copied state directory is useless elsewhere | Done (Phase 3) |
 | T31 | Private DNS leaks the device inventory | Each device only gets the names of peers it may reach; other names answer NXDOMAIN | Done (Phase 2) |
+| T34 | Leaked automation credential | API tokens are made only by an owner in an MFA console session (never by another token), carry their own least-privilege role, expire within a year, are stored hashed and shown once, carry a `ztk_` prefix for secret scanners, cannot use personal endpoints, stop working when their creator is disabled or no longer an owner, and every change made with one is audited under its name | Done (Phase 4). IP allow-lists for tokens are future work |
+| T35 | Exit gateway used to reach private networks, or to spoof replies | `0.0.0.0/0` grants and routes cover public addresses only (never RFC 1918, the overlay, loopback, link-local, multicast or reserved), in the policy filter on both ends and again in the gateway's nftables rules; clients fail closed if the exit goes away | Done (Phase 4) |
 
 ## Residual risks
 
