@@ -1,0 +1,509 @@
+//! Control plane: what devices and the controller say to each other.
+//!
+//! Enrolment is one HTTPS request ([`EnrolRequest`]) over a TLS connection on
+//! which the device presents a certificate for its Ed25519 identity key;
+//! that is the device's proof of possession. After enrolment the device holds
+//! a WebSocket open on the same mutually authenticated TLS ([`DeviceMsg`] up,
+//! [`ControllerMsg`] down).
+//!
+//! The controller signs every [`NetworkMap`] with its map key, which the
+//! device pins at enrolment. A map carries an expiry, so a device that loses
+//! the controller keeps working until then and then fails closed. Relay
+//! registrations carry a [`RelayToken`] signed with the same key, so the edge
+//! relays only for enrolled devices without holding any policy itself.
+//!
+//! Every signature covers a fixed context string followed by the payload, so
+//! a signature for one purpose can never be replayed as another.
+
+use crate::Key32;
+use base64::Engine as _;
+use base64::engine::general_purpose::STANDARD;
+use ed25519_dalek::{Signature, Signer, SigningKey, VerifyingKey};
+use serde::{Deserialize, Serialize};
+use std::net::{Ipv4Addr, SocketAddr};
+use uuid::Uuid;
+use zt_policy::{Ipv4Net, Port};
+
+/// Context for network map signatures.
+pub const MAP_CONTEXT: &[u8] = b"zentrust network map v1\0";
+/// Context for relay token signatures.
+pub const RELAY_TOKEN_CONTEXT: &[u8] = b"zentrust relay token v1\0";
+/// Protocol version string sent in [`DeviceMsg::Hello`].
+pub const PROTOCOL_VERSION: &str = "zentrust/1";
+
+/// Errors verifying signed control data.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum VerifyError {
+    /// Not valid base64 or JSON, or the wrong length.
+    Malformed,
+    /// The signature does not verify under the pinned key.
+    BadSignature,
+    /// The map is for another device.
+    WrongDevice,
+    /// The map or token has expired.
+    Expired,
+    /// The map is older than one already applied.
+    Stale,
+}
+
+impl std::fmt::Display for VerifyError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            VerifyError::Malformed => "malformed",
+            VerifyError::BadSignature => "bad signature",
+            VerifyError::WrongDevice => "map is for another device",
+            VerifyError::Expired => "expired",
+            VerifyError::Stale => "older than the map in use",
+        })
+    }
+}
+
+impl std::error::Error for VerifyError {}
+
+fn sign_ctx(key: &SigningKey, ctx: &[u8], payload: &[u8]) -> [u8; 64] {
+    let mut m = Vec::with_capacity(ctx.len() + payload.len());
+    m.extend_from_slice(ctx);
+    m.extend_from_slice(payload);
+    key.sign(&m).to_bytes()
+}
+
+fn verify_ctx(pk: &Key32, ctx: &[u8], payload: &[u8], sig: &[u8; 64]) -> bool {
+    let Ok(vk) = VerifyingKey::from_bytes(&pk.0) else {
+        return false;
+    };
+    let mut m = Vec::with_capacity(ctx.len() + payload.len());
+    m.extend_from_slice(ctx);
+    m.extend_from_slice(payload);
+    vk.verify_strict(&m, &Signature::from_bytes(sig)).is_ok()
+}
+
+/// The public half of an Ed25519 signing key, as a [`Key32`].
+pub fn public_key(key: &SigningKey) -> Key32 {
+    Key32(key.verifying_key().to_bytes())
+}
+
+/// A destination and the ports allowed to it.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Access {
+    /// Destination prefix.
+    pub net: Ipv4Net,
+    /// Allowed protocols and ports.
+    pub ports: Vec<Port>,
+}
+
+/// One peer in a network map.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MapPeer {
+    /// Peer device id.
+    pub id: Uuid,
+    /// Peer name.
+    pub name: String,
+    /// WireGuard public key.
+    pub wg_key: Key32,
+    /// Discovery public key.
+    pub disco_key: Key32,
+    /// Peer overlay address.
+    pub overlay_ip: Ipv4Addr,
+    /// Source addresses the peer may use inside the tunnel.
+    pub allowed_ips: Vec<Ipv4Net>,
+    /// What this device may open towards the peer.
+    pub outbound: Vec<Access>,
+    /// What the peer may open towards this device.
+    pub inbound: Vec<Access>,
+}
+
+/// Everything a device needs to take part in the mesh.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NetworkMap {
+    /// Increases with every map issued to this device.
+    pub serial: u64,
+    /// Unix seconds.
+    pub issued_at: u64,
+    /// Unix seconds. After this the device drops every peer.
+    pub expires_at: u64,
+    /// The device this map is for.
+    pub device_id: Uuid,
+    /// The device's overlay address.
+    pub overlay_ip: Ipv4Addr,
+    /// Overlay prefix, for the interface route.
+    pub overlay_net: Ipv4Net,
+    /// Peers the device may talk to. Every other device is unreachable.
+    pub peers: Vec<MapPeer>,
+    /// STUN and relay servers.
+    pub edges: Vec<SocketAddr>,
+    /// Lets the device register with the relay.
+    pub relay_token: RelayToken,
+}
+
+/// A network map and the controller's signature over it.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SignedMap {
+    /// Base64 of the map's JSON encoding.
+    pub body: String,
+    /// Base64 Ed25519 signature over [`MAP_CONTEXT`] followed by the JSON.
+    pub sig: String,
+}
+
+impl SignedMap {
+    /// Signs a map.
+    pub fn sign(map: &NetworkMap, key: &SigningKey) -> Self {
+        let json = serde_json::to_vec(map).expect("map serialises");
+        let sig = sign_ctx(key, MAP_CONTEXT, &json);
+        Self {
+            body: STANDARD.encode(&json),
+            sig: STANDARD.encode(sig),
+        }
+    }
+
+    /// Checks the signature and that the map is for `device`, newer than
+    /// `last_serial` and not expired at `now` (Unix seconds). Only then is
+    /// the JSON parsed.
+    pub fn verify(
+        &self,
+        map_key: &Key32,
+        device: Uuid,
+        last_serial: Option<u64>,
+        now: u64,
+    ) -> Result<NetworkMap, VerifyError> {
+        let json = STANDARD
+            .decode(&self.body)
+            .map_err(|_| VerifyError::Malformed)?;
+        let sig: [u8; 64] = STANDARD
+            .decode(&self.sig)
+            .ok()
+            .and_then(|v| v.try_into().ok())
+            .ok_or(VerifyError::Malformed)?;
+        if !verify_ctx(map_key, MAP_CONTEXT, &json, &sig) {
+            return Err(VerifyError::BadSignature);
+        }
+        let map: NetworkMap = serde_json::from_slice(&json).map_err(|_| VerifyError::Malformed)?;
+        if map.device_id != device {
+            return Err(VerifyError::WrongDevice);
+        }
+        if last_serial.is_some_and(|s| map.serial <= s) {
+            return Err(VerifyError::Stale);
+        }
+        if map.expires_at <= now {
+            return Err(VerifyError::Expired);
+        }
+        Ok(map)
+    }
+}
+
+/// Permission for one WireGuard key to register with the relay until a time.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct RelayToken {
+    /// Unix seconds.
+    pub expires_at: u64,
+    /// Signature over [`RELAY_TOKEN_CONTEXT`], the key and the expiry.
+    pub sig: [u8; 64],
+}
+
+impl std::fmt::Debug for RelayToken {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "RelayToken(expires {})", self.expires_at)
+    }
+}
+
+/// Encoded length of a [`RelayToken`].
+pub const RELAY_TOKEN_LEN: usize = 8 + 64;
+
+impl RelayToken {
+    fn payload(wg_key: &Key32, expires_at: u64) -> [u8; 40] {
+        let mut p = [0u8; 40];
+        p[..32].copy_from_slice(&wg_key.0);
+        p[32..].copy_from_slice(&expires_at.to_be_bytes());
+        p
+    }
+
+    /// Issues a token for `wg_key`.
+    pub fn issue(key: &SigningKey, wg_key: &Key32, expires_at: u64) -> Self {
+        Self {
+            expires_at,
+            sig: sign_ctx(key, RELAY_TOKEN_CONTEXT, &Self::payload(wg_key, expires_at)),
+        }
+    }
+
+    /// Checks the token for `wg_key` at `now` (Unix seconds).
+    pub fn verify(&self, map_key: &Key32, wg_key: &Key32, now: u64) -> Result<(), VerifyError> {
+        if !verify_ctx(
+            map_key,
+            RELAY_TOKEN_CONTEXT,
+            &Self::payload(wg_key, self.expires_at),
+            &self.sig,
+        ) {
+            return Err(VerifyError::BadSignature);
+        }
+        if self.expires_at <= now {
+            return Err(VerifyError::Expired);
+        }
+        Ok(())
+    }
+
+    /// Wire form: expiry (big-endian u64) then signature.
+    pub fn to_bytes(&self) -> [u8; RELAY_TOKEN_LEN] {
+        let mut b = [0u8; RELAY_TOKEN_LEN];
+        b[..8].copy_from_slice(&self.expires_at.to_be_bytes());
+        b[8..].copy_from_slice(&self.sig);
+        b
+    }
+
+    /// Parses the wire form.
+    pub fn from_bytes(b: &[u8]) -> Option<Self> {
+        if b.len() != RELAY_TOKEN_LEN {
+            return None;
+        }
+        Some(Self {
+            expires_at: u64::from_be_bytes(b[..8].try_into().ok()?),
+            sig: b[8..].try_into().ok()?,
+        })
+    }
+}
+
+impl Serialize for RelayToken {
+    fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        s.serialize_str(&STANDARD.encode(self.to_bytes()))
+    }
+}
+
+impl<'de> Deserialize<'de> for RelayToken {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        let s = String::deserialize(d)?;
+        STANDARD
+            .decode(s)
+            .ok()
+            .and_then(|b| Self::from_bytes(&b))
+            .ok_or_else(|| serde::de::Error::custom("bad relay token"))
+    }
+}
+
+/// How a device proves it may join.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "method", rename_all = "snake_case")]
+pub enum EnrolMethod {
+    /// A setup key an administrator created, for servers.
+    SetupKey {
+        /// The key as shown once at creation.
+        key: String,
+    },
+    /// A user signs in.
+    Password {
+        /// Username.
+        username: String,
+        /// Password.
+        password: String,
+        /// Current TOTP code, if the user has TOTP.
+        totp: Option<String>,
+    },
+}
+
+/// Device to controller: please enrol me. The device's identity key is the
+/// key of the TLS client certificate the request arrives on.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EnrolRequest {
+    /// Device name.
+    pub name: String,
+    /// Operating system and version.
+    pub os: String,
+    /// WireGuard public key.
+    pub wg_key: Key32,
+    /// Discovery public key.
+    pub disco_key: Key32,
+    /// Credentials.
+    #[serde(flatten)]
+    pub auth: EnrolMethod,
+}
+
+/// Enrolment state of a device.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DeviceState {
+    /// Waiting for an administrator to approve.
+    Pending,
+    /// May join the mesh.
+    Approved,
+    /// Removed. Cannot come back without enrolling again.
+    Revoked,
+}
+
+/// Controller to device: enrolment result.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EnrolResponse {
+    /// Assigned id.
+    pub device_id: Uuid,
+    /// Assigned overlay address.
+    pub overlay_ip: Ipv4Addr,
+    /// Overlay prefix.
+    pub overlay_net: Ipv4Net,
+    /// Whether the device may join now.
+    pub state: DeviceState,
+    /// Public key that signs network maps. The device pins it.
+    pub map_key: Key32,
+}
+
+/// Device to controller on the WebSocket.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum DeviceMsg {
+    /// First message.
+    Hello {
+        /// [`PROTOCOL_VERSION`].
+        version: String,
+        /// Client software version.
+        client_version: String,
+        /// Serial of the map the device already holds, if any.
+        have_serial: Option<u64>,
+        /// Current candidate addresses.
+        candidates: Vec<SocketAddr>,
+    },
+    /// Candidate addresses changed.
+    Candidates {
+        /// The full new list.
+        candidates: Vec<SocketAddr>,
+    },
+}
+
+/// Where one peer can currently be reached.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PeerEndpoints {
+    /// Peer device id.
+    pub id: Uuid,
+    /// Candidate addresses (may be empty).
+    pub candidates: Vec<SocketAddr>,
+}
+
+/// Controller to device on the WebSocket.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum ControllerMsg {
+    /// A new network map.
+    Map {
+        /// The signed map.
+        map: SignedMap,
+    },
+    /// Candidate addresses of some peers changed. Peers not listed keep
+    /// their previous candidates.
+    Endpoints {
+        /// Updated peers.
+        peers: Vec<PeerEndpoints>,
+    },
+    /// The device is enrolled but not approved yet.
+    Pending,
+    /// The device was revoked. It should stop and forget its enrolment.
+    Revoked,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn key(n: u8) -> SigningKey {
+        SigningKey::from_bytes(&[n; 32])
+    }
+
+    fn map(serial: u64, expires_at: u64, device: Uuid, signer: &SigningKey) -> NetworkMap {
+        NetworkMap {
+            serial,
+            issued_at: 100,
+            expires_at,
+            device_id: device,
+            overlay_ip: "100.64.0.1".parse().unwrap(),
+            overlay_net: "100.64.0.0/10".parse().unwrap(),
+            peers: vec![MapPeer {
+                id: Uuid::from_u128(2),
+                name: "db".into(),
+                wg_key: Key32([2; 32]),
+                disco_key: Key32([3; 32]),
+                overlay_ip: "100.64.0.2".parse().unwrap(),
+                allowed_ips: vec!["100.64.0.2/32".parse().unwrap()],
+                outbound: vec![Access {
+                    net: "100.64.0.2/32".parse().unwrap(),
+                    ports: vec!["tcp:5432".parse().unwrap()],
+                }],
+                inbound: vec![],
+            }],
+            edges: vec!["192.0.2.1:3478".parse().unwrap()],
+            relay_token: RelayToken::issue(signer, &Key32([1; 32]), expires_at),
+        }
+    }
+
+    #[test]
+    fn map_signature_binds_everything() {
+        let k = key(7);
+        let pk = public_key(&k);
+        let dev = Uuid::from_u128(1);
+        let m = map(5, 1000, dev, &k);
+        let signed = SignedMap::sign(&m, &k);
+        assert_eq!(signed.verify(&pk, dev, Some(4), 500), Ok(m.clone()));
+        assert_eq!(signed.verify(&pk, dev, None, 500), Ok(m.clone()));
+        assert_eq!(
+            signed.verify(&public_key(&key(8)), dev, None, 500),
+            Err(VerifyError::BadSignature)
+        );
+        assert_eq!(
+            signed.verify(&pk, Uuid::from_u128(9), None, 500),
+            Err(VerifyError::WrongDevice)
+        );
+        assert_eq!(
+            signed.verify(&pk, dev, Some(5), 500),
+            Err(VerifyError::Stale)
+        );
+        assert_eq!(
+            signed.verify(&pk, dev, None, 1000),
+            Err(VerifyError::Expired)
+        );
+
+        // flip one byte of the body
+        let mut json = STANDARD.decode(&signed.body).unwrap();
+        let i = json.iter().position(|b| *b == b'5').unwrap();
+        json[i] = b'6';
+        let tampered = SignedMap {
+            body: STANDARD.encode(json),
+            sig: signed.sig.clone(),
+        };
+        assert_eq!(
+            tampered.verify(&pk, dev, None, 500),
+            Err(VerifyError::BadSignature)
+        );
+    }
+
+    #[test]
+    fn relay_token_is_bound_to_key_and_purpose() {
+        let k = key(7);
+        let pk = public_key(&k);
+        let wg = Key32([1; 32]);
+        let t = RelayToken::issue(&k, &wg, 1000);
+        assert_eq!(t.verify(&pk, &wg, 999), Ok(()));
+        assert_eq!(t.verify(&pk, &wg, 1000), Err(VerifyError::Expired));
+        assert_eq!(
+            t.verify(&pk, &Key32([2; 32]), 5),
+            Err(VerifyError::BadSignature)
+        );
+        let back = RelayToken::from_bytes(&t.to_bytes()).unwrap();
+        assert_eq!(back, t);
+        // a map signature over the same bytes is not a token signature
+        let forged = RelayToken {
+            expires_at: 1000,
+            sig: sign_ctx(&k, MAP_CONTEXT, &RelayToken::payload(&wg, 1000)),
+        };
+        assert_eq!(forged.verify(&pk, &wg, 5), Err(VerifyError::BadSignature));
+    }
+
+    #[test]
+    fn message_json_shapes() {
+        let req = EnrolRequest {
+            name: "laptop".into(),
+            os: "linux".into(),
+            wg_key: Key32([1; 32]),
+            disco_key: Key32([2; 32]),
+            auth: EnrolMethod::SetupKey {
+                key: "ztsk_x".into(),
+            },
+        };
+        let s = serde_json::to_string(&req).unwrap();
+        assert!(s.contains(r#""method":"setup_key","key":"ztsk_x""#), "{s}");
+        assert_eq!(serde_json::from_str::<EnrolRequest>(&s).unwrap(), req);
+        let m = serde_json::to_string(&ControllerMsg::Pending).unwrap();
+        assert_eq!(m, r#"{"type":"pending"}"#);
+    }
+}

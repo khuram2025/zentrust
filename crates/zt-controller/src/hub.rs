@@ -1,0 +1,298 @@
+//! Connected devices and the network maps they hold.
+//!
+//! Any change that can affect policy marks the hub dirty. A background task
+//! then recompiles policy from the database and sends each connected device a
+//! new signed map if its content changed or its current map is getting old.
+//! Candidate address changes skip the map and go straight to the peers that
+//! hold the device in their map.
+
+use crate::App;
+use crate::db::{DeviceRow, Snapshot};
+use sha2::{Digest, Sha256};
+use std::collections::{BTreeSet, HashMap};
+use std::net::SocketAddr;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use tokio::sync::{Mutex, Notify, mpsc};
+use tracing::{debug, info, warn};
+use uuid::Uuid;
+use zt_policy::{Device, Ipv4Net, compile};
+use zt_wire::control::{
+    Access, ControllerMsg, MapPeer, NetworkMap, PeerEndpoints, RelayToken, SignedMap,
+};
+
+struct Conn {
+    conn_id: u64,
+    tx: mpsc::Sender<ControllerMsg>,
+    candidates: Vec<SocketAddr>,
+    peers: BTreeSet<Uuid>,
+    content: Option<[u8; 32]>,
+    expires_at: u64,
+    told_pending: bool,
+}
+
+/// Connected devices.
+pub struct Hub {
+    conns: Mutex<HashMap<Uuid, Conn>>,
+    dirty: Notify,
+    next_conn: AtomicU64,
+    serial: AtomicU64,
+}
+
+impl Default for Hub {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+fn unix_now() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+impl Hub {
+    pub fn new() -> Self {
+        // Serials start from the clock so they keep increasing across
+        // controller restarts.
+        let micros = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_micros() as u64)
+            .unwrap_or(1);
+        Self {
+            conns: Mutex::new(HashMap::new()),
+            dirty: Notify::new(),
+            next_conn: AtomicU64::new(1),
+            serial: AtomicU64::new(micros),
+        }
+    }
+
+    /// Something that can change maps happened.
+    pub fn mark_dirty(&self) {
+        self.dirty.notify_one();
+    }
+
+    /// Number of connected devices.
+    pub async fn connected(&self) -> Vec<Uuid> {
+        self.conns.lock().await.keys().copied().collect()
+    }
+
+    /// Registers a connection. A previous connection of the same device is
+    /// replaced (its channel closes).
+    pub async fn register(
+        &self,
+        id: Uuid,
+        tx: mpsc::Sender<ControllerMsg>,
+        candidates: Vec<SocketAddr>,
+    ) -> u64 {
+        let conn_id = self.next_conn.fetch_add(1, Ordering::Relaxed);
+        self.conns.lock().await.insert(
+            id,
+            Conn {
+                conn_id,
+                tx,
+                candidates,
+                peers: BTreeSet::new(),
+                content: None,
+                expires_at: 0,
+                told_pending: false,
+            },
+        );
+        self.mark_dirty();
+        conn_id
+    }
+
+    /// Removes a connection if it is still the current one for the device.
+    pub async fn unregister(&self, id: Uuid, conn_id: u64) {
+        let mut conns = self.conns.lock().await;
+        if conns.get(&id).is_some_and(|c| c.conn_id == conn_id) {
+            conns.remove(&id);
+            // peers keep the device's last candidates; they age out on the
+            // peers themselves
+        }
+    }
+
+    /// New candidate addresses from a device: forward to the devices that
+    /// hold it as a peer.
+    pub async fn update_candidates(&self, id: Uuid, candidates: Vec<SocketAddr>) {
+        let mut conns = self.conns.lock().await;
+        match conns.get_mut(&id) {
+            Some(c) if c.candidates != candidates => c.candidates = candidates.clone(),
+            _ => return,
+        }
+        let msg = ControllerMsg::Endpoints {
+            peers: vec![PeerEndpoints { id, candidates }],
+        };
+        for (other, c) in conns.iter() {
+            if *other != id && c.peers.contains(&id) && c.tx.try_send(msg.clone()).is_err() {
+                debug!(device = %other, "endpoint update dropped: device is slow");
+            }
+        }
+    }
+
+    fn next_serial(&self) -> u64 {
+        self.serial.fetch_add(1, Ordering::Relaxed) + 1
+    }
+}
+
+/// Runs the recompute loop until the process exits.
+pub async fn run(app: Arc<App>) {
+    let mut periodic = tokio::time::interval(Duration::from_secs(60));
+    periodic.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    loop {
+        tokio::select! {
+            _ = app.hub.dirty.notified() => {
+                // let a burst of changes settle into one recompute
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+            _ = periodic.tick() => {}
+        }
+        if let Err(e) = recompute(&app).await {
+            warn!(error = %e, "policy recompute failed");
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            app.hub.mark_dirty();
+        }
+    }
+}
+
+fn policy_device(d: &DeviceRow, snap: &Snapshot) -> Device {
+    Device {
+        id: d.id,
+        ip: d.ip(),
+        user: d.user_id,
+        groups: d
+            .user_id
+            .and_then(|u| snap.groups_of.get(&u).cloned())
+            .unwrap_or_default(),
+        tags: d.tags.iter().cloned().collect(),
+        active: d.state == "approved",
+    }
+}
+
+/// Recompiles policy and pushes maps where needed.
+pub async fn recompute(app: &App) -> anyhow::Result<()> {
+    let snap = crate::db::snapshot(&app.db).await?;
+    let settings = crate::db::settings(&app.db).await?;
+    let devices: Vec<Device> = snap
+        .devices
+        .values()
+        .map(|d| policy_device(d, &snap))
+        .collect();
+    let views = compile(&snap.rules, &devices);
+    let now = unix_now();
+    let ttl = settings.map_ttl_secs.max(60);
+
+    let mut conns = app.hub.conns.lock().await;
+    let mut gone = Vec::new();
+    let candidates: HashMap<Uuid, Vec<SocketAddr>> = conns
+        .iter()
+        .map(|(id, c)| (*id, c.candidates.clone()))
+        .collect();
+    for (id, conn) in conns.iter_mut() {
+        let Some(dev) = snap.devices.get(id) else {
+            let _ = conn.tx.try_send(ControllerMsg::Revoked);
+            gone.push(*id);
+            continue;
+        };
+        match dev.state.as_str() {
+            "approved" => {}
+            "pending" => {
+                if !conn.told_pending {
+                    conn.told_pending = true;
+                    let _ = conn.tx.try_send(ControllerMsg::Pending);
+                }
+                continue;
+            }
+            _ => {
+                let _ = conn.tx.try_send(ControllerMsg::Revoked);
+                gone.push(*id);
+                continue;
+            }
+        }
+        let view = views.get(id).cloned().unwrap_or_default();
+        let mut peers = Vec::new();
+        for (pid, acc) in &view.peers {
+            let Some(p) = snap.devices.get(pid) else {
+                continue;
+            };
+            peers.push(MapPeer {
+                id: p.id,
+                name: p.name.clone(),
+                wg_key: p.wg(),
+                disco_key: p.disco(),
+                overlay_ip: p.ip(),
+                allowed_ips: vec![Ipv4Net::host(p.ip())],
+                outbound: if acc.outbound.is_empty() {
+                    vec![]
+                } else {
+                    vec![Access {
+                        net: Ipv4Net::host(p.ip()),
+                        ports: acc.outbound.clone(),
+                    }]
+                },
+                inbound: if acc.inbound.is_empty() {
+                    vec![]
+                } else {
+                    vec![Access {
+                        net: Ipv4Net::host(dev.ip()),
+                        ports: acc.inbound.clone(),
+                    }]
+                },
+            });
+        }
+        let content = {
+            let mut h = Sha256::new();
+            h.update(serde_json::to_vec(&(&peers, dev.ip(), &app.cfg.edges)).unwrap_or_default());
+            let d: [u8; 32] = h.finalize().into();
+            d
+        };
+        let fresh = conn.content == Some(content) && conn.expires_at > now + ttl / 2;
+        if fresh {
+            continue;
+        }
+        let expires_at = now + ttl;
+        let map = NetworkMap {
+            serial: app.hub.next_serial(),
+            issued_at: now,
+            expires_at,
+            device_id: *id,
+            overlay_ip: dev.ip(),
+            overlay_net: app.cfg.overlay_net,
+            peers,
+            edges: app.cfg.edges.clone(),
+            relay_token: RelayToken::issue(&app.keys.map_key, &dev.wg(), expires_at),
+        };
+        let peer_ids: BTreeSet<Uuid> = map.peers.iter().map(|p| p.id).collect();
+        let endpoints = ControllerMsg::Endpoints {
+            peers: peer_ids
+                .iter()
+                .map(|p| PeerEndpoints {
+                    id: *p,
+                    candidates: candidates.get(p).cloned().unwrap_or_default(),
+                })
+                .collect(),
+        };
+        let signed = SignedMap::sign(&map, &app.keys.map_key);
+        if conn
+            .tx
+            .try_send(ControllerMsg::Map { map: signed })
+            .and_then(|_| conn.tx.try_send(endpoints))
+            .is_err()
+        {
+            warn!(device = %id, "map not delivered: device is slow; it will get one on reconnect");
+            gone.push(*id);
+            continue;
+        }
+        info!(device = %dev.name, peers = peer_ids.len(), serial = map.serial, "map sent");
+        conn.content = Some(content);
+        conn.expires_at = expires_at;
+        conn.peers = peer_ids;
+        conn.told_pending = false;
+    }
+    for id in gone {
+        conns.remove(&id);
+    }
+    Ok(())
+}

@@ -1,6 +1,6 @@
 [package]
 name = "zt-node"
-description = "ZenTrust node: WireGuard peer-to-peer mesh with NAT traversal and relay fallback (Phase 0 spike)"
+description = "ZenTrust node: enrols with the controller and joins the WireGuard peer-to-peer mesh with NAT traversal, relay fallback and policy enforcement"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -20,23 +20,35 @@ tpm = ["zt-keystore/tpm"]
 anyhow.workspace = true
 bytes.workspace = true
 clap.workspace = true
+futures-util.workspace = true
 gotatun-crypto.workspace = true
 gotatun-noise.workspace = true
 gotatun-packet.workspace = true
+http-body-util.workspace = true
+hyper.workspace = true
+hyper-util.workspace = true
 if-addrs.workspace = true
 rand.workspace = true
+rpassword.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 tokio.workspace = true
+tokio-rustls.workspace = true
+tokio-tungstenite.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true
 tun-rs.workspace = true
+uuid.workspace = true
 zt-keystore.workspace = true
+zt-policy.workspace = true
 zt-stun.workspace = true
+zt-tls.workspace = true
 zt-wire.workspace = true
 
 [dev-dependencies]
-zt-edge = { path = "../zt-edge" }
+zt-controller = { path = "../zt-controller" }
+zt-edge.workspace = true
+ed25519-dalek.workspace = true
 
 [lints]
 workspace = true

@@ -1,108 +1,160 @@
-//! `zt-node`: joins the mesh and exposes it as a TUN interface.
+//! `zt-node`: enrols a device and joins the mesh as a TUN interface.
 
 use anyhow::{Context, Result};
-use clap::Parser;
-use std::net::{Ipv4Addr, SocketAddr};
-use std::path::PathBuf;
+use clap::{Parser, Subcommand};
+use std::io::{BufRead, Write};
+use std::net::SocketAddr;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use tracing::{info, warn};
+use zt_node::control::{self, Enrolment, Stopped};
 use zt_node::keys::DeviceKeys;
 use zt_node::node::{self, NodeConfig, OVERLAY_MTU};
+use zt_wire::control::EnrolMethod;
+
+#[cfg(windows)]
+const DEFAULT_STATE: &str = r"C:\ProgramData\ZenTrust";
+#[cfg(not(windows))]
+const DEFAULT_STATE: &str = "/var/lib/zentrust-node";
 
 #[derive(Parser, Debug)]
-#[command(version, about = "ZenTrust node (Phase 0 spike)")]
+#[command(version, about = "ZenTrust node")]
 struct Args {
-    /// Device name shown to peers.
-    #[arg(long)]
-    name: String,
-    /// Overlay IPv4 address (100.64.0.0/10).
-    #[arg(long)]
-    ip: Ipv4Addr,
-    /// Edge host: STUN and relay on UDP, signalling on TCP.
-    #[arg(long)]
-    edge: std::net::IpAddr,
-    /// Edge UDP port.
-    #[arg(long, default_value_t = 3478)]
-    edge_udp_port: u16,
-    /// Edge TCP signalling port.
-    #[arg(long, default_value_t = 7000)]
-    edge_tcp_port: u16,
-    /// Local UDP port (0 picks one).
-    #[arg(long, default_value_t = 41641)]
-    port: u16,
-    /// Key file. Created with mode 0600 if missing.
-    #[arg(long)]
-    key_file: PathBuf,
-    /// Status JSON written every second.
-    #[arg(long)]
-    status_file: Option<PathBuf>,
-    /// TUN interface name.
-    #[arg(long, default_value = "zt0")]
-    tun_name: String,
-    /// Do not advertise local interface addresses.
-    #[arg(long)]
-    no_local_candidates: bool,
-    /// Never use a direct path (diagnostics).
-    #[arg(long)]
-    relay_only: bool,
+    /// Keys, enrolment and cached map.
+    #[arg(long, global = true, default_value = DEFAULT_STATE)]
+    state_dir: PathBuf,
     /// Seal the key file to this TPM 2.0 (TCTI string, for example
     /// `device:/dev/tpmrm0`). Requires a build with `--features tpm`.
-    #[arg(long)]
+    #[arg(long, global = true)]
     tpm: Option<String>,
+    #[command(subcommand)]
+    cmd: Cmd,
+}
+
+#[derive(Subcommand, Debug)]
+enum Cmd {
+    /// Enrol this device with a controller.
+    Enrol {
+        /// Device API URL, for example https://zentrust.example.com:8443.
+        #[arg(long)]
+        controller: String,
+        /// The controller's key pin, as its console shows it (sha256/...).
+        #[arg(long)]
+        pin: String,
+        /// Enrol a server with a setup key.
+        #[arg(long, conflicts_with = "user")]
+        setup_key: Option<String>,
+        /// Enrol as this user (prompts for password and code).
+        #[arg(long)]
+        user: Option<String>,
+        /// Device name. Defaults to the host name.
+        #[arg(long)]
+        name: Option<String>,
+    },
+    /// Join the mesh.
+    Up {
+        /// Local UDP port (0 picks one).
+        #[arg(long, default_value_t = 41641)]
+        port: u16,
+        /// TUN interface name.
+        #[arg(long, default_value = "zt0")]
+        tun_name: String,
+        /// Status JSON written every second. Defaults to status.json in the
+        /// state directory.
+        #[arg(long)]
+        status_file: Option<PathBuf>,
+        /// Do not advertise local interface addresses.
+        #[arg(long)]
+        no_local_candidates: bool,
+        /// Never use a direct path (diagnostics).
+        #[arg(long)]
+        relay_only: bool,
+    },
+    /// Print the status the running node last wrote.
+    Status,
 }
 
 #[cfg(feature = "tpm")]
-fn load_keys(args: &Args) -> Result<DeviceKeys> {
-    match &args.tpm {
+fn load_keys(path: &Path, tpm: Option<&str>) -> Result<DeviceKeys> {
+    match tpm {
         Some(tcti) => {
-            let mut tpm = zt_keystore::tpm::TpmSealer::open(tcti)?;
+            let mut t = zt_keystore::tpm::TpmSealer::open(tcti)?;
             info!(%tcti, "device keys sealed to TPM");
-            DeviceKeys::load_or_create_with(&args.key_file, Some(&mut tpm))
+            DeviceKeys::load_or_create_with(path, Some(&mut t))
         }
-        None => DeviceKeys::load_or_create(&args.key_file),
+        None => DeviceKeys::load_or_create(path),
     }
 }
 
 #[cfg(not(feature = "tpm"))]
-fn load_keys(args: &Args) -> Result<DeviceKeys> {
-    if args.tpm.is_some() {
+fn load_keys(path: &Path, tpm: Option<&str>) -> Result<DeviceKeys> {
+    if tpm.is_some() {
         anyhow::bail!("this build has no TPM support; rebuild with --features tpm");
     }
-    DeviceKeys::load_or_create(&args.key_file)
+    DeviceKeys::load_or_create(path)
 }
 
-#[tokio::main]
-async fn main() -> Result<()> {
-    tracing_subscriber::fmt()
-        .with_env_filter(
-            tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| "info".into()),
-        )
-        .init();
-    let args = Args::parse();
-    let keys = load_keys(&args)?;
+fn prompt(label: &str) -> Result<String> {
+    print!("{label}");
+    std::io::stdout().flush()?;
+    let mut s = String::new();
+    std::io::stdin().lock().read_line(&mut s)?;
+    Ok(s.trim().to_string())
+}
 
+fn hostname() -> String {
+    std::env::var("COMPUTERNAME")
+        .or_else(|_| std::fs::read_to_string("/etc/hostname").map(|s| s.trim().to_string()))
+        .unwrap_or_else(|_| "device".into())
+}
+
+fn os_description() -> String {
+    let base = format!("{} {}", std::env::consts::OS, std::env::consts::ARCH);
+    #[cfg(target_os = "linux")]
+    if let Ok(s) = std::fs::read_to_string("/etc/os-release")
+        && let Some(line) = s.lines().find(|l| l.starts_with("PRETTY_NAME="))
+    {
+        return format!("{} ({base})", line[12..].trim_matches('"'));
+    }
+    base
+}
+
+async fn run_up(
+    args: &Args,
+    port: u16,
+    tun_name: &str,
+    status_file: Option<PathBuf>,
+    no_local_candidates: bool,
+    relay_only: bool,
+) -> Result<()> {
+    let enr = Enrolment::load(&args.state_dir)?;
+    let keys = load_keys(&args.state_dir.join("node.key"), args.tpm.as_deref())?;
     let dev = tun_rs::DeviceBuilder::new()
-        .name(&args.tun_name)
-        .ipv4(args.ip, 10, None)
+        .name(tun_name)
+        .ipv4(enr.overlay_ip, enr.overlay_net.prefix_len(), None)
         .mtu(OVERLAY_MTU)
         .build_async()
         .context("creating TUN device (needs root or CAP_NET_ADMIN)")?;
     let dev = Arc::new(dev);
-    info!(name = %args.tun_name, ip = %args.ip, "TUN device up");
+    info!(name = %tun_name, ip = %enr.overlay_ip, "TUN device up");
 
     let cfg = NodeConfig {
-        name: args.name,
-        overlay_ip: args.ip,
-        listen: SocketAddr::from(([0, 0, 0, 0], args.port)),
-        edge_udp: SocketAddr::new(args.edge, args.edge_udp_port),
-        edge_tcp: SocketAddr::new(args.edge, args.edge_tcp_port),
+        name: enr.name.clone(),
+        listen: SocketAddr::from(([0, 0, 0, 0], port)),
         wg_secret: keys.wg_secret,
         disco_secret: keys.disco_secret,
-        advertise_local: !args.no_local_candidates,
-        relay_only: args.relay_only,
-        status_file: args.status_file,
+        advertise_local: !no_local_candidates,
+        relay_only,
+        status_file: Some(status_file.unwrap_or_else(|| args.state_dir.join("status.json"))),
     };
     let mut handle = node::spawn(cfg).await?;
+    let control = tokio::spawn(control::run(
+        enr,
+        keys.identity_secret,
+        handle.candidates.clone(),
+        handle.control.clone(),
+        Some(args.state_dir.join("map.json")),
+    ));
 
     let reader = dev.clone();
     let from_os = handle.from_os.clone();
@@ -131,7 +183,94 @@ async fn main() -> Result<()> {
         }
     });
 
-    tokio::signal::ctrl_c().await?;
-    info!("shutting down");
-    Ok(())
+    tokio::select! {
+        r = control => {
+            if let Ok(Stopped::Revoked) = r {
+                anyhow::bail!("this device was revoked by an administrator; enrol it again to rejoin");
+            }
+            anyhow::bail!("control loop stopped");
+        }
+        _ = tokio::signal::ctrl_c() => {
+            info!("shutting down");
+            Ok(())
+        }
+    }
+}
+
+#[tokio::main]
+async fn main() -> Result<()> {
+    tracing_subscriber::fmt()
+        .with_env_filter(
+            tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| "info".into()),
+        )
+        .init();
+    let args = Args::parse();
+    match &args.cmd {
+        Cmd::Enrol {
+            controller,
+            pin,
+            setup_key,
+            user,
+            name,
+        } => {
+            if args.state_dir.join("enrolment.json").exists() {
+                anyhow::bail!(
+                    "{} already holds an enrolment; remove it to enrol again",
+                    args.state_dir.display()
+                );
+            }
+            std::fs::create_dir_all(&args.state_dir)?;
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                std::fs::set_permissions(&args.state_dir, std::fs::Permissions::from_mode(0o700))?;
+            }
+            let auth = match (setup_key, user) {
+                (Some(k), None) => EnrolMethod::SetupKey { key: k.clone() },
+                (None, Some(u)) => {
+                    let password = rpassword::prompt_password(format!("Password for {u}: "))?;
+                    let code = prompt("Authenticator code (blank if none): ")?;
+                    EnrolMethod::Password {
+                        username: u.clone(),
+                        password,
+                        totp: (!code.is_empty()).then_some(code),
+                    }
+                }
+                _ => anyhow::bail!("give --setup-key or --user"),
+            };
+            let keys = load_keys(&args.state_dir.join("node.key"), args.tpm.as_deref())?;
+            let name = name.clone().unwrap_or_else(hostname);
+            let enr = control::enrol(controller, pin, &keys, &name, &os_description(), auth).await?;
+            enr.save(&args.state_dir)?;
+            println!(
+                "enrolled {} as {} ({})",
+                enr.name, enr.overlay_ip, enr.device_id
+            );
+            Ok(())
+        }
+        Cmd::Up {
+            port,
+            tun_name,
+            status_file,
+            no_local_candidates,
+            relay_only,
+        } => {
+            run_up(
+                &args,
+                *port,
+                tun_name,
+                status_file.clone(),
+                *no_local_candidates,
+                *relay_only,
+            )
+            .await
+        }
+        Cmd::Status => {
+            let p = args.state_dir.join("status.json");
+            let s = std::fs::read_to_string(&p)
+                .with_context(|| format!("reading {} (is the node running?)", p.display()))?;
+            println!("{s}");
+            Ok(())
+        }
+    }
 }

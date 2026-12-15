@@ -1,0 +1,313 @@
+//! Database access.
+
+use crate::util::{ip_from_db, ip_to_db, now};
+use sqlx::PgPool;
+use std::collections::{BTreeMap, BTreeSet};
+use std::net::Ipv4Addr;
+use uuid::Uuid;
+use zt_policy::{Ipv4Net, Rule};
+use zt_wire::Key32;
+
+/// Embedded schema migrations.
+pub static MIGRATOR: sqlx::migrate::Migrator = sqlx::migrate!("./migrations");
+
+/// A device row.
+#[derive(Clone, Debug, sqlx::FromRow, serde::Serialize)]
+pub struct DeviceRow {
+    pub id: Uuid,
+    pub name: String,
+    pub user_id: Option<Uuid>,
+    pub os: String,
+    #[serde(skip)]
+    pub wg_key: Vec<u8>,
+    #[serde(skip)]
+    pub disco_key: Vec<u8>,
+    #[serde(skip)]
+    pub identity_key: Vec<u8>,
+    #[serde(skip)]
+    pub overlay_ip: i64,
+    pub tags: Vec<String>,
+    pub state: String,
+    pub setup_key_id: Option<Uuid>,
+    pub created_at: i64,
+    pub approved_at: Option<i64>,
+    pub last_seen: Option<i64>,
+}
+
+impl DeviceRow {
+    pub fn ip(&self) -> Ipv4Addr {
+        ip_from_db(self.overlay_ip)
+    }
+
+    pub fn wg(&self) -> Key32 {
+        Key32(self.wg_key.as_slice().try_into().unwrap_or([0; 32]))
+    }
+
+    pub fn disco(&self) -> Key32 {
+        Key32(self.disco_key.as_slice().try_into().unwrap_or([0; 32]))
+    }
+}
+
+/// A user row, without secrets.
+#[derive(Clone, Debug, sqlx::FromRow)]
+pub struct UserRow {
+    pub id: Uuid,
+    pub username: String,
+    pub display_name: String,
+    pub password_hash: Option<String>,
+    pub password_reset: bool,
+    pub totp_secret: Option<Vec<u8>>,
+    pub totp_pending: Option<Vec<u8>>,
+    pub totp_last_step: i64,
+    pub admin_role: Option<String>,
+    pub disabled: bool,
+    pub failed_logins: i32,
+    pub locked_until: i64,
+    pub created_at: i64,
+}
+
+pub async fn connect(url: &str) -> anyhow::Result<PgPool> {
+    let pool = sqlx::postgres::PgPoolOptions::new()
+        .max_connections(16)
+        .acquire_timeout(std::time::Duration::from_secs(10))
+        .connect(url)
+        .await?;
+    MIGRATOR.run(&pool).await?;
+    Ok(pool)
+}
+
+/// Column list matching [`DeviceRow`], as a literal for `concat!`.
+#[macro_export]
+macro_rules! device_cols {
+    () => {
+        "id, name, user_id, os, wg_key, disco_key, identity_key, overlay_ip, tags, state, setup_key_id, created_at, approved_at, last_seen"
+    };
+}
+
+/// Column list matching [`UserRow`], as a literal for `concat!`.
+#[macro_export]
+macro_rules! user_cols {
+    () => {
+        "id, username, display_name, password_hash, password_reset, totp_secret, totp_pending, totp_last_step, admin_role, disabled, failed_logins, locked_until, created_at"
+    };
+}
+
+pub async fn device(db: &PgPool, id: Uuid) -> sqlx::Result<Option<DeviceRow>> {
+    sqlx::query_as(concat!(
+        "SELECT ",
+        device_cols!(),
+        " FROM devices WHERE id = $1"
+    ))
+    .bind(id)
+    .fetch_optional(db)
+    .await
+}
+
+pub async fn device_by_identity(db: &PgPool, key: &Key32) -> sqlx::Result<Option<DeviceRow>> {
+    sqlx::query_as(concat!(
+        "SELECT ",
+        device_cols!(),
+        " FROM devices WHERE identity_key = $1"
+    ))
+    .bind(&key.0[..])
+    .fetch_optional(db)
+    .await
+}
+
+pub async fn devices(db: &PgPool) -> sqlx::Result<Vec<DeviceRow>> {
+    sqlx::query_as(concat!(
+        "SELECT ",
+        device_cols!(),
+        " FROM devices ORDER BY name, id"
+    ))
+    .fetch_all(db)
+    .await
+}
+
+pub async fn user_by_name(db: &PgPool, username: &str) -> sqlx::Result<Option<UserRow>> {
+    sqlx::query_as(concat!(
+        "SELECT ",
+        user_cols!(),
+        " FROM users WHERE lower(username) = lower($1)"
+    ))
+    .bind(username)
+    .fetch_optional(db)
+    .await
+}
+
+pub async fn user(db: &PgPool, id: Uuid) -> sqlx::Result<Option<UserRow>> {
+    sqlx::query_as(concat!(
+        "SELECT ",
+        user_cols!(),
+        " FROM users WHERE id = $1"
+    ))
+    .bind(id)
+    .fetch_optional(db)
+    .await
+}
+
+/// Rules in evaluation order.
+pub async fn rules(db: &PgPool) -> sqlx::Result<Vec<(Rule, i32)>> {
+    #[derive(sqlx::FromRow)]
+    struct Row {
+        id: Uuid,
+        name: String,
+        enabled: bool,
+        position: i32,
+        src: Vec<String>,
+        dst: Vec<String>,
+        ports: Vec<String>,
+    }
+    let rows: Vec<Row> =
+        sqlx::query_as(
+            "SELECT id, name, enabled, position, src, dst, ports FROM rules ORDER BY position, created_at",
+        )
+        .fetch_all(db)
+        .await?;
+    Ok(rows
+        .into_iter()
+        .map(
+            |Row {
+                 id,
+                 name,
+                 enabled,
+                 position: pos,
+                 src,
+                 dst,
+                 ports,
+             }| {
+                // stored values were validated on write; skip anything that no
+                // longer parses rather than widen access
+                let rule = Rule {
+                    id,
+                    name,
+                    enabled,
+                    src: src.iter().filter_map(|s| s.parse().ok()).collect(),
+                    dst: dst.iter().filter_map(|s| s.parse().ok()).collect(),
+                    ports: ports.iter().filter_map(|s| s.parse().ok()).collect(),
+                };
+                (rule, pos)
+            },
+        )
+        .collect())
+}
+
+/// Everything policy compilation needs, read in one transaction.
+pub struct Snapshot {
+    pub devices: BTreeMap<Uuid, DeviceRow>,
+    pub groups_of: BTreeMap<Uuid, BTreeSet<String>>,
+    pub rules: Vec<Rule>,
+}
+
+pub async fn snapshot(db: &PgPool) -> sqlx::Result<Snapshot> {
+    let mut tx = db.begin().await?;
+    sqlx::query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
+        .execute(&mut *tx)
+        .await?;
+    let devices: Vec<DeviceRow> =
+        sqlx::query_as(concat!("SELECT ", device_cols!(), " FROM devices"))
+            .fetch_all(&mut *tx)
+            .await?;
+    let members: Vec<(String, Uuid)> =
+        sqlx::query_as("SELECT gm.group_name, gm.user_id FROM group_members gm JOIN users u ON u.id = gm.user_id WHERE NOT u.disabled")
+            .fetch_all(&mut *tx)
+            .await?;
+    let disabled: Vec<Uuid> = sqlx::query_scalar("SELECT id FROM users WHERE disabled")
+        .fetch_all(&mut *tx)
+        .await?;
+    tx.commit().await?;
+    let rules = rules(db).await?.into_iter().map(|(r, _)| r).collect();
+    let mut groups_of: BTreeMap<Uuid, BTreeSet<String>> = BTreeMap::new();
+    for (g, u) in members {
+        groups_of.entry(u).or_default().insert(g);
+    }
+    let devices = devices
+        .into_iter()
+        // a disabled user's devices drop out of the mesh
+        .filter(|d| !d.user_id.is_some_and(|u| disabled.contains(&u)))
+        .map(|d| (d.id, d))
+        .collect();
+    Ok(Snapshot {
+        devices,
+        groups_of,
+        rules,
+    })
+}
+
+/// Picks the lowest free overlay address in `net`, skipping the network
+/// address and addresses ending in .0 or .255.
+pub async fn allocate_ip(db: &PgPool, net: Ipv4Net) -> anyhow::Result<Ipv4Addr> {
+    let used: BTreeSet<i64> = sqlx::query_scalar("SELECT overlay_ip FROM devices")
+        .fetch_all(db)
+        .await?
+        .into_iter()
+        .collect();
+    let base = u32::from(net.addr());
+    let size = 1u64 << (32 - net.prefix_len());
+    for off in 1..size.saturating_sub(1) {
+        let ip = Ipv4Addr::from(base + off as u32);
+        let last = ip.octets()[3];
+        if last == 0 || last == 255 || used.contains(&ip_to_db(ip)) {
+            continue;
+        }
+        return Ok(ip);
+    }
+    anyhow::bail!("the overlay network {net} is full")
+}
+
+pub async fn touch_device(db: &PgPool, id: Uuid) {
+    let _ = sqlx::query("UPDATE devices SET last_seen = $2 WHERE id = $1")
+        .bind(id)
+        .bind(now())
+        .execute(db)
+        .await;
+}
+
+/// Settings with defaults.
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
+pub struct Settings {
+    /// Devices that users enrol wait for an administrator.
+    pub require_device_approval: bool,
+    /// Users must have TOTP before they can enrol a device.
+    pub require_mfa_for_enrolment: bool,
+    /// Network map lifetime. Devices that lose the controller keep working
+    /// this long, then fail closed.
+    pub map_ttl_secs: u64,
+    /// Admin console sessions end after this much inactivity.
+    pub session_idle_secs: i64,
+    /// And after this long regardless.
+    pub session_max_secs: i64,
+}
+
+impl Default for Settings {
+    fn default() -> Self {
+        Self {
+            require_device_approval: false,
+            require_mfa_for_enrolment: true,
+            map_ttl_secs: 12 * 3600,
+            session_idle_secs: 30 * 60,
+            session_max_secs: 12 * 3600,
+        }
+    }
+}
+
+pub async fn settings(db: &PgPool) -> sqlx::Result<Settings> {
+    let v: Option<serde_json::Value> =
+        sqlx::query_scalar("SELECT value FROM settings WHERE key = 'general'")
+            .fetch_optional(db)
+            .await?;
+    Ok(v.and_then(|v| serde_json::from_value(v).ok())
+        .unwrap_or_default())
+}
+
+pub async fn save_settings(db: &PgPool, s: &Settings) -> sqlx::Result<()> {
+    sqlx::query(
+        "INSERT INTO settings (key, value) VALUES ('general', $1)
+         ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value",
+    )
+    .bind(serde_json::to_value(s).expect("settings serialise"))
+    .execute(db)
+    .await?;
+    Ok(())
+}

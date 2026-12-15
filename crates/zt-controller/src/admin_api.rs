@@ -1,0 +1,1473 @@
+//! The admin API behind the console.
+//!
+//! Sessions live in an HttpOnly, Secure, SameSite=Strict cookie; only a
+//! SHA-256 of the token is stored. Every state-changing request must carry
+//! the `X-ZenTrust: 1` header, which a cross-site form or script cannot add
+//! without a CORS preflight that this API never grants. Sign-in always needs
+//! TOTP once a user has it, and a user without it can do nothing but set it
+//! up.
+
+use crate::App;
+use crate::audit::{self, Actor};
+use crate::auth;
+use crate::db::{self, DeviceRow, Settings, UserRow};
+use crate::device_api::check_password;
+use crate::error::{ApiError, ApiResult};
+use crate::server::RemoteAddr;
+use crate::util::{now, random, valid_display_name};
+use axum::extract::{FromRequestParts, Path, Query, Request, State};
+use axum::http::{HeaderMap, HeaderValue, Method, StatusCode, header};
+use axum::middleware::{self, Next};
+use axum::response::{IntoResponse, Response};
+use axum::routing::{get, post};
+use axum::{Extension, Json, Router};
+use base64::Engine as _;
+use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+use serde::{Deserialize, Serialize};
+use serde_json::json;
+use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
+use uuid::Uuid;
+use zt_policy::{Port, Rule, Selector};
+
+const COOKIE: &str = "zt_session";
+
+/// Administrator roles.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Role {
+    /// Everything, including other administrators and settings.
+    Owner,
+    /// Devices, users, groups and setup keys.
+    NetworkAdmin,
+    /// Access rules and groups.
+    PolicyAdmin,
+    /// Approve, revoke and rename devices.
+    Helpdesk,
+    /// Read everything, change nothing.
+    Auditor,
+}
+
+/// What a role may do.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Perm {
+    View,
+    Devices,
+    SetupKeys,
+    Users,
+    Groups,
+    Rules,
+    Admins,
+}
+
+impl Role {
+    pub fn parse(s: &str) -> Option<Role> {
+        serde_json::from_value(json!(s)).ok()
+    }
+
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Role::Owner => "owner",
+            Role::NetworkAdmin => "network_admin",
+            Role::PolicyAdmin => "policy_admin",
+            Role::Helpdesk => "helpdesk",
+            Role::Auditor => "auditor",
+        }
+    }
+
+    pub fn can(&self, p: Perm) -> bool {
+        use Perm::*;
+        match self {
+            Role::Owner => true,
+            Role::NetworkAdmin => matches!(p, View | Devices | SetupKeys | Users | Groups),
+            Role::PolicyAdmin => matches!(p, View | Rules | Groups),
+            Role::Helpdesk => matches!(p, View | Devices),
+            Role::Auditor => matches!(p, View),
+        }
+    }
+}
+
+/// A signed-in user. Extracting this requires a complete sign-in (MFA done,
+/// password current); [`PartialSession`] accepts an incomplete one.
+pub struct Session {
+    pub user: UserRow,
+    pub role: Option<Role>,
+}
+
+/// A session that may still need TOTP set up or the password changed.
+pub struct PartialSession {
+    pub user: UserRow,
+    pub token_hash: Vec<u8>,
+    pub mfa_ok: bool,
+}
+
+impl Session {
+    fn require(&self, p: Perm) -> ApiResult<()> {
+        if self.role.is_some_and(|r| r.can(p)) {
+            Ok(())
+        } else {
+            Err(ApiError::forbidden("your role does not allow this"))
+        }
+    }
+
+    fn actor(&self) -> Actor {
+        Actor::User(self.user.username.clone())
+    }
+}
+
+fn cookie_token(headers: &HeaderMap) -> Option<String> {
+    headers
+        .get_all(header::COOKIE)
+        .iter()
+        .filter_map(|v| v.to_str().ok())
+        .flat_map(|v| v.split(';'))
+        .filter_map(|kv| kv.trim().split_once('='))
+        .find(|(k, _)| *k == COOKIE)
+        .map(|(_, v)| v.to_string())
+}
+
+impl FromRequestParts<Arc<App>> for PartialSession {
+    type Rejection = ApiError;
+
+    async fn from_request_parts(
+        parts: &mut axum::http::request::Parts,
+        app: &Arc<App>,
+    ) -> Result<Self, Self::Rejection> {
+        let no = || ApiError::unauthorized("sign in first");
+        let token = cookie_token(&parts.headers).ok_or_else(no)?;
+        let raw = URL_SAFE_NO_PAD.decode(token).map_err(|_| no())?;
+        let hash = auth::sha256(&raw);
+        let settings = db::settings(&app.db).await?;
+        let t = now();
+        let row: Option<(Uuid, bool, i64, i64)> = sqlx::query_as(
+            "SELECT user_id, mfa_ok, last_seen, expires_at FROM sessions WHERE token_hash = $1",
+        )
+        .bind(&hash)
+        .fetch_optional(&app.db)
+        .await?;
+        let (user_id, mfa_ok, last_seen, expires_at) = row.ok_or_else(no)?;
+        if expires_at <= t || last_seen + settings.session_idle_secs <= t {
+            sqlx::query("DELETE FROM sessions WHERE token_hash = $1")
+                .bind(&hash)
+                .execute(&app.db)
+                .await?;
+            return Err(ApiError::unauthorized("session expired; sign in again"));
+        }
+        let user = db::user(&app.db, user_id).await?.ok_or_else(no)?;
+        if user.disabled {
+            return Err(ApiError::forbidden("account disabled"));
+        }
+        sqlx::query("UPDATE sessions SET last_seen = $2 WHERE token_hash = $1")
+            .bind(&hash)
+            .bind(t)
+            .execute(&app.db)
+            .await?;
+        Ok(PartialSession {
+            user,
+            token_hash: hash,
+            mfa_ok,
+        })
+    }
+}
+
+impl FromRequestParts<Arc<App>> for Session {
+    type Rejection = ApiError;
+
+    async fn from_request_parts(
+        parts: &mut axum::http::request::Parts,
+        app: &Arc<App>,
+    ) -> Result<Self, Self::Rejection> {
+        let p = PartialSession::from_request_parts(parts, app).await?;
+        if !p.mfa_ok {
+            return Err(ApiError::forbidden("set up your authenticator app first"));
+        }
+        if p.user.password_reset {
+            return Err(ApiError::forbidden("change your password first"));
+        }
+        let role = p.user.admin_role.as_deref().and_then(Role::parse);
+        Ok(Session { user: p.user, role })
+    }
+}
+
+/// Rejects cross-site state changes and adds security headers.
+async fn guard(req: Request, next: Next) -> Response {
+    let safe = matches!(*req.method(), Method::GET | Method::HEAD);
+    let h = req.headers();
+    let cross_site = h
+        .get("sec-fetch-site")
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|v| v == "cross-site");
+    if !safe && (h.get("x-zentrust").and_then(|v| v.to_str().ok()) != Some("1") || cross_site) {
+        return ApiError::forbidden("missing X-ZenTrust header").into_response();
+    }
+    let mut res = next.run(req).await;
+    let hs = res.headers_mut();
+    hs.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    res
+}
+
+pub fn router(app: Arc<App>) -> Router {
+    let api = Router::new()
+        .route("/login", post(login))
+        .route("/logout", post(logout))
+        .route("/me", get(me))
+        .route("/me/password", post(change_password))
+        .route("/me/totp/begin", post(totp_begin))
+        .route("/me/totp/confirm", post(totp_confirm))
+        .route("/me/devices", get(my_devices))
+        .route("/overview", get(overview))
+        .route("/devices", get(list_devices))
+        .route(
+            "/devices/{id}",
+            axum::routing::patch(update_device).delete(delete_device),
+        )
+        .route("/devices/{id}/approve", post(approve_device))
+        .route("/devices/{id}/revoke", post(revoke_device))
+        .route("/devices/{id}/access", get(device_access))
+        .route("/users", get(list_users).post(create_user))
+        .route(
+            "/users/{id}",
+            axum::routing::patch(update_user).delete(delete_user),
+        )
+        .route("/users/{id}/reset-password", post(reset_password))
+        .route("/users/{id}/reset-mfa", post(reset_mfa))
+        .route("/groups", get(list_groups).post(create_group))
+        .route("/groups/{name}", axum::routing::delete(delete_group))
+        .route("/setup-keys", get(list_setup_keys).post(create_setup_key))
+        .route("/setup-keys/{id}", axum::routing::delete(revoke_setup_key))
+        .route("/rules", get(list_rules).post(create_rule))
+        .route(
+            "/rules/{id}",
+            axum::routing::put(update_rule).delete(delete_rule),
+        )
+        .route("/audit", get(list_audit))
+        .route("/audit/verify", get(verify_audit))
+        .route("/settings", get(get_settings).put(put_settings))
+        .layer(middleware::from_fn(guard))
+        .with_state(app);
+    Router::new().nest("/api", api)
+}
+
+// ---- sign-in ---------------------------------------------------------------
+
+#[derive(Deserialize)]
+struct LoginReq {
+    username: String,
+    password: String,
+    totp: Option<String>,
+}
+
+#[derive(Serialize)]
+struct MeResp {
+    id: Uuid,
+    username: String,
+    display_name: String,
+    role: Option<String>,
+    mfa_ok: bool,
+    totp_enabled: bool,
+    password_reset: bool,
+}
+
+fn me_of(u: &UserRow, mfa_ok: bool) -> MeResp {
+    MeResp {
+        id: u.id,
+        username: u.username.clone(),
+        display_name: u.display_name.clone(),
+        role: u.admin_role.clone(),
+        mfa_ok,
+        totp_enabled: u.totp_secret.is_some(),
+        password_reset: u.password_reset,
+    }
+}
+
+async fn login(
+    State(app): State<Arc<App>>,
+    Extension(RemoteAddr(remote)): Extension<RemoteAddr>,
+    Json(req): Json<LoginReq>,
+) -> ApiResult<Response> {
+    if !app.login_limit.allow(&remote.ip()) {
+        return Err(ApiError::too_many());
+    }
+    let (user, mfa_ok) =
+        check_password(&app, &req.username, &req.password, req.totp.as_deref()).await?;
+    let settings = db::settings(&app.db).await?;
+    let raw = random::<32>();
+    let t = now();
+    sqlx::query(
+        "INSERT INTO sessions (token_hash, user_id, mfa_ok, created_at, last_seen, expires_at) VALUES ($1, $2, $3, $4, $4, $5)",
+    )
+    .bind(auth::sha256(&raw))
+    .bind(user.id)
+    .bind(mfa_ok)
+    .bind(t)
+    .bind(t + settings.session_max_secs)
+    .execute(&app.db)
+    .await?;
+    audit::record(
+        &app.db,
+        &Actor::User(user.username.clone()),
+        "session.start",
+        &user.username,
+        json!({ "from": remote.ip().to_string(), "mfa": mfa_ok }),
+    )
+    .await?;
+    let cookie = format!(
+        "{COOKIE}={}; Path=/; HttpOnly; Secure; SameSite=Strict; Max-Age={}",
+        URL_SAFE_NO_PAD.encode(raw),
+        settings.session_max_secs
+    );
+    let mut res = Json(me_of(&user, mfa_ok)).into_response();
+    res.headers_mut().insert(
+        header::SET_COOKIE,
+        HeaderValue::from_str(&cookie).map_err(|_| ApiError::bad("cookie"))?,
+    );
+    Ok(res)
+}
+
+async fn logout(State(app): State<Arc<App>>, s: PartialSession) -> ApiResult<Response> {
+    sqlx::query("DELETE FROM sessions WHERE token_hash = $1")
+        .bind(&s.token_hash)
+        .execute(&app.db)
+        .await?;
+    let mut res = StatusCode::NO_CONTENT.into_response();
+    res.headers_mut().insert(
+        header::SET_COOKIE,
+        HeaderValue::from_static(
+            "zt_session=; Path=/; HttpOnly; Secure; SameSite=Strict; Max-Age=0",
+        ),
+    );
+    Ok(res)
+}
+
+async fn me(s: PartialSession) -> Json<MeResp> {
+    Json(me_of(&s.user, s.mfa_ok))
+}
+
+#[derive(Deserialize)]
+struct PasswordReq {
+    current: String,
+    new: String,
+}
+
+async fn change_password(
+    State(app): State<Arc<App>>,
+    s: PartialSession,
+    Json(req): Json<PasswordReq>,
+) -> ApiResult<StatusCode> {
+    if !s.mfa_ok && s.user.totp_secret.is_some() {
+        return Err(ApiError::forbidden("sign in with your code first"));
+    }
+    if !auth::verify_password(s.user.password_hash.as_deref(), &req.current) {
+        return Err(ApiError::unauthorized("current password is wrong"));
+    }
+    if let Some(p) = auth::password_problem(&req.new, &s.user.username) {
+        return Err(ApiError::bad(p));
+    }
+    if req.new == req.current {
+        return Err(ApiError::bad("choose a new password"));
+    }
+    let hash = auth::hash_password(&req.new);
+    sqlx::query("UPDATE users SET password_hash = $2, password_reset = FALSE WHERE id = $1")
+        .bind(s.user.id)
+        .bind(hash)
+        .execute(&app.db)
+        .await?;
+    // end every other session of this user
+    sqlx::query("DELETE FROM sessions WHERE user_id = $1 AND token_hash <> $2")
+        .bind(s.user.id)
+        .bind(&s.token_hash)
+        .execute(&app.db)
+        .await?;
+    audit::record(
+        &app.db,
+        &Actor::User(s.user.username.clone()),
+        "user.password_changed",
+        &s.user.username,
+        json!({}),
+    )
+    .await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+fn qr_svg(text: &str) -> String {
+    use qrcodegen::{QrCode, QrCodeEcc};
+    let Ok(qr) = QrCode::encode_text(text, QrCodeEcc::Medium) else {
+        return String::new();
+    };
+    let border = 4;
+    let size = qr.size() + border * 2;
+    let mut path = String::new();
+    for y in 0..qr.size() {
+        for x in 0..qr.size() {
+            if qr.get_module(x, y) {
+                path.push_str(&format!("M{},{}h1v1h-1z", x + border, y + border));
+            }
+        }
+    }
+    format!(
+        r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 {size} {size}" shape-rendering="crispEdges"><rect width="100%" height="100%" fill="#fff"/><path d="{path}" fill="#000"/></svg>"##
+    )
+}
+
+async fn totp_begin(
+    State(app): State<Arc<App>>,
+    s: PartialSession,
+) -> ApiResult<Json<serde_json::Value>> {
+    if s.user.totp_secret.is_some() {
+        return Err(ApiError::conflict(
+            "an authenticator is already set up; ask an administrator to reset it",
+        ));
+    }
+    let secret = random::<20>();
+    sqlx::query("UPDATE users SET totp_pending = $2 WHERE id = $1")
+        .bind(s.user.id)
+        .bind(&secret[..])
+        .execute(&app.db)
+        .await?;
+    let uri = auth::totp_uri("ZenTrust", &s.user.username, &secret);
+    Ok(Json(json!({
+        "secret": auth::base32(&secret),
+        "uri": uri,
+        "qr_svg": qr_svg(&uri),
+    })))
+}
+
+#[derive(Deserialize)]
+struct CodeReq {
+    code: String,
+}
+
+async fn totp_confirm(
+    State(app): State<Arc<App>>,
+    s: PartialSession,
+    Json(req): Json<CodeReq>,
+) -> ApiResult<Json<MeResp>> {
+    let pending = s
+        .user
+        .totp_pending
+        .clone()
+        .ok_or_else(|| ApiError::bad("start authenticator setup first"))?;
+    let step = auth::verify_totp(&pending, &req.code, now(), 0)
+        .ok_or_else(|| ApiError::bad("that code is not right; check the time on your phone"))?;
+    sqlx::query(
+        "UPDATE users SET totp_secret = totp_pending, totp_pending = NULL, totp_last_step = $2 WHERE id = $1",
+    )
+    .bind(s.user.id)
+    .bind(step)
+    .execute(&app.db)
+    .await?;
+    sqlx::query("UPDATE sessions SET mfa_ok = TRUE WHERE token_hash = $1")
+        .bind(&s.token_hash)
+        .execute(&app.db)
+        .await?;
+    audit::record(
+        &app.db,
+        &Actor::User(s.user.username.clone()),
+        "user.totp_enabled",
+        &s.user.username,
+        json!({}),
+    )
+    .await?;
+    let user = db::user(&app.db, s.user.id)
+        .await?
+        .ok_or_else(ApiError::not_found)?;
+    Ok(Json(me_of(&user, true)))
+}
+
+// ---- devices ---------------------------------------------------------------
+
+#[derive(Serialize)]
+struct DeviceView {
+    id: Uuid,
+    name: String,
+    user: Option<String>,
+    os: String,
+    ip: String,
+    tags: Vec<String>,
+    state: String,
+    created_at: i64,
+    last_seen: Option<i64>,
+    online: bool,
+}
+
+async fn device_views(app: &App, rows: Vec<DeviceRow>) -> ApiResult<Vec<DeviceView>> {
+    let users: BTreeMap<Uuid, String> =
+        sqlx::query_as::<_, (Uuid, String)>("SELECT id, username FROM users")
+            .fetch_all(&app.db)
+            .await?
+            .into_iter()
+            .collect();
+    let online: BTreeSet<Uuid> = app.hub.connected().await.into_iter().collect();
+    Ok(rows
+        .into_iter()
+        .map(|d| DeviceView {
+            id: d.id,
+            user: d.user_id.and_then(|u| users.get(&u).cloned()),
+            ip: d.ip().to_string(),
+            online: online.contains(&d.id),
+            name: d.name,
+            os: d.os,
+            tags: d.tags,
+            state: d.state,
+            created_at: d.created_at,
+            last_seen: d.last_seen,
+        })
+        .collect())
+}
+
+async fn list_devices(State(app): State<Arc<App>>, s: Session) -> ApiResult<Json<Vec<DeviceView>>> {
+    s.require(Perm::View)?;
+    let rows = db::devices(&app.db).await?;
+    Ok(Json(device_views(&app, rows).await?))
+}
+
+async fn my_devices(State(app): State<Arc<App>>, s: Session) -> ApiResult<Json<Vec<DeviceView>>> {
+    let rows: Vec<DeviceRow> = sqlx::query_as(concat!(
+        "SELECT ",
+        crate::device_cols!(),
+        " FROM devices WHERE user_id = $1 ORDER BY name"
+    ))
+    .bind(s.user.id)
+    .fetch_all(&app.db)
+    .await?;
+    Ok(Json(device_views(&app, rows).await?))
+}
+
+async fn set_state(
+    app: &App,
+    s: &Session,
+    id: Uuid,
+    state: &str,
+    action: &str,
+) -> ApiResult<StatusCode> {
+    s.require(Perm::Devices)?;
+    let dev = db::device(&app.db, id)
+        .await?
+        .ok_or_else(ApiError::not_found)?;
+    if dev.state == "revoked" {
+        return Err(ApiError::conflict("revoked devices must enrol again"));
+    }
+    sqlx::query("UPDATE devices SET state = $2, approved_at = CASE WHEN $2 = 'approved' THEN $3 ELSE approved_at END WHERE id = $1")
+        .bind(id)
+        .bind(state)
+        .bind(now())
+        .execute(&app.db)
+        .await?;
+    audit::record(
+        &app.db,
+        &s.actor(),
+        action,
+        &id.to_string(),
+        json!({ "name": dev.name }),
+    )
+    .await?;
+    app.hub.mark_dirty();
+    Ok(StatusCode::NO_CONTENT)
+}
+
+async fn approve_device(
+    State(app): State<Arc<App>>,
+    s: Session,
+    Path(id): Path<Uuid>,
+) -> ApiResult<StatusCode> {
+    set_state(&app, &s, id, "approved", "device.approve").await
+}
+
+async fn revoke_device(
+    State(app): State<Arc<App>>,
+    s: Session,
+    Path(id): Path<Uuid>,
+) -> ApiResult<StatusCode> {
+    set_state(&app, &s, id, "revoked", "device.revoke").await
+}
+
+#[derive(Deserialize)]
+struct DevicePatch {
+    name: Option<String>,
+    tags: Option<Vec<String>>,
+}
+
+fn check_tags(tags: &[String]) -> ApiResult<()> {
+    for t in tags {
+        format!("tag:{t}")
+            .parse::<Selector>()
+            .map_err(ApiError::bad)?;
+    }
+    Ok(())
+}
+
+async fn update_device(
+    State(app): State<Arc<App>>,
+    s: Session,
+    Path(id): Path<Uuid>,
+    Json(p): Json<DevicePatch>,
+) -> ApiResult<StatusCode> {
+    s.require(Perm::Devices)?;
+    if let Some(n) = &p.name
+        && !valid_display_name(n)
+    {
+        return Err(ApiError::bad(
+            "device names are 1 to 64 printable characters",
+        ));
+    }
+    if let Some(t) = &p.tags {
+        // tags grant access, so only those who manage policy-relevant
+        // assets may change them
+        s.require(Perm::SetupKeys)?;
+        check_tags(t)?;
+    }
+    let n = sqlx::query(
+        "UPDATE devices SET name = COALESCE($2, name), tags = COALESCE($3, tags) WHERE id = $1",
+    )
+    .bind(id)
+    .bind(&p.name)
+    .bind(&p.tags)
+    .execute(&app.db)
+    .await?
+    .rows_affected();
+    if n == 0 {
+        return Err(ApiError::not_found());
+    }
+    audit::record(
+        &app.db,
+        &s.actor(),
+        "device.update",
+        &id.to_string(),
+        json!({ "name": p.name, "tags": p.tags }),
+    )
+    .await?;
+    app.hub.mark_dirty();
+    Ok(StatusCode::NO_CONTENT)
+}
+
+async fn delete_device(
+    State(app): State<Arc<App>>,
+    s: Session,
+    Path(id): Path<Uuid>,
+) -> ApiResult<StatusCode> {
+    s.require(Perm::Devices)?;
+    let dev = db::device(&app.db, id)
+        .await?
+        .ok_or_else(ApiError::not_found)?;
+    sqlx::query("DELETE FROM devices WHERE id = $1")
+        .bind(id)
+        .execute(&app.db)
+        .await?;
+    audit::record(
+        &app.db,
+        &s.actor(),
+        "device.delete",
+        &id.to_string(),
+        json!({ "name": dev.name }),
+    )
+    .await?;
+    app.hub.mark_dirty();
+    Ok(StatusCode::NO_CONTENT)
+}
+
+/// What a device can reach and what can reach it, as policy compiles today.
+async fn device_access(
+    State(app): State<Arc<App>>,
+    s: Session,
+    Path(id): Path<Uuid>,
+) -> ApiResult<Json<serde_json::Value>> {
+    s.require(Perm::View)?;
+    let snap = db::snapshot(&app.db).await?;
+    let devices: Vec<zt_policy::Device> = snap
+        .devices
+        .values()
+        .map(|d| zt_policy::Device {
+            id: d.id,
+            ip: d.ip(),
+            user: d.user_id,
+            groups: d
+                .user_id
+                .and_then(|u| snap.groups_of.get(&u).cloned())
+                .unwrap_or_default(),
+            tags: d.tags.iter().cloned().collect(),
+            active: d.state == "approved",
+        })
+        .collect();
+    let views = zt_policy::compile(&snap.rules, &devices);
+    let view = views.get(&id).cloned().unwrap_or_default();
+    let peers: Vec<_> = view
+        .peers
+        .iter()
+        .filter_map(|(pid, acc)| {
+            let p = snap.devices.get(pid)?;
+            Some(json!({
+                "id": pid, "name": p.name, "ip": p.ip().to_string(),
+                "outbound": acc.outbound, "inbound": acc.inbound,
+            }))
+        })
+        .collect();
+    Ok(Json(json!({ "peers": peers })))
+}
+
+// ---- users and groups ------------------------------------------------------
+
+#[derive(Serialize)]
+struct UserView {
+    id: Uuid,
+    username: String,
+    display_name: String,
+    role: Option<String>,
+    groups: Vec<String>,
+    disabled: bool,
+    totp_enabled: bool,
+    locked: bool,
+    created_at: i64,
+}
+
+async fn list_users(State(app): State<Arc<App>>, s: Session) -> ApiResult<Json<Vec<UserView>>> {
+    s.require(Perm::View)?;
+    let users: Vec<UserRow> = sqlx::query_as(concat!(
+        "SELECT ",
+        crate::user_cols!(),
+        " FROM users ORDER BY username"
+    ))
+    .fetch_all(&app.db)
+    .await?;
+    let members: Vec<(String, Uuid)> =
+        sqlx::query_as("SELECT group_name, user_id FROM group_members ORDER BY group_name")
+            .fetch_all(&app.db)
+            .await?;
+    let t = now();
+    Ok(Json(
+        users
+            .into_iter()
+            .map(|u| UserView {
+                groups: members
+                    .iter()
+                    .filter(|(_, m)| *m == u.id)
+                    .map(|(g, _)| g.clone())
+                    .collect(),
+                id: u.id,
+                username: u.username,
+                display_name: u.display_name,
+                role: u.admin_role,
+                disabled: u.disabled,
+                totp_enabled: u.totp_secret.is_some(),
+                locked: u.locked_until > t,
+                created_at: u.created_at,
+            })
+            .collect(),
+    ))
+}
+
+fn temp_password() -> String {
+    URL_SAFE_NO_PAD.encode(random::<15>())
+}
+
+fn valid_username(u: &str) -> bool {
+    (1..=64).contains(&u.len())
+        && u.chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-' | '@'))
+}
+
+#[derive(Deserialize)]
+struct NewUser {
+    username: String,
+    #[serde(default)]
+    display_name: String,
+    role: Option<String>,
+    #[serde(default)]
+    groups: Vec<String>,
+}
+
+async fn set_groups(app: &App, user: Uuid, groups: &[String]) -> ApiResult<()> {
+    let mut tx = app.db.begin().await?;
+    sqlx::query("DELETE FROM group_members WHERE user_id = $1")
+        .bind(user)
+        .execute(&mut *tx)
+        .await?;
+    for g in groups {
+        let r = sqlx::query("INSERT INTO group_members (group_name, user_id) VALUES ($1, $2)")
+            .bind(g)
+            .bind(user)
+            .execute(&mut *tx)
+            .await;
+        if let Err(sqlx::Error::Database(d)) = &r
+            && d.is_foreign_key_violation()
+        {
+            return Err(ApiError::bad(format!("no group named {g:?}")));
+        }
+        r?;
+    }
+    tx.commit().await?;
+    Ok(())
+}
+
+fn role_change_allowed(s: &Session, role: Option<&str>) -> ApiResult<Option<String>> {
+    match role {
+        None => Ok(None),
+        Some(r) => {
+            let r = Role::parse(r).ok_or_else(|| ApiError::bad("unknown role"))?;
+            s.require(Perm::Admins)?;
+            Ok(Some(r.as_str().to_string()))
+        }
+    }
+}
+
+async fn create_user(
+    State(app): State<Arc<App>>,
+    s: Session,
+    Json(u): Json<NewUser>,
+) -> ApiResult<Json<serde_json::Value>> {
+    s.require(Perm::Users)?;
+    if !valid_username(&u.username) {
+        return Err(ApiError::bad(
+            "usernames use letters, digits, '.', '_', '-' and '@'",
+        ));
+    }
+    let role = role_change_allowed(&s, u.role.as_deref())?;
+    let pw = temp_password();
+    let id = Uuid::new_v4();
+    sqlx::query(
+        "INSERT INTO users (id, username, display_name, password_hash, password_reset, admin_role, created_at) VALUES ($1, $2, $3, $4, TRUE, $5, $6)",
+    )
+    .bind(id)
+    .bind(&u.username)
+    .bind(&u.display_name)
+    .bind(auth::hash_password(&pw))
+    .bind(&role)
+    .bind(now())
+    .execute(&app.db)
+    .await?;
+    set_groups(&app, id, &u.groups).await?;
+    audit::record(
+        &app.db,
+        &s.actor(),
+        "user.create",
+        &u.username,
+        json!({ "role": role, "groups": u.groups }),
+    )
+    .await?;
+    app.hub.mark_dirty();
+    Ok(Json(json!({ "id": id, "temporary_password": pw })))
+}
+
+#[derive(Deserialize)]
+struct UserPatch {
+    display_name: Option<String>,
+    /// `""` removes the admin role.
+    role: Option<String>,
+    disabled: Option<bool>,
+    groups: Option<Vec<String>>,
+}
+
+async fn owners_left(app: &App, except: Uuid) -> ApiResult<i64> {
+    Ok(sqlx::query_scalar(
+        "SELECT count(*) FROM users WHERE admin_role = 'owner' AND NOT disabled AND id <> $1",
+    )
+    .bind(except)
+    .fetch_one(&app.db)
+    .await?)
+}
+
+async fn update_user(
+    State(app): State<Arc<App>>,
+    s: Session,
+    Path(id): Path<Uuid>,
+    Json(p): Json<UserPatch>,
+) -> ApiResult<StatusCode> {
+    s.require(Perm::Users)?;
+    let target = db::user(&app.db, id)
+        .await?
+        .ok_or_else(ApiError::not_found)?;
+    if target.admin_role.is_some() && (p.role.is_some() || p.disabled.is_some()) {
+        s.require(Perm::Admins)?;
+    }
+    let new_role: Option<Option<String>> = match p.role.as_deref() {
+        None => None,
+        Some("") => {
+            s.require(Perm::Admins)?;
+            Some(None)
+        }
+        Some(r) => Some(role_change_allowed(&s, Some(r))?),
+    };
+    let demotes_owner = target.admin_role.as_deref() == Some("owner")
+        && (new_role
+            .as_ref()
+            .is_some_and(|r| r.as_deref() != Some("owner"))
+            || p.disabled == Some(true));
+    if demotes_owner && owners_left(&app, id).await? == 0 {
+        return Err(ApiError::conflict("there must always be one active owner"));
+    }
+    if let Some(n) = &p.display_name
+        && n.chars().count() > 64
+    {
+        return Err(ApiError::bad("display name too long"));
+    }
+    sqlx::query(
+        "UPDATE users SET display_name = COALESCE($2, display_name), disabled = COALESCE($3, disabled),
+         admin_role = CASE WHEN $4 THEN $5 ELSE admin_role END WHERE id = $1",
+    )
+    .bind(id)
+    .bind(&p.display_name)
+    .bind(p.disabled)
+    .bind(new_role.is_some())
+    .bind(new_role.clone().flatten())
+    .execute(&app.db)
+    .await?;
+    if let Some(g) = &p.groups {
+        s.require(Perm::Groups)?;
+        set_groups(&app, id, g).await?;
+    }
+    if p.disabled == Some(true) {
+        sqlx::query("DELETE FROM sessions WHERE user_id = $1")
+            .bind(id)
+            .execute(&app.db)
+            .await?;
+    }
+    audit::record(
+        &app.db,
+        &s.actor(),
+        "user.update",
+        &target.username,
+        json!({ "role": new_role, "disabled": p.disabled, "groups": p.groups, "display_name": p.display_name }),
+    )
+    .await?;
+    app.hub.mark_dirty();
+    Ok(StatusCode::NO_CONTENT)
+}
+
+async fn delete_user(
+    State(app): State<Arc<App>>,
+    s: Session,
+    Path(id): Path<Uuid>,
+) -> ApiResult<StatusCode> {
+    s.require(Perm::Users)?;
+    let target = db::user(&app.db, id)
+        .await?
+        .ok_or_else(ApiError::not_found)?;
+    if target.admin_role.is_some() {
+        s.require(Perm::Admins)?;
+    }
+    if id == s.user.id {
+        return Err(ApiError::conflict("you cannot delete yourself"));
+    }
+    if target.admin_role.as_deref() == Some("owner") && owners_left(&app, id).await? == 0 {
+        return Err(ApiError::conflict("there must always be one active owner"));
+    }
+    sqlx::query("DELETE FROM users WHERE id = $1")
+        .bind(id)
+        .execute(&app.db)
+        .await?;
+    audit::record(
+        &app.db,
+        &s.actor(),
+        "user.delete",
+        &target.username,
+        json!({}),
+    )
+    .await?;
+    app.hub.mark_dirty();
+    Ok(StatusCode::NO_CONTENT)
+}
+
+async fn reset_password(
+    State(app): State<Arc<App>>,
+    s: Session,
+    Path(id): Path<Uuid>,
+) -> ApiResult<Json<serde_json::Value>> {
+    s.require(Perm::Users)?;
+    let target = db::user(&app.db, id)
+        .await?
+        .ok_or_else(ApiError::not_found)?;
+    if target.admin_role.is_some() {
+        s.require(Perm::Admins)?;
+    }
+    let pw = temp_password();
+    sqlx::query("UPDATE users SET password_hash = $2, password_reset = TRUE, failed_logins = 0, locked_until = 0 WHERE id = $1")
+        .bind(id)
+        .bind(auth::hash_password(&pw))
+        .execute(&app.db)
+        .await?;
+    sqlx::query("DELETE FROM sessions WHERE user_id = $1")
+        .bind(id)
+        .execute(&app.db)
+        .await?;
+    audit::record(
+        &app.db,
+        &s.actor(),
+        "user.reset_password",
+        &target.username,
+        json!({}),
+    )
+    .await?;
+    Ok(Json(json!({ "temporary_password": pw })))
+}
+
+async fn reset_mfa(
+    State(app): State<Arc<App>>,
+    s: Session,
+    Path(id): Path<Uuid>,
+) -> ApiResult<StatusCode> {
+    s.require(Perm::Users)?;
+    let target = db::user(&app.db, id)
+        .await?
+        .ok_or_else(ApiError::not_found)?;
+    if target.admin_role.is_some() {
+        s.require(Perm::Admins)?;
+    }
+    sqlx::query("UPDATE users SET totp_secret = NULL, totp_pending = NULL, totp_last_step = 0 WHERE id = $1")
+        .bind(id)
+        .execute(&app.db)
+        .await?;
+    sqlx::query("DELETE FROM sessions WHERE user_id = $1")
+        .bind(id)
+        .execute(&app.db)
+        .await?;
+    audit::record(
+        &app.db,
+        &s.actor(),
+        "user.reset_mfa",
+        &target.username,
+        json!({}),
+    )
+    .await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+#[derive(Deserialize, Serialize, sqlx::FromRow)]
+struct Group {
+    name: String,
+    #[serde(default)]
+    description: String,
+}
+
+async fn list_groups(State(app): State<Arc<App>>, s: Session) -> ApiResult<Json<Vec<Group>>> {
+    s.require(Perm::View)?;
+    Ok(Json(
+        sqlx::query_as("SELECT name, description FROM groups ORDER BY name")
+            .fetch_all(&app.db)
+            .await?,
+    ))
+}
+
+async fn create_group(
+    State(app): State<Arc<App>>,
+    s: Session,
+    Json(g): Json<Group>,
+) -> ApiResult<StatusCode> {
+    s.require(Perm::Groups)?;
+    format!("group:{}", g.name)
+        .parse::<Selector>()
+        .map_err(ApiError::bad)?;
+    sqlx::query("INSERT INTO groups (name, description, created_at) VALUES ($1, $2, $3)")
+        .bind(&g.name)
+        .bind(&g.description)
+        .bind(now())
+        .execute(&app.db)
+        .await?;
+    audit::record(&app.db, &s.actor(), "group.create", &g.name, json!({})).await?;
+    Ok(StatusCode::CREATED)
+}
+
+async fn delete_group(
+    State(app): State<Arc<App>>,
+    s: Session,
+    Path(name): Path<String>,
+) -> ApiResult<StatusCode> {
+    s.require(Perm::Groups)?;
+    let n = sqlx::query("DELETE FROM groups WHERE name = $1")
+        .bind(&name)
+        .execute(&app.db)
+        .await?
+        .rows_affected();
+    if n == 0 {
+        return Err(ApiError::not_found());
+    }
+    audit::record(&app.db, &s.actor(), "group.delete", &name, json!({})).await?;
+    app.hub.mark_dirty();
+    Ok(StatusCode::NO_CONTENT)
+}
+
+// ---- setup keys ------------------------------------------------------------
+
+#[derive(Serialize, sqlx::FromRow)]
+struct SetupKeyView {
+    id: Uuid,
+    name: String,
+    tags: Vec<String>,
+    reusable: bool,
+    uses: i32,
+    expires_at: i64,
+    revoked: bool,
+    created_at: i64,
+}
+
+async fn list_setup_keys(
+    State(app): State<Arc<App>>,
+    s: Session,
+) -> ApiResult<Json<Vec<SetupKeyView>>> {
+    s.require(Perm::View)?;
+    Ok(Json(
+        sqlx::query_as("SELECT id, name, tags, reusable, uses, expires_at, revoked, created_at FROM setup_keys ORDER BY created_at DESC")
+            .fetch_all(&app.db)
+            .await?,
+    ))
+}
+
+#[derive(Deserialize)]
+struct NewSetupKey {
+    name: String,
+    #[serde(default)]
+    tags: Vec<String>,
+    #[serde(default)]
+    reusable: bool,
+    /// Lifetime; at most 90 days.
+    expires_in_hours: u32,
+}
+
+async fn create_setup_key(
+    State(app): State<Arc<App>>,
+    s: Session,
+    Json(k): Json<NewSetupKey>,
+) -> ApiResult<Json<serde_json::Value>> {
+    s.require(Perm::SetupKeys)?;
+    if !valid_display_name(&k.name) {
+        return Err(ApiError::bad("names are 1 to 64 printable characters"));
+    }
+    check_tags(&k.tags)?;
+    if k.expires_in_hours == 0 || k.expires_in_hours > 90 * 24 {
+        return Err(ApiError::bad("setup keys last between 1 hour and 90 days"));
+    }
+    let id = Uuid::new_v4();
+    let secret = random::<32>();
+    let t = now();
+    sqlx::query(
+        "INSERT INTO setup_keys (id, name, secret_hash, tags, reusable, expires_at, created_by, created_at) VALUES ($1, $2, $3, $4, $5, $6, $7, $8)",
+    )
+    .bind(id)
+    .bind(&k.name)
+    .bind(auth::sha256(&secret))
+    .bind(&k.tags)
+    .bind(k.reusable)
+    .bind(t + i64::from(k.expires_in_hours) * 3600)
+    .bind(s.user.id)
+    .bind(t)
+    .execute(&app.db)
+    .await?;
+    audit::record(
+        &app.db,
+        &s.actor(),
+        "setup_key.create",
+        &id.to_string(),
+        json!({ "name": k.name, "tags": k.tags, "reusable": k.reusable }),
+    )
+    .await?;
+    let key = format!("ztsk_{}_{}", id.simple(), URL_SAFE_NO_PAD.encode(secret));
+    Ok(Json(json!({ "id": id, "key": key })))
+}
+
+async fn revoke_setup_key(
+    State(app): State<Arc<App>>,
+    s: Session,
+    Path(id): Path<Uuid>,
+) -> ApiResult<StatusCode> {
+    s.require(Perm::SetupKeys)?;
+    let n = sqlx::query("UPDATE setup_keys SET revoked = TRUE WHERE id = $1")
+        .bind(id)
+        .execute(&app.db)
+        .await?
+        .rows_affected();
+    if n == 0 {
+        return Err(ApiError::not_found());
+    }
+    audit::record(
+        &app.db,
+        &s.actor(),
+        "setup_key.revoke",
+        &id.to_string(),
+        json!({}),
+    )
+    .await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+// ---- rules -----------------------------------------------------------------
+
+#[derive(Serialize, Deserialize)]
+struct RuleBody {
+    name: String,
+    #[serde(default = "yes")]
+    enabled: bool,
+    #[serde(default)]
+    position: i32,
+    src: Vec<String>,
+    dst: Vec<String>,
+    ports: Vec<String>,
+}
+
+fn yes() -> bool {
+    true
+}
+
+fn check_rule(r: &RuleBody) -> ApiResult<()> {
+    if !valid_display_name(&r.name) {
+        return Err(ApiError::bad("rule names are 1 to 64 printable characters"));
+    }
+    if r.src.is_empty() || r.dst.is_empty() || r.ports.is_empty() {
+        return Err(ApiError::bad(
+            "a rule needs sources, destinations and ports",
+        ));
+    }
+    for s in r.src.iter().chain(&r.dst) {
+        s.parse::<Selector>().map_err(ApiError::bad)?;
+    }
+    for p in &r.ports {
+        p.parse::<Port>().map_err(ApiError::bad)?;
+    }
+    Ok(())
+}
+
+#[derive(Serialize)]
+struct RuleView {
+    id: Uuid,
+    #[serde(flatten)]
+    body: RuleBody,
+}
+
+fn view(r: Rule, position: i32) -> RuleView {
+    RuleView {
+        id: r.id,
+        body: RuleBody {
+            name: r.name,
+            enabled: r.enabled,
+            position,
+            src: r.src.iter().map(|s| s.to_string()).collect(),
+            dst: r.dst.iter().map(|s| s.to_string()).collect(),
+            ports: r.ports.iter().map(|s| s.to_string()).collect(),
+        },
+    }
+}
+
+async fn list_rules(State(app): State<Arc<App>>, s: Session) -> ApiResult<Json<Vec<RuleView>>> {
+    s.require(Perm::View)?;
+    Ok(Json(
+        db::rules(&app.db)
+            .await?
+            .into_iter()
+            .map(|(r, p)| view(r, p))
+            .collect(),
+    ))
+}
+
+async fn create_rule(
+    State(app): State<Arc<App>>,
+    s: Session,
+    Json(r): Json<RuleBody>,
+) -> ApiResult<Json<serde_json::Value>> {
+    s.require(Perm::Rules)?;
+    check_rule(&r)?;
+    let id = Uuid::new_v4();
+    let t = now();
+    sqlx::query("INSERT INTO rules (id, name, enabled, position, src, dst, ports, created_at, updated_at) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $8)")
+        .bind(id)
+        .bind(&r.name)
+        .bind(r.enabled)
+        .bind(r.position)
+        .bind(&r.src)
+        .bind(&r.dst)
+        .bind(&r.ports)
+        .bind(t)
+        .execute(&app.db)
+        .await?;
+    audit::record(
+        &app.db,
+        &s.actor(),
+        "rule.create",
+        &id.to_string(),
+        serde_json::to_value(&r).unwrap_or_default(),
+    )
+    .await?;
+    app.hub.mark_dirty();
+    Ok(Json(json!({ "id": id })))
+}
+
+async fn update_rule(
+    State(app): State<Arc<App>>,
+    s: Session,
+    Path(id): Path<Uuid>,
+    Json(r): Json<RuleBody>,
+) -> ApiResult<StatusCode> {
+    s.require(Perm::Rules)?;
+    check_rule(&r)?;
+    let n = sqlx::query("UPDATE rules SET name = $2, enabled = $3, position = $4, src = $5, dst = $6, ports = $7, updated_at = $8 WHERE id = $1")
+        .bind(id)
+        .bind(&r.name)
+        .bind(r.enabled)
+        .bind(r.position)
+        .bind(&r.src)
+        .bind(&r.dst)
+        .bind(&r.ports)
+        .bind(now())
+        .execute(&app.db)
+        .await?
+        .rows_affected();
+    if n == 0 {
+        return Err(ApiError::not_found());
+    }
+    audit::record(
+        &app.db,
+        &s.actor(),
+        "rule.update",
+        &id.to_string(),
+        serde_json::to_value(&r).unwrap_or_default(),
+    )
+    .await?;
+    app.hub.mark_dirty();
+    Ok(StatusCode::NO_CONTENT)
+}
+
+async fn delete_rule(
+    State(app): State<Arc<App>>,
+    s: Session,
+    Path(id): Path<Uuid>,
+) -> ApiResult<StatusCode> {
+    s.require(Perm::Rules)?;
+    let n = sqlx::query("DELETE FROM rules WHERE id = $1")
+        .bind(id)
+        .execute(&app.db)
+        .await?
+        .rows_affected();
+    if n == 0 {
+        return Err(ApiError::not_found());
+    }
+    audit::record(
+        &app.db,
+        &s.actor(),
+        "rule.delete",
+        &id.to_string(),
+        json!({}),
+    )
+    .await?;
+    app.hub.mark_dirty();
+    Ok(StatusCode::NO_CONTENT)
+}
+
+// ---- overview, audit, settings ---------------------------------------------
+
+async fn overview(State(app): State<Arc<App>>, s: Session) -> ApiResult<Json<serde_json::Value>> {
+    s.require(Perm::View)?;
+    let counts: Vec<(String, i64)> =
+        sqlx::query_as("SELECT state, count(*) FROM devices GROUP BY state")
+            .fetch_all(&app.db)
+            .await?;
+    let users: i64 = sqlx::query_scalar("SELECT count(*) FROM users")
+        .fetch_one(&app.db)
+        .await?;
+    let rules: i64 = sqlx::query_scalar("SELECT count(*) FROM rules WHERE enabled")
+        .fetch_one(&app.db)
+        .await?;
+    Ok(Json(json!({
+        "version": env!("CARGO_PKG_VERSION"),
+        "devices": counts.into_iter().collect::<BTreeMap<_, _>>(),
+        "online": app.hub.connected().await.len(),
+        "users": users,
+        "rules": rules,
+        "pin": app.keys.pin,
+        "map_key": zt_wire::control::public_key(&app.keys.map_key).to_base64(),
+        "device_url": app.cfg.device_url,
+        "edges": app.cfg.edges,
+        "overlay_net": app.cfg.overlay_net,
+    })))
+}
+
+#[derive(Deserialize)]
+struct AuditQuery {
+    before: Option<i64>,
+    limit: Option<i64>,
+}
+
+async fn list_audit(
+    State(app): State<Arc<App>>,
+    s: Session,
+    Query(q): Query<AuditQuery>,
+) -> ApiResult<Json<serde_json::Value>> {
+    s.require(Perm::View)?;
+    let rows: Vec<(i64, i64, String, String, String, serde_json::Value)> = sqlx::query_as(
+        "SELECT seq, at, actor, action, target, detail FROM audit_log WHERE seq < $1 ORDER BY seq DESC LIMIT $2",
+    )
+    .bind(q.before.unwrap_or(i64::MAX))
+    .bind(q.limit.unwrap_or(100).clamp(1, 500))
+    .fetch_all(&app.db)
+    .await?;
+    Ok(Json(json!(rows
+        .into_iter()
+        .map(|(seq, at, actor, action, target, detail)| json!({ "seq": seq, "at": at, "actor": actor, "action": action, "target": target, "detail": detail }))
+        .collect::<Vec<_>>())))
+}
+
+async fn verify_audit(
+    State(app): State<Arc<App>>,
+    s: Session,
+) -> ApiResult<Json<audit::ChainCheck>> {
+    s.require(Perm::View)?;
+    Ok(Json(audit::verify(&app.db).await?))
+}
+
+async fn get_settings(State(app): State<Arc<App>>, s: Session) -> ApiResult<Json<Settings>> {
+    s.require(Perm::View)?;
+    Ok(Json(db::settings(&app.db).await?))
+}
+
+async fn put_settings(
+    State(app): State<Arc<App>>,
+    s: Session,
+    Json(new): Json<Settings>,
+) -> ApiResult<StatusCode> {
+    s.require(Perm::Admins)?;
+    if !(300..=7 * 24 * 3600).contains(&new.map_ttl_secs) {
+        return Err(ApiError::bad(
+            "map lifetime must be between 5 minutes and 7 days",
+        ));
+    }
+    if !(60..=24 * 3600).contains(&new.session_idle_secs)
+        || !(300..=7 * 24 * 3600).contains(&new.session_max_secs)
+    {
+        return Err(ApiError::bad("session limits out of range"));
+    }
+    db::save_settings(&app.db, &new).await?;
+    audit::record(
+        &app.db,
+        &s.actor(),
+        "settings.update",
+        "general",
+        serde_json::to_value(&new).unwrap_or_default(),
+    )
+    .await?;
+    app.hub.mark_dirty();
+    Ok(StatusCode::NO_CONTENT)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn role_permissions() {
+        assert!(Role::Owner.can(Perm::Admins));
+        assert!(!Role::NetworkAdmin.can(Perm::Rules));
+        assert!(Role::PolicyAdmin.can(Perm::Rules));
+        assert!(!Role::PolicyAdmin.can(Perm::Devices));
+        assert!(Role::Helpdesk.can(Perm::Devices));
+        assert!(!Role::Helpdesk.can(Perm::SetupKeys));
+        assert!(Role::Auditor.can(Perm::View));
+        assert!(!Role::Auditor.can(Perm::Devices));
+        assert_eq!(Role::parse("policy_admin"), Some(Role::PolicyAdmin));
+        assert_eq!(Role::parse("root"), None);
+    }
+
+    #[test]
+    fn cookie_parsing() {
+        let mut h = HeaderMap::new();
+        h.insert(
+            header::COOKIE,
+            HeaderValue::from_static("a=1; zt_session=abc; b=2"),
+        );
+        assert_eq!(cookie_token(&h).as_deref(), Some("abc"));
+    }
+}

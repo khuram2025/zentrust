@@ -1,0 +1,254 @@
+//! ZenTrust controller.
+//!
+//! Three listeners:
+//! * **device API** (TLS 1.3, device certificates): enrolment and the live
+//!   control channel that delivers signed network maps;
+//! * **admin API and console** (TLS 1.3): for administrators, meant for a
+//!   management interface only;
+//! * optionally the **edge** (UDP): STUN and relay, which can also run on its
+//!   own with `zt-edge`.
+//!
+//! PostgreSQL holds all state. The controller's own keys live in its state
+//! directory (see [`keys`]).
+
+pub mod admin_api;
+pub mod audit;
+pub mod auth;
+pub mod db;
+pub mod device_api;
+pub mod error;
+pub mod hub;
+pub mod keys;
+pub mod ratelimit;
+pub mod server;
+pub mod testing;
+pub mod util;
+
+use anyhow::{Context, Result};
+use axum::Router;
+use axum::http::{HeaderName, HeaderValue, header};
+use sqlx::PgPool;
+use std::net::{IpAddr, SocketAddr};
+use std::path::PathBuf;
+use std::sync::Arc;
+use tokio::net::{TcpListener, UdpSocket};
+use tower_http::services::{ServeDir, ServeFile};
+use tower_http::set_header::SetResponseHeaderLayer;
+use tracing::info;
+use zt_policy::Ipv4Net;
+
+/// Controller settings that come from the command line.
+#[derive(Clone, Debug)]
+pub struct Config {
+    /// PostgreSQL URL.
+    pub database_url: String,
+    /// Where the controller's keys live.
+    pub state_dir: PathBuf,
+    /// Device API listen address.
+    pub device_listen: SocketAddr,
+    /// Admin API listen address.
+    pub admin_listen: SocketAddr,
+    /// Run the edge on this UDP address too.
+    pub edge_listen: Option<SocketAddr>,
+    /// Edge addresses devices should use.
+    pub edges: Vec<SocketAddr>,
+    /// The URL devices enrol with, shown in the console.
+    pub device_url: String,
+    /// DNS names and addresses for the generated certificates.
+    pub names: Vec<String>,
+    /// Built admin console files.
+    pub console_dir: Option<PathBuf>,
+    /// Overlay network.
+    pub overlay_net: Ipv4Net,
+}
+
+/// Shared state.
+pub struct App {
+    pub db: PgPool,
+    pub keys: keys::Keys,
+    pub cfg: Config,
+    pub hub: hub::Hub,
+    pub login_limit: ratelimit::Limiter<IpAddr>,
+    pub enrol_limit: ratelimit::Limiter<IpAddr>,
+}
+
+/// A running controller.
+pub struct Running {
+    pub app: Arc<App>,
+    pub device_addr: SocketAddr,
+    pub admin_addr: SocketAddr,
+    pub edge_addr: Option<SocketAddr>,
+    pub tasks: Vec<tokio::task::JoinHandle<()>>,
+}
+
+impl Running {
+    /// Stops every task.
+    pub fn abort(&self) {
+        for t in &self.tasks {
+            t.abort();
+        }
+    }
+}
+
+const CSP: &str = "default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; connect-src 'self'; font-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'; object-src 'none'";
+
+fn admin_router(app: Arc<App>) -> Router {
+    let mut r = admin_api::router(app.clone());
+    if let Some(dir) = &app.cfg.console_dir {
+        let index = dir.join("index.html");
+        r = r.fallback_service(ServeDir::new(dir).fallback(ServeFile::new(index)));
+    }
+    let set = |name: HeaderName, v: &'static str| {
+        SetResponseHeaderLayer::overriding(name, HeaderValue::from_static(v))
+    };
+    r.layer(set(header::CONTENT_SECURITY_POLICY, CSP))
+        .layer(set(header::X_CONTENT_TYPE_OPTIONS, "nosniff"))
+        .layer(set(header::X_FRAME_OPTIONS, "DENY"))
+        .layer(set(header::REFERRER_POLICY, "no-referrer"))
+        .layer(set(
+            header::STRICT_TRANSPORT_SECURITY,
+            "max-age=31536000; includeSubDomains",
+        ))
+        .layer(set(
+            HeaderName::from_static("cross-origin-opener-policy"),
+            "same-origin",
+        ))
+        .layer(set(
+            HeaderName::from_static("cross-origin-resource-policy"),
+            "same-origin",
+        ))
+}
+
+/// Starts the controller, then, if no edge addresses were configured, uses
+/// the embedded edge's bound address. For tests that bind port 0.
+pub async fn start_with_edge_fixup(mut cfg: Config) -> Result<Running> {
+    if cfg.edges.is_empty()
+        && let Some(a) = cfg.edge_listen
+    {
+        let udp = std::net::UdpSocket::bind(a)?;
+        let bound = udp.local_addr()?;
+        drop(udp);
+        cfg.edge_listen = Some(bound);
+        cfg.edges = vec![bound];
+    }
+    start(cfg).await
+}
+
+/// Starts the controller.
+pub async fn start(cfg: Config) -> Result<Running> {
+    let db = db::connect(&cfg.database_url)
+        .await
+        .context("connecting to PostgreSQL")?;
+    let keys = keys::load_or_create(&cfg.state_dir, &cfg.names)?;
+    let device_tls = Arc::new(zt_tls::device_server_config(
+        keys.device_chain.clone(),
+        keys.device_key.clone_key(),
+    )?);
+    let admin_tls = Arc::new(zt_tls::admin_server_config(
+        keys.admin_chain.clone(),
+        keys.admin_key.clone_key(),
+    )?);
+    let device_l = TcpListener::bind(cfg.device_listen)
+        .await
+        .with_context(|| format!("binding {}", cfg.device_listen))?;
+    let admin_l = TcpListener::bind(cfg.admin_listen)
+        .await
+        .with_context(|| format!("binding {}", cfg.admin_listen))?;
+    let edge = match cfg.edge_listen {
+        Some(a) => Some(
+            UdpSocket::bind(a)
+                .await
+                .with_context(|| format!("binding UDP {a}"))?,
+        ),
+        None => None,
+    };
+    let device_addr = device_l.local_addr()?;
+    let admin_addr = admin_l.local_addr()?;
+    let edge_addr = edge.as_ref().map(|e| e.local_addr()).transpose()?;
+    let map_pub = zt_wire::control::public_key(&keys.map_key);
+    info!(%device_addr, %admin_addr, edge = ?edge_addr, pin = %keys.pin, map_key = %map_pub, "controller listening");
+
+    let app = Arc::new(App {
+        db,
+        keys,
+        cfg,
+        hub: hub::Hub::new(),
+        login_limit: ratelimit::Limiter::new(10, 10),
+        enrol_limit: ratelimit::Limiter::new(20, 20),
+    });
+    let mut tasks = vec![
+        tokio::spawn(hub::run(app.clone())),
+        tokio::spawn(server::serve(
+            device_l,
+            device_tls,
+            device_api::router(app.clone()),
+        )),
+        tokio::spawn(server::serve(admin_l, admin_tls, admin_router(app.clone()))),
+    ];
+    if let Some(udp) = edge {
+        tasks.push(tokio::spawn(async move {
+            if let Err(e) = zt_edge::serve_udp(udp, map_pub).await {
+                tracing::error!(error = %e, "edge stopped");
+            }
+        }));
+    }
+    let a = app.clone();
+    tasks.push(tokio::spawn(async move {
+        // expired sessions
+        loop {
+            let _ = sqlx::query("DELETE FROM sessions WHERE expires_at < $1")
+                .bind(util::now())
+                .execute(&a.db)
+                .await;
+            tokio::time::sleep(std::time::Duration::from_secs(300)).await;
+        }
+    }));
+    Ok(Running {
+        app,
+        device_addr,
+        admin_addr,
+        edge_addr,
+        tasks,
+    })
+}
+
+/// Creates a user from the command line (first owner, recovery).
+pub async fn create_user(
+    database_url: &str,
+    username: &str,
+    password: &str,
+    role: Option<&str>,
+) -> Result<uuid::Uuid> {
+    let db = db::connect(database_url).await?;
+    if let Some(p) = auth::password_problem(password, username) {
+        anyhow::bail!("{p}");
+    }
+    let role = match role {
+        Some(r) => Some(
+            admin_api::Role::parse(r)
+                .context("roles: owner, network_admin, policy_admin, helpdesk, auditor")?
+                .as_str(),
+        ),
+        None => None,
+    };
+    let id = uuid::Uuid::new_v4();
+    sqlx::query(
+        "INSERT INTO users (id, username, password_hash, admin_role, created_at) VALUES ($1, $2, $3, $4, $5)",
+    )
+    .bind(id)
+    .bind(username)
+    .bind(auth::hash_password(password))
+    .bind(role)
+    .bind(util::now())
+    .execute(&db)
+    .await?;
+    audit::record(
+        &db,
+        &audit::Actor::System,
+        "user.create",
+        username,
+        serde_json::json!({ "role": role, "via": "command line" }),
+    )
+    .await?;
+    Ok(id)
+}

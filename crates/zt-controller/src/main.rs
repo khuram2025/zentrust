@@ -1,0 +1,157 @@
+//! `zt-controller`: the ZenTrust appliance's control service.
+
+use anyhow::{Context, Result};
+use clap::{Parser, Subcommand};
+use std::io::BufRead;
+use std::net::SocketAddr;
+use std::path::PathBuf;
+use tracing::info;
+use zt_controller::Config;
+
+#[derive(Parser, Debug)]
+#[command(version, about = "ZenTrust controller")]
+struct Args {
+    /// PostgreSQL connection URL.
+    #[arg(
+        long,
+        env = "ZT_DATABASE_URL",
+        default_value = "postgres:///zentrust?host=/var/run/postgresql"
+    )]
+    database_url: String,
+    #[command(subcommand)]
+    cmd: Cmd,
+}
+
+#[derive(Subcommand, Debug)]
+enum Cmd {
+    /// Run the controller.
+    Serve {
+        /// Keys and certificates.
+        #[arg(long, default_value = "/var/lib/zentrust")]
+        state_dir: PathBuf,
+        /// Device API (enrolment and control channel).
+        #[arg(long, default_value = "0.0.0.0:8443")]
+        device_listen: SocketAddr,
+        /// Admin API and console. Bind to the management interface only.
+        #[arg(long, default_value = "127.0.0.1:9443")]
+        admin_listen: SocketAddr,
+        /// Also run the STUN and relay edge on this UDP address.
+        #[arg(long)]
+        edge_listen: Option<SocketAddr>,
+        /// Edge address that devices should use (repeat for several). Needed
+        /// when the edge listens on a wildcard address.
+        #[arg(long = "edge-public")]
+        edge_public: Vec<SocketAddr>,
+        /// Public DNS name or address of the controller (repeat for
+        /// several); goes into the generated certificates.
+        #[arg(long = "name")]
+        names: Vec<String>,
+        /// Built admin console.
+        #[arg(long, default_value = "/usr/share/zentrust/console")]
+        console_dir: PathBuf,
+        /// Overlay network.
+        #[arg(long, default_value = "100.64.0.0/10")]
+        overlay_net: zt_policy::Ipv4Net,
+    },
+    /// Create a user. Reads the password from standard input when it is not
+    /// a terminal, otherwise prompts for it.
+    CreateUser {
+        #[arg(long)]
+        username: String,
+        /// owner, network_admin, policy_admin, helpdesk or auditor.
+        #[arg(long)]
+        role: Option<String>,
+    },
+    /// Check the audit trail's hash chain.
+    VerifyAudit,
+}
+
+fn read_password() -> Result<String> {
+    use std::io::IsTerminal;
+    if std::io::stdin().is_terminal() {
+        let a = rpassword::prompt_password("Password: ")?;
+        let b = rpassword::prompt_password("Again: ")?;
+        anyhow::ensure!(a == b, "passwords differ");
+        Ok(a)
+    } else {
+        let mut line = String::new();
+        std::io::stdin().lock().read_line(&mut line)?;
+        Ok(line.trim_end_matches(['\r', '\n']).to_string())
+    }
+}
+
+#[tokio::main]
+async fn main() -> Result<()> {
+    tracing_subscriber::fmt()
+        .with_env_filter(
+            tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| "info".into()),
+        )
+        .init();
+    let args = Args::parse();
+    match args.cmd {
+        Cmd::Serve {
+            state_dir,
+            device_listen,
+            admin_listen,
+            edge_listen,
+            mut edge_public,
+            mut names,
+            console_dir,
+            overlay_net,
+        } => {
+            if edge_public.is_empty() {
+                match edge_listen {
+                    Some(a) if !a.ip().is_unspecified() => edge_public.push(a),
+                    Some(_) => anyhow::bail!(
+                        "--edge-listen is a wildcard address; give --edge-public with the address devices should use"
+                    ),
+                    None => anyhow::bail!("give --edge-listen, --edge-public, or both"),
+                }
+            }
+            if names.is_empty() {
+                names.push("zentrust-controller".into());
+            }
+            let device_url = format!("https://{}:{}", names[0], device_listen.port());
+            let cfg = Config {
+                database_url: args.database_url,
+                state_dir,
+                device_listen,
+                admin_listen,
+                edge_listen,
+                edges: edge_public,
+                device_url,
+                names,
+                console_dir: console_dir.exists().then_some(console_dir),
+                overlay_net,
+            };
+            let running = zt_controller::start(cfg).await?;
+            tokio::signal::ctrl_c().await?;
+            info!("shutting down");
+            running.abort();
+            Ok(())
+        }
+        Cmd::CreateUser { username, role } => {
+            let pw = read_password()?;
+            let id =
+                zt_controller::create_user(&args.database_url, &username, &pw, role.as_deref())
+                    .await
+                    .context("creating user")?;
+            println!("created user {username} ({id}); they set up TOTP at first sign-in");
+            Ok(())
+        }
+        Cmd::VerifyAudit => {
+            let db = zt_controller::db::connect(&args.database_url).await?;
+            let r = zt_controller::audit::verify(&db).await?;
+            match r.broken_at {
+                None => {
+                    println!("audit trail intact: {} entries", r.entries);
+                    Ok(())
+                }
+                Some(seq) => anyhow::bail!(
+                    "audit trail broken at entry {seq} after {} good entries",
+                    r.entries
+                ),
+            }
+        }
+    }
+}

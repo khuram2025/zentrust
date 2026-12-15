@@ -2,10 +2,15 @@
 //!
 //! One task owns the shared UDP socket and all per-peer state. It multiplexes
 //! WireGuard, STUN, sealed discovery and relay frames on that socket (see
-//! `zt_wire::classify`). A second task keeps the signalling connection to the
-//! coordinator open. Packets to and from the operating system arrive over
-//! channels, so the same runtime drives a real TUN device in the binary and an
-//! in-memory one in tests.
+//! `zt_wire::classify`). What the node may do comes from the signed network
+//! map: the peers it may talk to, the packet filter for each, the edges and
+//! the relay token. The map arrives as an [`Update`] from the control client
+//! (see `crate::control`), which has already checked its signature. Packets to
+//! and from the operating system arrive over channels, so the same runtime
+//! drives a real TUN device in the binary and an in-memory one in tests.
+//!
+//! The node fails closed: with no map, an expired map, or after revocation it
+//! has no peers and drops every packet.
 
 use crate::path::{Path, PathManager};
 use anyhow::{Context, Result};
@@ -21,14 +26,16 @@ use std::collections::HashMap;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::time::{Duration, Instant};
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
-use tokio::net::{TcpStream, UdpSocket};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use tokio::net::UdpSocket;
 use tokio::sync::{mpsc, watch};
 use tokio::task::JoinHandle;
 use tracing::{debug, info, warn};
+use uuid::Uuid;
+use zt_policy::Ipv4Net;
+use zt_policy::filter::{PacketFilter, PeerAcl};
+use zt_wire::control::{MapPeer, NetworkMap, PeerEndpoints};
 use zt_wire::disco::{DiscoKey, DiscoMsg};
-use zt_wire::signal::{ClientMsg, NodeInfo, ServerMsg};
 use zt_wire::{Datagram, Key32, classify, frame_kind, relay};
 
 /// MTU of the overlay interface. 1280 leaves room for WireGuard (60 bytes)
@@ -44,16 +51,10 @@ const KEEPALIVE_SECS: u16 = 25;
 /// Node configuration.
 #[derive(Clone, Debug)]
 pub struct NodeConfig {
-    /// Device name shown to peers and in status.
+    /// Device name, for status.
     pub name: String,
-    /// This node's overlay address.
-    pub overlay_ip: Ipv4Addr,
     /// Local UDP address to bind (port 0 picks one).
     pub listen: SocketAddr,
-    /// Edge UDP address (STUN and relay).
-    pub edge_udp: SocketAddr,
-    /// Edge TCP address (signalling).
-    pub edge_tcp: SocketAddr,
     /// WireGuard static secret.
     pub wg_secret: [u8; 32],
     /// Discovery secret.
@@ -83,11 +84,38 @@ pub struct PeerStatus {
     pub rx_bytes: usize,
 }
 
+/// Where the node stands with the controller.
+#[derive(Clone, Copy, Debug, Default, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum MeshState {
+    /// No network map yet.
+    #[default]
+    WaitingForMap,
+    /// Enrolled; an administrator has not approved the device yet.
+    PendingApproval,
+    /// Holding a valid map.
+    Up,
+    /// The map expired without a new one. No traffic flows.
+    MapExpired,
+    /// The device was revoked.
+    Revoked,
+}
+
 /// Node status.
 #[derive(Clone, Debug, Default, Serialize, PartialEq, Eq)]
 pub struct Status {
     /// Device name.
     pub name: String,
+    /// Mesh state.
+    pub state: MeshState,
+    /// Overlay address from the map.
+    pub overlay_ip: Option<Ipv4Addr>,
+    /// Serial of the map in use.
+    pub map_serial: Option<u64>,
+    /// When the map in use expires (Unix seconds).
+    pub map_expires_at: Option<u64>,
+    /// Packets dropped by the filter since start.
+    pub filtered_packets: u64,
     /// WireGuard public key (base64).
     pub wg_key: String,
     /// Local socket address.
@@ -106,6 +134,10 @@ pub struct NodeHandle {
     pub to_os: mpsc::Receiver<Vec<u8>>,
     /// Latest status.
     pub status: watch::Receiver<Status>,
+    /// This node's candidate addresses, for the control client to publish.
+    pub candidates: watch::Receiver<Vec<SocketAddr>>,
+    /// Updates from the controller.
+    pub control: mpsc::Sender<Update>,
     /// Runtime task.
     pub task: JoinHandle<Result<()>>,
 }
@@ -117,11 +149,31 @@ impl NodeHandle {
     }
 }
 
+/// What the control client passes to the runtime. Maps have been verified.
+#[derive(Clone, Debug)]
+pub enum Update {
+    /// A verified network map.
+    Map(Box<NetworkMap>),
+    /// Peer candidate addresses.
+    Endpoints(Vec<PeerEndpoints>),
+    /// The device awaits approval.
+    Pending,
+    /// The device was revoked.
+    Revoked,
+}
+
 struct Peer {
-    info: NodeInfo,
+    info: MapPeer,
     tunn: Tunn,
     path: PathManager,
     last_path: Path,
+}
+
+fn unix_now() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
 }
 
 struct Runtime {
@@ -133,15 +185,22 @@ struct Runtime {
     index_table: IndexTable,
     rate_limiter: Arc<RateLimiter>,
     peers: HashMap<Key32, Peer>,
-    by_ip: HashMap<Ipv4Addr, Key32>,
+    by_id: HashMap<Uuid, Key32>,
+    /// Overlay routes, longest prefix first.
+    routes: Vec<(Ipv4Net, Key32)>,
     by_addr: HashMap<SocketAddr, Key32>,
+    filter: PacketFilter<Key32>,
+    filtered: u64,
+    map: Option<NetworkMap>,
+    state: MeshState,
     to_os: mpsc::Sender<Vec<u8>>,
     reflexive: Option<SocketAddr>,
     stun_tx: Option<[u8; 12]>,
     /// Re-run STUN at the next tick (a direct path just failed, so our
     /// public address may have changed).
     stun_soon: bool,
-    info_tx: watch::Sender<NodeInfo>,
+    register_soon: bool,
+    cand_tx: watch::Sender<Vec<SocketAddr>>,
     status_tx: watch::Sender<Status>,
 }
 
@@ -156,14 +215,7 @@ pub async fn spawn(cfg: NodeConfig) -> Result<NodeHandle> {
     let disco = DiscoKey::from_secret_bytes(cfg.disco_secret);
     let local_addr = sock.local_addr()?;
 
-    let info = NodeInfo {
-        name: cfg.name.clone(),
-        wg_key: wg_public,
-        disco_key: disco.public(),
-        overlay_ip: cfg.overlay_ip,
-        candidates: local_candidates(&cfg, local_addr),
-    };
-    let (info_tx, info_rx) = watch::channel(info);
+    let (cand_tx, cand_rx) = watch::channel(local_candidates(&cfg, local_addr));
     let (status_tx, status_rx) = watch::channel(Status {
         name: cfg.name.clone(),
         wg_key: wg_public.to_base64(),
@@ -172,9 +224,7 @@ pub async fn spawn(cfg: NodeConfig) -> Result<NodeHandle> {
     });
     let (from_os_tx, from_os_rx) = mpsc::channel(1024);
     let (to_os_tx, to_os_rx) = mpsc::channel(1024);
-    let (sig_tx, sig_rx) = mpsc::channel(16);
-
-    tokio::spawn(signalling_loop(cfg.edge_tcp, info_rx, sig_tx));
+    let (ctl_tx, ctl_rx) = mpsc::channel(16);
 
     let rt = Runtime {
         rate_limiter: Arc::new(RateLimiter::new(&PublicKey::from(wg_public.0), 100)),
@@ -185,21 +235,29 @@ pub async fn spawn(cfg: NodeConfig) -> Result<NodeHandle> {
         wg_public,
         disco,
         peers: HashMap::new(),
-        by_ip: HashMap::new(),
+        by_id: HashMap::new(),
+        routes: Vec::new(),
         by_addr: HashMap::new(),
+        filter: PacketFilter::new(),
+        filtered: 0,
+        map: None,
+        state: MeshState::WaitingForMap,
         to_os: to_os_tx,
         reflexive: None,
         stun_tx: None,
         stun_soon: false,
-        info_tx,
+        register_soon: false,
+        cand_tx,
         status_tx,
     };
-    let task = tokio::spawn(rt.run(from_os_rx, sig_rx));
+    let task = tokio::spawn(rt.run(from_os_rx, ctl_rx));
     info!(%local_addr, key = %wg_public.short(), "node started");
     Ok(NodeHandle {
         from_os: from_os_tx,
         to_os: to_os_rx,
         status: status_rx,
+        candidates: cand_rx,
+        control: ctl_tx,
         task,
     })
 }
@@ -237,7 +295,7 @@ impl Runtime {
     async fn run(
         mut self,
         mut from_os: mpsc::Receiver<Vec<u8>>,
-        mut sig_rx: mpsc::Receiver<ServerMsg>,
+        mut ctl: mpsc::Receiver<Update>,
     ) -> Result<()> {
         let mut buf = vec![0u8; 65536];
         let mut tick = tokio::time::interval(TICK);
@@ -259,17 +317,24 @@ impl Runtime {
                     }
                 }
                 Some(pkt) = from_os.recv() => self.on_os_packet(pkt).await,
-                Some(msg) = sig_rx.recv() => self.on_signal(msg),
+                Some(u) = ctl.recv() => self.on_update(u),
                 _ = tick.tick() => {
                     let now = Instant::now();
-                    if self.stun_soon || now.duration_since(last_stun) >= STUN_EVERY {
-                        self.stun_soon = false;
-                        last_stun = now;
-                        self.send_stun().await;
-                    }
-                    if now.duration_since(last_register) >= RELAY_REGISTER_EVERY {
-                        last_register = now;
-                        self.send_raw(&relay::encode_register(&self.wg_public), self.cfg.edge_udp).await;
+                    self.check_expiry();
+                    if let Some(edge) = self.edge() {
+                        if self.stun_soon || now.duration_since(last_stun) >= STUN_EVERY {
+                            self.stun_soon = false;
+                            last_stun = now;
+                            self.send_stun(edge).await;
+                        }
+                        if self.register_soon || now.duration_since(last_register) >= RELAY_REGISTER_EVERY {
+                            self.register_soon = false;
+                            last_register = now;
+                            if let Some(m) = &self.map {
+                                let frame = relay::encode_register(&self.wg_public, &m.relay_token);
+                                self.send_raw(&frame, edge).await;
+                            }
+                        }
                     }
                     self.on_tick(now).await;
                     if now.duration_since(last_status) >= STATUS_EVERY {
@@ -287,10 +352,16 @@ impl Runtime {
         }
     }
 
-    async fn send_stun(&mut self) {
+    /// The edge for STUN and relay. Phase 1 uses the first one the map
+    /// lists.
+    fn edge(&self) -> Option<SocketAddr> {
+        self.map.as_ref().and_then(|m| m.edges.first().copied())
+    }
+
+    async fn send_stun(&mut self, edge: SocketAddr) {
         let tx = random_tx();
         self.stun_tx = Some(tx);
-        self.send_raw(&zt_stun::encode_binding_request(&tx), self.cfg.edge_udp)
+        self.send_raw(&zt_stun::encode_binding_request(&tx), edge)
             .await;
     }
 
@@ -304,8 +375,10 @@ impl Runtime {
         match path {
             Path::Direct(addr) => self.send_raw(pkt.as_ref(), addr).await,
             Path::Relay => {
-                let frame = relay::encode_forward(key, pkt.as_ref());
-                self.send_raw(&frame, self.cfg.edge_udp).await
+                if let Some(edge) = self.edge() {
+                    let frame = relay::encode_forward(key, pkt.as_ref());
+                    self.send_raw(&frame, edge).await
+                }
             }
         }
     }
@@ -314,7 +387,7 @@ impl Runtime {
         let now = Instant::now();
         match classify(dgram) {
             Datagram::Stun => {
-                if from != self.cfg.edge_udp {
+                if Some(from) != self.edge() {
                     return;
                 }
                 if let Some((tx, mapped)) = zt_stun::decode_binding_response(dgram)
@@ -330,7 +403,7 @@ impl Runtime {
             }
             Datagram::Frame(frame_kind::DISCO) => self.on_disco(dgram, from, now).await,
             Datagram::Frame(frame_kind::RELAY_DELIVER) => {
-                if from != self.cfg.edge_udp {
+                if Some(from) != self.edge() {
                     return;
                 }
                 if let Some((src, payload)) = relay::decode_deliver(dgram)
@@ -409,7 +482,7 @@ impl Runtime {
             return;
         };
         let res = peer.tunn.handle_incoming_packet(wg);
-        let overlay_ip = peer.info.overlay_ip;
+        let owns = |ip: Ipv4Addr| peer.info.allowed_ips.iter().any(|n| n.contains(ip));
         let queued: Vec<WgKind> = peer.tunn.get_queued_packets(|| OVERLAY_MTU).collect();
         match res {
             TunnResult::WriteToNetwork(msg) => self.send_wg(&key, msg, now).await,
@@ -417,10 +490,18 @@ impl Runtime {
                 let bytes: &[u8] = pkt.as_ref();
                 if bytes.is_empty() {
                     // keepalive
-                } else if ipv4_src(bytes) == Some(overlay_ip)
-                    && let Some(ip) = strip_padding(bytes)
+                } else if let Some(ip) = strip_padding(bytes)
+                    && ipv4_src(ip).is_some_and(owns)
                 {
-                    let _ = self.to_os.send(ip.to_vec()).await;
+                    match self.filter.inbound(&key, ip, now) {
+                        Ok(()) => {
+                            let _ = self.to_os.send(ip.to_vec()).await;
+                        }
+                        Err(why) => {
+                            self.filtered += 1;
+                            debug!(peer = %key.short(), ?why, "inbound packet filtered");
+                        }
+                    }
                 } else {
                     warn!(peer = %key.short(), "dropped packet with a source address the peer does not own");
                 }
@@ -437,10 +518,15 @@ impl Runtime {
         let Some(dst) = ipv4_dst(&pkt) else {
             return; // IPv6 overlay is Phase 1
         };
-        let Some(key) = self.by_ip.get(&dst).copied() else {
-            return; // no policy allows this destination: drop
+        let Some(key) = self.route(dst) else {
+            return; // no peer for this destination: drop
         };
         let now = Instant::now();
+        if let Err(why) = self.filter.outbound(&key, &pkt, now) {
+            self.filtered += 1;
+            debug!(peer = %key.short(), ?why, "outbound packet filtered");
+            return;
+        }
         let Some(peer) = self.peers.get_mut(&key) else {
             return;
         };
@@ -452,64 +538,120 @@ impl Runtime {
         }
     }
 
-    fn on_signal(&mut self, msg: ServerMsg) {
-        let ServerMsg::Peers { peers } = msg;
-        let mut seen = Vec::new();
-        for info in peers {
+    fn route(&self, dst: Ipv4Addr) -> Option<Key32> {
+        self.routes
+            .iter()
+            .find(|(net, _)| net.contains(dst))
+            .map(|(_, k)| *k)
+    }
+
+    fn clear_peers(&mut self) {
+        self.peers.clear();
+        self.by_id.clear();
+        self.routes.clear();
+        self.by_addr.clear();
+        self.filter.set_acls(HashMap::new());
+    }
+
+    fn check_expiry(&mut self) {
+        if let Some(m) = &self.map
+            && m.expires_at <= unix_now()
+        {
+            warn!("network map expired without a new one; dropping all peers");
+            self.map = None;
+            self.clear_peers();
+            self.state = MeshState::MapExpired;
+        }
+    }
+
+    fn on_update(&mut self, u: Update) {
+        match u {
+            Update::Map(map) => self.apply_map(*map),
+            Update::Endpoints(eps) => {
+                if self.cfg.relay_only {
+                    return;
+                }
+                for ep in eps {
+                    let Some(key) = self.by_id.get(&ep.id) else {
+                        continue;
+                    };
+                    let usable = usable(&ep.candidates, &self.sock);
+                    if let Some(p) = self.peers.get_mut(key) {
+                        p.path.set_advertised(&usable);
+                    }
+                }
+            }
+            Update::Pending => {
+                info!("waiting for an administrator to approve this device");
+                self.state = MeshState::PendingApproval;
+            }
+            Update::Revoked => {
+                warn!("this device was revoked; dropping all peers");
+                self.map = None;
+                self.clear_peers();
+                self.state = MeshState::Revoked;
+            }
+        }
+    }
+
+    fn apply_map(&mut self, map: NetworkMap) {
+        let edge_changed = self.map.as_ref().map(|m| m.edges.first()) != Some(map.edges.first());
+        let mut keep: HashMap<Key32, Peer> = std::mem::take(&mut self.peers);
+        self.by_id.clear();
+        self.routes.clear();
+        let mut acls = HashMap::new();
+        for info in &map.peers {
             if info.wg_key == self.wg_public {
                 continue;
             }
-            seen.push(info.wg_key);
-            match self.peers.get_mut(&info.wg_key) {
-                Some(p) => {
-                    if !self.cfg.relay_only {
-                        p.path.set_advertised(&usable(&info.candidates, &self.sock));
-                    }
-                    if p.info.overlay_ip != info.overlay_ip {
-                        self.by_ip.remove(&p.info.overlay_ip);
-                        self.by_ip.insert(info.overlay_ip, info.wg_key);
-                    }
-                    p.info = info;
+            let peer = match keep.remove(&info.wg_key) {
+                Some(mut p) => {
+                    p.info = info.clone();
+                    p
                 }
                 None => {
                     info!(peer = %info.name, ip = %info.overlay_ip, "peer added");
-                    let tunn = Tunn::new(
-                        self.wg_secret.clone(),
-                        PublicKey::from(info.wg_key.0),
-                        None,
-                        Some(KEEPALIVE_SECS),
-                        self.index_table.clone(),
-                        self.rate_limiter.clone(),
-                    );
-                    let mut path = PathManager::new();
-                    if !self.cfg.relay_only {
-                        path.set_advertised(&usable(&info.candidates, &self.sock));
+                    Peer {
+                        info: info.clone(),
+                        tunn: Tunn::new(
+                            self.wg_secret.clone(),
+                            PublicKey::from(info.wg_key.0),
+                            None,
+                            Some(KEEPALIVE_SECS),
+                            self.index_table.clone(),
+                            self.rate_limiter.clone(),
+                        ),
+                        path: PathManager::new(),
+                        last_path: Path::Relay,
                     }
-                    self.by_ip.insert(info.overlay_ip, info.wg_key);
-                    self.peers.insert(
-                        info.wg_key,
-                        Peer {
-                            info,
-                            tunn,
-                            path,
-                            last_path: Path::Relay,
-                        },
-                    );
                 }
+            };
+            for net in &info.allowed_ips {
+                self.routes.push((*net, info.wg_key));
             }
+            acls.insert(
+                info.wg_key,
+                PeerAcl {
+                    outbound: info.outbound.iter().map(|a| (a.net, a.ports.clone())).collect(),
+                    inbound: info.inbound.iter().map(|a| (a.net, a.ports.clone())).collect(),
+                },
+            );
+            self.by_id.insert(info.id, info.wg_key);
+            self.peers.insert(info.wg_key, peer);
         }
-        let removed: Vec<Key32> = self
-            .peers
-            .keys()
-            .filter(|k| !seen.contains(k))
-            .copied()
-            .collect();
-        for k in removed {
-            if let Some(p) = self.peers.remove(&k) {
-                info!(peer = %p.info.name, "peer removed");
-                self.by_ip.remove(&p.info.overlay_ip);
-                self.by_addr.retain(|_, v| *v != k);
-            }
+        for (k, p) in keep {
+            info!(peer = %p.info.name, "peer removed");
+            self.by_addr.retain(|_, v| *v != k);
+        }
+        self.routes
+            .sort_by_key(|(net, _)| std::cmp::Reverse(net.prefix_len()));
+        self.filter.set_acls(acls);
+        info!(serial = map.serial, peers = self.peers.len(), "network map applied");
+        self.map = Some(map);
+        self.state = MeshState::Up;
+        if edge_changed {
+            self.stun_soon = true;
+            self.register_soon = true;
         }
     }
 
@@ -560,7 +702,7 @@ impl Runtime {
         {
             c.push(r);
         }
-        self.info_tx.send_modify(|i| i.candidates = c);
+        self.cand_tx.send_replace(c);
     }
 
     fn publish_status(&mut self, now: Instant) {
@@ -582,6 +724,11 @@ impl Runtime {
         peers.sort_by(|a, b| a.name.cmp(&b.name));
         let status = Status {
             name: self.cfg.name.clone(),
+            state: self.state,
+            overlay_ip: self.map.as_ref().map(|m| m.overlay_ip),
+            map_serial: self.map.as_ref().map(|m| m.serial),
+            map_expires_at: self.map.as_ref().map(|m| m.expires_at),
+            filtered_packets: self.filtered,
             wg_key: self.wg_public.to_base64(),
             local_addr: self.sock.local_addr().ok(),
             reflexive: self.reflexive,
@@ -631,62 +778,6 @@ fn ipv4_src(p: &[u8]) -> Option<Ipv4Addr> {
 
 fn ipv4_dst(p: &[u8]) -> Option<Ipv4Addr> {
     (p.len() >= 20 && p[0] >> 4 == 4).then(|| Ipv4Addr::new(p[16], p[17], p[18], p[19]))
-}
-
-/// Keeps the signalling connection open, re-sending `Hello` after every
-/// reconnect and `Candidates` whenever they change.
-async fn signalling_loop(
-    edge: SocketAddr,
-    mut info: watch::Receiver<NodeInfo>,
-    out: mpsc::Sender<ServerMsg>,
-) {
-    loop {
-        if let Err(e) = signalling_session(edge, &mut info, &out).await {
-            warn!(%edge, error = %e, "signalling disconnected; retrying in 2s");
-        }
-        if out.is_closed() {
-            return;
-        }
-        tokio::time::sleep(Duration::from_secs(2)).await;
-    }
-}
-
-async fn signalling_session(
-    edge: SocketAddr,
-    info: &mut watch::Receiver<NodeInfo>,
-    out: &mpsc::Sender<ServerMsg>,
-) -> Result<()> {
-    let stream = TcpStream::connect(edge).await?;
-    stream.set_nodelay(true)?;
-    let (r, mut w) = stream.into_split();
-    let hello = ClientMsg::Hello {
-        node: info.borrow_and_update().clone(),
-    };
-    write_line(&mut w, &hello).await?;
-    let mut lines = BufReader::new(r).lines();
-    loop {
-        tokio::select! {
-            line = lines.next_line() => {
-                let Some(line) = line? else { anyhow::bail!("closed by coordinator") };
-                match serde_json::from_str::<ServerMsg>(&line) {
-                    Ok(msg) => { if out.send(msg).await.is_err() { return Ok(()); } }
-                    Err(e) => warn!(error = %e, "bad signalling message"),
-                }
-            }
-            changed = info.changed() => {
-                changed?;
-                let msg = ClientMsg::Candidates { candidates: info.borrow_and_update().candidates.clone() };
-                write_line(&mut w, &msg).await?;
-            }
-        }
-    }
-}
-
-async fn write_line(w: &mut tokio::net::tcp::OwnedWriteHalf, msg: &ClientMsg) -> Result<()> {
-    let mut s = serde_json::to_vec(msg)?;
-    s.push(b'\n');
-    w.write_all(&s).await?;
-    Ok(())
 }
 
 #[cfg(test)]

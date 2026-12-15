@@ -1,0 +1,469 @@
+//! Stateful packet filter run by the client on every overlay packet.
+//!
+//! Each peer has an access list for each direction, built from the signed
+//! network map. A packet that a list allows opens a flow; packets of an open
+//! flow pass in both directions, which is how replies get through without a
+//! rule of their own. Everything else is dropped. The filter is sans-IO: the
+//! caller passes the packet and the current time.
+
+use crate::{Ipv4Net, Port, Proto};
+use std::collections::HashMap;
+use std::hash::Hash;
+use std::net::Ipv4Addr;
+use std::time::{Duration, Instant};
+
+/// Most flows tracked at once. New flows beyond this are refused (fail
+/// closed); flows already open keep working.
+pub const MAX_FLOWS: usize = 65_536;
+
+const TCP_IDLE: Duration = Duration::from_secs(2 * 60 * 60);
+const TCP_CLOSING: Duration = Duration::from_secs(10);
+const UDP_IDLE: Duration = Duration::from_secs(120);
+const ICMP_IDLE: Duration = Duration::from_secs(30);
+const SWEEP_EVERY: Duration = Duration::from_secs(10);
+
+/// What a peer may send or receive: destination prefixes and ports.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct PeerAcl {
+    /// Destinations this device may open towards the peer.
+    pub outbound: Vec<(Ipv4Net, Vec<Port>)>,
+    /// Destinations on this device's side the peer may open.
+    pub inbound: Vec<(Ipv4Net, Vec<Port>)>,
+}
+
+/// Why a packet was dropped.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Drop {
+    /// Not IPv4 or too short to parse.
+    Malformed,
+    /// No access list allows it and no flow matches.
+    NotAllowed,
+    /// The flow table is full.
+    TableFull,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+struct FlowKey {
+    proto: Proto,
+    local: Ipv4Addr,
+    local_port: u16,
+    remote: Ipv4Addr,
+    remote_port: u16,
+}
+
+/// The parts of an IPv4 packet the filter looks at.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Meta {
+    proto: Proto,
+    src: Ipv4Addr,
+    dst: Ipv4Addr,
+    /// Source and destination ports, or ICMP echo id twice. `None` for
+    /// non-first fragments and protocols without ports.
+    ports: Option<(u16, u16)>,
+    tcp_fin_or_rst: bool,
+    /// For ICMP errors: the flow key of the packet that caused the error,
+    /// seen from the side that sent that packet.
+    icmp_error_of: Option<FlowKey>,
+}
+
+fn parse(p: &[u8]) -> Option<Meta> {
+    if p.len() < 20 || p[0] >> 4 != 4 {
+        return None;
+    }
+    let ihl = usize::from(p[0] & 0x0f) * 4;
+    if ihl < 20 || p.len() < ihl {
+        return None;
+    }
+    let proto = Proto::from_number(p[9]);
+    let src = Ipv4Addr::new(p[12], p[13], p[14], p[15]);
+    let dst = Ipv4Addr::new(p[16], p[17], p[18], p[19]);
+    let frag_offset = u16::from_be_bytes([p[6], p[7]]) & 0x1fff;
+    let l4 = &p[ihl..];
+    let mut m = Meta {
+        proto,
+        src,
+        dst,
+        ports: None,
+        tcp_fin_or_rst: false,
+        icmp_error_of: None,
+    };
+    if frag_offset != 0 {
+        return Some(m);
+    }
+    match proto {
+        Proto::Tcp | Proto::Udp => {
+            if l4.len() < 4 {
+                return None;
+            }
+            m.ports = Some((
+                u16::from_be_bytes([l4[0], l4[1]]),
+                u16::from_be_bytes([l4[2], l4[3]]),
+            ));
+            if proto == Proto::Tcp {
+                if l4.len() < 14 {
+                    return None;
+                }
+                m.tcp_fin_or_rst = l4[13] & 0x05 != 0;
+            }
+        }
+        Proto::Icmp => {
+            if l4.len() < 8 {
+                return None;
+            }
+            match l4[0] {
+                // echo request / reply: the identifier pairs them
+                0 | 8 => {
+                    let id = u16::from_be_bytes([l4[4], l4[5]]);
+                    m.ports = Some((id, id));
+                }
+                // destination unreachable, time exceeded: carry the header
+                // of the packet that caused them
+                3 | 11 => {
+                    let inner =
+                        parse(&l4[8..]).filter(|i| i.ports.is_some() || i.proto != Proto::Icmp)?;
+                    let (sp, dp) = inner.ports.unwrap_or((0, 0));
+                    m.icmp_error_of = Some(FlowKey {
+                        proto: inner.proto,
+                        local: inner.src,
+                        local_port: sp,
+                        remote: inner.dst,
+                        remote_port: dp,
+                    });
+                }
+                _ => {}
+            }
+        }
+        Proto::Other(_) => {}
+    }
+    Some(m)
+}
+
+fn allowed(acl: &[(Ipv4Net, Vec<Port>)], m: &Meta) -> bool {
+    let dport = m.ports.map(|(_, d)| d);
+    acl.iter().any(|(net, ports)| {
+        net.contains(m.dst)
+            && ports.iter().any(|p| {
+                if m.ports.is_none() && matches!(m.proto, Proto::Tcp | Proto::Udp) {
+                    // a later fragment: only "any" can vouch for it
+                    *p == Port::Any
+                } else {
+                    p.matches(m.proto, dport)
+                }
+            })
+    })
+}
+
+/// The per-device packet filter.
+#[derive(Debug)]
+pub struct PacketFilter<K> {
+    acl: HashMap<K, PeerAcl>,
+    flows: HashMap<(K, FlowKey), Instant>,
+    last_sweep: Option<Instant>,
+}
+
+impl<K: Hash + Eq + Clone> Default for PacketFilter<K> {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl<K: Hash + Eq + Clone> PacketFilter<K> {
+    /// An empty filter: everything is dropped.
+    pub fn new() -> Self {
+        Self {
+            acl: HashMap::new(),
+            flows: HashMap::new(),
+            last_sweep: None,
+        }
+    }
+
+    /// Replaces the access lists, for example after a new network map.
+    /// Open flows that the new lists no longer allow are closed, so revoking
+    /// access also cuts connections that are already established.
+    pub fn set_acls(&mut self, acl: HashMap<K, PeerAcl>) {
+        self.acl = acl;
+        let acl = &self.acl;
+        self.flows.retain(|(peer, k), _| {
+            let Some(a) = acl.get(peer) else {
+                return false;
+            };
+            let m = Meta {
+                proto: k.proto,
+                src: k.local,
+                dst: k.remote,
+                ports: Some((k.local_port, k.remote_port)),
+                tcp_fin_or_rst: false,
+                icmp_error_of: None,
+            };
+            let rev = Meta {
+                src: k.remote,
+                dst: k.local,
+                ports: Some((k.remote_port, k.local_port)),
+                ..m
+            };
+            allowed(&a.outbound, &m) || allowed(&a.inbound, &rev)
+        });
+    }
+
+    /// Number of open flows.
+    pub fn flow_count(&self) -> usize {
+        self.flows.len()
+    }
+
+    /// Checks a packet this device wants to send to `peer`.
+    pub fn outbound(&mut self, peer: &K, pkt: &[u8], now: Instant) -> Result<(), Drop> {
+        self.check(peer, pkt, now, true)
+    }
+
+    /// Checks a packet that arrived from `peer`. The caller has already
+    /// checked that the source address belongs to that peer.
+    pub fn inbound(&mut self, peer: &K, pkt: &[u8], now: Instant) -> Result<(), Drop> {
+        self.check(peer, pkt, now, false)
+    }
+
+    fn check(&mut self, peer: &K, pkt: &[u8], now: Instant, out: bool) -> Result<(), Drop> {
+        self.sweep(now);
+        let m = parse(pkt).ok_or(Drop::Malformed)?;
+        let (local, remote) = if out { (m.src, m.dst) } else { (m.dst, m.src) };
+        let (lp, rp) = match m.ports {
+            Some((s, d)) if out => (s, d),
+            Some((s, d)) => (d, s),
+            None => (0, 0),
+        };
+        let key = FlowKey {
+            proto: m.proto,
+            local,
+            local_port: lp,
+            remote,
+            remote_port: rp,
+        };
+        let ttl = |m: &Meta| match m.proto {
+            Proto::Tcp if m.tcp_fin_or_rst => TCP_CLOSING,
+            Proto::Tcp => TCP_IDLE,
+            Proto::Icmp => ICMP_IDLE,
+            _ => UDP_IDLE,
+        };
+
+        // an ICMP error about a flow we know passes
+        if let Some(orig) = m.icmp_error_of {
+            let orig = if out {
+                // we report an error about a packet the peer sent us
+                FlowKey {
+                    local: orig.remote,
+                    local_port: orig.remote_port,
+                    remote: orig.local,
+                    remote_port: orig.local_port,
+                    ..orig
+                }
+            } else {
+                orig
+            };
+            return if self
+                .flows
+                .get(&(peer.clone(), orig))
+                .is_some_and(|exp| *exp > now)
+            {
+                Ok(())
+            } else {
+                Err(Drop::NotAllowed)
+            };
+        }
+
+        if m.ports.is_some()
+            && let Some(exp) = self.flows.get_mut(&(peer.clone(), key))
+            && *exp > now
+        {
+            *exp = now + ttl(&m);
+            return Ok(());
+        }
+        let acl = self.acl.get(peer).ok_or(Drop::NotAllowed)?;
+        let list = if out { &acl.outbound } else { &acl.inbound };
+        if !allowed(list, &m) {
+            return Err(Drop::NotAllowed);
+        }
+        if m.ports.is_some() && !m.tcp_fin_or_rst {
+            let k = (peer.clone(), key);
+            if self.flows.len() >= MAX_FLOWS && !self.flows.contains_key(&k) {
+                return Err(Drop::TableFull);
+            }
+            self.flows.insert(k, now + ttl(&m));
+        }
+        Ok(())
+    }
+
+    fn sweep(&mut self, now: Instant) {
+        if self
+            .last_sweep
+            .is_some_and(|t| now.saturating_duration_since(t) < SWEEP_EVERY)
+            && self.flows.len() < MAX_FLOWS
+        {
+            return;
+        }
+        self.last_sweep = Some(now);
+        self.flows.retain(|_, exp| *exp > now);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const ME: Ipv4Addr = Ipv4Addr::new(100, 64, 0, 1);
+    const PEER: Ipv4Addr = Ipv4Addr::new(100, 64, 0, 2);
+
+    fn ip(proto: u8, src: Ipv4Addr, dst: Ipv4Addr, l4: &[u8]) -> Vec<u8> {
+        let mut p = vec![0u8; 20];
+        p[0] = 0x45;
+        let total = (20 + l4.len()) as u16;
+        p[2..4].copy_from_slice(&total.to_be_bytes());
+        p[8] = 64;
+        p[9] = proto;
+        p[12..16].copy_from_slice(&src.octets());
+        p[16..20].copy_from_slice(&dst.octets());
+        p.extend_from_slice(l4);
+        p
+    }
+
+    fn tcp(src: Ipv4Addr, sp: u16, dst: Ipv4Addr, dp: u16, flags: u8) -> Vec<u8> {
+        let mut l4 = vec![0u8; 20];
+        l4[0..2].copy_from_slice(&sp.to_be_bytes());
+        l4[2..4].copy_from_slice(&dp.to_be_bytes());
+        l4[12] = 0x50;
+        l4[13] = flags;
+        ip(6, src, dst, &l4)
+    }
+
+    fn udp(src: Ipv4Addr, sp: u16, dst: Ipv4Addr, dp: u16) -> Vec<u8> {
+        let mut l4 = vec![0u8; 8];
+        l4[0..2].copy_from_slice(&sp.to_be_bytes());
+        l4[2..4].copy_from_slice(&dp.to_be_bytes());
+        ip(17, src, dst, &l4)
+    }
+
+    fn echo(src: Ipv4Addr, dst: Ipv4Addr, reply: bool, id: u16) -> Vec<u8> {
+        let mut l4 = vec![0u8; 8];
+        l4[0] = if reply { 0 } else { 8 };
+        l4[4..6].copy_from_slice(&id.to_be_bytes());
+        ip(1, src, dst, &l4)
+    }
+
+    fn filter(out: &[&str], inb: &[&str]) -> PacketFilter<u8> {
+        let ports = |v: &[&str]| v.iter().map(|s| s.parse().unwrap()).collect::<Vec<Port>>();
+        let mut f = PacketFilter::new();
+        f.set_acls(HashMap::from([(
+            7u8,
+            PeerAcl {
+                outbound: vec![(Ipv4Net::host(PEER), ports(out))],
+                inbound: vec![(Ipv4Net::host(ME), ports(inb))],
+            },
+        )]));
+        f
+    }
+
+    #[test]
+    fn outbound_grant_lets_replies_back_only() {
+        let now = Instant::now();
+        let mut f = filter(&["tcp:5432"], &[]);
+        assert_eq!(
+            f.outbound(&7, &tcp(ME, 40000, PEER, 5432, 0x02), now),
+            Ok(())
+        );
+        assert_eq!(
+            f.inbound(&7, &tcp(PEER, 5432, ME, 40000, 0x12), now),
+            Ok(())
+        );
+        // the peer may not open its own connection back
+        assert_eq!(
+            f.inbound(&7, &tcp(PEER, 5432, ME, 22, 0x02), now),
+            Err(Drop::NotAllowed)
+        );
+        // nor may we reach other ports
+        assert_eq!(
+            f.outbound(&7, &tcp(ME, 40001, PEER, 22, 0x02), now),
+            Err(Drop::NotAllowed)
+        );
+        // unknown peer
+        assert_eq!(
+            f.outbound(&9, &tcp(ME, 40000, PEER, 5432, 0x02), now),
+            Err(Drop::NotAllowed)
+        );
+    }
+
+    #[test]
+    fn inbound_grant_lets_replies_out() {
+        let now = Instant::now();
+        let mut f = filter(&[], &["udp:53"]);
+        assert_eq!(f.inbound(&7, &udp(PEER, 5555, ME, 53), now), Ok(()));
+        assert_eq!(f.outbound(&7, &udp(ME, 53, PEER, 5555), now), Ok(()));
+        assert_eq!(
+            f.outbound(&7, &udp(ME, 53, PEER, 5556), now),
+            Err(Drop::NotAllowed)
+        );
+    }
+
+    #[test]
+    fn flows_expire() {
+        let now = Instant::now();
+        let mut f = filter(&["udp:9"], &[]);
+        f.outbound(&7, &udp(ME, 1000, PEER, 9), now).unwrap();
+        let later = now + UDP_IDLE + Duration::from_secs(1);
+        assert_eq!(
+            f.inbound(&7, &udp(PEER, 9, ME, 1000), later),
+            Err(Drop::NotAllowed)
+        );
+    }
+
+    #[test]
+    fn icmp_echo_and_errors() {
+        let now = Instant::now();
+        let mut f = filter(&["icmp", "udp:9"], &[]);
+        f.outbound(&7, &echo(ME, PEER, false, 77), now).unwrap();
+        assert_eq!(f.inbound(&7, &echo(PEER, ME, true, 77), now), Ok(()));
+        assert_eq!(
+            f.inbound(&7, &echo(PEER, ME, false, 78), now),
+            Err(Drop::NotAllowed),
+            "peer may not ping us"
+        );
+        // port unreachable for a UDP flow we opened
+        let sent = udp(ME, 1000, PEER, 9);
+        f.outbound(&7, &sent, now).unwrap();
+        let mut l4 = vec![3u8, 3, 0, 0, 0, 0, 0, 0];
+        l4.extend_from_slice(&sent[..28]);
+        assert_eq!(f.inbound(&7, &ip(1, PEER, ME, &l4), now), Ok(()));
+        // an error about a flow that never existed
+        let mut l4 = vec![3u8, 3, 0, 0, 0, 0, 0, 0];
+        l4.extend_from_slice(&udp(ME, 1001, PEER, 9)[..28]);
+        assert_eq!(
+            f.inbound(&7, &ip(1, PEER, ME, &l4), now),
+            Err(Drop::NotAllowed)
+        );
+    }
+
+    #[test]
+    fn new_acls_cut_existing_flows() {
+        let now = Instant::now();
+        let mut f = filter(&["tcp:22"], &[]);
+        f.outbound(&7, &tcp(ME, 40000, PEER, 22, 0x02), now)
+            .unwrap();
+        assert_eq!(f.flow_count(), 1);
+        f.set_acls(HashMap::new());
+        assert_eq!(f.flow_count(), 0);
+        assert_eq!(
+            f.inbound(&7, &tcp(PEER, 22, ME, 40000, 0x12), now),
+            Err(Drop::NotAllowed)
+        );
+    }
+
+    #[test]
+    fn fragments_and_junk() {
+        let now = Instant::now();
+        let mut f = filter(&["tcp:22"], &[]);
+        let mut frag = tcp(ME, 40000, PEER, 22, 0x02);
+        frag[6..8].copy_from_slice(&10u16.to_be_bytes());
+        assert_eq!(f.outbound(&7, &frag, now), Err(Drop::NotAllowed));
+        assert_eq!(f.outbound(&7, &[0x60; 40], now), Err(Drop::Malformed));
+        assert_eq!(f.outbound(&7, &[0x45; 10], now), Err(Drop::Malformed));
+        let mut f = filter(&["any"], &[]);
+        assert_eq!(f.outbound(&7, &frag, now), Ok(()));
+    }
+}
