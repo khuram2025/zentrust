@@ -1,11 +1,12 @@
 //! Database access.
 
+use crate::schedule::Schedule;
 use crate::util::{ip_from_db, ip_to_db, now};
 use sqlx::PgPool;
 use std::collections::{BTreeMap, BTreeSet};
 use std::net::Ipv4Addr;
 use uuid::Uuid;
-use zt_policy::{Ipv4Net, Rule};
+use zt_policy::{Action, Ipv4Net, Rule};
 use zt_wire::Key32;
 
 /// Embedded schema migrations.
@@ -32,6 +33,13 @@ pub struct DeviceRow {
     pub created_at: i64,
     pub approved_at: Option<i64>,
     pub last_seen: Option<i64>,
+    pub quarantined: bool,
+    pub quarantine_reason: String,
+    pub posture: serde_json::Value,
+    pub posture_at: Option<i64>,
+    pub client_version: String,
+    pub advertised_routes: Vec<String>,
+    pub approved_routes: Vec<String>,
 }
 
 impl DeviceRow {
@@ -80,7 +88,7 @@ pub async fn connect(url: &str) -> anyhow::Result<PgPool> {
 #[macro_export]
 macro_rules! device_cols {
     () => {
-        "id, name, user_id, os, wg_key, disco_key, identity_key, overlay_ip, tags, state, setup_key_id, created_at, approved_at, last_seen"
+        "id, name, user_id, os, wg_key, disco_key, identity_key, overlay_ip, tags, state, setup_key_id, created_at, approved_at, last_seen, quarantined, quarantine_reason, posture, posture_at, client_version, advertised_routes, approved_routes"
     };
 }
 
@@ -146,57 +154,112 @@ pub async fn user(db: &PgPool, id: Uuid) -> sqlx::Result<Option<UserRow>> {
     .await
 }
 
-/// Rules in evaluation order.
-pub async fn rules(db: &PgPool) -> sqlx::Result<Vec<(Rule, i32)>> {
-    #[derive(sqlx::FromRow)]
-    struct Row {
-        id: Uuid,
-        name: String,
-        enabled: bool,
-        position: i32,
-        src: Vec<String>,
-        dst: Vec<String>,
-        ports: Vec<String>,
-    }
-    let rows: Vec<Row> =
-        sqlx::query_as(
-            "SELECT id, name, enabled, position, src, dst, ports FROM rules ORDER BY position, created_at",
-        )
-        .fetch_all(db)
-        .await?;
-    Ok(rows
-        .into_iter()
-        .map(
-            |Row {
-                 id,
-                 name,
-                 enabled,
-                 position: pos,
-                 src,
-                 dst,
-                 ports,
-             }| {
-                // stored values were validated on write; skip anything that no
-                // longer parses rather than widen access
-                let rule = Rule {
-                    id,
-                    name,
-                    enabled,
-                    src: src.iter().filter_map(|s| s.parse().ok()).collect(),
-                    dst: dst.iter().filter_map(|s| s.parse().ok()).collect(),
-                    ports: ports.iter().filter_map(|s| s.parse().ok()).collect(),
-                };
-                (rule, pos)
+/// A rule as stored.
+#[derive(Clone, Debug, sqlx::FromRow, serde::Serialize)]
+pub struct RuleRow {
+    pub id: Uuid,
+    pub name: String,
+    pub enabled: bool,
+    pub position: i32,
+    pub src: Vec<String>,
+    pub dst: Vec<String>,
+    pub ports: Vec<String>,
+    pub action: String,
+    pub schedule: Option<serde_json::Value>,
+    pub valid_from: Option<i64>,
+    pub valid_until: Option<i64>,
+    pub require_posture: Vec<String>,
+    pub remediation: bool,
+    pub requestable: bool,
+    pub max_request_minutes: i32,
+}
+
+/// Column list matching [`RuleRow`].
+#[macro_export]
+macro_rules! rule_cols {
+    () => {
+        "id, name, enabled, position, src, dst, ports, action, schedule, valid_from, valid_until, require_posture, remediation, requestable, max_request_minutes"
+    };
+}
+
+impl RuleRow {
+    /// The policy form of the rule, ignoring time. Stored values were
+    /// validated on write; anything that no longer parses is skipped rather
+    /// than widening access (a rule left with no sources grants nothing).
+    pub fn to_policy(&self) -> Rule {
+        Rule {
+            id: self.id,
+            name: self.name.clone(),
+            enabled: self.enabled,
+            src: self.src.iter().filter_map(|s| s.parse().ok()).collect(),
+            dst: self.dst.iter().filter_map(|s| s.parse().ok()).collect(),
+            ports: self.ports.iter().filter_map(|s| s.parse().ok()).collect(),
+            action: if self.action == "isolate" {
+                Action::Isolate
+            } else {
+                Action::Allow
             },
-        )
-        .collect())
+            until: None,
+            require_posture: self.require_posture.clone(),
+            remediation: self.remediation,
+            for_user: None,
+        }
+    }
+
+    pub fn schedule(&self) -> Option<Result<Schedule, String>> {
+        self.schedule
+            .as_ref()
+            .map(|v| serde_json::from_value(v.clone()).map_err(|e| e.to_string()))
+    }
+}
+
+/// Rules in evaluation order.
+pub async fn rules<'e, E: sqlx::PgExecutor<'e>>(db: E) -> sqlx::Result<Vec<RuleRow>> {
+    sqlx::query_as(concat!(
+        "SELECT ",
+        rule_cols!(),
+        " FROM rules ORDER BY position, created_at"
+    ))
+    .fetch_all(db)
+    .await
+}
+
+/// A posture check as stored.
+#[derive(Clone, Debug, sqlx::FromRow, serde::Serialize, serde::Deserialize)]
+pub struct PostureRow {
+    pub name: String,
+    #[serde(default)]
+    pub description: String,
+    #[serde(default)]
+    pub platforms: Vec<String>,
+    pub spec: serde_json::Value,
+    #[serde(default)]
+    pub required: bool,
+}
+
+pub async fn posture_checks<'e, E: sqlx::PgExecutor<'e>>(db: E) -> sqlx::Result<Vec<PostureRow>> {
+    sqlx::query_as(
+        "SELECT name, description, platforms, spec, required FROM posture_checks ORDER BY name",
+    )
+    .fetch_all(db)
+    .await
+}
+
+/// An approved just-in-time grant that has not expired.
+#[derive(Clone, Debug, sqlx::FromRow)]
+pub struct ActiveGrant {
+    pub rule_id: Uuid,
+    pub user_id: Uuid,
+    pub expires_at: i64,
 }
 
 /// Everything policy compilation needs, read in one transaction.
 pub struct Snapshot {
     pub devices: BTreeMap<Uuid, DeviceRow>,
     pub groups_of: BTreeMap<Uuid, BTreeSet<String>>,
-    pub rules: Vec<Rule>,
+    pub rules: Vec<RuleRow>,
+    pub posture: Vec<PostureRow>,
+    pub grants: Vec<ActiveGrant>,
 }
 
 pub async fn snapshot(db: &PgPool) -> sqlx::Result<Snapshot> {
@@ -215,8 +278,15 @@ pub async fn snapshot(db: &PgPool) -> sqlx::Result<Snapshot> {
     let disabled: Vec<Uuid> = sqlx::query_scalar("SELECT id FROM users WHERE disabled")
         .fetch_all(&mut *tx)
         .await?;
+    let rules = rules(&mut *tx).await?;
+    let posture = posture_checks(&mut *tx).await?;
+    let grants: Vec<ActiveGrant> = sqlx::query_as(
+        "SELECT rule_id, user_id, expires_at FROM access_requests WHERE state = 'approved' AND expires_at > $1",
+    )
+    .bind(now())
+    .fetch_all(&mut *tx)
+    .await?;
     tx.commit().await?;
-    let rules = rules(db).await?.into_iter().map(|(r, _)| r).collect();
     let mut groups_of: BTreeMap<Uuid, BTreeSet<String>> = BTreeMap::new();
     for (g, u) in members {
         groups_of.entry(u).or_default().insert(g);
@@ -231,6 +301,8 @@ pub async fn snapshot(db: &PgPool) -> sqlx::Result<Snapshot> {
         devices,
         groups_of,
         rules,
+        posture,
+        grants,
     })
 }
 
@@ -247,7 +319,11 @@ pub async fn allocate_ip(db: &PgPool, net: Ipv4Net) -> anyhow::Result<Ipv4Addr> 
     for off in 1..size.saturating_sub(1) {
         let ip = Ipv4Addr::from(base + off as u32);
         let last = ip.octets()[3];
-        if last == 0 || last == 255 || used.contains(&ip_to_db(ip)) {
+        if last == 0
+            || last == 255
+            || ip == zt_wire::control::DNS_IP
+            || used.contains(&ip_to_db(ip))
+        {
             continue;
         }
         return Ok(ip);
@@ -278,6 +354,16 @@ pub struct Settings {
     pub session_idle_secs: i64,
     /// And after this long regardless.
     pub session_max_secs: i64,
+    /// How often devices run posture checks.
+    pub posture_interval_secs: u64,
+    /// Answer DNS for device names inside the mesh.
+    pub dns_enabled: bool,
+    /// Domain for device names, such as `zt.internal`.
+    pub dns_domain: String,
+    /// Longest just-in-time grant anyone may approve, in minutes.
+    pub max_request_minutes: i32,
+    /// Forward the audit log to a SIEM.
+    pub siem: Option<crate::siem::SiemConfig>,
 }
 
 impl Default for Settings {
@@ -288,6 +374,11 @@ impl Default for Settings {
             map_ttl_secs: 12 * 3600,
             session_idle_secs: 30 * 60,
             session_max_secs: 12 * 3600,
+            posture_interval_secs: 300,
+            dns_enabled: true,
+            dns_domain: "zt.internal".into(),
+            max_request_minutes: 8 * 60,
+            siem: None,
         }
     }
 }

@@ -10,6 +10,7 @@ use tracing::{info, warn};
 use zt_node::control::{self, Enrolment, Stopped};
 use zt_node::keys::DeviceKeys;
 use zt_node::node::{self, NodeConfig, OVERLAY_MTU};
+use zt_node::os;
 use zt_wire::control::EnrolMethod;
 
 #[cfg(windows)]
@@ -69,6 +70,13 @@ enum Cmd {
         /// Never use a direct path (diagnostics).
         #[arg(long)]
         relay_only: bool,
+        /// Offer to route this network for other devices (repeat for
+        /// several). An administrator must approve each route. Linux only.
+        #[arg(long = "advertise-route")]
+        advertise_routes: Vec<zt_policy::Ipv4Net>,
+        /// Do not configure split DNS for the mesh domain.
+        #[arg(long)]
+        no_dns: bool,
     },
     /// Print the status the running node last wrote.
     Status,
@@ -119,15 +127,29 @@ fn os_description() -> String {
     base
 }
 
-async fn run_up(
-    args: &Args,
+struct UpOpts {
     port: u16,
-    tun_name: &str,
+    tun_name: String,
     status_file: Option<PathBuf>,
     no_local_candidates: bool,
     relay_only: bool,
-) -> Result<()> {
+    advertise_routes: Vec<zt_policy::Ipv4Net>,
+    no_dns: bool,
+}
+
+async fn run_up(args: &Args, o: UpOpts) -> Result<()> {
+    let UpOpts {
+        port,
+        tun_name,
+        status_file,
+        no_local_candidates,
+        relay_only,
+        advertise_routes,
+        no_dns,
+    } = o;
+    let tun_name = tun_name.as_str();
     let enr = Enrolment::load(&args.state_dir)?;
+    let overlay_net = enr.overlay_net;
     let keys = load_keys(&args.state_dir.join("node.key"), args.tpm.as_deref())?;
     let dev = tun_rs::DeviceBuilder::new()
         .name(tun_name)
@@ -154,7 +176,43 @@ async fn run_up(
         handle.candidates.clone(),
         handle.control.clone(),
         Some(args.state_dir.join("map.json")),
+        advertise_routes.clone(),
     ));
+
+    let gateway = !advertise_routes.is_empty();
+    if gateway {
+        os::enable_gateway(tun_name, overlay_net, &advertise_routes);
+    }
+    // keep operating system routes and split DNS in step with the map
+    let mut routes_rx = handle.routes.clone();
+    let mut dns_rx = handle.dns_domain.clone();
+    let tun_os = tun_name.to_string();
+    let os_task = tokio::spawn(async move {
+        let mut current: Vec<zt_policy::Ipv4Net> = Vec::new();
+        let mut domain: Option<String> = None;
+        loop {
+            let want = routes_rx.borrow_and_update().clone();
+            if want != current {
+                let (t, old, new) = (tun_os.clone(), current.clone(), want.clone());
+                let _ = tokio::task::spawn_blocking(move || os::sync_routes(&t, &old, &new)).await;
+                current = want;
+            }
+            let d = if no_dns {
+                None
+            } else {
+                dns_rx.borrow_and_update().clone()
+            };
+            if d != domain {
+                let (t, dd) = (tun_os.clone(), d.clone());
+                let _ = tokio::task::spawn_blocking(move || os::set_dns(&t, dd.as_deref())).await;
+                domain = d;
+            }
+            tokio::select! {
+                r = routes_rx.changed() => if r.is_err() { break },
+                r = dns_rx.changed() => if r.is_err() { break },
+            }
+        }
+    });
 
     let reader = dev.clone();
     let from_os = handle.from_os.clone();
@@ -183,18 +241,27 @@ async fn run_up(
         }
     });
 
-    tokio::select! {
+    let result = tokio::select! {
         r = control => {
             if let Ok(Stopped::Revoked) = r {
-                anyhow::bail!("this device was revoked by an administrator; enrol it again to rejoin");
+                Err(anyhow::anyhow!("this device was revoked by an administrator; enrol it again to rejoin"))
+            } else {
+                Err(anyhow::anyhow!("control loop stopped"))
             }
-            anyhow::bail!("control loop stopped");
         }
         _ = tokio::signal::ctrl_c() => {
             info!("shutting down");
             Ok(())
         }
+    };
+    os_task.abort();
+    if !no_dns {
+        os::set_dns(tun_name, None);
     }
+    if gateway {
+        os::disable_gateway();
+    }
+    result
 }
 
 #[tokio::main]
@@ -256,14 +323,20 @@ async fn main() -> Result<()> {
             status_file,
             no_local_candidates,
             relay_only,
+            advertise_routes,
+            no_dns,
         } => {
             run_up(
                 &args,
-                *port,
-                tun_name,
-                status_file.clone(),
-                *no_local_candidates,
-                *relay_only,
+                UpOpts {
+                    port: *port,
+                    tun_name: tun_name.clone(),
+                    status_file: status_file.clone(),
+                    no_local_candidates: *no_local_candidates,
+                    relay_only: *relay_only,
+                    advertise_routes: advertise_routes.clone(),
+                    no_dns: *no_dns,
+                },
             )
             .await
         }

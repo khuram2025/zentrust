@@ -322,3 +322,272 @@ async fn repeated_failures_lock_the_account() {
     assert_eq!(s, 403, "{e}");
     ctl.abort();
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn zero_trust_controls_over_the_api() {
+    let Some(db) = testing::fresh_database().await else {
+        return;
+    };
+    let ctl = testing::controller(db.clone()).await;
+    zt_controller::create_user(&db, "owner", "correct horse 123", Some("owner"))
+        .await
+        .unwrap();
+    let (mut owner, _) = sign_in_with_new_totp(&ctl, "owner", "correct horse 123").await;
+    assert_eq!(
+        owner.post("/api/groups", json!({ "name": "eng" })).await.0,
+        201
+    );
+    let (s, u) = owner
+        .post(
+            "/api/users",
+            json!({ "username": "dev", "groups": ["eng"] }),
+        )
+        .await;
+    assert_eq!(s, 200, "{u}");
+    let dev_id = u["id"].as_str().unwrap().to_string();
+    let temp = u["temporary_password"].as_str().unwrap().to_string();
+    let mut dev = Client::new(&ctl);
+    dev.post("/api/login", json!({ "username": "dev", "password": temp }))
+        .await;
+    dev.post(
+        "/api/me/password",
+        json!({ "current": temp, "new": "another phrase 77" }),
+    )
+    .await;
+    let (mut dev, _) = sign_in_with_new_totp(&ctl, "dev", "another phrase 77").await;
+
+    // posture checks are validated
+    let (s, e) = owner
+        .post(
+            "/api/posture-checks",
+            json!({ "name": "edr", "spec": { "kind": "process", "names": ["falcon-sensor"] }, "required": true }),
+        )
+        .await;
+    assert_eq!(s, 201, "{e}");
+    for bad in [
+        json!({ "name": "x", "spec": { "kind": "file", "path": "relative" } }),
+        json!({ "name": "x", "spec": { "kind": "process", "names": [] } }),
+        json!({ "name": "x y", "spec": { "kind": "firewall" } }),
+        json!({ "name": "x", "spec": { "kind": "firewall" }, "platforms": ["beos"] }),
+        json!({ "name": "x", "spec": { "kind": "teleport" } }),
+    ] {
+        assert_eq!(
+            owner.post("/api/posture-checks", bad.clone()).await.0,
+            400,
+            "{bad}"
+        );
+    }
+
+    // rules: schedules, posture, isolation and networks are validated
+    let office = json!({ "tz": "Asia/Riyadh", "windows": [{ "days": ["sun","mon","tue","wed","thu"], "start": "08:00", "end": "17:00" }] });
+    let (s, e) = owner
+        .post("/api/rules", json!({ "name": "office", "src": ["group:eng"], "dst": ["tag:web"], "ports": ["tcp:443"], "schedule": office, "require_posture": ["edr"] }))
+        .await;
+    assert_eq!(s, 200, "{e}");
+    for bad in [
+        json!({ "name": "b", "src": ["*"], "dst": ["*"], "ports": ["any"], "schedule": { "tz": "Nowhere/City", "windows": [{ "days": ["mon"], "start": "08:00", "end": "09:00" }] } }),
+        json!({ "name": "b", "src": ["*"], "dst": ["*"], "ports": ["any"], "require_posture": ["unknown"] }),
+        json!({ "name": "b", "src": ["net:10.0.0.0/8"], "dst": ["*"], "ports": ["any"] }),
+        json!({ "name": "b", "src": ["*"], "dst": ["*"], "action": "isolate", "requestable": true }),
+        json!({ "name": "b", "src": ["*"], "dst": ["*"], "ports": ["any"], "valid_from": 200, "valid_until": 100 }),
+    ] {
+        assert_eq!(owner.post("/api/rules", bad.clone()).await.0, 400, "{bad}");
+    }
+    let (s, _) = owner
+        .post("/api/rules", json!({ "name": "isolate eng", "src": ["group:eng"], "dst": ["group:eng"], "action": "isolate" }))
+        .await;
+    assert_eq!(s, 200);
+    let (s, r) = owner
+        .post("/api/rules", json!({ "name": "ssh to db", "src": ["group:eng"], "dst": ["tag:db"], "ports": ["tcp:22"], "requestable": true, "max_request_minutes": 60 }))
+        .await;
+    assert_eq!(s, 200);
+    let ssh = r["id"].as_str().unwrap().to_string();
+    let (_, rules) = owner.get("/api/rules").await;
+    let statuses: Vec<&str> = rules
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|r| r["status"].as_str().unwrap())
+        .collect();
+    assert!(statuses.contains(&"requestable"), "{rules}");
+
+    // just-in-time access: request, limits, approval by someone else
+    let (_, can) = dev.get("/api/me/requestable").await;
+    assert_eq!(can[0]["id"], ssh.as_str(), "{can}");
+    assert_eq!(
+        owner
+            .post(
+                "/api/me/requests",
+                json!({ "rule_id": ssh, "minutes": 30, "reason": "x" })
+            )
+            .await
+            .0,
+        403,
+        "the owner is not in eng"
+    );
+    assert_eq!(
+        dev.post(
+            "/api/me/requests",
+            json!({ "rule_id": ssh, "minutes": 120, "reason": "fix" })
+        )
+        .await
+        .0,
+        400
+    );
+    let (s, req) = dev
+        .post(
+            "/api/me/requests",
+            json!({ "rule_id": ssh, "minutes": 30, "reason": "fix the replica" }),
+        )
+        .await;
+    assert_eq!(s, 200, "{req}");
+    let req = req["id"].as_str().unwrap().to_string();
+    assert_eq!(
+        dev.post(
+            "/api/me/requests",
+            json!({ "rule_id": ssh, "minutes": 30, "reason": "again" })
+        )
+        .await
+        .0,
+        409
+    );
+    assert_eq!(
+        dev.post(&format!("/api/requests/{req}/approve"), json!({}))
+            .await
+            .0,
+        403
+    );
+    let grants = |ctl: &zt_controller::Running| {
+        let db = ctl.app.db.clone();
+        async move {
+            let snap = zt_controller::db::snapshot(&db).await.unwrap();
+            let inputs = zt_controller::policy::build(
+                &snap,
+                300,
+                &Default::default(),
+                zt_controller::util::now(),
+            );
+            inputs
+                .rules
+                .into_iter()
+                .filter(|r| r.for_user.is_some())
+                .collect::<Vec<_>>()
+        }
+    };
+    assert!(grants(&ctl).await.is_empty(), "pending grants nothing");
+    assert_eq!(
+        owner
+            .post(&format!("/api/requests/{req}/approve"), json!({}))
+            .await
+            .0,
+        204
+    );
+    let g = grants(&ctl).await;
+    assert_eq!(g.len(), 1);
+    assert_eq!(g[0].for_user.unwrap().to_string(), dev_id);
+    let left = g[0].until.unwrap() as i64 - zt_controller::util::now();
+    assert!((1700..=1800).contains(&left), "{left}");
+    let (_, mine) = dev.get("/api/me/requests").await;
+    assert_eq!(mine[0]["state"], "approved");
+    assert_eq!(mine[0]["decided_by"], "owner");
+    // ending it early removes the grant
+    assert_eq!(
+        dev.post(&format!("/api/me/requests/{req}/cancel"), json!({}))
+            .await
+            .0,
+        204
+    );
+    assert!(grants(&ctl).await.is_empty());
+
+    // settings are checked
+    let (_, mut st) = owner.get("/api/settings").await;
+    st["dns_domain"] = json!("Bad_Domain");
+    assert_eq!(
+        owner
+            .call("PUT", "/api/settings", Some(st.clone()), true)
+            .await
+            .0,
+        400
+    );
+    st["dns_domain"] = json!("corp.zt");
+    st["siem"] = json!({ "host": "siem.example", "port": 6514, "tls": true });
+    assert_eq!(
+        owner
+            .call("PUT", "/api/settings", Some(st.clone()), true)
+            .await
+            .0,
+        400
+    );
+    st["siem"] = Value::Null;
+    assert_eq!(
+        owner.call("PUT", "/api/settings", Some(st), true).await.0,
+        204
+    );
+
+    // all of it is in the audit log, and the chain holds
+    let (_, log) = owner.get("/api/audit?limit=200").await;
+    let actions: Vec<&str> = log
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|e| e["action"].as_str().unwrap())
+        .collect();
+    for a in [
+        "posture.create",
+        "access.request",
+        "access.approve",
+        "access.end",
+    ] {
+        assert!(actions.contains(&a), "{a} missing from {actions:?}");
+    }
+    assert_eq!(
+        owner.get("/api/audit/verify").await.1["broken_at"],
+        Value::Null
+    );
+    ctl.abort();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn audit_log_reaches_the_siem() {
+    use tokio::io::AsyncReadExt;
+    let Some(db) = testing::fresh_database().await else {
+        return;
+    };
+    let ctl = testing::controller(db.clone()).await;
+    let siem = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = siem.local_addr().unwrap().port();
+    let mut s = zt_controller::db::settings(&ctl.app.db).await.unwrap();
+    s.siem = Some(zt_controller::siem::SiemConfig {
+        host: "127.0.0.1".into(),
+        port,
+        tls: false,
+        ca_pem: None,
+    });
+    zt_controller::db::save_settings(&ctl.app.db, &s)
+        .await
+        .unwrap();
+    zt_controller::create_user(&db, "owner", "correct horse 123", Some("owner"))
+        .await
+        .unwrap();
+    let (mut conn, _) = tokio::time::timeout(std::time::Duration::from_secs(20), siem.accept())
+        .await
+        .expect("controller connects to the SIEM")
+        .unwrap();
+    let mut got = Vec::new();
+    let mut buf = [0u8; 4096];
+    tokio::time::timeout(std::time::Duration::from_secs(20), async {
+        while !String::from_utf8_lossy(&got).contains("user.create") {
+            let n = conn.read(&mut buf).await.unwrap();
+            assert!(n > 0, "SIEM connection closed");
+            got.extend_from_slice(&buf[..n]);
+        }
+    })
+    .await
+    .expect("audit entry forwarded");
+    let text = String::from_utf8_lossy(&got);
+    let (len, rest) = text.split_once(' ').unwrap();
+    let len: usize = len.parse().unwrap();
+    assert!(rest[..len].starts_with("<110>1 "), "{text}");
+    assert!(text.contains("action=\"user.create\""), "{text}");
+    ctl.abort();
+}

@@ -14,6 +14,6 @@ mod model;
 mod net;
 mod port;
 
-pub use model::{Device, PeerAccess, Rule, Selector, View, compile};
+pub use model::{Action, Device, Grant, PeerAccess, Rule, Selector, View, compile, route_owners};
 pub use net::Ipv4Net;
 pub use port::{Port, Proto};

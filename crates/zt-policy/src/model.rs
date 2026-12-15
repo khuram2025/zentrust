@@ -1,6 +1,7 @@
+use crate::Ipv4Net;
 use crate::Port;
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fmt;
 use std::net::Ipv4Addr;
 use std::str::FromStr;
@@ -8,7 +9,8 @@ use uuid::Uuid;
 
 /// Which devices a rule side covers.
 ///
-/// Written as `*`, `group:NAME`, `tag:NAME`, `user:UUID` or `device:UUID`.
+/// Written as `*`, `group:NAME`, `tag:NAME`, `user:UUID`, `device:UUID` or
+/// `net:CIDR`.
 #[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum Selector {
     /// Every device.
@@ -21,6 +23,8 @@ pub enum Selector {
     User(Uuid),
     /// One device.
     Device(Uuid),
+    /// A network behind a gateway (destinations only).
+    Net(Ipv4Net),
 }
 
 impl Selector {
@@ -32,6 +36,8 @@ impl Selector {
             Selector::Tag(t) => d.tags.contains(t),
             Selector::User(u) => d.user == Some(*u),
             Selector::Device(id) => d.id == *id,
+            // networks are reached through gateways, not matched as devices
+            Selector::Net(_) => false,
         }
     }
 }
@@ -44,6 +50,7 @@ impl fmt::Display for Selector {
             Selector::Tag(t) => write!(f, "tag:{t}"),
             Selector::User(u) => write!(f, "user:{u}"),
             Selector::Device(d) => write!(f, "device:{d}"),
+            Selector::Net(n) => write!(f, "net:{n}"),
         }
     }
 }
@@ -63,7 +70,7 @@ impl FromStr for Selector {
         }
         let (kind, v) = s
             .split_once(':')
-            .ok_or_else(|| format!("{s:?}: expected *, group:, tag:, user: or device:"))?;
+            .ok_or_else(|| format!("{s:?}: expected *, group:, tag:, user:, device: or net:"))?;
         let uuid = |v: &str| Uuid::parse_str(v).map_err(|_| format!("{s:?}: bad id"));
         match kind {
             "group" | "tag" if !valid_name(v) => Err(format!(
@@ -73,6 +80,7 @@ impl FromStr for Selector {
             "tag" => Ok(Selector::Tag(v.to_string())),
             "user" => Ok(Selector::User(uuid(v)?)),
             "device" => Ok(Selector::Device(uuid(v)?)),
+            "net" => Ok(Selector::Net(v.parse().map_err(|e| format!("{s:?}: {e}"))?)),
             _ => Err(format!("{s:?}: unknown selector kind")),
         }
     }
@@ -92,21 +100,72 @@ impl<'de> Deserialize<'de> for Selector {
     }
 }
 
-/// An allow rule. Everything no rule allows is denied.
+/// What a rule does.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Action {
+    /// Allows traffic from `src` to `dst` on `ports`.
+    #[default]
+    Allow,
+    /// Blocks all traffic between `src` and `dst`, in both directions,
+    /// whatever allow rules say. Used to isolate clients from each other.
+    Isolate,
+}
+
+/// A rule. Everything no allow rule allows is denied.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Rule {
     /// Rule id.
     pub id: Uuid,
     /// Name shown to administrators.
     pub name: String,
-    /// Disabled rules allow nothing.
+    /// Disabled rules do nothing. The controller also passes rules that are
+    /// outside their schedule as disabled.
     pub enabled: bool,
     /// Devices that may start connections.
     pub src: Vec<Selector>,
-    /// Devices they may connect to.
+    /// Devices or routed networks they may connect to.
     pub dst: Vec<Selector>,
     /// What they may connect on.
     pub ports: Vec<Port>,
+    /// Allow or isolate.
+    #[serde(default)]
+    pub action: Action,
+    /// Grants from this rule end at this time (Unix seconds) even if the
+    /// device cannot reach the controller for a new map: the end of the
+    /// current schedule window, of the rule's validity, or of a just-in-time
+    /// grant.
+    #[serde(default)]
+    pub until: Option<u64>,
+    /// Source devices must pass these posture checks.
+    #[serde(default)]
+    pub require_posture: Vec<String>,
+    /// The rule also applies to quarantined devices (on both sides), for
+    /// example to reach a patch server.
+    #[serde(default)]
+    pub remediation: bool,
+    /// Only devices of this user are sources (a just-in-time grant).
+    #[serde(default)]
+    pub for_user: Option<Uuid>,
+}
+
+impl Rule {
+    /// A plain allow rule.
+    pub fn allow(name: &str, src: Vec<Selector>, dst: Vec<Selector>, ports: Vec<Port>) -> Self {
+        Self {
+            id: Uuid::new_v4(),
+            name: name.into(),
+            enabled: true,
+            src,
+            dst,
+            ports,
+            action: Action::Allow,
+            until: None,
+            require_posture: Vec::new(),
+            remediation: false,
+            for_user: None,
+        }
+    }
 }
 
 /// What policy needs to know about a device.
@@ -122,17 +181,74 @@ pub struct Device {
     pub groups: BTreeSet<String>,
     /// Device tags.
     pub tags: BTreeSet<String>,
-    /// Only active devices (approved, not revoked or quarantined) get peers.
+    /// Only active devices (approved, not revoked) get peers.
     pub active: bool,
+    /// Quarantined devices only take part in remediation rules.
+    pub quarantined: bool,
+    /// Names of the posture checks the device currently passes.
+    pub posture_ok: BTreeSet<String>,
+    /// Approved subnet routes the device serves as a gateway.
+    pub routes: Vec<Ipv4Net>,
+    /// Connected to the controller now. When several gateways serve the
+    /// same route, a connected one is preferred.
+    pub online: bool,
+}
+
+impl Default for Device {
+    fn default() -> Self {
+        Self {
+            id: Uuid::nil(),
+            ip: Ipv4Addr::UNSPECIFIED,
+            user: None,
+            groups: BTreeSet::new(),
+            tags: BTreeSet::new(),
+            active: false,
+            quarantined: false,
+            posture_ok: BTreeSet::new(),
+            routes: Vec::new(),
+            online: false,
+        }
+    }
+}
+
+/// A destination prefix, what may be opened to it, and until when.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+pub struct Grant {
+    /// Destination prefix.
+    pub net: Ipv4Net,
+    /// Allowed protocols and ports.
+    pub ports: Vec<Port>,
+    /// Unix seconds after which the grant no longer applies. The client
+    /// drops it on its own at that time.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub until: Option<u64>,
 }
 
 /// What may flow between a device and one of its peers.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PeerAccess {
-    /// What this device may open towards the peer.
-    pub outbound: Vec<Port>,
-    /// What the peer may open towards this device.
-    pub inbound: Vec<Port>,
+    /// What this device may open towards the peer (the peer's address or
+    /// networks it routes).
+    pub outbound: Vec<Grant>,
+    /// What the peer may open towards this device (its address or networks
+    /// it routes).
+    pub inbound: Vec<Grant>,
+}
+
+impl PeerAccess {
+    /// Destination prefixes on the peer's side other than its own address:
+    /// routed networks the peer forwards for this device.
+    pub fn routed_nets(&self, peer_ip: Ipv4Addr) -> Vec<Ipv4Net> {
+        let mut v: Vec<Ipv4Net> = self
+            .outbound
+            .iter()
+            .map(|g| g.net)
+            .filter(|n| *n != Ipv4Net::host(peer_ip))
+            .collect();
+        v.sort();
+        v.dedup();
+        v
+    }
 }
 
 /// One device's compiled policy.
@@ -142,46 +258,157 @@ pub struct View {
     pub peers: BTreeMap<Uuid, PeerAccess>,
 }
 
+fn normalise(grants: &mut Vec<Grant>) {
+    let mut by: BTreeMap<(Ipv4Net, Option<u64>), Vec<Port>> = BTreeMap::new();
+    for g in grants.drain(..) {
+        by.entry((g.net, g.until)).or_default().extend(g.ports);
+    }
+    let mut out = Vec::new();
+    let permanent: BTreeMap<Ipv4Net, Vec<Port>> = by
+        .iter()
+        .filter(|((_, u), _)| u.is_none())
+        .map(|((n, _), p)| (*n, p.clone()))
+        .collect();
+    for ((net, until), mut ports) in by {
+        if until.is_some()
+            && let Some(perm) = permanent.get(&net)
+        {
+            // a timed grant adds nothing where a permanent one covers it
+            ports.retain(|p| !perm.iter().any(|q| q.covers(p)));
+        }
+        Port::normalise(&mut ports);
+        if !ports.is_empty() {
+            out.push(Grant { net, ports, until });
+        }
+    }
+    *grants = out;
+}
+
+/// Which gateway serves each advertised route. When several gateways
+/// advertise the same prefix, a connected one wins, then the lowest id.
+pub fn route_owners(devices: &[Device]) -> BTreeMap<Ipv4Net, Uuid> {
+    let mut gws: Vec<&Device> = devices
+        .iter()
+        .filter(|d| d.active && !d.quarantined && !d.routes.is_empty())
+        .collect();
+    gws.sort_by_key(|d| (!d.online, d.id));
+    let mut owners = BTreeMap::new();
+    for g in gws {
+        for r in &g.routes {
+            owners.entry(*r).or_insert(g.id);
+        }
+    }
+    owners
+}
+
 /// Compiles rules into one view per active device. A device appears as a
 /// peer of another only if some enabled rule allows traffic between them in
-/// at least one direction. Replies are not listed; the stateful filter allows
-/// them.
+/// at least one direction and no isolation rule separates them. Replies are
+/// not listed; the stateful filter allows them.
 pub fn compile(rules: &[Rule], devices: &[Device]) -> BTreeMap<Uuid, View> {
     let mut out: BTreeMap<Uuid, View> = devices
         .iter()
         .filter(|d| d.active)
         .map(|d| (d.id, View::default()))
         .collect();
-    for rule in rules.iter().filter(|r| r.enabled && !r.ports.is_empty()) {
-        let pick = |sel: &[Selector]| -> Vec<&Device> {
-            devices
-                .iter()
-                .filter(|d| d.active && sel.iter().any(|s| s.matches(d)))
-                .collect()
-        };
-        let srcs = pick(&rule.src);
-        let dsts = pick(&rule.dst);
-        for s in &srcs {
-            for d in &dsts {
-                if s.id == d.id {
+    let by_id: HashMap<Uuid, &Device> = devices.iter().map(|d| (d.id, d)).collect();
+    let owners = route_owners(devices);
+
+    let isolation: Vec<(HashSet<Uuid>, HashSet<Uuid>)> = rules
+        .iter()
+        .filter(|r| r.enabled && r.action == Action::Isolate)
+        .map(|r| {
+            let set = |sel: &[Selector]| -> HashSet<Uuid> {
+                devices
+                    .iter()
+                    .filter(|d| sel.iter().any(|s| s.matches(d)))
+                    .map(|d| d.id)
+                    .collect()
+            };
+            (set(&r.src), set(&r.dst))
+        })
+        .collect();
+    let isolated = |a: Uuid, b: Uuid| {
+        isolation
+            .iter()
+            .any(|(s, d)| (s.contains(&a) && d.contains(&b)) || (s.contains(&b) && d.contains(&a)))
+    };
+
+    for rule in rules
+        .iter()
+        .filter(|r| r.enabled && r.action == Action::Allow && !r.ports.is_empty())
+    {
+        let usable = |d: &Device| d.active && (rule.remediation || !d.quarantined);
+        let srcs: Vec<&Device> = devices
+            .iter()
+            .filter(|d| {
+                usable(d)
+                    && rule.src.iter().any(|s| s.matches(d))
+                    && rule.for_user.is_none_or(|u| d.user == Some(u))
+                    && rule
+                        .require_posture
+                        .iter()
+                        .all(|c| d.posture_ok.contains(c))
+            })
+            .collect();
+        if srcs.is_empty() {
+            continue;
+        }
+        // destinations: devices (their overlay address) and routed networks
+        // (the gateway that serves them)
+        let mut dsts: Vec<(&Device, Ipv4Net)> = devices
+            .iter()
+            .filter(|d| usable(d) && rule.dst.iter().any(|s| s.matches(d)))
+            .map(|d| (d, Ipv4Net::host(d.ip)))
+            .collect();
+        for sel in &rule.dst {
+            let Selector::Net(want) = sel else { continue };
+            for (route, gw) in &owners {
+                if !route.overlaps(want) {
                     continue;
                 }
+                let Some(g) = by_id.get(gw).copied().filter(|g| usable(g)) else {
+                    continue;
+                };
+                // the smaller of the two prefixes is what is reachable
+                let net = if want.prefix_len() >= route.prefix_len() {
+                    *want
+                } else {
+                    *route
+                };
+                dsts.push((g, net));
+            }
+        }
+        for s in &srcs {
+            for (d, net) in &dsts {
+                if s.id == d.id || isolated(s.id, d.id) {
+                    continue;
+                }
+                let grant = Grant {
+                    net: *net,
+                    ports: rule.ports.clone(),
+                    until: rule.until,
+                };
                 if let Some(v) = out.get_mut(&s.id) {
-                    let acc = v.peers.entry(d.id).or_default();
-                    acc.outbound.extend(rule.ports.iter().copied());
+                    v.peers
+                        .entry(d.id)
+                        .or_default()
+                        .outbound
+                        .push(grant.clone());
                 }
                 if let Some(v) = out.get_mut(&d.id) {
-                    let acc = v.peers.entry(s.id).or_default();
-                    acc.inbound.extend(rule.ports.iter().copied());
+                    v.peers.entry(s.id).or_default().inbound.push(grant);
                 }
             }
         }
     }
     for v in out.values_mut() {
         for acc in v.peers.values_mut() {
-            Port::normalise(&mut acc.outbound);
-            Port::normalise(&mut acc.inbound);
+            normalise(&mut acc.outbound);
+            normalise(&mut acc.inbound);
         }
+        v.peers
+            .retain(|_, a| !a.outbound.is_empty() || !a.inbound.is_empty());
     }
     out
 }
@@ -198,18 +425,21 @@ mod tests {
             groups: groups.iter().map(|s| s.to_string()).collect(),
             tags: tags.iter().map(|s| s.to_string()).collect(),
             active: true,
+            ..Device::default()
         }
     }
 
     fn rule(src: &str, dst: &str, ports: &str) -> Rule {
-        Rule {
-            id: Uuid::new_v4(),
-            name: "r".into(),
-            enabled: true,
-            src: src.split(',').map(|s| s.parse().unwrap()).collect(),
-            dst: dst.split(',').map(|s| s.parse().unwrap()).collect(),
-            ports: ports.split(',').map(|s| s.parse().unwrap()).collect(),
-        }
+        Rule::allow(
+            "r",
+            src.split(',').map(|s| s.parse().unwrap()).collect(),
+            dst.split(',').map(|s| s.parse().unwrap()).collect(),
+            ports.split(',').map(|s| s.parse().unwrap()).collect(),
+        )
+    }
+
+    fn ports(v: &[Grant]) -> Vec<Port> {
+        v.iter().flat_map(|g| g.ports.iter().copied()).collect()
     }
 
     #[test]
@@ -228,10 +458,21 @@ mod tests {
         let views = compile(&[rule("group:eng", "tag:db", "tcp:5432")], &devices);
         let l = &views[&laptop.id];
         assert_eq!(l.peers.len(), 1);
-        assert_eq!(l.peers[&db.id].outbound, vec![Port::Tcp(5432, 5432)]);
+        assert_eq!(
+            l.peers[&db.id].outbound,
+            vec![Grant {
+                net: Ipv4Net::host(db.ip),
+                ports: vec![Port::Tcp(5432, 5432)],
+                until: None
+            }]
+        );
         assert!(l.peers[&db.id].inbound.is_empty());
         let d = &views[&db.id];
-        assert_eq!(d.peers[&laptop.id].inbound, vec![Port::Tcp(5432, 5432)]);
+        assert_eq!(d.peers[&laptop.id].inbound[0].net, Ipv4Net::host(db.ip));
+        assert_eq!(
+            ports(&d.peers[&laptop.id].inbound),
+            vec![Port::Tcp(5432, 5432)]
+        );
         assert!(views[&other.id].peers.is_empty(), "sales sees nothing");
     }
 
@@ -263,8 +504,130 @@ mod tests {
             &[a.clone(), s.clone()],
         );
         let acc = &views[&a.id].peers[&s.id];
-        assert_eq!(acc.outbound, vec![Port::Icmp, Port::Tcp(1, 1000)]);
-        assert_eq!(acc.inbound, vec![Port::Udp(53, 53)]);
+        assert_eq!(ports(&acc.outbound), vec![Port::Icmp, Port::Tcp(1, 1000)]);
+        assert_eq!(ports(&acc.inbound), vec![Port::Udp(53, 53)]);
+    }
+
+    #[test]
+    fn timed_grants_keep_their_end_and_yield_to_permanent_ones() {
+        let a = dev(1, &["eng"], &[]);
+        let s = dev(2, &[], &["web"]);
+        let mut timed = rule("group:eng", "tag:web", "tcp:22,tcp:443");
+        timed.until = Some(5000);
+        let views = compile(
+            &[timed, rule("group:eng", "tag:web", "tcp:22")],
+            &[a.clone(), s.clone()],
+        );
+        let out = &views[&a.id].peers[&s.id].outbound;
+        assert_eq!(out.len(), 2);
+        assert_eq!(out[0].until, None);
+        assert_eq!(out[0].ports, vec![Port::Tcp(22, 22)]);
+        assert_eq!(out[1].until, Some(5000));
+        assert_eq!(
+            out[1].ports,
+            vec![Port::Tcp(443, 443)],
+            "22 is already permanent"
+        );
+        let inb = &views[&s.id].peers[&a.id].inbound;
+        assert_eq!(inb[1].until, Some(5000));
+    }
+
+    #[test]
+    fn isolation_beats_allow() {
+        let a = dev(1, &["contractors"], &[]);
+        let b = dev(2, &["contractors"], &[]);
+        let srv = dev(3, &[], &["web"]);
+        let mut iso = rule("group:contractors", "group:contractors", "any");
+        iso.action = Action::Isolate;
+        let rules = vec![rule("*", "*", "any"), iso];
+        let views = compile(&rules, &[a.clone(), b.clone(), srv.clone()]);
+        assert!(!views[&a.id].peers.contains_key(&b.id));
+        assert!(!views[&b.id].peers.contains_key(&a.id));
+        assert!(views[&a.id].peers.contains_key(&srv.id));
+        assert!(views[&srv.id].peers.contains_key(&b.id));
+    }
+
+    #[test]
+    fn quarantine_leaves_only_remediation() {
+        let mut a = dev(1, &["eng"], &[]);
+        a.quarantined = true;
+        let web = dev(2, &[], &["web"]);
+        let patch = dev(3, &[], &["patch"]);
+        let mut fix = rule("*", "tag:patch", "tcp:443");
+        fix.remediation = true;
+        let rules = vec![rule("group:eng", "tag:web", "any"), fix];
+        let views = compile(&rules, &[a.clone(), web.clone(), patch.clone()]);
+        assert!(!views[&a.id].peers.contains_key(&web.id));
+        assert!(!views[&web.id].peers.contains_key(&a.id));
+        assert!(views[&a.id].peers.contains_key(&patch.id));
+        a.quarantined = false;
+        let views = compile(&rules, &[a.clone(), web.clone(), patch]);
+        assert!(views[&a.id].peers.contains_key(&web.id));
+    }
+
+    #[test]
+    fn posture_and_just_in_time() {
+        let mut a = dev(1, &["eng"], &[]);
+        let b = dev(2, &["eng"], &[]);
+        let db = dev(3, &[], &["db"]);
+        let mut r = rule("group:eng", "tag:db", "tcp:5432");
+        r.require_posture = vec!["disk".into(), "edr".into()];
+        let devices = [a.clone(), b.clone(), db.clone()];
+        let views = compile(std::slice::from_ref(&r), &devices);
+        assert!(views[&a.id].peers.is_empty(), "no posture, no access");
+        a.posture_ok = ["disk".to_string(), "edr".to_string()].into();
+        let views = compile(
+            std::slice::from_ref(&r),
+            &[a.clone(), b.clone(), db.clone()],
+        );
+        assert!(views[&a.id].peers.contains_key(&db.id));
+        assert!(views[&b.id].peers.is_empty());
+
+        let mut jit = rule("group:eng", "tag:db", "tcp:22");
+        jit.for_user = b.user;
+        jit.until = Some(9000);
+        let views = compile(&[jit], &[a.clone(), b.clone(), db.clone()]);
+        assert!(views[&a.id].peers.is_empty(), "grant is for b's user only");
+        assert_eq!(views[&b.id].peers[&db.id].outbound[0].until, Some(9000));
+    }
+
+    #[test]
+    fn routed_networks_go_through_one_gateway() {
+        let a = dev(1, &["eng"], &[]);
+        let mut gw1 = dev(2, &[], &["gw"]);
+        gw1.routes = vec!["10.1.0.0/16".parse().unwrap()];
+        let mut gw2 = dev(3, &[], &["gw"]);
+        gw2.routes = vec!["10.1.0.0/16".parse().unwrap()];
+        gw2.online = true;
+        let r = rule("group:eng", "net:10.1.2.0/24", "tcp:443");
+        let views = compile(
+            std::slice::from_ref(&r),
+            &[a.clone(), gw1.clone(), gw2.clone()],
+        );
+        let v = &views[&a.id];
+        assert!(
+            !v.peers.contains_key(&gw1.id),
+            "the offline twin is not used"
+        );
+        let acc = &v.peers[&gw2.id];
+        let want: Ipv4Net = "10.1.2.0/24".parse().unwrap();
+        assert_eq!(acc.outbound[0].net, want);
+        assert_eq!(acc.routed_nets(gw2.ip), vec![want]);
+        assert_eq!(views[&gw2.id].peers[&a.id].inbound[0].net, want);
+        // a wider ask is cut down to what the gateway serves
+        let r = rule("group:eng", "net:10.0.0.0/8", "any");
+        let views = compile(&[r], &[a.clone(), gw2.clone()]);
+        assert_eq!(
+            views[&a.id].peers[&gw2.id].outbound[0].net,
+            "10.1.0.0/16".parse().unwrap()
+        );
+        // no gateway, no access; a net never matches as a source
+        let r = rule("net:10.0.0.0/8", "group:eng", "any");
+        assert!(
+            compile(&[r], &[a.clone(), gw2])
+                .values()
+                .all(|v| v.peers.is_empty())
+        );
     }
 
     #[test]
@@ -274,6 +637,11 @@ mod tests {
         assert!("group:a b".parse::<Selector>().is_err());
         assert!("device:nope".parse::<Selector>().is_err());
         assert!("host:x".parse::<Selector>().is_err());
+        assert!("net:10.0.0.1/8".parse::<Selector>().is_err());
+        assert_eq!(
+            "net:10.0.0.0/8".parse::<Selector>().unwrap().to_string(),
+            "net:10.0.0.0/8"
+        );
         let u = Uuid::from_u128(5);
         assert_eq!(
             format!("{}", Selector::User(u)).parse::<Selector>(),
@@ -306,27 +674,35 @@ mod scale {
                     BTreeSet::new()
                 },
                 active: true,
+                ..Device::default()
             })
             .collect();
         let mut rules: Vec<Rule> = (0..20)
-            .map(|t| Rule {
-                id: Uuid::new_v4(),
-                name: format!("team{t}"),
-                enabled: true,
-                src: vec![Selector::Group(format!("team{t}"))],
-                dst: vec![Selector::Tag(format!("svc{}", t % 10))],
-                ports: vec![Port::Tcp(443, 443), Port::Icmp],
+            .map(|t| {
+                Rule::allow(
+                    &format!("team{t}"),
+                    vec![Selector::Group(format!("team{t}"))],
+                    vec![Selector::Tag(format!("svc{}", t % 10))],
+                    vec![Port::Tcp(443, 443), Port::Icmp],
+                )
             })
             .collect();
         // one broad rule: every user device may reach every service on 53
-        rules.push(Rule {
-            id: Uuid::new_v4(),
-            name: "dns".into(),
-            enabled: true,
-            src: vec![Selector::Any],
-            dst: vec![Selector::Tag("svc0".into())],
-            ports: vec![Port::Udp(53, 53)],
-        });
+        rules.push(Rule::allow(
+            "dns",
+            vec![Selector::Any],
+            vec![Selector::Tag("svc0".into())],
+            vec![Port::Udp(53, 53)],
+        ));
+        // and contractors are isolated from each other
+        let mut iso = Rule::allow(
+            "isolate",
+            vec![Selector::Group("team19".into())],
+            vec![Selector::Group("team19".into())],
+            vec![Port::Any],
+        );
+        iso.action = Action::Isolate;
+        rules.push(iso);
         let t = std::time::Instant::now();
         let views = compile(&rules, &devices);
         let took = t.elapsed();

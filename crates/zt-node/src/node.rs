@@ -34,7 +34,7 @@ use tracing::{debug, info, warn};
 use uuid::Uuid;
 use zt_policy::Ipv4Net;
 use zt_policy::filter::{PacketFilter, PeerAcl};
-use zt_wire::control::{MapPeer, NetworkMap, PeerEndpoints};
+use zt_wire::control::{DNS_IP, MapPeer, NetworkMap, PeerEndpoints};
 use zt_wire::disco::{DiscoKey, DiscoMsg};
 use zt_wire::{Datagram, Key32, classify, frame_kind, relay};
 
@@ -138,6 +138,11 @@ pub struct NodeHandle {
     pub candidates: watch::Receiver<Vec<SocketAddr>>,
     /// Updates from the controller.
     pub control: mpsc::Sender<Update>,
+    /// Networks outside the overlay that peers route for this device. The
+    /// binary points operating system routes at the tunnel for these.
+    pub routes: watch::Receiver<Vec<Ipv4Net>>,
+    /// Mesh DNS domain while the map has one.
+    pub dns_domain: watch::Receiver<Option<String>>,
     /// Runtime task.
     pub task: JoinHandle<Result<()>>,
 }
@@ -202,6 +207,10 @@ struct Runtime {
     register_soon: bool,
     cand_tx: watch::Sender<Vec<SocketAddr>>,
     status_tx: watch::Sender<Status>,
+    routes_tx: watch::Sender<Vec<Ipv4Net>>,
+    dns_tx: watch::Sender<Option<String>>,
+    /// Earliest time a grant in the current map ends (Unix seconds).
+    next_grant_end: Option<u64>,
 }
 
 /// Starts a node and returns its handle.
@@ -225,6 +234,8 @@ pub async fn spawn(cfg: NodeConfig) -> Result<NodeHandle> {
     let (from_os_tx, from_os_rx) = mpsc::channel(1024);
     let (to_os_tx, to_os_rx) = mpsc::channel(1024);
     let (ctl_tx, ctl_rx) = mpsc::channel(16);
+    let (routes_tx, routes_rx) = watch::channel(Vec::new());
+    let (dns_tx, dns_rx) = watch::channel(None);
 
     let rt = Runtime {
         rate_limiter: Arc::new(RateLimiter::new(&PublicKey::from(wg_public.0), 100)),
@@ -249,6 +260,9 @@ pub async fn spawn(cfg: NodeConfig) -> Result<NodeHandle> {
         register_soon: false,
         cand_tx,
         status_tx,
+        routes_tx,
+        dns_tx,
+        next_grant_end: None,
     };
     let task = tokio::spawn(rt.run(from_os_rx, ctl_rx));
     info!(%local_addr, key = %wg_public.short(), "node started");
@@ -258,6 +272,8 @@ pub async fn spawn(cfg: NodeConfig) -> Result<NodeHandle> {
         status: status_rx,
         candidates: cand_rx,
         control: ctl_tx,
+        routes: routes_rx,
+        dns_domain: dns_rx,
         task,
     })
 }
@@ -516,8 +532,19 @@ impl Runtime {
 
     async fn on_os_packet(&mut self, pkt: Vec<u8>) {
         let Some(dst) = ipv4_dst(&pkt) else {
-            return; // IPv6 overlay is Phase 1
+            return; // no IPv6 in the overlay yet
         };
+        if dst == DNS_IP {
+            if let Some(reply) = self
+                .map
+                .as_ref()
+                .and_then(|m| m.dns.as_ref())
+                .and_then(|cfg| crate::dns::handle_packet(&pkt, cfg))
+            {
+                let _ = self.to_os.send(reply).await;
+            }
+            return;
+        }
         let Some(key) = self.route(dst) else {
             return; // no peer for this destination: drop
         };
@@ -551,6 +578,9 @@ impl Runtime {
         self.routes.clear();
         self.by_addr.clear();
         self.filter.set_acls(HashMap::new());
+        self.next_grant_end = None;
+        self.routes_tx.send_replace(Vec::new());
+        self.dns_tx.send_replace(None);
     }
 
     fn check_expiry(&mut self) {
@@ -561,6 +591,13 @@ impl Runtime {
             self.map = None;
             self.clear_peers();
             self.state = MeshState::MapExpired;
+            return;
+        }
+        if self.next_grant_end.is_some_and(|t| t <= unix_now())
+            && let Some(m) = self.map.clone()
+        {
+            info!("a time-limited grant ended; applying the map without it");
+            self.apply_map(m);
         }
     }
 
@@ -600,6 +637,24 @@ impl Runtime {
         self.by_id.clear();
         self.routes.clear();
         let mut acls = HashMap::new();
+        let now_s = unix_now();
+        let mut next_end: Option<u64> = None;
+        let mut live =
+            |grants: &[zt_wire::control::Access]| -> Vec<(Ipv4Net, Vec<zt_policy::Port>)> {
+                grants
+                    .iter()
+                    .filter(|g| match g.until {
+                        Some(t) if t <= now_s => false,
+                        Some(t) => {
+                            next_end = Some(next_end.map_or(t, |n| n.min(t)));
+                            true
+                        }
+                        None => true,
+                    })
+                    .map(|g| (g.net, g.ports.clone()))
+                    .collect()
+            };
+        let mut extra_routes: Vec<Ipv4Net> = Vec::new();
         for info in &map.peers {
             if info.wg_key == self.wg_public {
                 continue;
@@ -628,20 +683,15 @@ impl Runtime {
             };
             for net in &info.allowed_ips {
                 self.routes.push((*net, info.wg_key));
+                if !map.overlay_net.overlaps(net) {
+                    extra_routes.push(*net);
+                }
             }
             acls.insert(
                 info.wg_key,
                 PeerAcl {
-                    outbound: info
-                        .outbound
-                        .iter()
-                        .map(|a| (a.net, a.ports.clone()))
-                        .collect(),
-                    inbound: info
-                        .inbound
-                        .iter()
-                        .map(|a| (a.net, a.ports.clone()))
-                        .collect(),
+                    outbound: live(&info.outbound),
+                    inbound: live(&info.inbound),
                 },
             );
             self.by_id.insert(info.id, info.wg_key);
@@ -654,6 +704,20 @@ impl Runtime {
         self.routes
             .sort_by_key(|(net, _)| std::cmp::Reverse(net.prefix_len()));
         self.filter.set_acls(acls);
+        self.next_grant_end = next_end;
+        extra_routes.sort();
+        extra_routes.dedup();
+        self.routes_tx.send_if_modified(|r| {
+            let changed = *r != extra_routes;
+            *r = extra_routes;
+            changed
+        });
+        let domain = map.dns.as_ref().map(|d| d.domain.clone());
+        self.dns_tx.send_if_modified(|d| {
+            let changed = *d != domain;
+            *d = domain;
+            changed
+        });
         info!(
             serial = map.serial,
             peers = self.peers.len(),

@@ -1,0 +1,929 @@
+//! Admin API for the zero trust controls: rules with schedules and
+//! validity, isolation and remediation rules, just-in-time access requests,
+//! posture checks, quarantine and gateway routes.
+
+use crate::App;
+use crate::admin_api::{Perm, Session};
+use crate::audit;
+use crate::db::{self, PostureRow, RuleRow};
+use crate::error::{ApiError, ApiResult};
+use crate::policy;
+use crate::schedule::Schedule;
+use crate::util::{now, valid_display_name};
+use axum::extract::{Path, Query, State};
+use axum::http::StatusCode;
+use axum::routing::{get, post, put};
+use axum::{Json, Router};
+use serde::{Deserialize, Serialize};
+use serde_json::json;
+use std::collections::BTreeSet;
+use std::sync::Arc;
+use uuid::Uuid;
+use zt_policy::{Ipv4Net, Port, Selector};
+use zt_wire::control::CheckKind;
+
+pub fn routes() -> Router<Arc<App>> {
+    Router::new()
+        .route("/rules", get(list_rules).post(create_rule))
+        .route("/rules/{id}", put(update_rule).delete(delete_rule))
+        .route("/devices/{id}/access", get(device_access))
+        .route("/devices/{id}/quarantine", post(quarantine))
+        .route("/devices/{id}/release", post(release))
+        .route("/devices/{id}/routes", put(set_routes))
+        .route("/posture-checks", get(list_checks).post(create_check))
+        .route(
+            "/posture-checks/{name}",
+            put(update_check).delete(delete_check),
+        )
+        .route("/me/requestable", get(my_requestable))
+        .route("/me/requests", get(my_requests).post(create_request))
+        .route("/me/requests/{id}/cancel", post(cancel_request))
+        .route("/requests", get(list_requests))
+        .route("/requests/{id}/approve", post(approve_request))
+        .route("/requests/{id}/deny", post(deny_request))
+        .route("/requests/{id}/revoke", post(revoke_request))
+}
+
+// ---- rules -----------------------------------------------------------------
+
+fn yes() -> bool {
+    true
+}
+
+fn allow() -> String {
+    "allow".into()
+}
+
+fn sixty() -> i32 {
+    60
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub(crate) struct RuleBody {
+    name: String,
+    #[serde(default = "yes")]
+    enabled: bool,
+    #[serde(default)]
+    position: i32,
+    src: Vec<String>,
+    dst: Vec<String>,
+    #[serde(default)]
+    ports: Vec<String>,
+    /// `allow` or `isolate`.
+    #[serde(default = "allow")]
+    action: String,
+    #[serde(default)]
+    schedule: Option<Schedule>,
+    #[serde(default)]
+    valid_from: Option<i64>,
+    #[serde(default)]
+    valid_until: Option<i64>,
+    #[serde(default)]
+    require_posture: Vec<String>,
+    #[serde(default)]
+    remediation: bool,
+    #[serde(default)]
+    requestable: bool,
+    #[serde(default = "sixty")]
+    max_request_minutes: i32,
+}
+
+async fn check_rule(app: &App, r: &mut RuleBody) -> ApiResult<()> {
+    if !valid_display_name(&r.name) {
+        return Err(ApiError::bad("rule names are 1 to 64 printable characters"));
+    }
+    let isolate = match r.action.as_str() {
+        "allow" => false,
+        "isolate" => true,
+        _ => return Err(ApiError::bad("action is allow or isolate")),
+    };
+    if isolate {
+        // isolation blocks everything; ports and the rest do not apply
+        r.ports = vec!["any".into()];
+        if r.requestable || r.remediation || !r.require_posture.is_empty() {
+            return Err(ApiError::bad(
+                "isolation rules cannot be requestable, remediation or need posture",
+            ));
+        }
+    }
+    if r.src.is_empty() || r.dst.is_empty() || r.ports.is_empty() {
+        return Err(ApiError::bad(
+            "a rule needs sources, destinations and ports",
+        ));
+    }
+    if r.src.len() + r.dst.len() > 256 || r.ports.len() > 64 {
+        return Err(ApiError::bad("too many selectors or ports"));
+    }
+    for s in &r.src {
+        if matches!(
+            s.parse::<Selector>().map_err(ApiError::bad)?,
+            Selector::Net(_)
+        ) {
+            return Err(ApiError::bad(
+                "networks can only be destinations (reached through a gateway)",
+            ));
+        }
+    }
+    for s in &r.dst {
+        let sel = s.parse::<Selector>().map_err(ApiError::bad)?;
+        if isolate && matches!(sel, Selector::Net(_)) {
+            return Err(ApiError::bad(
+                "isolation rules work on devices, not networks",
+            ));
+        }
+    }
+    for p in &r.ports {
+        p.parse::<Port>().map_err(ApiError::bad)?;
+    }
+    if let Some(s) = &r.schedule {
+        s.validate().map_err(ApiError::bad)?;
+    }
+    if let (Some(a), Some(b)) = (r.valid_from, r.valid_until)
+        && a >= b
+    {
+        return Err(ApiError::bad("the rule must start before it ends"));
+    }
+    if !(5..=7 * 24 * 60).contains(&r.max_request_minutes) {
+        return Err(ApiError::bad("requests may last 5 minutes to 7 days"));
+    }
+    r.require_posture.sort();
+    r.require_posture.dedup();
+    if !r.require_posture.is_empty() {
+        let known: BTreeSet<String> = db::posture_checks(&app.db)
+            .await?
+            .into_iter()
+            .map(|c| c.name)
+            .collect();
+        if let Some(u) = r.require_posture.iter().find(|c| !known.contains(*c)) {
+            return Err(ApiError::bad(format!("no posture check named {u:?}")));
+        }
+    }
+    Ok(())
+}
+
+#[derive(Serialize)]
+struct RuleView {
+    id: Uuid,
+    #[serde(flatten)]
+    body: RuleBody,
+    /// active, off_schedule, not_started, ended, disabled or requestable.
+    status: &'static str,
+}
+
+fn rule_status(r: &RuleRow, t: i64) -> &'static str {
+    if !r.enabled {
+        return "disabled";
+    }
+    if r.valid_from.is_some_and(|f| f > t) {
+        return "not_started";
+    }
+    if r.valid_until.is_some_and(|u| u <= t) {
+        return "ended";
+    }
+    match r.schedule() {
+        Some(Ok(s)) if s.state(t).open_until.is_none() => return "off_schedule",
+        Some(Err(_)) => return "off_schedule",
+        _ => {}
+    }
+    if r.requestable {
+        "requestable"
+    } else {
+        "active"
+    }
+}
+
+fn rule_view(r: RuleRow, t: i64) -> RuleView {
+    let status = rule_status(&r, t);
+    RuleView {
+        id: r.id,
+        status,
+        body: RuleBody {
+            schedule: r.schedule().and_then(|s| s.ok()),
+            name: r.name,
+            enabled: r.enabled,
+            position: r.position,
+            src: r.src,
+            dst: r.dst,
+            ports: r.ports,
+            action: r.action,
+            valid_from: r.valid_from,
+            valid_until: r.valid_until,
+            require_posture: r.require_posture,
+            remediation: r.remediation,
+            requestable: r.requestable,
+            max_request_minutes: r.max_request_minutes,
+        },
+    }
+}
+
+async fn list_rules(State(app): State<Arc<App>>, s: Session) -> ApiResult<Json<Vec<RuleView>>> {
+    s.require(Perm::View)?;
+    let t = now();
+    Ok(Json(
+        db::rules(&app.db)
+            .await?
+            .into_iter()
+            .map(|r| rule_view(r, t))
+            .collect(),
+    ))
+}
+
+async fn write_rule(app: &App, id: Uuid, r: &RuleBody, create: bool) -> ApiResult<bool> {
+    let schedule = r
+        .schedule
+        .as_ref()
+        .map(|s| serde_json::to_value(s).unwrap_or_default());
+    let q = if create {
+        "INSERT INTO rules (id, name, enabled, position, src, dst, ports, action, schedule, valid_from, valid_until, require_posture, remediation, requestable, max_request_minutes, created_at, updated_at)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $16)"
+    } else {
+        "UPDATE rules SET name = $2, enabled = $3, position = $4, src = $5, dst = $6, ports = $7, action = $8, schedule = $9, valid_from = $10, valid_until = $11, require_posture = $12, remediation = $13, requestable = $14, max_request_minutes = $15, updated_at = $16 WHERE id = $1"
+    };
+    let n = sqlx::query(q)
+        .bind(id)
+        .bind(&r.name)
+        .bind(r.enabled)
+        .bind(r.position)
+        .bind(&r.src)
+        .bind(&r.dst)
+        .bind(&r.ports)
+        .bind(&r.action)
+        .bind(schedule)
+        .bind(r.valid_from)
+        .bind(r.valid_until)
+        .bind(&r.require_posture)
+        .bind(r.remediation)
+        .bind(r.requestable)
+        .bind(r.max_request_minutes)
+        .bind(now())
+        .execute(&app.db)
+        .await?
+        .rows_affected();
+    Ok(n > 0)
+}
+
+async fn create_rule(
+    State(app): State<Arc<App>>,
+    s: Session,
+    Json(mut r): Json<RuleBody>,
+) -> ApiResult<Json<serde_json::Value>> {
+    s.require(Perm::Rules)?;
+    check_rule(&app, &mut r).await?;
+    let id = Uuid::new_v4();
+    write_rule(&app, id, &r, true).await?;
+    audit::record(
+        &app.db,
+        &s.actor(),
+        "rule.create",
+        &id.to_string(),
+        serde_json::to_value(&r).unwrap_or_default(),
+    )
+    .await?;
+    app.hub.mark_dirty();
+    Ok(Json(json!({ "id": id })))
+}
+
+async fn update_rule(
+    State(app): State<Arc<App>>,
+    s: Session,
+    Path(id): Path<Uuid>,
+    Json(mut r): Json<RuleBody>,
+) -> ApiResult<StatusCode> {
+    s.require(Perm::Rules)?;
+    check_rule(&app, &mut r).await?;
+    if !write_rule(&app, id, &r, false).await? {
+        return Err(ApiError::not_found());
+    }
+    audit::record(
+        &app.db,
+        &s.actor(),
+        "rule.update",
+        &id.to_string(),
+        serde_json::to_value(&r).unwrap_or_default(),
+    )
+    .await?;
+    app.hub.mark_dirty();
+    Ok(StatusCode::NO_CONTENT)
+}
+
+async fn delete_rule(
+    State(app): State<Arc<App>>,
+    s: Session,
+    Path(id): Path<Uuid>,
+) -> ApiResult<StatusCode> {
+    s.require(Perm::Rules)?;
+    let n = sqlx::query("DELETE FROM rules WHERE id = $1")
+        .bind(id)
+        .execute(&app.db)
+        .await?
+        .rows_affected();
+    if n == 0 {
+        return Err(ApiError::not_found());
+    }
+    audit::record(
+        &app.db,
+        &s.actor(),
+        "rule.delete",
+        &id.to_string(),
+        json!({}),
+    )
+    .await?;
+    app.hub.mark_dirty();
+    Ok(StatusCode::NO_CONTENT)
+}
+
+// ---- devices ---------------------------------------------------------------
+
+/// What a device can reach and what can reach it, as policy compiles now.
+async fn device_access(
+    State(app): State<Arc<App>>,
+    s: Session,
+    Path(id): Path<Uuid>,
+) -> ApiResult<Json<serde_json::Value>> {
+    s.require(Perm::View)?;
+    let snap = db::snapshot(&app.db).await?;
+    let settings = db::settings(&app.db).await?;
+    let online: BTreeSet<Uuid> = app.hub.connected().await.into_iter().collect();
+    let inputs = policy::build(&snap, settings.posture_interval_secs, &online, now());
+    let views = zt_policy::compile(&inputs.rules, &inputs.devices);
+    let view = views.get(&id).cloned().unwrap_or_default();
+    let peers: Vec<_> = view
+        .peers
+        .iter()
+        .filter_map(|(pid, acc)| {
+            let p = snap.devices.get(pid)?;
+            Some(json!({
+                "id": pid, "name": p.name, "ip": p.ip().to_string(),
+                "outbound": acc.outbound, "inbound": acc.inbound,
+            }))
+        })
+        .collect();
+    Ok(Json(json!({
+        "peers": peers,
+        "quarantine": inputs.quarantine.get(&id),
+        "posture_checks": snap.devices.get(&id).map(|d| policy::checks_for(&snap, d)),
+    })))
+}
+
+#[derive(Deserialize)]
+struct QuarantineReq {
+    #[serde(default)]
+    reason: String,
+}
+
+async fn quarantine(
+    State(app): State<Arc<App>>,
+    s: Session,
+    Path(id): Path<Uuid>,
+    Json(q): Json<QuarantineReq>,
+) -> ApiResult<StatusCode> {
+    s.require(Perm::Devices)?;
+    let reason: String = q.reason.trim().chars().take(200).collect();
+    let n =
+        sqlx::query("UPDATE devices SET quarantined = TRUE, quarantine_reason = $2 WHERE id = $1")
+            .bind(id)
+            .bind(&reason)
+            .execute(&app.db)
+            .await?
+            .rows_affected();
+    if n == 0 {
+        return Err(ApiError::not_found());
+    }
+    audit::record(
+        &app.db,
+        &s.actor(),
+        "device.quarantine",
+        &id.to_string(),
+        json!({ "reason": reason }),
+    )
+    .await?;
+    app.hub.mark_dirty();
+    Ok(StatusCode::NO_CONTENT)
+}
+
+async fn release(
+    State(app): State<Arc<App>>,
+    s: Session,
+    Path(id): Path<Uuid>,
+) -> ApiResult<StatusCode> {
+    s.require(Perm::Devices)?;
+    let n =
+        sqlx::query("UPDATE devices SET quarantined = FALSE, quarantine_reason = '' WHERE id = $1")
+            .bind(id)
+            .execute(&app.db)
+            .await?
+            .rows_affected();
+    if n == 0 {
+        return Err(ApiError::not_found());
+    }
+    audit::record(
+        &app.db,
+        &s.actor(),
+        "device.release",
+        &id.to_string(),
+        json!({}),
+    )
+    .await?;
+    app.hub.mark_dirty();
+    Ok(StatusCode::NO_CONTENT)
+}
+
+#[derive(Deserialize)]
+struct RoutesReq {
+    approved: Vec<String>,
+}
+
+async fn set_routes(
+    State(app): State<Arc<App>>,
+    s: Session,
+    Path(id): Path<Uuid>,
+    Json(r): Json<RoutesReq>,
+) -> ApiResult<StatusCode> {
+    // routes expose whole networks, so this sits with setup keys and tags
+    s.require(Perm::SetupKeys)?;
+    if r.approved.len() > 64 {
+        return Err(ApiError::bad("at most 64 routes"));
+    }
+    let mut nets = Vec::new();
+    for x in &r.approved {
+        let n: Ipv4Net = x.parse().map_err(ApiError::bad)?;
+        if n.prefix_len() < 8 {
+            return Err(ApiError::bad(format!(
+                "{n} is too wide; routes are /8 or longer"
+            )));
+        }
+        if n.overlaps(&app.cfg.overlay_net) {
+            return Err(ApiError::bad(format!("{n} overlaps the overlay network")));
+        }
+        nets.push(n.to_string());
+    }
+    nets.sort();
+    nets.dedup();
+    let n = sqlx::query("UPDATE devices SET approved_routes = $2 WHERE id = $1")
+        .bind(id)
+        .bind(&nets)
+        .execute(&app.db)
+        .await?
+        .rows_affected();
+    if n == 0 {
+        return Err(ApiError::not_found());
+    }
+    audit::record(
+        &app.db,
+        &s.actor(),
+        "device.routes_approved",
+        &id.to_string(),
+        json!({ "routes": nets }),
+    )
+    .await?;
+    app.hub.mark_dirty();
+    Ok(StatusCode::NO_CONTENT)
+}
+
+// ---- posture checks --------------------------------------------------------
+
+fn check_posture(c: &PostureRow) -> ApiResult<CheckKind> {
+    if format!("tag:{}", c.name).parse::<Selector>().is_err() {
+        return Err(ApiError::bad(
+            "check names use letters, digits, '-', '_' and '.' (at most 64)",
+        ));
+    }
+    if c.description.chars().count() > 200 {
+        return Err(ApiError::bad("description too long"));
+    }
+    if let Some(p) = c
+        .platforms
+        .iter()
+        .find(|p| !matches!(p.as_str(), "linux" | "windows" | "macos"))
+    {
+        return Err(ApiError::bad(format!("unknown platform {p:?}")));
+    }
+    let kind: CheckKind = serde_json::from_value(c.spec.clone())
+        .map_err(|e| ApiError::bad(format!("check spec: {e}")))?;
+    let dotted = |s: &str| {
+        !s.is_empty()
+            && s.split('.').count() <= 4
+            && s.split('.')
+                .all(|p| !p.is_empty() && p.len() <= 6 && p.chars().all(|c| c.is_ascii_digit()))
+    };
+    match &kind {
+        CheckKind::ClientVersion { min } if !dotted(min) => {
+            return Err(ApiError::bad("versions look like 1.2.3"));
+        }
+        CheckKind::OsVersion {
+            min_windows_build,
+            min_linux_kernel,
+        } => {
+            if min_windows_build.is_none() && min_linux_kernel.is_none() {
+                return Err(ApiError::bad("give a Windows build or a Linux kernel"));
+            }
+            if min_linux_kernel.as_deref().is_some_and(|k| !dotted(k)) {
+                return Err(ApiError::bad("kernel versions look like 6.8"));
+            }
+        }
+        CheckKind::Process { names } => {
+            if names.is_empty()
+                || names.len() > 16
+                || names
+                    .iter()
+                    .any(|n| n.is_empty() || n.len() > 64 || n.contains(['/', '\\']))
+            {
+                return Err(ApiError::bad("give 1 to 16 process names, without paths"));
+            }
+        }
+        CheckKind::File { path, sha256 } => {
+            let abs = path.starts_with('/')
+                || (path.len() > 2 && path.as_bytes()[1] == b':' && path.as_bytes()[2] == b'\\');
+            if !abs || path.len() > 260 {
+                return Err(ApiError::bad("file paths must be absolute"));
+            }
+            if sha256
+                .as_deref()
+                .is_some_and(|h| h.len() != 64 || !h.chars().all(|c| c.is_ascii_hexdigit()))
+            {
+                return Err(ApiError::bad("SHA-256 is 64 hex digits"));
+            }
+        }
+        _ => {}
+    }
+    Ok(kind)
+}
+
+async fn list_checks(State(app): State<Arc<App>>, s: Session) -> ApiResult<Json<Vec<PostureRow>>> {
+    s.require(Perm::View)?;
+    Ok(Json(db::posture_checks(&app.db).await?))
+}
+
+async fn create_check(
+    State(app): State<Arc<App>>,
+    s: Session,
+    Json(c): Json<PostureRow>,
+) -> ApiResult<StatusCode> {
+    s.require(Perm::Rules)?;
+    check_posture(&c)?;
+    sqlx::query("INSERT INTO posture_checks (name, description, platforms, spec, required, created_at) VALUES ($1, $2, $3, $4, $5, $6)")
+        .bind(&c.name)
+        .bind(&c.description)
+        .bind(&c.platforms)
+        .bind(&c.spec)
+        .bind(c.required)
+        .bind(now())
+        .execute(&app.db)
+        .await?;
+    audit::record(
+        &app.db,
+        &s.actor(),
+        "posture.create",
+        &c.name,
+        serde_json::to_value(&c).unwrap_or_default(),
+    )
+    .await?;
+    app.hub.mark_dirty();
+    Ok(StatusCode::CREATED)
+}
+
+async fn update_check(
+    State(app): State<Arc<App>>,
+    s: Session,
+    Path(name): Path<String>,
+    Json(mut c): Json<PostureRow>,
+) -> ApiResult<StatusCode> {
+    s.require(Perm::Rules)?;
+    c.name = name;
+    check_posture(&c)?;
+    let n = sqlx::query("UPDATE posture_checks SET description = $2, platforms = $3, spec = $4, required = $5 WHERE name = $1")
+        .bind(&c.name)
+        .bind(&c.description)
+        .bind(&c.platforms)
+        .bind(&c.spec)
+        .bind(c.required)
+        .execute(&app.db)
+        .await?
+        .rows_affected();
+    if n == 0 {
+        return Err(ApiError::not_found());
+    }
+    audit::record(
+        &app.db,
+        &s.actor(),
+        "posture.update",
+        &c.name,
+        serde_json::to_value(&c).unwrap_or_default(),
+    )
+    .await?;
+    app.hub.mark_dirty();
+    Ok(StatusCode::NO_CONTENT)
+}
+
+async fn delete_check(
+    State(app): State<Arc<App>>,
+    s: Session,
+    Path(name): Path<String>,
+) -> ApiResult<StatusCode> {
+    s.require(Perm::Rules)?;
+    let used: Vec<String> =
+        sqlx::query_scalar("SELECT name FROM rules WHERE $1 = ANY(require_posture)")
+            .bind(&name)
+            .fetch_all(&app.db)
+            .await?;
+    if !used.is_empty() {
+        return Err(ApiError::conflict(format!(
+            "rules still need this check: {}",
+            used.join(", ")
+        )));
+    }
+    let n = sqlx::query("DELETE FROM posture_checks WHERE name = $1")
+        .bind(&name)
+        .execute(&app.db)
+        .await?
+        .rows_affected();
+    if n == 0 {
+        return Err(ApiError::not_found());
+    }
+    audit::record(&app.db, &s.actor(), "posture.delete", &name, json!({})).await?;
+    app.hub.mark_dirty();
+    Ok(StatusCode::NO_CONTENT)
+}
+
+// ---- just-in-time access ---------------------------------------------------
+
+/// Requestable rules whose sources cover the user (through any of the
+/// user's devices, or the user and groups alone if there are none yet).
+async fn requestable_for(app: &App, user: Uuid) -> ApiResult<Vec<RuleRow>> {
+    let snap = db::snapshot(&app.db).await?;
+    let groups = snap.groups_of.get(&user).cloned().unwrap_or_default();
+    let mut candidates: Vec<zt_policy::Device> = snap
+        .devices
+        .values()
+        .filter(|d| d.user_id == Some(user))
+        .map(|d| zt_policy::Device {
+            id: d.id,
+            user: Some(user),
+            groups: groups.clone(),
+            tags: d.tags.iter().cloned().collect(),
+            ..Default::default()
+        })
+        .collect();
+    candidates.push(zt_policy::Device {
+        user: Some(user),
+        groups,
+        ..Default::default()
+    });
+    Ok(snap
+        .rules
+        .into_iter()
+        .filter(|r| r.enabled && r.requestable && r.action == "allow")
+        .filter(|r| {
+            let pr = r.to_policy();
+            candidates
+                .iter()
+                .any(|d| pr.src.iter().any(|s| s.matches(d)))
+        })
+        .collect())
+}
+
+async fn my_requestable(
+    State(app): State<Arc<App>>,
+    s: Session,
+) -> ApiResult<Json<Vec<serde_json::Value>>> {
+    let t = now();
+    let settings = db::settings(&app.db).await?;
+    Ok(Json(
+        requestable_for(&app, s.user.id)
+            .await?
+            .into_iter()
+            .map(|r| {
+                json!({
+                    "id": r.id, "name": r.name, "dst": r.dst, "ports": r.ports,
+                    "max_minutes": r.max_request_minutes.min(settings.max_request_minutes),
+                    "status": rule_status(&r, t),
+                })
+            })
+            .collect(),
+    ))
+}
+
+#[derive(Deserialize)]
+struct NewRequest {
+    rule_id: Uuid,
+    minutes: i32,
+    reason: String,
+}
+
+async fn create_request(
+    State(app): State<Arc<App>>,
+    s: Session,
+    Json(r): Json<NewRequest>,
+) -> ApiResult<Json<serde_json::Value>> {
+    let reason = r.reason.trim();
+    if reason.is_empty() || reason.chars().count() > 500 {
+        return Err(ApiError::bad("give a reason (at most 500 characters)"));
+    }
+    let rule = requestable_for(&app, s.user.id)
+        .await?
+        .into_iter()
+        .find(|x| x.id == r.rule_id)
+        .ok_or_else(|| ApiError::forbidden("you cannot request this access"))?;
+    let settings = db::settings(&app.db).await?;
+    let max = rule.max_request_minutes.min(settings.max_request_minutes);
+    if !(5..=max).contains(&r.minutes) {
+        return Err(ApiError::bad(format!("ask for 5 to {max} minutes")));
+    }
+    let pending: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM access_requests WHERE user_id = $1 AND rule_id = $2 AND state = 'pending'",
+    )
+    .bind(s.user.id)
+    .bind(rule.id)
+    .fetch_one(&app.db)
+    .await?;
+    if pending > 0 {
+        return Err(ApiError::conflict(
+            "you already have a request waiting for this",
+        ));
+    }
+    let id = Uuid::new_v4();
+    sqlx::query("INSERT INTO access_requests (id, rule_id, user_id, reason, minutes, state, created_at) VALUES ($1, $2, $3, $4, $5, 'pending', $6)")
+        .bind(id)
+        .bind(rule.id)
+        .bind(s.user.id)
+        .bind(reason)
+        .bind(r.minutes)
+        .bind(now())
+        .execute(&app.db)
+        .await?;
+    audit::record(
+        &app.db,
+        &s.actor(),
+        "access.request",
+        &id.to_string(),
+        json!({ "rule": rule.name, "minutes": r.minutes, "reason": reason }),
+    )
+    .await?;
+    Ok(Json(json!({ "id": id })))
+}
+
+#[derive(Serialize, sqlx::FromRow)]
+struct RequestView {
+    id: Uuid,
+    rule_id: Uuid,
+    rule_name: String,
+    user_id: Uuid,
+    username: String,
+    reason: String,
+    minutes: i32,
+    state: String,
+    created_at: i64,
+    decided_by: Option<String>,
+    decided_at: Option<i64>,
+    expires_at: Option<i64>,
+}
+
+const REQUEST_SELECT: &str = "SELECT r.id, r.rule_id, ru.name AS rule_name, r.user_id, u.username, r.reason, r.minutes, r.state, r.created_at, d.username AS decided_by, r.decided_at, r.expires_at
+     FROM access_requests r JOIN rules ru ON ru.id = r.rule_id JOIN users u ON u.id = r.user_id LEFT JOIN users d ON d.id = r.decided_by";
+
+async fn my_requests(State(app): State<Arc<App>>, s: Session) -> ApiResult<Json<Vec<RequestView>>> {
+    let q = format!("{REQUEST_SELECT} WHERE r.user_id = $1 ORDER BY r.created_at DESC LIMIT 100");
+    Ok(Json(
+        sqlx::query_as(sqlx::AssertSqlSafe(q))
+            .bind(s.user.id)
+            .fetch_all(&app.db)
+            .await?,
+    ))
+}
+
+#[derive(Deserialize)]
+struct RequestQuery {
+    state: Option<String>,
+}
+
+async fn list_requests(
+    State(app): State<Arc<App>>,
+    s: Session,
+    Query(q): Query<RequestQuery>,
+) -> ApiResult<Json<Vec<RequestView>>> {
+    s.require(Perm::View)?;
+    let sql = format!(
+        "{REQUEST_SELECT} WHERE ($1::TEXT IS NULL OR r.state = $1) ORDER BY (r.state = 'pending') DESC, r.created_at DESC LIMIT 200"
+    );
+    Ok(Json(
+        sqlx::query_as(sqlx::AssertSqlSafe(sql))
+            .bind(q.state)
+            .fetch_all(&app.db)
+            .await?,
+    ))
+}
+
+async fn decide(app: &App, s: &Session, id: Uuid, approve: bool) -> ApiResult<StatusCode> {
+    s.require(Perm::Rules)?;
+    let row: Option<(Uuid, String, i32)> =
+        sqlx::query_as("SELECT user_id, state, minutes FROM access_requests WHERE id = $1")
+            .bind(id)
+            .fetch_optional(&app.db)
+            .await?;
+    let (user, state, minutes) = row.ok_or_else(ApiError::not_found)?;
+    if state != "pending" {
+        return Err(ApiError::conflict(format!(
+            "the request is already {state}"
+        )));
+    }
+    if user == s.user.id {
+        return Err(ApiError::forbidden(
+            "someone else must decide on your own request",
+        ));
+    }
+    let t = now();
+    let n = sqlx::query(
+        "UPDATE access_requests SET state = $2, decided_by = $3, decided_at = $4, expires_at = $5 WHERE id = $1 AND state = 'pending'",
+    )
+    .bind(id)
+    .bind(if approve { "approved" } else { "denied" })
+    .bind(s.user.id)
+    .bind(t)
+    .bind(approve.then(|| t + i64::from(minutes) * 60))
+    .execute(&app.db)
+    .await?
+    .rows_affected();
+    if n == 0 {
+        return Err(ApiError::conflict("the request changed; reload"));
+    }
+    audit::record(
+        &app.db,
+        &s.actor(),
+        if approve {
+            "access.approve"
+        } else {
+            "access.deny"
+        },
+        &id.to_string(),
+        json!({ "minutes": minutes }),
+    )
+    .await?;
+    app.hub.mark_dirty();
+    Ok(StatusCode::NO_CONTENT)
+}
+
+async fn approve_request(
+    State(app): State<Arc<App>>,
+    s: Session,
+    Path(id): Path<Uuid>,
+) -> ApiResult<StatusCode> {
+    decide(&app, &s, id, true).await
+}
+
+async fn deny_request(
+    State(app): State<Arc<App>>,
+    s: Session,
+    Path(id): Path<Uuid>,
+) -> ApiResult<StatusCode> {
+    decide(&app, &s, id, false).await
+}
+
+/// Ends a pending or running grant early.
+async fn end_request(app: &App, s: &Session, id: Uuid, own_only: bool) -> ApiResult<StatusCode> {
+    let row: Option<(Uuid, String)> =
+        sqlx::query_as("SELECT user_id, state FROM access_requests WHERE id = $1")
+            .bind(id)
+            .fetch_optional(&app.db)
+            .await?;
+    let (user, state) = row.ok_or_else(ApiError::not_found)?;
+    if own_only && user != s.user.id {
+        return Err(ApiError::not_found());
+    }
+    if !matches!(state.as_str(), "pending" | "approved") {
+        return Err(ApiError::conflict(format!(
+            "the request is already {state}"
+        )));
+    }
+    sqlx::query("UPDATE access_requests SET state = 'cancelled', expires_at = LEAST(expires_at, $2) WHERE id = $1")
+        .bind(id)
+        .bind(now())
+        .execute(&app.db)
+        .await?;
+    audit::record(
+        &app.db,
+        &s.actor(),
+        "access.end",
+        &id.to_string(),
+        json!({ "was": state }),
+    )
+    .await?;
+    app.hub.mark_dirty();
+    Ok(StatusCode::NO_CONTENT)
+}
+
+async fn cancel_request(
+    State(app): State<Arc<App>>,
+    s: Session,
+    Path(id): Path<Uuid>,
+) -> ApiResult<StatusCode> {
+    end_request(&app, &s, id, true).await
+}
+
+async fn revoke_request(
+    State(app): State<Arc<App>>,
+    s: Session,
+    Path(id): Path<Uuid>,
+) -> ApiResult<StatusCode> {
+    s.require(Perm::Rules)?;
+    end_request(&app, &s, id, false).await
+}

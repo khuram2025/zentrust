@@ -17,7 +17,7 @@ use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::mpsc;
-use tracing::{debug, info};
+use tracing::{debug, info, warn};
 use uuid::Uuid;
 use zt_wire::control::{
     ControllerMsg, DeviceMsg, DeviceState, EnrolMethod, EnrolRequest, EnrolResponse,
@@ -337,6 +337,108 @@ fn clean(mut c: Vec<SocketAddr>) -> Vec<SocketAddr> {
     c
 }
 
+/// Stores the client version and the subnet routes the device offers. New
+/// routes wait for an administrator; a route the device stops offering stops
+/// being used at once.
+async fn record_hello(
+    app: &App,
+    id: Uuid,
+    client_version: &str,
+    routes: &[zt_policy::Ipv4Net],
+) -> anyhow::Result<()> {
+    let mut routes: Vec<String> = routes
+        .iter()
+        .filter(|r| r.prefix_len() >= 8)
+        .map(|r| r.to_string())
+        .collect();
+    routes.sort();
+    routes.dedup();
+    routes.truncate(64);
+    let mut v = client_version.to_string();
+    v.truncate(32);
+    let before: Option<Vec<String>> =
+        sqlx::query_scalar("SELECT advertised_routes FROM devices WHERE id = $1")
+            .bind(id)
+            .fetch_optional(&app.db)
+            .await?;
+    sqlx::query("UPDATE devices SET client_version = $2, advertised_routes = $3 WHERE id = $1")
+        .bind(id)
+        .bind(&v)
+        .bind(&routes)
+        .execute(&app.db)
+        .await?;
+    if before.as_ref() != Some(&routes) {
+        crate::audit::record(
+            &app.db,
+            &crate::audit::Actor::Device(id),
+            "device.routes_advertised",
+            &id.to_string(),
+            serde_json::json!({ "routes": routes }),
+        )
+        .await?;
+        app.hub.mark_dirty();
+    }
+    Ok(())
+}
+
+/// Stores posture results. Policy is recomputed only when a pass turns into
+/// a fail or back.
+async fn record_posture(
+    app: &App,
+    id: Uuid,
+    mut results: Vec<zt_wire::control::PostureResult>,
+) -> anyhow::Result<()> {
+    results.truncate(64);
+    for r in &mut results {
+        r.name.truncate(64);
+        if r.detail.len() > 256 {
+            let mut cut = 256;
+            while !r.detail.is_char_boundary(cut) {
+                cut -= 1;
+            }
+            r.detail.truncate(cut);
+        }
+    }
+    let prev: Option<(serde_json::Value, Option<i64>)> =
+        sqlx::query_as("SELECT posture, posture_at FROM devices WHERE id = $1")
+            .bind(id)
+            .fetch_optional(&app.db)
+            .await?;
+    let passing = |v: &[zt_wire::control::PostureResult]| -> Vec<(String, bool)> {
+        let mut p: Vec<_> = v.iter().map(|r| (r.name.clone(), r.ok)).collect();
+        p.sort();
+        p
+    };
+    let before: Vec<zt_wire::control::PostureResult> = prev
+        .as_ref()
+        .and_then(|(v, _)| serde_json::from_value(v.clone()).ok())
+        .unwrap_or_default();
+    sqlx::query("UPDATE devices SET posture = $2, posture_at = $3 WHERE id = $1")
+        .bind(id)
+        .bind(serde_json::to_value(&results)?)
+        .bind(crate::util::now())
+        .execute(&app.db)
+        .await?;
+    let was_stale = prev.is_none_or(|(_, at)| at.is_none());
+    if was_stale || passing(&before) != passing(&results) {
+        let failed: Vec<&str> = results
+            .iter()
+            .filter(|r| !r.ok)
+            .map(|r| r.name.as_str())
+            .collect();
+        crate::audit::record(
+            &app.db,
+            &crate::audit::Actor::Device(id),
+            "device.posture",
+            &id.to_string(),
+            serde_json::json!({ "failed": failed }),
+        )
+        .await?;
+        app.hub.mark_dirty();
+    }
+    Ok(())
+}
+
 async fn session(app: Arc<App>, id: Uuid, socket: WebSocket) {
     let (mut sink, mut stream) = socket.split();
     let hello = tokio::time::timeout(Duration::from_secs(10), stream.next()).await;
@@ -346,9 +448,13 @@ async fn session(app: Arc<App>, id: Uuid, socket: WebSocket) {
                 version,
                 candidates,
                 client_version,
+                routes,
                 ..
             }) if version == PROTOCOL_VERSION => {
                 debug!(device = %id, %client_version, "device connected");
+                if let Err(e) = record_hello(&app, id, &client_version, &routes).await {
+                    warn!(device = %id, error = %e, "could not record device details");
+                }
                 clean(candidates)
             }
             _ => {
@@ -381,6 +487,11 @@ async fn session(app: Arc<App>, id: Uuid, socket: WebSocket) {
                     Some(Ok(Message::Text(t))) => match serde_json::from_str::<DeviceMsg>(&t) {
                         Ok(DeviceMsg::Candidates { candidates }) => {
                             app.hub.update_candidates(id, clean(candidates)).await;
+                        }
+                        Ok(DeviceMsg::Posture { results }) => {
+                            if let Err(e) = record_posture(&app, id, results).await {
+                                warn!(device = %id, error = %e, "could not record posture");
+                            }
                         }
                         Ok(DeviceMsg::Hello { .. }) | Err(_) => {
                             debug!(device = %id, "unexpected message; closing");

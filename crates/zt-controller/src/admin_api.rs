@@ -28,7 +28,7 @@ use serde_json::json;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 use uuid::Uuid;
-use zt_policy::{Port, Rule, Selector};
+use zt_policy::Selector;
 
 const COOKIE: &str = "zt_session";
 
@@ -102,7 +102,7 @@ pub struct PartialSession {
 }
 
 impl Session {
-    fn require(&self, p: Perm) -> ApiResult<()> {
+    pub(crate) fn require(&self, p: Perm) -> ApiResult<()> {
         if self.role.is_some_and(|r| r.can(p)) {
             Ok(())
         } else {
@@ -110,7 +110,7 @@ impl Session {
         }
     }
 
-    fn actor(&self) -> Actor {
+    pub(crate) fn actor(&self) -> Actor {
         Actor::User(self.user.username.clone())
     }
 }
@@ -223,7 +223,6 @@ pub fn router(app: Arc<App>) -> Router {
         )
         .route("/devices/{id}/approve", post(approve_device))
         .route("/devices/{id}/revoke", post(revoke_device))
-        .route("/devices/{id}/access", get(device_access))
         .route("/users", get(list_users).post(create_user))
         .route(
             "/users/{id}",
@@ -235,14 +234,10 @@ pub fn router(app: Arc<App>) -> Router {
         .route("/groups/{name}", axum::routing::delete(delete_group))
         .route("/setup-keys", get(list_setup_keys).post(create_setup_key))
         .route("/setup-keys/{id}", axum::routing::delete(revoke_setup_key))
-        .route("/rules", get(list_rules).post(create_rule))
-        .route(
-            "/rules/{id}",
-            axum::routing::put(update_rule).delete(delete_rule),
-        )
         .route("/audit", get(list_audit))
         .route("/audit/verify", get(verify_audit))
         .route("/settings", get(get_settings).put(put_settings))
+        .merge(crate::admin_zt::routes())
         .layer(middleware::from_fn(guard))
         .with_state(app);
     Router::new().nest("/api", api)
@@ -477,7 +472,7 @@ async fn totp_confirm(
 // ---- devices ---------------------------------------------------------------
 
 #[derive(Serialize)]
-struct DeviceView {
+pub(crate) struct DeviceView {
     id: Uuid,
     name: String,
     user: Option<String>,
@@ -488,9 +483,19 @@ struct DeviceView {
     created_at: i64,
     last_seen: Option<i64>,
     online: bool,
+    client_version: String,
+    /// Why the device is quarantined, if it is (by hand or by posture).
+    quarantine: Option<String>,
+    /// Quarantined by an administrator (as opposed to by posture).
+    quarantined_by_admin: bool,
+    posture: serde_json::Value,
+    posture_at: Option<i64>,
+    advertised_routes: Vec<String>,
+    approved_routes: Vec<String>,
+    dns_name: Option<String>,
 }
 
-async fn device_views(app: &App, rows: Vec<DeviceRow>) -> ApiResult<Vec<DeviceView>> {
+pub(crate) async fn device_views(app: &App, rows: Vec<DeviceRow>) -> ApiResult<Vec<DeviceView>> {
     let users: BTreeMap<Uuid, String> =
         sqlx::query_as::<_, (Uuid, String)>("SELECT id, username FROM users")
             .fetch_all(&app.db)
@@ -498,12 +503,31 @@ async fn device_views(app: &App, rows: Vec<DeviceRow>) -> ApiResult<Vec<DeviceVi
             .into_iter()
             .collect();
     let online: BTreeSet<Uuid> = app.hub.connected().await.into_iter().collect();
+    let snap = db::snapshot(&app.db).await?;
+    let settings = db::settings(&app.db).await?;
+    let inputs = crate::policy::build(&snap, settings.posture_interval_secs, &online, now());
+    let labels = crate::policy::dns_labels(&snap.devices);
     Ok(rows
         .into_iter()
         .map(|d| DeviceView {
+            ip: d.ip().to_string(),
+            quarantine: inputs.quarantine.get(&d.id).cloned(),
+            quarantined_by_admin: d.quarantined,
+            dns_name: settings
+                .dns_enabled
+                .then(|| {
+                    labels
+                        .get(&d.id)
+                        .map(|l| format!("{l}.{}", settings.dns_domain))
+                })
+                .flatten(),
+            client_version: d.client_version,
+            posture: d.posture,
+            posture_at: d.posture_at,
+            advertised_routes: d.advertised_routes,
+            approved_routes: d.approved_routes,
             id: d.id,
             user: d.user_id.and_then(|u| users.get(&u).cloned()),
-            ip: d.ip().to_string(),
             online: online.contains(&d.id),
             name: d.name,
             os: d.os,
@@ -663,45 +687,6 @@ async fn delete_device(
     .await?;
     app.hub.mark_dirty();
     Ok(StatusCode::NO_CONTENT)
-}
-
-/// What a device can reach and what can reach it, as policy compiles today.
-async fn device_access(
-    State(app): State<Arc<App>>,
-    s: Session,
-    Path(id): Path<Uuid>,
-) -> ApiResult<Json<serde_json::Value>> {
-    s.require(Perm::View)?;
-    let snap = db::snapshot(&app.db).await?;
-    let devices: Vec<zt_policy::Device> = snap
-        .devices
-        .values()
-        .map(|d| zt_policy::Device {
-            id: d.id,
-            ip: d.ip(),
-            user: d.user_id,
-            groups: d
-                .user_id
-                .and_then(|u| snap.groups_of.get(&u).cloned())
-                .unwrap_or_default(),
-            tags: d.tags.iter().cloned().collect(),
-            active: d.state == "approved",
-        })
-        .collect();
-    let views = zt_policy::compile(&snap.rules, &devices);
-    let view = views.get(&id).cloned().unwrap_or_default();
-    let peers: Vec<_> = view
-        .peers
-        .iter()
-        .filter_map(|(pid, acc)| {
-            let p = snap.devices.get(pid)?;
-            Some(json!({
-                "id": pid, "name": p.name, "ip": p.ip().to_string(),
-                "outbound": acc.outbound, "inbound": acc.inbound,
-            }))
-        })
-        .collect();
-    Ok(Json(json!({ "peers": peers })))
 }
 
 // ---- users and groups ------------------------------------------------------
@@ -1187,167 +1172,6 @@ async fn revoke_setup_key(
     Ok(StatusCode::NO_CONTENT)
 }
 
-// ---- rules -----------------------------------------------------------------
-
-#[derive(Serialize, Deserialize)]
-struct RuleBody {
-    name: String,
-    #[serde(default = "yes")]
-    enabled: bool,
-    #[serde(default)]
-    position: i32,
-    src: Vec<String>,
-    dst: Vec<String>,
-    ports: Vec<String>,
-}
-
-fn yes() -> bool {
-    true
-}
-
-fn check_rule(r: &RuleBody) -> ApiResult<()> {
-    if !valid_display_name(&r.name) {
-        return Err(ApiError::bad("rule names are 1 to 64 printable characters"));
-    }
-    if r.src.is_empty() || r.dst.is_empty() || r.ports.is_empty() {
-        return Err(ApiError::bad(
-            "a rule needs sources, destinations and ports",
-        ));
-    }
-    for s in r.src.iter().chain(&r.dst) {
-        s.parse::<Selector>().map_err(ApiError::bad)?;
-    }
-    for p in &r.ports {
-        p.parse::<Port>().map_err(ApiError::bad)?;
-    }
-    Ok(())
-}
-
-#[derive(Serialize)]
-struct RuleView {
-    id: Uuid,
-    #[serde(flatten)]
-    body: RuleBody,
-}
-
-fn view(r: Rule, position: i32) -> RuleView {
-    RuleView {
-        id: r.id,
-        body: RuleBody {
-            name: r.name,
-            enabled: r.enabled,
-            position,
-            src: r.src.iter().map(|s| s.to_string()).collect(),
-            dst: r.dst.iter().map(|s| s.to_string()).collect(),
-            ports: r.ports.iter().map(|s| s.to_string()).collect(),
-        },
-    }
-}
-
-async fn list_rules(State(app): State<Arc<App>>, s: Session) -> ApiResult<Json<Vec<RuleView>>> {
-    s.require(Perm::View)?;
-    Ok(Json(
-        db::rules(&app.db)
-            .await?
-            .into_iter()
-            .map(|(r, p)| view(r, p))
-            .collect(),
-    ))
-}
-
-async fn create_rule(
-    State(app): State<Arc<App>>,
-    s: Session,
-    Json(r): Json<RuleBody>,
-) -> ApiResult<Json<serde_json::Value>> {
-    s.require(Perm::Rules)?;
-    check_rule(&r)?;
-    let id = Uuid::new_v4();
-    let t = now();
-    sqlx::query("INSERT INTO rules (id, name, enabled, position, src, dst, ports, created_at, updated_at) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $8)")
-        .bind(id)
-        .bind(&r.name)
-        .bind(r.enabled)
-        .bind(r.position)
-        .bind(&r.src)
-        .bind(&r.dst)
-        .bind(&r.ports)
-        .bind(t)
-        .execute(&app.db)
-        .await?;
-    audit::record(
-        &app.db,
-        &s.actor(),
-        "rule.create",
-        &id.to_string(),
-        serde_json::to_value(&r).unwrap_or_default(),
-    )
-    .await?;
-    app.hub.mark_dirty();
-    Ok(Json(json!({ "id": id })))
-}
-
-async fn update_rule(
-    State(app): State<Arc<App>>,
-    s: Session,
-    Path(id): Path<Uuid>,
-    Json(r): Json<RuleBody>,
-) -> ApiResult<StatusCode> {
-    s.require(Perm::Rules)?;
-    check_rule(&r)?;
-    let n = sqlx::query("UPDATE rules SET name = $2, enabled = $3, position = $4, src = $5, dst = $6, ports = $7, updated_at = $8 WHERE id = $1")
-        .bind(id)
-        .bind(&r.name)
-        .bind(r.enabled)
-        .bind(r.position)
-        .bind(&r.src)
-        .bind(&r.dst)
-        .bind(&r.ports)
-        .bind(now())
-        .execute(&app.db)
-        .await?
-        .rows_affected();
-    if n == 0 {
-        return Err(ApiError::not_found());
-    }
-    audit::record(
-        &app.db,
-        &s.actor(),
-        "rule.update",
-        &id.to_string(),
-        serde_json::to_value(&r).unwrap_or_default(),
-    )
-    .await?;
-    app.hub.mark_dirty();
-    Ok(StatusCode::NO_CONTENT)
-}
-
-async fn delete_rule(
-    State(app): State<Arc<App>>,
-    s: Session,
-    Path(id): Path<Uuid>,
-) -> ApiResult<StatusCode> {
-    s.require(Perm::Rules)?;
-    let n = sqlx::query("DELETE FROM rules WHERE id = $1")
-        .bind(id)
-        .execute(&app.db)
-        .await?
-        .rows_affected();
-    if n == 0 {
-        return Err(ApiError::not_found());
-    }
-    audit::record(
-        &app.db,
-        &s.actor(),
-        "rule.delete",
-        &id.to_string(),
-        json!({}),
-    )
-    .await?;
-    app.hub.mark_dirty();
-    Ok(StatusCode::NO_CONTENT)
-}
-
 // ---- overview, audit, settings ---------------------------------------------
 
 async fn overview(State(app): State<Arc<App>>, s: Session) -> ApiResult<Json<serde_json::Value>> {
@@ -1429,6 +1253,22 @@ async fn put_settings(
         || !(300..=7 * 24 * 3600).contains(&new.session_max_secs)
     {
         return Err(ApiError::bad("session limits out of range"));
+    }
+    if !(30..=3600).contains(&new.posture_interval_secs) {
+        return Err(ApiError::bad(
+            "posture checks run every 30 seconds to 1 hour",
+        ));
+    }
+    if !(5..=7 * 24 * 60).contains(&new.max_request_minutes) {
+        return Err(ApiError::bad(
+            "just-in-time grants last 5 minutes to 7 days",
+        ));
+    }
+    if !crate::util::valid_domain(&new.dns_domain) {
+        return Err(ApiError::bad("the DNS domain is not a valid name"));
+    }
+    if let Some(siem) = &new.siem {
+        siem.validate().map_err(ApiError::bad)?;
     }
     db::save_settings(&app.db, &new).await?;
     audit::record(

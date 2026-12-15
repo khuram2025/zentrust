@@ -12,6 +12,7 @@
 //! directory (see [`keys`]).
 
 pub mod admin_api;
+pub mod admin_zt;
 pub mod audit;
 pub mod auth;
 pub mod db;
@@ -19,8 +20,11 @@ pub mod device_api;
 pub mod error;
 pub mod hub;
 pub mod keys;
+pub mod policy;
 pub mod ratelimit;
+pub mod schedule;
 pub mod server;
+pub mod siem;
 pub mod testing;
 pub mod util;
 
@@ -178,6 +182,7 @@ pub async fn start(cfg: Config) -> Result<Running> {
     });
     let mut tasks = vec![
         tokio::spawn(hub::run(app.clone())),
+        tokio::spawn(siem::run(app.clone())),
         tokio::spawn(server::serve(
             device_l,
             device_tls,

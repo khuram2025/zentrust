@@ -32,6 +32,7 @@ rand.workspace = true
 rpassword.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+sha2.workspace = true
 tokio.workspace = true
 tokio-rustls.workspace = true
 tokio-tungstenite.workspace = true
@@ -49,6 +50,7 @@ zt-wire.workspace = true
 zt-controller = { path = "../zt-controller" }
 zt-edge.workspace = true
 ed25519-dalek.workspace = true
+sqlx.workspace = true
 
 [lints]
 workspace = true

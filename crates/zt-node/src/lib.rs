@@ -5,10 +5,15 @@
 //!   sessions, discovery, STUN, the relay client and the packet filter.
 //! - [`path`]: sans-IO path selection per peer (direct or relay).
 //! - [`keys`]: device key storage, optionally sealed to a TPM.
+//! - [`posture`]: posture checks the controller asks for.
+//! - [`dns`]: the resolver for device names inside the mesh.
 
 pub mod control;
+pub mod dns;
 pub mod keys;
 pub mod node;
+pub mod os;
 pub mod path;
+pub mod posture;
 
 pub use node::{MeshState, NodeConfig, NodeHandle, PeerStatus, Status, Update};

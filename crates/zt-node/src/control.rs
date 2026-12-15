@@ -28,8 +28,8 @@ use zt_policy::Ipv4Net;
 use zt_tls::rustls::pki_types::ServerName;
 use zt_wire::Key32;
 use zt_wire::control::{
-    ControllerMsg, DeviceMsg, DeviceState, EnrolMethod, EnrolRequest, EnrolResponse,
-    PROTOCOL_VERSION, SignedMap,
+    ControllerMsg, DeviceMsg, DeviceState, EnrolMethod, EnrolRequest, EnrolResponse, NetworkMap,
+    PROTOCOL_VERSION, PostureCheck, SignedMap,
 };
 
 /// What a device remembers about its enrolment. Not secret.
@@ -202,8 +202,10 @@ pub async fn run(
     mut candidates: watch::Receiver<Vec<SocketAddr>>,
     out: mpsc::Sender<Update>,
     cache: Option<PathBuf>,
+    routes: Vec<Ipv4Net>,
 ) -> Stopped {
     let mut last_serial = None;
+    let mut posture = Posture::default();
     if let Some(p) = &cache
         && let Ok(bytes) = std::fs::read(p)
         && let Ok(signed) = serde_json::from_slice::<SignedMap>(&bytes)
@@ -215,6 +217,7 @@ pub async fn run(
                     "using cached network map until the controller answers"
                 );
                 last_serial = Some(map.serial);
+                posture.update(&map);
                 if out.send(Update::Map(Box::new(map))).await.is_err() {
                     return Stopped::RuntimeGone;
                 }
@@ -224,6 +227,8 @@ pub async fn run(
     }
     let mut backoff = Duration::from_secs(1);
     loop {
+        // report posture soon after every reconnect
+        posture.due = tokio::time::Instant::now() + Duration::from_secs(1);
         match session(
             &enr,
             &identity,
@@ -231,6 +236,8 @@ pub async fn run(
             &out,
             &cache,
             &mut last_serial,
+            &routes,
+            &mut posture,
         )
         .await
         {
@@ -246,6 +253,36 @@ pub async fn run(
     }
 }
 
+/// The posture checks in force and when to run them next.
+struct Posture {
+    checks: Vec<PostureCheck>,
+    interval: Duration,
+    due: tokio::time::Instant,
+}
+
+impl Default for Posture {
+    fn default() -> Self {
+        Self {
+            checks: Vec::new(),
+            interval: Duration::from_secs(300),
+            due: tokio::time::Instant::now(),
+        }
+    }
+}
+
+impl Posture {
+    /// Takes the checks from a new map; runs them right away if they changed.
+    fn update(&mut self, map: &NetworkMap) {
+        let interval = Duration::from_secs(map.posture_interval_secs.clamp(30, 3600));
+        if map.posture != self.checks || interval != self.interval {
+            self.checks = map.posture.clone();
+            self.interval = interval;
+            self.due = tokio::time::Instant::now();
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 async fn session(
     enr: &Enrolment,
     identity: &[u8; 32],
@@ -253,6 +290,8 @@ async fn session(
     out: &mpsc::Sender<Update>,
     cache: &Option<PathBuf>,
     last_serial: &mut Option<u64>,
+    routes: &[Ipv4Net],
+    posture: &mut Posture,
 ) -> Result<Stopped> {
     let (host, port) = parse_url(&enr.controller)?;
     let tls = tls_connect(&enr.controller, &enr.pin, identity).await?;
@@ -266,6 +305,7 @@ async fn session(
         client_version: env!("CARGO_PKG_VERSION").into(),
         have_serial: *last_serial,
         candidates: candidates.borrow_and_update().clone(),
+        routes: routes.to_vec(),
     };
     sink.send(Message::Text(serde_json::to_string(&hello)?.into()))
         .await?;
@@ -292,6 +332,7 @@ async fn session(
                         match map.verify(&enr.map_key, enr.device_id, *last_serial, unix_now()) {
                             Ok(m) => {
                                 *last_serial = Some(m.serial);
+                                posture.update(&m);
                                 if let Some(p) = cache
                                     && let Err(e) = write_atomic(p, &serde_json::to_vec(&map)?)
                                 {
@@ -318,6 +359,21 @@ async fn session(
                 if out.send(update).await.is_err() {
                     return Ok(Stopped::RuntimeGone);
                 }
+            }
+            _ = tokio::time::sleep_until(posture.due), if !posture.checks.is_empty() => {
+                let checks = posture.checks.clone();
+                let results = tokio::task::spawn_blocking(move || crate::posture::run_all(&checks))
+                    .await
+                    .unwrap_or_default();
+                let failed: Vec<&str> = results.iter().filter(|r| !r.ok).map(|r| r.name.as_str()).collect();
+                if failed.is_empty() {
+                    debug!(checks = results.len(), "posture checks pass");
+                } else {
+                    warn!(?failed, "posture checks fail");
+                }
+                posture.due = tokio::time::Instant::now() + posture.interval;
+                let msg = DeviceMsg::Posture { results };
+                sink.send(Message::Text(serde_json::to_string(&msg)?.into())).await?;
             }
             changed = candidates.changed() => {
                 if changed.is_err() {

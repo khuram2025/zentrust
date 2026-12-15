@@ -22,7 +22,7 @@ use ed25519_dalek::{Signature, Signer, SigningKey, VerifyingKey};
 use serde::{Deserialize, Serialize};
 use std::net::{Ipv4Addr, SocketAddr};
 use uuid::Uuid;
-use zt_policy::{Ipv4Net, Port};
+use zt_policy::Ipv4Net;
 
 /// Context for network map signatures.
 pub const MAP_CONTEXT: &[u8] = b"zentrust network map v1\0";
@@ -82,13 +82,88 @@ pub fn public_key(key: &SigningKey) -> Key32 {
     Key32(key.verifying_key().to_bytes())
 }
 
-/// A destination and the ports allowed to it.
+/// A destination, the ports allowed to it and when that ends.
+pub use zt_policy::Grant as Access;
+
+/// Address of the resolver each node answers on inside its own tunnel
+/// interface. It is inside the overlay range and never given to a device.
+pub const DNS_IP: Ipv4Addr = Ipv4Addr::new(100, 100, 100, 100);
+
+/// What a posture check looks at on the device.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct Access {
-    /// Destination prefix.
-    pub net: Ipv4Net,
-    /// Allowed protocols and ports.
-    pub ports: Vec<Port>,
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum CheckKind {
+    /// ZenTrust client at least this version.
+    ClientVersion {
+        /// Minimum version, such as `0.3.0`.
+        min: String,
+    },
+    /// Operating system at least this version.
+    OsVersion {
+        /// Minimum Windows build number, such as 19045.
+        #[serde(default)]
+        min_windows_build: Option<u32>,
+        /// Minimum Linux kernel, such as `6.8`.
+        #[serde(default)]
+        min_linux_kernel: Option<String>,
+    },
+    /// The host firewall is on.
+    Firewall,
+    /// The system disk is encrypted (BitLocker, LUKS).
+    DiskEncryption,
+    /// At least one of these processes runs (an EDR agent, for example).
+    Process {
+        /// Process names, without path.
+        names: Vec<String>,
+    },
+    /// A file exists, optionally with this SHA-256.
+    File {
+        /// Absolute path.
+        path: String,
+        /// Hex SHA-256 the file must have.
+        #[serde(default)]
+        sha256: Option<String>,
+    },
+}
+
+/// A posture check the device must run and report on.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PostureCheck {
+    /// Name that rules refer to.
+    pub name: String,
+    /// What to check.
+    #[serde(flatten)]
+    pub kind: CheckKind,
+}
+
+/// The outcome of one posture check.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PostureResult {
+    /// Check name.
+    pub name: String,
+    /// Passed.
+    pub ok: bool,
+    /// What was found, for the administrator.
+    pub detail: String,
+}
+
+/// One name the node's resolver answers.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DnsRecord {
+    /// Fully qualified name, lower case, without the trailing dot.
+    pub name: String,
+    /// Address.
+    pub ip: Ipv4Addr,
+}
+
+/// Private DNS for the mesh.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DnsConfig {
+    /// Domain the node answers for, such as `zt.internal`.
+    pub domain: String,
+    /// Names of this device and of its peers. Other names in the domain do
+    /// not exist for this device.
+    pub records: Vec<DnsRecord>,
 }
 
 /// One peer in a network map.
@@ -133,6 +208,15 @@ pub struct NetworkMap {
     pub edges: Vec<SocketAddr>,
     /// Lets the device register with the relay.
     pub relay_token: RelayToken,
+    /// Posture checks to run and report.
+    #[serde(default)]
+    pub posture: Vec<PostureCheck>,
+    /// How often to run them, in seconds.
+    #[serde(default)]
+    pub posture_interval_secs: u64,
+    /// Private DNS.
+    #[serde(default)]
+    pub dns: Option<DnsConfig>,
 }
 
 /// A network map and the controller's signature over it.
@@ -355,6 +439,15 @@ pub enum DeviceMsg {
         have_serial: Option<u64>,
         /// Current candidate addresses.
         candidates: Vec<SocketAddr>,
+        /// Networks this device offers to route for others. An
+        /// administrator must approve each one.
+        #[serde(default)]
+        routes: Vec<Ipv4Net>,
+    },
+    /// Results of the posture checks in the current map.
+    Posture {
+        /// One result per check.
+        results: Vec<PostureResult>,
     },
     /// Candidate addresses changed.
     Candidates {
@@ -419,11 +512,20 @@ mod tests {
                 outbound: vec![Access {
                     net: "100.64.0.2/32".parse().unwrap(),
                     ports: vec!["tcp:5432".parse().unwrap()],
+                    until: None,
                 }],
                 inbound: vec![],
             }],
             edges: vec!["192.0.2.1:3478".parse().unwrap()],
             relay_token: RelayToken::issue(signer, &Key32([1; 32]), expires_at),
+            posture: vec![PostureCheck {
+                name: "edr".into(),
+                kind: CheckKind::Process {
+                    names: vec!["falcon-sensor".into()],
+                },
+            }],
+            posture_interval_secs: 300,
+            dns: None,
         }
     }
 
@@ -503,6 +605,14 @@ mod tests {
         let s = serde_json::to_string(&req).unwrap();
         assert!(s.contains(r#""method":"setup_key","key":"ztsk_x""#), "{s}");
         assert_eq!(serde_json::from_str::<EnrolRequest>(&s).unwrap(), req);
+        let c = PostureCheck {
+            name: "disk".into(),
+            kind: CheckKind::DiskEncryption,
+        };
+        assert_eq!(
+            serde_json::to_string(&c).unwrap(),
+            r#"{"name":"disk","kind":"disk_encryption"}"#
+        );
         let m = serde_json::to_string(&ControllerMsg::Pending).unwrap();
         assert_eq!(m, r#"{"type":"pending"}"#);
     }
