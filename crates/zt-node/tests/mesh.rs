@@ -27,6 +27,13 @@ impl TestNode {
     }
 }
 
+fn logs() {
+    let _ = tracing_subscriber::fmt()
+        .with_env_filter(tracing_subscriber::EnvFilter::from_default_env())
+        .with_test_writer()
+        .try_init();
+}
+
 async fn join(ctl: &zt_controller::Running, name: &str, key: &str, relay_only: bool) -> TestNode {
     let keys = DeviceKeys::generate();
     let url = format!("https://localhost:{}", ctl.device_addr.port());
@@ -135,6 +142,7 @@ async fn not_delivered(to: &mut TestNode) {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn policy_decides_who_talks_and_on_what() {
+    logs();
     let Some(db) = testing::fresh_database().await else {
         return;
     };
@@ -142,7 +150,13 @@ async fn policy_decides_who_talks_and_on_what() {
     let client_key = testing::setup_key(&ctl.app, &["client"], true).await;
     let db_key = testing::setup_key(&ctl.app, &["db"], false).await;
     let other_key = testing::setup_key(&ctl.app, &["other"], false).await;
-    testing::add_rule(&ctl.app, &["tag:client"], &["tag:db"], &["tcp:5432", "icmp"]).await;
+    testing::add_rule(
+        &ctl.app,
+        &["tag:client"],
+        &["tag:db"],
+        &["tcp:5432", "icmp"],
+    )
+    .await;
 
     let mut a = join(&ctl, "a", &client_key, false).await;
     let mut b = join(&ctl, "b", &db_key, false).await;
@@ -183,6 +197,7 @@ async fn policy_decides_who_talks_and_on_what() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn relay_carries_traffic_when_direct_is_impossible() {
+    logs();
     let Some(db) = testing::fresh_database().await else {
         return;
     };
@@ -204,13 +219,14 @@ async fn relay_carries_traffic_when_direct_is_impossible() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn spoofed_sources_and_unknown_destinations_are_dropped() {
+    logs();
     let Some(db) = testing::fresh_database().await else {
         return;
     };
     let ctl = testing::controller(db).await;
     let k = testing::setup_key(&ctl.app, &["lab"], true).await;
     testing::add_rule(&ctl.app, &["tag:lab"], &["tag:lab"], &["any"]).await;
-    let mut a = join(&ctl, "a", &k, false).await;
+    let a = join(&ctl, "a", &k, false).await;
     let mut b = join(&ctl, "b", &k, false).await;
     wait_path(&a, "b", "direct").await;
     let p = ping(a.ip(), b.ip(), b"warm up");
@@ -231,6 +247,7 @@ async fn spoofed_sources_and_unknown_destinations_are_dropped() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn revocation_cuts_access_within_seconds() {
+    logs();
     let Some(db) = testing::fresh_database().await else {
         return;
     };
@@ -244,14 +261,23 @@ async fn revocation_cuts_access_within_seconds() {
     testing::set_device_state(&ctl.app, b.enr.device_id, "revoked").await;
     wait_status(&b.h, "b revoked", |s| s.state == MeshState::Revoked).await;
     wait_status(&a.h, "b gone from a", |s| s.peers.is_empty()).await;
-    assert!(t.elapsed() < Duration::from_secs(3), "took {:?}", t.elapsed());
+    assert!(
+        t.elapsed() < Duration::from_secs(3),
+        "took {:?}",
+        t.elapsed()
+    );
     a.h.from_os.send(ping(a.ip(), b.ip(), b"x")).await.unwrap();
-    assert!(timeout(Duration::from_millis(500), a.h.to_os.recv()).await.is_err());
+    assert!(
+        timeout(Duration::from_millis(500), a.h.to_os.recv())
+            .await
+            .is_err()
+    );
     ctl.abort();
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn pending_devices_get_no_peers_until_approved() {
+    logs();
     let Some(db) = testing::fresh_database().await else {
         return;
     };
@@ -306,9 +332,19 @@ async fn expired_map_fails_closed() {
         overlay_net: "100.64.0.0/10".parse().unwrap(),
         peers: vec![peer],
         edges: vec!["127.0.0.1:9".parse().unwrap()],
-        relay_token: zt_wire::control::RelayToken::issue(&signer, &zt_wire::Key32([0; 32]), now + 2),
+        relay_token: zt_wire::control::RelayToken::issue(
+            &signer,
+            &zt_wire::Key32([0; 32]),
+            now + 2,
+        ),
     };
     h.control.send(Update::Map(Box::new(map))).await.unwrap();
-    wait_status(&h, "map applied", |s| s.state == MeshState::Up && s.peers.len() == 1).await;
-    wait_status(&h, "map expired", |s| s.state == MeshState::MapExpired && s.peers.is_empty()).await;
+    wait_status(&h, "map applied", |s| {
+        s.state == MeshState::Up && s.peers.len() == 1
+    })
+    .await;
+    wait_status(&h, "map expired", |s| {
+        s.state == MeshState::MapExpired && s.peers.is_empty()
+    })
+    .await;
 }

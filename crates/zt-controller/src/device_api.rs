@@ -323,10 +323,9 @@ fn usable_candidate(a: &SocketAddr) -> bool {
                 !(v4.is_unspecified()
                     || v4.is_multicast()
                     || v4.is_broadcast()
-                    || v4.is_loopback()
                     || (v4.octets()[0] == 100 && (v4.octets()[1] & 0xC0) == 64))
             }
-            IpAddr::V6(v6) => !(v6.is_unspecified() || v6.is_multicast() || v6.is_loopback()),
+            IpAddr::V6(v6) => !(v6.is_unspecified() || v6.is_multicast()),
         }
 }
 
@@ -429,6 +428,7 @@ mod tests {
         let c = clean(vec![
             "10.0.0.2:41641".parse().unwrap(),
             "100.64.0.9:41641".parse().unwrap(),
+            "224.0.0.1:41641".parse().unwrap(),
             "0.0.0.0:41641".parse().unwrap(),
             "10.0.0.2:41641".parse().unwrap(),
             "203.0.113.5:0".parse().unwrap(),

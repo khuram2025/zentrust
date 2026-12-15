@@ -31,7 +31,10 @@ pub async fn fresh_database() -> Option<String> {
         Some((b, q)) => (b.to_string(), format!("?{q}")),
         None => (admin.clone(), String::new()),
     };
-    let base = base.rsplit_once('/').map(|(b, _)| b.to_string()).unwrap_or(base);
+    let base = base
+        .rsplit_once('/')
+        .map(|(b, _)| b.to_string())
+        .unwrap_or(base);
     Some(format!("{base}/{name}{query}"))
 }
 
@@ -56,7 +59,9 @@ pub async fn controller(database_url: String) -> Running {
         console_dir: None,
         overlay_net: "100.64.0.0/10".parse().unwrap(),
     };
-    crate::start_with_edge_fixup(cfg).await.expect("controller starts")
+    crate::start_with_edge_fixup(cfg)
+        .await
+        .expect("controller starts")
 }
 
 /// Creates a setup key directly in the database and returns it.

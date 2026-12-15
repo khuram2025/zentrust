@@ -240,7 +240,8 @@ async fn main() -> Result<()> {
             };
             let keys = load_keys(&args.state_dir.join("node.key"), args.tpm.as_deref())?;
             let name = name.clone().unwrap_or_else(hostname);
-            let enr = control::enrol(controller, pin, &keys, &name, &os_description(), auth).await?;
+            let enr =
+                control::enrol(controller, pin, &keys, &name, &os_description(), auth).await?;
             enr.save(&args.state_dir)?;
             println!(
                 "enrolled {} as {} ({})",

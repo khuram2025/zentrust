@@ -55,14 +55,17 @@ impl Enrolment {
     /// Reads `enrolment.json` from the state directory.
     pub fn load(dir: &Path) -> Result<Self> {
         let p = dir.join("enrolment.json");
-        let s = std::fs::read(&p)
-            .with_context(|| format!("reading {} (enrol first)", p.display()))?;
+        let s =
+            std::fs::read(&p).with_context(|| format!("reading {} (enrol first)", p.display()))?;
         Ok(serde_json::from_slice(&s)?)
     }
 
     /// Writes `enrolment.json`.
     pub fn save(&self, dir: &Path) -> Result<()> {
-        write_atomic(&dir.join("enrolment.json"), &serde_json::to_vec_pretty(self)?)
+        write_atomic(
+            &dir.join("enrolment.json"),
+            &serde_json::to_vec_pretty(self)?,
+        )
     }
 }
 
@@ -90,7 +93,9 @@ pub fn parse_url(url: &str) -> Result<(String, u16)> {
         bail!("controller URL must be https://host[:port]");
     }
     if let Some(v6) = rest.strip_prefix('[') {
-        let (h, p) = v6.split_once(']').ok_or_else(|| anyhow!("bad IPv6 address"))?;
+        let (h, p) = v6
+            .split_once(']')
+            .ok_or_else(|| anyhow!("bad IPv6 address"))?;
         let port = match p.strip_prefix(':') {
             Some(p) => p.parse()?,
             None => 443,
@@ -106,10 +111,13 @@ pub fn parse_url(url: &str) -> Result<(String, u16)> {
 async fn tls_connect(url: &str, pin: &str, identity: &[u8; 32]) -> Result<TlsStream<TcpStream>> {
     let (host, port) = parse_url(url)?;
     let cfg = zt_tls::device_client_config(pin, identity).map_err(|e| anyhow!("{e}"))?;
-    let tcp = tokio::time::timeout(Duration::from_secs(10), TcpStream::connect((host.as_str(), port)))
-        .await
-        .map_err(|_| anyhow!("connecting to {host}:{port} timed out"))?
-        .with_context(|| format!("connecting to {host}:{port}"))?;
+    let tcp = tokio::time::timeout(
+        Duration::from_secs(10),
+        TcpStream::connect((host.as_str(), port)),
+    )
+    .await
+    .map_err(|_| anyhow!("connecting to {host}:{port} timed out"))?
+    .with_context(|| format!("connecting to {host}:{port}"))?;
     tcp.set_nodelay(true)?;
     let name = ServerName::try_from(host.clone()).map_err(|_| anyhow!("bad host name {host}"))?;
     let tls = tokio::time::timeout(
@@ -202,7 +210,10 @@ pub async fn run(
     {
         match signed.verify(&enr.map_key, enr.device_id, None, unix_now()) {
             Ok(map) => {
-                info!(serial = map.serial, "using cached network map until the controller answers");
+                info!(
+                    serial = map.serial,
+                    "using cached network map until the controller answers"
+                );
                 last_serial = Some(map.serial);
                 if out.send(Update::Map(Box::new(map))).await.is_err() {
                     return Stopped::RuntimeGone;
@@ -213,7 +224,16 @@ pub async fn run(
     }
     let mut backoff = Duration::from_secs(1);
     loop {
-        match session(&enr, &identity, &mut candidates, &out, &cache, &mut last_serial).await {
+        match session(
+            &enr,
+            &identity,
+            &mut candidates,
+            &out,
+            &cache,
+            &mut last_serial,
+        )
+        .await
+        {
             Ok(stop) => return stop,
             Err(e) => warn!(error = %e, "control channel down; retrying in {}s", backoff.as_secs()),
         }
@@ -316,10 +336,22 @@ mod tests {
 
     #[test]
     fn urls() {
-        assert_eq!(parse_url("https://ctl.example:8443").unwrap(), ("ctl.example".into(), 8443));
-        assert_eq!(parse_url("https://ctl.example/").unwrap(), ("ctl.example".into(), 443));
-        assert_eq!(parse_url("https://10.0.0.1:8443").unwrap(), ("10.0.0.1".into(), 8443));
-        assert_eq!(parse_url("https://[fd00::1]:8443").unwrap(), ("fd00::1".into(), 8443));
+        assert_eq!(
+            parse_url("https://ctl.example:8443").unwrap(),
+            ("ctl.example".into(), 8443)
+        );
+        assert_eq!(
+            parse_url("https://ctl.example/").unwrap(),
+            ("ctl.example".into(), 443)
+        );
+        assert_eq!(
+            parse_url("https://10.0.0.1:8443").unwrap(),
+            ("10.0.0.1".into(), 8443)
+        );
+        assert_eq!(
+            parse_url("https://[fd00::1]:8443").unwrap(),
+            ("fd00::1".into(), 8443)
+        );
         assert!(parse_url("http://ctl.example").is_err());
         assert!(parse_url("https://ctl.example/x").is_err());
     }

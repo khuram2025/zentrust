@@ -88,7 +88,20 @@ impl Hub {
         candidates: Vec<SocketAddr>,
     ) -> u64 {
         let conn_id = self.next_conn.fetch_add(1, Ordering::Relaxed);
-        self.conns.lock().await.insert(
+        let mut conns = self.conns.lock().await;
+        // peers that already hold this device learn where it is now
+        let msg = ControllerMsg::Endpoints {
+            peers: vec![PeerEndpoints {
+                id,
+                candidates: candidates.clone(),
+            }],
+        };
+        for (other, c) in conns.iter() {
+            if *other != id && c.peers.contains(&id) {
+                let _ = c.tx.try_send(msg.clone());
+            }
+        }
+        conns.insert(
             id,
             Conn {
                 conn_id,
@@ -100,6 +113,7 @@ impl Hub {
                 told_pending: false,
             },
         );
+        drop(conns);
         self.mark_dirty();
         conn_id
     }
@@ -173,6 +187,10 @@ fn policy_device(d: &DeviceRow, snap: &Snapshot) -> Device {
 
 /// Recompiles policy and pushes maps where needed.
 pub async fn recompute(app: &App) -> anyhow::Result<()> {
+    // Connections registered after this point may belong to devices the
+    // snapshot below does not show yet; they are left for the next round,
+    // which their registration has already requested.
+    let first_unseen = app.hub.next_conn.load(Ordering::Relaxed);
     let snap = crate::db::snapshot(&app.db).await?;
     let settings = crate::db::settings(&app.db).await?;
     let devices: Vec<Device> = snap
@@ -191,7 +209,11 @@ pub async fn recompute(app: &App) -> anyhow::Result<()> {
         .map(|(id, c)| (*id, c.candidates.clone()))
         .collect();
     for (id, conn) in conns.iter_mut() {
+        if conn.conn_id >= first_unseen {
+            continue;
+        }
         let Some(dev) = snap.devices.get(id) else {
+            info!(device = %id, "device no longer exists; closing its channel");
             let _ = conn.tx.try_send(ControllerMsg::Revoked);
             gone.push(*id);
             continue;
@@ -206,6 +228,7 @@ pub async fn recompute(app: &App) -> anyhow::Result<()> {
                 continue;
             }
             _ => {
+                info!(device = %dev.name, state = %dev.state, "device revoked; closing its channel");
                 let _ = conn.tx.try_send(ControllerMsg::Revoked);
                 gone.push(*id);
                 continue;

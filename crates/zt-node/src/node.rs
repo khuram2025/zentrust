@@ -632,8 +632,16 @@ impl Runtime {
             acls.insert(
                 info.wg_key,
                 PeerAcl {
-                    outbound: info.outbound.iter().map(|a| (a.net, a.ports.clone())).collect(),
-                    inbound: info.inbound.iter().map(|a| (a.net, a.ports.clone())).collect(),
+                    outbound: info
+                        .outbound
+                        .iter()
+                        .map(|a| (a.net, a.ports.clone()))
+                        .collect(),
+                    inbound: info
+                        .inbound
+                        .iter()
+                        .map(|a| (a.net, a.ports.clone()))
+                        .collect(),
                 },
             );
             self.by_id.insert(info.id, info.wg_key);
@@ -646,7 +654,11 @@ impl Runtime {
         self.routes
             .sort_by_key(|(net, _)| std::cmp::Reverse(net.prefix_len()));
         self.filter.set_acls(acls);
-        info!(serial = map.serial, peers = self.peers.len(), "network map applied");
+        info!(
+            serial = map.serial,
+            peers = self.peers.len(),
+            "network map applied"
+        );
         self.map = Some(map);
         self.state = MeshState::Up;
         if edge_changed {

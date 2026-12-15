@@ -44,5 +44,8 @@ zt-policy.workspace = true
 zt-tls.workspace = true
 zt-wire.workspace = true
 
+[dev-dependencies]
+http-body-util.workspace = true
+
 [lints]
 workspace = true
