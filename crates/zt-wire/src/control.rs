@@ -60,14 +60,14 @@ impl std::fmt::Display for VerifyError {
 
 impl std::error::Error for VerifyError {}
 
-fn sign_ctx(key: &SigningKey, ctx: &[u8], payload: &[u8]) -> [u8; 64] {
+pub(crate) fn sign_ctx(key: &SigningKey, ctx: &[u8], payload: &[u8]) -> [u8; 64] {
     let mut m = Vec::with_capacity(ctx.len() + payload.len());
     m.extend_from_slice(ctx);
     m.extend_from_slice(payload);
     key.sign(&m).to_bytes()
 }
 
-fn verify_ctx(pk: &Key32, ctx: &[u8], payload: &[u8], sig: &[u8; 64]) -> bool {
+pub(crate) fn verify_ctx(pk: &Key32, ctx: &[u8], payload: &[u8], sig: &[u8; 64]) -> bool {
     let Ok(vk) = VerifyingKey::from_bytes(&pk.0) else {
         return false;
     };
@@ -217,6 +217,11 @@ pub struct NetworkMap {
     /// Private DNS.
     #[serde(default)]
     pub dns: Option<DnsConfig>,
+    /// A newer client release the administrator offers, signed by a
+    /// release key. The device checks that signature against the keys built
+    /// into it, never against the map key.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub update: Option<crate::update::SignedManifest>,
 }
 
 /// A network map and the controller's signature over it.
@@ -457,6 +462,11 @@ pub enum DeviceMsg {
         /// administrator must approve each one.
         #[serde(default)]
         routes: Vec<Ipv4Net>,
+        /// Platform the client was built for, such as `linux-x86_64`
+        /// ([`crate::update::this_platform`]), so the controller offers
+        /// the right update.
+        #[serde(default)]
+        platform: String,
     },
     /// Results of the posture checks in the current map.
     Posture {
@@ -540,6 +550,7 @@ mod tests {
             }],
             posture_interval_secs: 300,
             dns: None,
+            update: None,
         }
     }
 

@@ -48,6 +48,11 @@ profile zt-node /usr/bin/zt-node flags=(enforce) {
   /etc/ufw/** r,
   /lib/ufw/** r,
 
+  # apply-update (run by the root update unit) installs a release that it
+  # has verified; package installs cannot be confined by this profile. The
+  # client service itself lacks the capabilities to install anything.
+  /usr/bin/apt-get Ux,
+
   # gateway mode turns on forwarding
   @{PROC}/sys/net/ipv4/ip_forward rw,
 

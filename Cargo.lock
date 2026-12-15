@@ -3648,6 +3648,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "zt-release"
+version = "0.0.1"
+dependencies = [
+ "anyhow",
+ "base64 0.22.1",
+ "clap",
+ "ed25519-dalek",
+ "rand 0.8.8",
+ "serde_json",
+ "sha2",
+ "zt-wire",
+]
+
+[[package]]
 name = "zt-stun"
 version = "0.0.1"
 
@@ -3675,6 +3689,8 @@ dependencies = [
  "rand 0.8.8",
  "serde",
  "serde_json",
+ "sha2",
+ "thiserror 2.0.21",
  "uuid",
  "zt-policy",
  "zt-stun",

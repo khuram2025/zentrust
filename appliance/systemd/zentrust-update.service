@@ -1,0 +1,15 @@
+[Unit]
+Description=Install a staged ZenTrust client update
+# The client service is sandboxed and cannot install packages. This unit
+# can, and it checks the release signature, platform, version and file hash
+# again instead of trusting what the client staged.
+ConditionPathExists=/var/lib/zentrust-node/updates/pending
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/zt-node --state-dir /var/lib/zentrust-node apply-update
+# The package's own scripts restart zentrust-node.
+TimeoutStartSec=10min
+PrivateTmp=yes
+ProtectHome=yes
+NoNewPrivileges=no

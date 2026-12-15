@@ -14,6 +14,7 @@ import Posture from "./pages/Posture";
 import Requests from "./pages/Requests";
 import MyAccess from "./pages/MyAccess";
 import Account from "./pages/Account";
+import Updates from "./pages/Updates";
 
 type PageId =
   | "overview"
@@ -23,6 +24,7 @@ type PageId =
   | "posture"
   | "requests"
   | "keys"
+  | "updates"
   | "audit"
   | "settings"
   | "mine"
@@ -37,6 +39,7 @@ const PAGES: { id: PageId; label: string; admin: boolean }[] = [
   { id: "posture", label: "Device health", admin: true },
   { id: "requests", label: "Access requests", admin: true },
   { id: "keys", label: "Setup keys", admin: true },
+  { id: "updates", label: "Client updates", admin: true },
   { id: "audit", label: "Audit trail", admin: true },
   { id: "settings", label: "Settings", admin: true },
   { id: "mine", label: "My devices", admin: false },
@@ -93,6 +96,7 @@ export default function App() {
         {page === "users" && <Users me={me} />}
         {page === "rules" && <Rules canEdit={can(me, "rules")} />}
         {page === "keys" && <SetupKeys canEdit={can(me, "keys")} />}
+        {page === "updates" && <Updates canEdit={can(me, "admins")} />}
         {page === "audit" && <Audit />}
         {page === "settings" && <Settings canEdit={can(me, "admins")} />}
         {page === "posture" && <Posture canEdit={can(me, "rules")} />}

@@ -79,9 +79,15 @@ enum Cmd {
         /// Do not configure split DNS for the mesh domain.
         #[arg(long)]
         no_dns: bool,
+        /// Do not download client updates the administrator offers.
+        #[arg(long)]
+        no_auto_update: bool,
     },
     /// Print the status the running node last wrote.
     Status,
+    /// Install the staged client update after checking its signature,
+    /// version and file again (run as root by zentrust-update.service).
+    ApplyUpdate,
 }
 
 #[cfg(feature = "tpm")]
@@ -137,6 +143,7 @@ struct UpOpts {
     relay_only: bool,
     advertise_routes: Vec<zt_policy::Ipv4Net>,
     no_dns: bool,
+    no_auto_update: bool,
 }
 
 async fn run_up(args: &Args, o: UpOpts) -> Result<()> {
@@ -148,6 +155,7 @@ async fn run_up(args: &Args, o: UpOpts) -> Result<()> {
         relay_only,
         advertise_routes,
         no_dns,
+        no_auto_update,
     } = o;
     let tun_name = tun_name.as_str();
     let enr = Enrolment::load(&args.state_dir)?;
@@ -179,6 +187,9 @@ async fn run_up(args: &Args, o: UpOpts) -> Result<()> {
         handle.control.clone(),
         Some(args.state_dir.join("map.json")),
         advertise_routes.clone(),
+        (!no_auto_update).then(|| {
+            zt_node::updater::UpdaterConfig::for_this_build(args.state_dir.join("updates"))
+        }),
     ));
 
     let gateway = !advertise_routes.is_empty();
@@ -349,6 +360,7 @@ async fn main() -> Result<()> {
             relay_only,
             advertise_routes,
             no_dns,
+            no_auto_update,
         } => {
             run_up(
                 &args,
@@ -360,9 +372,19 @@ async fn main() -> Result<()> {
                     relay_only: *relay_only,
                     advertise_routes: advertise_routes.clone(),
                     no_dns: *no_dns,
+                    no_auto_update: *no_auto_update,
                 },
             )
             .await
+        }
+        Cmd::ApplyUpdate => {
+            let m = zt_node::updater::apply(
+                &args.state_dir.join("updates"),
+                &zt_wire::update::release_keys(),
+                env!("CARGO_PKG_VERSION"),
+            )?;
+            println!("installed {} {}", m.product, m.version);
+            Ok(())
         }
         Cmd::Status => {
             let p = args.state_dir.join("status.json");

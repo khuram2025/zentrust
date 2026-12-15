@@ -15,5 +15,6 @@ pub mod node;
 pub mod os;
 pub mod path;
 pub mod posture;
+pub mod updater;
 
 pub use node::{MeshState, NodeConfig, NodeHandle, PeerStatus, Status, Update};

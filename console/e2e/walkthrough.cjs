@@ -153,6 +153,10 @@ const PIN = process.env.PIN;
   await p.click('button:has-text("Release")');
   await p.waitForSelector('button:has-text("Quarantine")');
   await p.screenshot({path:S('13-device-released'), fullPage: true});
+  await nav('Client updates');
+  await p.waitForSelector('text=built without release keys');
+  await p.screenshot({path:S('14-updates')});
+
   // the only expected error is the 401 from /api/me before signing in
   const unexpected = errs.filter((e) => !e.includes('status of 401'));
   if (unexpected.length) throw new Error('console errors: ' + JSON.stringify(unexpected));

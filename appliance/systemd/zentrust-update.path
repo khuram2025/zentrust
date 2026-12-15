@@ -1,0 +1,9 @@
+[Unit]
+Description=Install ZenTrust client updates once the client has staged one
+
+[Path]
+PathExists=/var/lib/zentrust-node/updates/pending
+Unit=zentrust-update.service
+
+[Install]
+WantedBy=multi-user.target

@@ -59,6 +59,7 @@ pub async fn controller(database_url: String) -> Running {
         console_dir: None,
         overlay_net: "100.64.0.0/10".parse().unwrap(),
         tpm: None,
+        release_keys: Vec::new(),
     };
     crate::start_with_edge_fixup(cfg)
         .await

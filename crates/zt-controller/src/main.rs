@@ -68,6 +68,19 @@ enum Cmd {
     },
     /// Check the audit trail's hash chain.
     VerifyAudit,
+    /// Store a signed client release so it can be offered to devices
+    /// (Updates page of the console). The signature must be by a release key
+    /// built into this controller.
+    AddUpdate {
+        #[arg(long, default_value = "/var/lib/zentrust")]
+        state_dir: PathBuf,
+        /// The `.manifest.json` that `zt-release sign` wrote.
+        #[arg(long)]
+        manifest: PathBuf,
+        /// The release file (.deb, .msi or .pkg).
+        #[arg(long)]
+        file: PathBuf,
+    },
     /// Print the pin devices use to trust this controller (creates the keys
     /// if they do not exist yet).
     Pin {
@@ -165,11 +178,39 @@ async fn main() -> Result<()> {
                 console_dir: console_dir.exists().then_some(console_dir),
                 overlay_net,
                 tpm: args.tpm,
+                release_keys: zt_wire::update::release_keys(),
             };
             let running = zt_controller::start(cfg).await?;
             shutdown_signal().await?;
             info!("shutting down");
             running.abort();
+            Ok(())
+        }
+        Cmd::AddUpdate {
+            state_dir,
+            manifest,
+            file,
+        } => {
+            let signed: zt_wire::update::SignedManifest = serde_json::from_slice(
+                &std::fs::read(&manifest)
+                    .with_context(|| format!("reading {}", manifest.display()))?,
+            )
+            .context("not a signed manifest")?;
+            let data =
+                std::fs::read(&file).with_context(|| format!("reading {}", file.display()))?;
+            let db = zt_controller::db::connect(&args.database_url).await?;
+            let m = zt_controller::updates::add(
+                &db,
+                &state_dir,
+                &zt_wire::update::release_keys(),
+                &signed,
+                &data,
+            )
+            .await?;
+            println!(
+                "added {} {} for {}; offer it on the console's Updates page",
+                m.product, m.version, m.platform
+            );
             Ok(())
         }
         Cmd::CreateUser { username, role } => {

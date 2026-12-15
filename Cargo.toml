@@ -23,6 +23,7 @@ gotatun-packet = "0.1.0"
 gotatun-crypto = { version = "0.1.0", default-features = false, features = ["ring"] }
 
 zt-edge = { path = "crates/zt-edge" }
+zt-release = { path = "crates/zt-release" }
 
 anyhow = "1"
 jiff = "1"

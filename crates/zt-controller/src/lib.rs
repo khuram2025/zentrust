@@ -28,6 +28,7 @@ pub mod schedule;
 pub mod server;
 pub mod siem;
 pub mod testing;
+pub mod updates;
 pub mod util;
 pub mod webauthn;
 
@@ -70,6 +71,9 @@ pub struct Config {
     /// Seal the controller's keys to this TPM (TCTI string, such as
     /// `device:/dev/tpmrm0`). Needs the `tpm` feature.
     pub tpm: Option<String>,
+    /// Release keys whose signed client updates this controller accepts
+    /// ([`zt_wire::update::release_keys`] in production builds).
+    pub release_keys: Vec<zt_wire::Key32>,
 }
 
 /// Shared state.

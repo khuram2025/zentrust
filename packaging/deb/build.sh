@@ -137,6 +137,8 @@ package zentrust-controller \
 n="$work/zentrust-node"
 install -D -m 0755 "$bin/zt-node" "$n/usr/bin/zt-node"
 install -D -m 0644 "$root/appliance/systemd/zentrust-node.service" "$n/usr/lib/systemd/system/zentrust-node.service"
+install -D -m 0644 "$root/appliance/systemd/zentrust-update.path" "$n/usr/lib/systemd/system/zentrust-update.path"
+install -D -m 0644 "$root/appliance/systemd/zentrust-update.service" "$n/usr/lib/systemd/system/zentrust-update.service"
 install -D -m 0644 "$root/appliance/apparmor/usr.bin.zt-node" "$n/etc/apparmor.d/usr.bin.zt-node"
 install -D -m 0644 "$root/appliance/node.env" "$n/etc/zentrust/node.env"
 install -D -m 0644 "$root/README.md" "$n/usr/share/doc/zentrust-node/README.md"
@@ -151,6 +153,7 @@ if [ "$1" = configure ]; then
   fi
   if [ -d /run/systemd/system ]; then
     systemctl daemon-reload
+    systemctl enable --now zentrust-update.path >/dev/null || true
     # starts once the device is enrolled: zt-node enrol ..., then
     # systemctl enable --now zentrust-node
     if systemctl is-active -q zentrust-node.service; then

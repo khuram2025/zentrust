@@ -51,7 +51,7 @@ stands in this repository today.
 | T11 | Recorded traffic decrypted later by a quantum computer | Hybrid ML-KEM into the WireGuard pre-shared key slot | **Phase 4** |
 | T12 | Denial of service with handshake floods | WireGuard cookie mechanism and per-device rate limiter (`gotatun-noise`) | Done in the library; load test in Phase 1 |
 | T13 | Malformed packets crash the parser | Rust with `unsafe_code = "forbid"` in all our crates; parsers return `None` on bad input and are unit-tested with malformed cases | Done; fuzzing in Phase 1 |
-| T14 | Malicious dependency | Licence, advisory and source checks with `cargo deny` in CI; lockfile committed; toolchain pinned | Done; SBOM and signed builds in Phase 3 |
+| T14 | Malicious dependency | Licence, advisory and source checks with `cargo deny` in CI; lockfile committed; toolchain pinned | Done. Phase 3: release manifests signed with an offline key that clients have built in (ADR 0007); OS code signing needs certificates from outside parties |
 | T15 | Local unprivileged user controls the daemon | Phase 0 has no IPC. Phase 1 IPC must authenticate the caller (lesson from NetBird advisory GHSA-qcpp-8vwj-hhwr) | **Phase 1** |
 | T16 | Coordinator learns all device addresses | Inherent to coordination; candidate addresses are kept in memory only | Phase 2 review |
 | T17 | Lateral movement from a compromised device | Default deny; peers only by rule; stateful filter on both ends, so a tampered client cannot open what its peer's map forbids; one-click revoke reaches peers in under 3 s (tested) | Done (Phase 1). Phase 2 adds isolation rules, quarantine by hand or by failing posture, and time-limited grants |
@@ -68,6 +68,8 @@ stands in this repository today.
 | T28 | Forged ID token or key confusion in SSO | Signature checked with the key type the algorithm requires (no `none`, no HMAC), issuer, audience, authorised party, expiry, nonce; PKCE and hashed single-use state; JWKS only over HTTPS | Done (Phase 2); external review needed (hand-written verifier, ADR 0005) |
 | T29 | Someone else's device is enrolled by tricking a user into entering its code | The console shows the device's name, OS and source address and asks for confirmation; codes expire in 15 minutes, are single use, rate limited, and bound to the device key that asked; the device appears under the user's name in the audit trail | Done (Phase 2) |
 | T30 | Gateway exposes a whole network | Routes do nothing until an administrator approves them per device; traffic to the network still needs a rule; the gateway only forwards packets its own policy filter accepted; quarantined gateways serve no one | Done (Phase 2) |
+| T32 | Malicious update pushed to every device | Devices accept only releases signed by release keys compiled into them, for their own product and platform, newer than what runs, with matching hash and size; the controller only stores and offers; installing happens in a separate root unit that checks everything again (ADR 0007) | Done (Phase 3) |
+| T33 | Stolen appliance disk or copied backup reveals the controller's keys | Disk encrypted with LUKS, unlocked by the TPM only while the boot chain is unchanged; controller keys sealed to the TPM, so a copied state directory is useless elsewhere | Done (Phase 3) |
 | T31 | Private DNS leaks the device inventory | Each device only gets the names of peers it may reach; other names answer NXDOMAIN | Done (Phase 2) |
 
 ## Residual risks
@@ -81,5 +83,5 @@ stands in this repository today.
   rather than a widely used library (ADR 0005); it is tested against
   fixtures and a browser's virtual authenticator, but needs an external
   review before production.
-- The controller's own keys are files with mode 0600 in its state directory;
-  sealing them to the appliance TPM comes with the appliance image (Phase 3).
+- On appliances without a TPM the controller's keys are files with mode 0600
+  readable only by the zentrust user.
