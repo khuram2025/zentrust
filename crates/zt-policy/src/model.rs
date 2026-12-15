@@ -281,3 +281,57 @@ mod tests {
         );
     }
 }
+
+#[cfg(test)]
+mod scale {
+    use super::*;
+
+    /// The appliance limit is 2,000 devices. Compile a realistic policy for
+    /// that many and make sure it stays fast.
+    #[test]
+    fn two_thousand_devices() {
+        let devices: Vec<Device> = (0..2000u32)
+            .map(|i| Device {
+                id: Uuid::from_u128(u128::from(i) + 1),
+                ip: Ipv4Addr::from(0x6440_0000 + i + 1),
+                user: (i >= 100).then(|| Uuid::from_u128(10_000 + u128::from(i))),
+                groups: if i >= 100 {
+                    [format!("team{}", i % 20)].into_iter().collect()
+                } else {
+                    BTreeSet::new()
+                },
+                tags: if i < 100 {
+                    [format!("svc{}", i % 10)].into_iter().collect()
+                } else {
+                    BTreeSet::new()
+                },
+                active: true,
+            })
+            .collect();
+        let mut rules: Vec<Rule> = (0..20)
+            .map(|t| Rule {
+                id: Uuid::new_v4(),
+                name: format!("team{t}"),
+                enabled: true,
+                src: vec![Selector::Group(format!("team{t}"))],
+                dst: vec![Selector::Tag(format!("svc{}", t % 10))],
+                ports: vec![Port::Tcp(443, 443), Port::Icmp],
+            })
+            .collect();
+        // one broad rule: every user device may reach every service on 53
+        rules.push(Rule {
+            id: Uuid::new_v4(),
+            name: "dns".into(),
+            enabled: true,
+            src: vec![Selector::Any],
+            dst: vec![Selector::Tag("svc0".into())],
+            ports: vec![Port::Udp(53, 53)],
+        });
+        let t = std::time::Instant::now();
+        let views = compile(&rules, &devices);
+        let took = t.elapsed();
+        eprintln!("compiled 2000 devices, {} rules in {took:?}", rules.len());
+        assert_eq!(views.len(), 2000);
+        assert!(took < std::time::Duration::from_secs(5), "{took:?}");
+    }
+}

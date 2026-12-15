@@ -1,0 +1,70 @@
+import { ReactNode, useCallback, useEffect, useState } from "react";
+
+export function useLoad<T>(load: () => Promise<T>, deps: unknown[] = []) {
+  const [data, setData] = useState<T | null>(null);
+  const [error, setError] = useState<string | null>(null);
+  const reload = useCallback(() => {
+    load()
+      .then((d) => {
+        setData(d);
+        setError(null);
+      })
+      .catch((e: Error) => setError(e.message));
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, deps);
+  useEffect(reload, [reload]);
+  return { data, error, reload };
+}
+
+export function Err({ msg }: { msg: string | null }) {
+  return msg ? <div className="error" role="alert">{msg}</div> : null;
+}
+
+export function Page({ title, actions, children }: { title: string; actions?: ReactNode; children: ReactNode }) {
+  return (
+    <section className="page">
+      <header className="page-head">
+        <h1>{title}</h1>
+        <div className="actions">{actions}</div>
+      </header>
+      {children}
+    </section>
+  );
+}
+
+export function Secret({ label, value, onDone }: { label: string; value: string; onDone: () => void }) {
+  return (
+    <div className="secret">
+      <p>{label} It is shown only once.</p>
+      <code className="copy">{value}</code>
+      <div className="row">
+        <button onClick={() => navigator.clipboard?.writeText(value)}>Copy</button>
+        <button className="ghost" onClick={onDone}>Done</button>
+      </div>
+    </div>
+  );
+}
+
+export function Badge({ kind, children }: { kind: string; children: ReactNode }) {
+  return <span className={`badge ${kind}`}>{children}</span>;
+}
+
+/** Runs an action, reporting failure to `setError` and calling `then` on success. */
+export function act(setError: (e: string | null) => void, then?: () => void) {
+  return async (f: () => Promise<unknown>) => {
+    try {
+      setError(null);
+      await f();
+      then?.();
+    } catch (e) {
+      setError((e as Error).message);
+    }
+  };
+}
+
+export function splitList(s: string): string[] {
+  return s
+    .split(/[,\s]+/)
+    .map((x) => x.trim())
+    .filter(Boolean);
+}

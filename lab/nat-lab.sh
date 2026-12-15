@@ -1,10 +1,11 @@
 #!/usr/bin/env bash
-# ZenTrust Phase 0 gate test: two nodes behind separate NAT routers.
+# ZenTrust NAT gate test: two enrolled nodes behind separate NAT routers,
+# coordinated by a real controller (PostgreSQL, TLS, signed maps).
 #
 # Builds a small internet out of Linux network namespaces:
 #
 #   hosta (10.0.1.2) -- nata [NAT] 203.0.113.11 --+
-#                                                 +-- inet bridge -- edge 203.0.113.10
+#                                                 +-- inet bridge -- controller + edge 203.0.113.10
 #   hostb (10.0.2.2) -- natb [NAT] 203.0.113.12 --+
 #
 # The NAT routers masquerade like home routers and drop unsolicited inbound
@@ -15,7 +16,7 @@
 #   roam       start direct, then NAT A's public IP changes (dynamic IP)
 #              -> the mesh finds A at its new address and goes direct again
 #
-# Needs root, iproute2, nftables and ping. Usage:
+# Needs root, iproute2, nftables, ping and a local PostgreSQL. Usage:
 #   sudo lab/nat-lab.sh [cone|symmetric|failover|roam|all]
 set -euo pipefail
 
@@ -88,18 +89,39 @@ EOF
   done
 }
 
+# A fresh lab database for each scenario. The lab runs as root, so it uses
+# a PostgreSQL role named root over the local socket (peer authentication).
+fresh_db() {
+  runuser -u postgres -- psql -qtAc "SELECT 1 FROM pg_roles WHERE rolname='root'" | grep -q 1 \
+    || runuser -u postgres -- psql -qc "CREATE ROLE root LOGIN SUPERUSER"
+  runuser -u postgres -- psql -qc "DROP DATABASE IF EXISTS zt_lab WITH (FORCE)" >/dev/null
+  runuser -u postgres -- psql -qc "CREATE DATABASE zt_lab OWNER root" >/dev/null
+}
+DB_URL="postgres:///zt_lab?host=/var/run/postgresql&user=root"
+
 start_mesh() {
   local dir=$1 extra=${2:-}
   mkdir -p "$dir"
-  in_ns zt-edge "$BIN/zt-edge" --udp 203.0.113.10:3478 --tcp 203.0.113.10:7000 >"$dir/edge.log" 2>&1 &
+  fresh_db
+  local pin key
+  pin=$("$BIN/zt-controller" pin --state-dir "$dir/ctl" --name 203.0.113.10)
+  key=$("$BIN/zt-controller" --database-url "$DB_URL" create-setup-key --name lab --tag lab --reusable 2>/dev/null)
+  "$BIN/zt-controller" --database-url "$DB_URL" add-rule --name lab --src tag:lab --dst tag:lab --ports any >/dev/null 2>&1
+  in_ns zt-edge "$BIN/zt-controller" --database-url "$DB_URL" serve --state-dir "$dir/ctl" \
+    --device-listen 203.0.113.10:8443 --admin-listen 127.0.0.1:9443 \
+    --edge-listen 203.0.113.10:3478 --name 203.0.113.10 --console-dir /nonexistent \
+    >"$dir/controller.log" 2>&1 &
   PIDS+=($!)
-  sleep 0.5
-  local side ip
+  sleep 1
+  local side
   for side in a b; do
-    [ "$side" = a ] && ip=100.64.0.1 || ip=100.64.0.2
+    rm -rf "$dir/$side"
+    in_ns "zt-host$side" "$BIN/zt-node" --state-dir "$dir/$side" enrol \
+      --controller https://203.0.113.10:8443 --pin "$pin" --setup-key "$key" --name "$side" \
+      >"$dir/$side-enrol.log" 2>&1 || die "enrolment of $side failed (see $dir/$side-enrol.log)"
     # shellcheck disable=SC2086
-    in_ns "zt-host$side" "$BIN/zt-node" --name "$side" --ip "$ip" --edge 203.0.113.10 \
-      --key-file "$dir/$side.key" --status-file "$dir/$side.json" $extra \
+    in_ns "zt-host$side" "$BIN/zt-node" --state-dir "$dir/$side" up \
+      --status-file "$dir/$side.json" $extra \
       >"$dir/$side.log" 2>&1 &
     PIDS+=($!)
   done
@@ -217,7 +239,8 @@ run_roam() {
 }
 
 [ "$(id -u)" = 0 ] || die "run as root (network namespaces)"
-[ -x "$BIN/zt-node" ] && [ -x "$BIN/zt-edge" ] || die "build first: cargo build (looked in $BIN)"
+[ -x "$BIN/zt-node" ] && [ -x "$BIN/zt-controller" ] || die "build first: cargo build (looked in $BIN)"
+command -v psql >/dev/null || die "needs PostgreSQL running locally (apt install postgresql)"
 mkdir -p "$OUT"
 case $SCENARIO in
   cone) run_cone ;;

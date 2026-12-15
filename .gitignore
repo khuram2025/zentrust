@@ -1,3 +1,5 @@
 /target
 *.json.tmp
 /lab/out/
+/console/node_modules/
+/console/dist/

@@ -64,6 +64,42 @@ enum Cmd {
     },
     /// Check the audit trail's hash chain.
     VerifyAudit,
+    /// Print the pin devices use to trust this controller (creates the keys
+    /// if they do not exist yet).
+    Pin {
+        #[arg(long, default_value = "/var/lib/zentrust")]
+        state_dir: PathBuf,
+        #[arg(long = "name")]
+        names: Vec<String>,
+    },
+    /// Create a setup key and print it (for automation and first setup).
+    CreateSetupKey {
+        #[arg(long)]
+        name: String,
+        /// Tag for devices enrolled with the key (repeat for several).
+        #[arg(long = "tag")]
+        tags: Vec<String>,
+        /// Allow more than one device to use the key.
+        #[arg(long)]
+        reusable: bool,
+        /// Lifetime in hours.
+        #[arg(long, default_value_t = 24)]
+        hours: u32,
+    },
+    /// Add an access rule (for automation and first setup).
+    AddRule {
+        #[arg(long)]
+        name: String,
+        /// Sources, comma separated (for example group:eng,tag:ci).
+        #[arg(long)]
+        src: String,
+        /// Destinations, comma separated.
+        #[arg(long)]
+        dst: String,
+        /// Ports, comma separated (for example tcp:22,icmp).
+        #[arg(long)]
+        ports: String,
+    },
 }
 
 fn read_password() -> Result<String> {
@@ -83,6 +119,7 @@ fn read_password() -> Result<String> {
 #[tokio::main]
 async fn main() -> Result<()> {
     tracing_subscriber::fmt()
+        .with_writer(std::io::stderr)
         .with_env_filter(
             tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| "info".into()),
         )
@@ -137,6 +174,52 @@ async fn main() -> Result<()> {
                     .await
                     .context("creating user")?;
             println!("created user {username} ({id}); they set up TOTP at first sign-in");
+            Ok(())
+        }
+        Cmd::Pin {
+            state_dir,
+            mut names,
+        } => {
+            if names.is_empty() {
+                names.push("zentrust-controller".into());
+            }
+            let keys = zt_controller::keys::load_or_create(&state_dir, &names)?;
+            println!("{}", keys.pin);
+            Ok(())
+        }
+        Cmd::CreateSetupKey {
+            name,
+            tags,
+            reusable,
+            hours,
+        } => {
+            let key =
+                zt_controller::cli_setup_key(&args.database_url, &name, &tags, reusable, hours)
+                    .await?;
+            println!("{key}");
+            Ok(())
+        }
+        Cmd::AddRule {
+            name,
+            src,
+            dst,
+            ports,
+        } => {
+            let split = |s: &str| -> Vec<String> {
+                s.split(',')
+                    .map(|x| x.trim().to_string())
+                    .filter(|x| !x.is_empty())
+                    .collect()
+            };
+            let id = zt_controller::cli_add_rule(
+                &args.database_url,
+                &name,
+                split(&src),
+                split(&dst),
+                split(&ports),
+            )
+            .await?;
+            println!("{id}");
             Ok(())
         }
         Cmd::VerifyAudit => {

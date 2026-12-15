@@ -1,32 +1,41 @@
-# ZenTrust protocol specification (Phase 0)
+# ZenTrust protocol specification
 
-Status: draft for Phase 0. Describes what the code in this repository does
-today, and marks every place where Phase 1 changes it.
+Status: Phase 1. Describes what the code in this repository does today.
 
 ## 1. Components
 
-| Component | Phase 0 | Phase 1 and later |
-| --- | --- | --- |
-| **Node** (`zt-node`) | Rust daemon on each device. Owns one UDP socket and a TUN interface. | Same core, plus policy enforcement, posture reporting, signed map verification. |
-| **Edge** (`zt-edge`) | STUN responder, relay, and a signalling service that shares every node with every node. | STUN and relay stay here and can run in a DMZ. Signalling moves into the controller. |
-| **Controller** | Not present. | Identity, policy, signed network maps over mutually authenticated TLS 1.3. |
+| Component | What it does |
+| --- | --- |
+| **Node** (`zt-node`) | Rust daemon on each device. Enrols, holds the control channel, owns one UDP socket and a TUN interface, verifies signed network maps and enforces their packet filter. |
+| **Controller** (`zt-controller`) | Users, groups, devices, setup keys, access rules, admin roles and the audit trail in PostgreSQL. Compiles policy into one signed network map per device and pushes it over mutually authenticated TLS 1.3. Serves the admin API and console. |
+| **Edge** (`zt-edge`, or embedded in the controller) | STUN responder and relay. Holds no keys and no policy; needs only the controller's public map key, so it can run alone in a DMZ. |
 
 ## 2. Identities and keys
 
-Each node holds two X25519 key pairs:
+Each node holds two X25519 key pairs and one Ed25519 key pair:
 
 - **WireGuard key.** Used only by the WireGuard handshake. Its public half is
   the node's identifier on the relay.
 - **Discovery ("disco") key.** Used only to seal discovery pings and pongs.
   Keeping it separate means a discovery bug can never expose WireGuard key
   material.
+- **Identity key** (Ed25519). The key of the device's self-signed TLS client
+  certificate on the control channel. The controller knows a device by it.
 
-Both secrets are kept in one file with mode 0600 (`zt-node --key-file`). On
-Linux with `--tpm`, the file holds a blob sealed to the device's TPM 2.0 that
-no other machine can open (ADR 0003).
+All three secrets are kept in one file with mode 0600 (`node.key` in the state
+directory). On Linux with `--tpm`, the file holds a blob sealed to the
+device's TPM 2.0 that no other machine can open (ADR 0003).
 
-Each node has one overlay IPv4 address in `100.64.0.0/10`. Phase 0 takes it
-from the command line; Phase 1 has the controller allocate it.
+The controller has:
+
+- a **TLS key** (ECDSA P-256, self-signed certificate) that devices pin by the
+  SHA-256 of its SubjectPublicKeyInfo (`sha256/<base64>`), given to them out of
+  band at enrolment;
+- a **map key** (Ed25519) that signs network maps and relay tokens. Devices
+  learn it at enrolment over the pinned channel and pin it too.
+
+Each node has one overlay IPv4 address in `100.64.0.0/10`, allocated by the
+controller at enrolment.
 
 ## 3. One UDP socket, four kinds of datagram
 
@@ -119,24 +128,85 @@ The relay keeps a table of node key to UDP source address, refreshed by
 The relay never holds WireGuard keys. It sees ciphertext, sizes, timing and
 the pair of node keys.
 
-Phase 0 gap: `RELAY_REGISTER` is not authenticated, so anyone who can reach the
-relay can bind a victim's key to their own address and receive (but not read)
-that victim's relayed traffic. Phase 1 closes this with a relay token issued by
-the controller and a signature over the registration.
+`RELAY_REGISTER` carries a **relay token**: the expiry (8 bytes, big-endian
+Unix seconds) and an Ed25519 signature by the controller's map key over
+`"zentrust relay token v1\0" || wg_key || expiry`. The relay verifies it with
+the map key and refuses registrations without a valid, unexpired token, so
+only enrolled devices can register, and only for their own WireGuard key.
+Tokens come inside the network map and expire with it.
 
-## 8. Signalling (Phase 0 only)
+## 8. Control plane
 
-Newline-delimited JSON over TCP port 7000.
+ADR 0004 records the choices below.
 
-- Node to coordinator: `{"type":"hello","node":{...}}` once, then
-  `{"type":"candidates","candidates":[...]}` when its candidates change.
-- Coordinator to node: `{"type":"peers","peers":[...]}` with every other
-  connected node, after any change.
+### 8.1 Transport
 
-`node` carries `name`, `wg_key`, `disco_key` (base64), `overlay_ip` and
-`candidates`. Phase 0 signalling has no authentication or policy: every node
-sees every node. Phase 1 replaces it with the controller's signed,
-policy-filtered network map over mutually authenticated TLS 1.3.
+HTTPS and WebSocket over TLS 1.3 only, rustls on ring. The device verifies
+the controller by its pin and nothing else. The device always presents its
+identity certificate; the TLS 1.3 handshake proves it holds the key.
+
+### 8.2 Enrolment
+
+`POST /v1/enrol` with JSON `{name, os, wg_key, disco_key, method, ...}` where
+`method` is `setup_key` (with `key`) or `password` (with `username`,
+`password`, `totp`). The identity key is taken from the TLS client
+certificate, never from the body.
+
+- Setup keys look like `ztsk_<id>_<secret>`; the controller stores
+  SHA-256(secret), compares in constant time, and honours expiry, single use
+  and revocation. Devices enrolled with one carry its tags and are approved.
+- Users authenticate with an Argon2id password and a TOTP code (RFC 6238,
+  SHA-1, 6 digits, 30 s, one step of drift, each code usable once). By
+  default users must have TOTP to enrol. Five failures lock the account for
+  15 minutes; enrolment and sign-in are also rate limited per source address.
+  User devices are approved at once or wait for an administrator (a setting).
+
+The answer carries the device id, overlay address and the map key.
+
+### 8.3 Control channel
+
+`GET /v1/connect` upgrades to a WebSocket. Only a certificate key that
+belongs to an enrolled, unrevoked device may connect. Messages are JSON text
+frames tagged by `type`:
+
+- Device to controller: `hello` (protocol `zentrust/1`, client version, map
+  serial held, candidate addresses), then `candidates` whenever they change.
+- Controller to device: `map` (a signed network map), `endpoints` (candidate
+  addresses of some peers), `pending` (not approved yet), `revoked`.
+
+The controller pings every 25 s; a device that hears nothing for 70 s
+reconnects with exponential backoff (1 s to 30 s, with jitter).
+
+### 8.4 Network map
+
+`{serial, issued_at, expires_at, device_id, overlay_ip, overlay_net, peers,
+edges, relay_token}`. Each peer has `id, name, wg_key, disco_key, overlay_ip,
+allowed_ips, outbound, inbound`; `outbound` and `inbound` are lists of
+`{net, ports}` saying what this device may open towards the peer and what the
+peer may open towards this device.
+
+The map travels as `{body, sig}`: base64 of the JSON, and an Ed25519
+signature by the map key over `"zentrust network map v1\0" || JSON`. The
+device checks the signature before parsing, then that the map is for its own
+device id, newer than the map it holds, and not expired. It caches the last
+good map on disk, so a restart during a controller outage keeps working until
+the map expires. At expiry the device drops every peer (fails closed).
+
+The controller recompiles policy whenever something that can affect it
+changes (rules, devices, users, groups, settings) and at least every minute,
+and sends a new map only to devices whose map content changed or whose map has
+used half its lifetime (default lifetime 12 hours). Candidate address changes
+skip the map and go to the devices that hold the device as a peer.
+
+### 8.5 Policy
+
+Default deny. A rule `{src, dst, ports}` lets devices matched by `src` open
+connections to devices matched by `dst`. Selectors are `*`, `group:NAME` (the
+owning user's groups), `tag:NAME` (setup-key devices), `user:ID` and
+`device:ID`. Ports are `any`, `icmp`, `tcp:N`, `tcp:N-M`, `udp:N`, `tcp:*`,
+`udp:*`. Two devices appear in each other's maps only if some rule allows
+traffic between them in at least one direction. Pending, revoked and
+disabled-user devices appear in no map.
 
 ## 9. Data plane
 
@@ -144,16 +214,28 @@ policy-filtered network map over mutually authenticated TLS 1.3.
   persistent keepalive 25 s.
 - Overlay MTU 1280: 60 bytes of WireGuard and UDP/IP overhead plus 37 bytes of
   relay header fit inside a 1500-byte underlay.
-- Decrypted packets are delivered only if their IPv4 source address is the
-  sending peer's overlay address, and are trimmed to the IPv4 total length to
-  remove WireGuard padding.
-- Packets from the OS are sent only to an overlay address that belongs to a
-  known peer. Anything else is dropped. IPv6 inside the overlay is Phase 1.
+- Decrypted packets are trimmed to the IPv4 total length to remove WireGuard
+  padding and delivered only if their source address is inside the sending
+  peer's `allowed_ips`.
+- Packets from the OS are sent only to an address that a peer's
+  `allowed_ips` covers (longest prefix wins). Anything else is dropped.
+- **Stateful filter, both ends.** An outbound packet passes if the peer's
+  `outbound` list allows it or it belongs to an open flow; an inbound packet
+  passes if the peer's `inbound` list allows it or it belongs to an open flow.
+  A permitted packet opens a flow (protocol, both addresses, both ports; the
+  ICMP echo id stands in for ports). ICMP errors pass only for a flow that
+  exists. Flows idle out (TCP 2 h, 10 s after FIN or RST; UDP 2 min; ICMP
+  30 s); at most 65,536 flows, after which new flows are refused. A new map
+  closes flows that it no longer allows. Later IP fragments pass only under
+  an `any` grant.
+- IPv6 inside the overlay is not carried yet.
 
-## 10. Measured behaviour (Phase 0 lab)
+## 10. Measured behaviour (NAT lab)
 
-`lab/nat-lab.sh` builds two NAT routers and an edge out of Linux network
-namespaces. Results on the development container, 15 December 2026:
+`lab/nat-lab.sh` builds two NAT routers and a controller with its edge out of
+Linux network namespaces. Both nodes enrol with a setup key and run with real
+TUN interfaces under a `tag:lab -> tag:lab any` rule. Results on the
+development container, 15 December 2026 (Phase 1 build, same as Phase 0):
 
 | Scenario | Expected | Result |
 | --- | --- | --- |

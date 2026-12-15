@@ -252,3 +252,97 @@ pub async fn create_user(
     .await?;
     Ok(id)
 }
+
+/// Creates a setup key from the command line.
+pub async fn cli_setup_key(
+    database_url: &str,
+    name: &str,
+    tags: &[String],
+    reusable: bool,
+    hours: u32,
+) -> Result<String> {
+    use base64::Engine as _;
+    anyhow::ensure!(util::valid_display_name(name), "bad name");
+    anyhow::ensure!((1..=2160).contains(&hours), "hours must be 1 to 2160");
+    for t in tags {
+        format!("tag:{t}")
+            .parse::<zt_policy::Selector>()
+            .map_err(|e| anyhow::anyhow!(e))?;
+    }
+    let db = db::connect(database_url).await?;
+    let id = uuid::Uuid::new_v4();
+    let secret = util::random::<32>();
+    let t = util::now();
+    sqlx::query(
+        "INSERT INTO setup_keys (id, name, secret_hash, tags, reusable, expires_at, created_at) VALUES ($1, $2, $3, $4, $5, $6, $7)",
+    )
+    .bind(id)
+    .bind(name)
+    .bind(auth::sha256(&secret))
+    .bind(tags)
+    .bind(reusable)
+    .bind(t + i64::from(hours) * 3600)
+    .bind(t)
+    .execute(&db)
+    .await?;
+    audit::record(
+        &db,
+        &audit::Actor::System,
+        "setup_key.create",
+        &id.to_string(),
+        serde_json::json!({ "name": name, "tags": tags, "reusable": reusable, "via": "command line" }),
+    )
+    .await?;
+    Ok(format!(
+        "ztsk_{}_{}",
+        id.simple(),
+        base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(secret)
+    ))
+}
+
+/// Adds a rule from the command line. A running controller picks it up at
+/// its next periodic recompute (within a minute).
+pub async fn cli_add_rule(
+    database_url: &str,
+    name: &str,
+    src: Vec<String>,
+    dst: Vec<String>,
+    ports: Vec<String>,
+) -> Result<uuid::Uuid> {
+    anyhow::ensure!(util::valid_display_name(name), "bad name");
+    anyhow::ensure!(
+        !src.is_empty() && !dst.is_empty() && !ports.is_empty(),
+        "a rule needs sources, destinations and ports"
+    );
+    for s in src.iter().chain(&dst) {
+        s.parse::<zt_policy::Selector>()
+            .map_err(|e| anyhow::anyhow!(e))?;
+    }
+    for p in &ports {
+        p.parse::<zt_policy::Port>()
+            .map_err(|e| anyhow::anyhow!(e))?;
+    }
+    let db = db::connect(database_url).await?;
+    let id = uuid::Uuid::new_v4();
+    let t = util::now();
+    sqlx::query(
+        "INSERT INTO rules (id, name, src, dst, ports, created_at, updated_at) VALUES ($1, $2, $3, $4, $5, $6, $6)",
+    )
+    .bind(id)
+    .bind(name)
+    .bind(&src)
+    .bind(&dst)
+    .bind(&ports)
+    .bind(t)
+    .execute(&db)
+    .await?;
+    audit::record(
+        &db,
+        &audit::Actor::System,
+        "rule.create",
+        &id.to_string(),
+        serde_json::json!({ "name": name, "src": src, "dst": dst, "ports": ports, "via": "command line" }),
+    )
+    .await?;
+    Ok(id)
+}
