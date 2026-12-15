@@ -1,0 +1,6 @@
+# Record changes to ZenTrust configuration, keys and binaries.
+-w /etc/zentrust/ -p wa -k zentrust-config
+-w /var/lib/zentrust/ -p wa -k zentrust-keys
+-w /usr/bin/zt-controller -p wa -k zentrust-binary
+-w /etc/nftables.conf -p wa -k zentrust-firewall
+-w /etc/ssh/sshd_config.d/ -p wa -k zentrust-ssh

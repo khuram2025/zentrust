@@ -35,6 +35,6 @@ async fn main() -> Result<()> {
     info!(udp = %args.udp, "edge listening");
     tokio::select! {
         r = zt_edge::serve_udp(udp, map_key) => r,
-        _ = tokio::signal::ctrl_c() => { info!("shutting down"); Ok(()) }
+        _ = zt_edge::shutdown_signal() => { info!("shutting down"); Ok(()) }
     }
 }

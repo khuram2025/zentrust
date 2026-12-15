@@ -1,0 +1,144 @@
+#!/usr/bin/env bash
+# Turns a fresh Ubuntu Server (minimal) into a ZenTrust appliance.
+#
+#   sudo appliance/install.sh --name vpn.example.com --public-ip 198.51.100.10 \
+#        --mgmt-net 10.0.0.0/24 --deb dist/zentrust-controller_*.deb
+#
+# Safe to run again: every step checks before it changes anything.
+# What it does:
+#   1. installs PostgreSQL, nftables, AppArmor, auditd, chrony and automatic
+#      security updates
+#   2. installs the zentrust-controller package
+#   3. PostgreSQL: local socket only, a zentrust role with peer login
+#   4. kernel hardening (sysctl), SSH keys-only, host firewall (only device
+#      ports open to all; SSH and the console only to the management network)
+#   5. AppArmor profile in enforce mode, audit rules
+#   6. seals the controller's keys to the TPM when there is one
+#   7. starts the controller and, with --owner, creates the first owner
+set -euo pipefail
+
+name="" public_ip="" mgmt_net="" deb="" owner="" ssh_check=1
+usage() { sed -n '2,8p' "$0"; exit 2; }
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    --name) name=$2; shift 2 ;;
+    --public-ip) public_ip=$2; shift 2 ;;
+    --mgmt-net) mgmt_net=$2; shift 2 ;;
+    --deb) deb=$2; shift 2 ;;
+    --owner) owner=$2; shift 2 ;;
+    --skip-ssh-key-check) ssh_check=0; shift ;;
+    *) usage ;;
+  esac
+done
+[[ -n $name && -n $public_ip && -n $mgmt_net ]] || usage
+[[ $EUID -eq 0 ]] || { echo "run as root" >&2; exit 1; }
+here=$(cd "$(dirname "$0")" && pwd)
+. /etc/os-release
+case "$VERSION_ID" in 24.04|26.04) ;; *) echo "warning: tested on Ubuntu 24.04 and 26.04, this is $VERSION_ID" >&2 ;; esac
+valid_cidr() { [[ $1 =~ ^([0-9]{1,3}\.){3}[0-9]{1,3}/[0-9]{1,2}$ ]]; }
+valid_cidr "$mgmt_net" || { echo "--mgmt-net must look like 10.0.0.0/24" >&2; exit 1; }
+[[ $name =~ ^[A-Za-z0-9.-]+$ ]] || { echo "--name must be a DNS name" >&2; exit 1; }
+[[ $public_ip =~ ^[0-9.]+$|^[0-9a-fA-F:]+$ ]] || { echo "--public-ip must be an address" >&2; exit 1; }
+
+step() { echo; echo "== $*"; }
+
+# Refuse to lock ourselves out: SSH becomes keys-only.
+if [[ $ssh_check -eq 1 ]] && ! compgen -G "/home/*/.ssh/authorized_keys" >/dev/null && [[ ! -s /root/.ssh/authorized_keys ]]; then
+  echo "no SSH authorized_keys found; add your key first (or pass --skip-ssh-key-check)" >&2
+  exit 1
+fi
+
+step "packages"
+export DEBIAN_FRONTEND=noninteractive
+apt-get update -q
+apt-get install -y -q --no-install-recommends \
+  postgresql nftables apparmor apparmor-utils auditd chrony unattended-upgrades \
+  ca-certificates tpm2-tools
+if [[ -n $deb ]]; then
+  apt-get install -y -q "$(realpath "$deb")"
+fi
+command -v zt-controller >/dev/null || { echo "zt-controller is not installed; pass --deb" >&2; exit 1; }
+
+step "automatic security updates"
+cat >/etc/apt/apt.conf.d/52zentrust-unattended <<'EOF'
+Unattended-Upgrade::Allowed-Origins { "${distro_id}:${distro_codename}-security"; "${distro_id}ESMApps:${distro_codename}-apps-security"; "${distro_id}ESM:${distro_codename}-infra-security"; };
+Unattended-Upgrade::Automatic-Reboot "true";
+Unattended-Upgrade::Automatic-Reboot-Time "03:30";
+APT::Periodic::Update-Package-Lists "1";
+APT::Periodic::Unattended-Upgrade "1";
+EOF
+
+step "PostgreSQL"
+pg_conf_dir=$(find /etc/postgresql -mindepth 2 -maxdepth 2 -name main -type d | sort -V | tail -1)
+install -m 0644 "$here/postgresql/90-zentrust.conf" "$pg_conf_dir/conf.d/90-zentrust.conf"
+systemctl restart postgresql
+sudo -u postgres psql -qtAc "SELECT 1 FROM pg_roles WHERE rolname='zentrust'" | grep -q 1 \
+  || sudo -u postgres psql -qc "CREATE ROLE zentrust LOGIN"
+sudo -u postgres psql -qtAc "SELECT 1 FROM pg_database WHERE datname='zentrust'" | grep -q 1 \
+  || sudo -u postgres createdb -O zentrust zentrust
+
+step "kernel and SSH hardening"
+install -m 0644 "$here/sysctl/90-zentrust.conf" /etc/sysctl.d/90-zentrust.conf
+sysctl -q --system
+install -m 0644 "$here/ssh/90-zentrust.conf" /etc/ssh/sshd_config.d/90-zentrust.conf
+sshd -t && systemctl reload ssh
+
+step "host firewall"
+tmp=$(mktemp)
+sed "s#^define MGMT_NET = .*#define MGMT_NET = $mgmt_net#" "$here/nftables/zentrust-appliance.nft" >"$tmp"
+nft -c -f "$tmp"
+install -m 0755 "$tmp" /etc/nftables.conf
+rm -f "$tmp"
+systemctl enable --now nftables
+nft -f /etc/nftables.conf
+
+step "AppArmor and audit"
+install -m 0644 "$here/apparmor/usr.bin.zt-controller" /etc/apparmor.d/usr.bin.zt-controller
+apparmor_parser -r /etc/apparmor.d/usr.bin.zt-controller
+install -m 0640 "$here/auditd.rules" /etc/audit/rules.d/90-zentrust.rules
+augenrules --load >/dev/null || true
+
+step "controller settings"
+tpm=""
+if [[ -c /dev/tpmrm0 ]]; then
+  tpm="device:/dev/tpmrm0"
+  echo "TPM found: the controller's keys will be sealed to it"
+else
+  echo "no TPM: keys are files readable only by the zentrust user"
+fi
+install -d -m 0750 -o root -g zentrust /etc/zentrust
+if [[ ! -f /etc/zentrust/controller.env ]]; then
+  sed -e "s#^ZT_TPM=.*#ZT_TPM=$tpm#" \
+      -e "s#--name [^ ]*#--name $name#" \
+      -e "s#--edge-public [^ ]*#--edge-public $public_ip:3478#" \
+      "$here/controller.env" >/etc/zentrust/controller.env
+  chown root:zentrust /etc/zentrust/controller.env
+  chmod 0640 /etc/zentrust/controller.env
+fi
+
+step "start"
+systemctl daemon-reload
+systemctl enable --now zentrust-controller
+for _ in $(seq 30); do
+  systemctl is-active -q zentrust-controller && break
+  sleep 1
+done
+systemctl is-active -q zentrust-controller || { journalctl -u zentrust-controller -n 30 --no-pager; exit 1; }
+
+if [[ -n $owner ]]; then
+  set -a
+  # shellcheck source=/dev/null
+  . /etc/zentrust/controller.env
+  set +a
+  sudo -u zentrust --preserve-env=ZT_DATABASE_URL zt-controller create-user --username "$owner" --role owner
+fi
+
+pin=$(sudo -u zentrust --preserve-env=ZT_TPM zt-controller pin --state-dir /var/lib/zentrust --name "$name")
+cat <<EOF
+
+ZenTrust is running.
+  Console:  https://$name:9443  (from $mgmt_net only)
+  Devices:  https://$name:8443  with pin $pin
+  Relay:    $public_ip:3478/udp
+Check the hardening with: systemd-analyze security zentrust-controller
+EOF

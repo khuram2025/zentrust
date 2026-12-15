@@ -251,7 +251,7 @@ async fn run_up(args: &Args, o: UpOpts) -> Result<()> {
                 Err(anyhow::anyhow!("control loop stopped"))
             }
         }
-        _ = tokio::signal::ctrl_c() => {
+        _ = zt_node::os::shutdown_signal() => {
             info!("shutting down");
             Ok(())
         }

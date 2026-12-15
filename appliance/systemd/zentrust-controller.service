@@ -1,0 +1,60 @@
+[Unit]
+Description=ZenTrust controller
+Documentation=file:///usr/share/doc/zentrust-controller/README.md
+After=network-online.target postgresql.service
+Wants=network-online.target postgresql.service
+
+[Service]
+Type=exec
+User=zentrust
+Group=zentrust
+# The TPM resource manager is group tss on Ubuntu.
+SupplementaryGroups=tss
+EnvironmentFile=/etc/zentrust/controller.env
+ExecStart=/usr/bin/zt-controller serve --state-dir /var/lib/zentrust $ZT_CONTROLLER_ARGS
+Restart=on-failure
+RestartSec=2s
+TimeoutStopSec=15s
+
+StateDirectory=zentrust
+StateDirectoryMode=0700
+ConfigurationDirectory=zentrust
+UMask=0077
+
+# Only binding ports below 1024 (443 for devices) is allowed; nothing else.
+CapabilityBoundingSet=CAP_NET_BIND_SERVICE
+AmbientCapabilities=CAP_NET_BIND_SERVICE
+NoNewPrivileges=yes
+
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+# Devices: only the TPM resource manager.
+DevicePolicy=closed
+DeviceAllow=/dev/tpmrm0 rw
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+ProtectProc=invisible
+ProcSubset=pid
+PrivateUsers=no
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+RemoveIPC=yes
+KeyringMode=private
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+SystemCallFilter=~@privileged @resources
+SystemCallErrorNumber=EPERM
+LimitNOFILE=65536
+LimitCORE=0
+
+[Install]
+WantedBy=multi-user.target

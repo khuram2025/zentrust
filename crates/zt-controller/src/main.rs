@@ -18,6 +18,10 @@ struct Args {
         default_value = "postgres:///zentrust?host=/var/run/postgresql"
     )]
     database_url: String,
+    /// Keep the controller's keys sealed to this TPM 2.0 (TCTI, such as
+    /// `device:/dev/tpmrm0`). Requires a build with `--features tpm`.
+    #[arg(long, global = true, env = "ZT_TPM")]
+    tpm: Option<String>,
     #[command(subcommand)]
     cmd: Cmd,
 }
@@ -160,9 +164,10 @@ async fn main() -> Result<()> {
                 names,
                 console_dir: console_dir.exists().then_some(console_dir),
                 overlay_net,
+                tpm: args.tpm,
             };
             let running = zt_controller::start(cfg).await?;
-            tokio::signal::ctrl_c().await?;
+            shutdown_signal().await?;
             info!("shutting down");
             running.abort();
             Ok(())
@@ -183,7 +188,7 @@ async fn main() -> Result<()> {
             if names.is_empty() {
                 names.push("zentrust-controller".into());
             }
-            let keys = zt_controller::keys::load_or_create(&state_dir, &names)?;
+            let keys = zt_controller::keys::load(&state_dir, &names, args.tpm.as_deref())?;
             println!("{}", keys.pin);
             Ok(())
         }
@@ -236,5 +241,23 @@ async fn main() -> Result<()> {
                 ),
             }
         }
+    }
+}
+
+/// Waits for Ctrl-C, or SIGTERM from systemd.
+async fn shutdown_signal() -> Result<()> {
+    #[cfg(unix)]
+    {
+        let mut term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
+        tokio::select! {
+            r = tokio::signal::ctrl_c() => r?,
+            _ = term.recv() => {}
+        }
+        Ok(())
+    }
+    #[cfg(not(unix))]
+    {
+        tokio::signal::ctrl_c().await?;
+        Ok(())
     }
 }

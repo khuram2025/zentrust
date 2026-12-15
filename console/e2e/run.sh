@@ -10,7 +10,8 @@ admin_db=${ZT_E2E_ADMIN_DB:-postgres://zentrust:zentrust@localhost:5432/postgres
 db=zt_e2e_$$
 work=$(mktemp -d)
 export ZT_DATABASE_URL="${admin_db%/*}/$db"
-export ZT_ADMIN_PASSWORD="e2e $(head -c 12 /dev/urandom | base64)"
+ZT_ADMIN_PASSWORD="e2e $(head -c 12 /dev/urandom | base64)"
+export ZT_ADMIN_PASSWORD
 export ZT_NODE_BIN="$root/target/debug/zt-node"
 export ZT_NODE_STATE="$work/node"
 export ZT_E2E_OUT="${ZT_E2E_OUT:-$root/console/e2e-out}"
@@ -18,7 +19,10 @@ mkdir -p "$ZT_NODE_STATE"
 
 psql "$admin_db" -qc "CREATE DATABASE $db"
 cleanup() {
-  [[ -n "${ctl:-}" ]] && kill "$ctl" 2>/dev/null && wait "$ctl" 2>/dev/null || true
+  if [[ -n "${ctl:-}" ]]; then
+    kill "$ctl" 2>/dev/null || true
+    wait "$ctl" 2>/dev/null || true
+  fi
   psql "$admin_db" -qc "DROP DATABASE IF EXISTS $db WITH (FORCE)" || true
   rm -rf "$work"
 }

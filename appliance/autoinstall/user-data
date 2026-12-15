@@ -1,0 +1,64 @@
+#cloud-config
+# Ubuntu Server autoinstall for a ZenTrust appliance (24.04 or 26.04).
+# Put this file and an empty meta-data on a second drive labelled CIDATA, or
+# serve them over HTTP and boot the installer with
+# "autoinstall ds=nocloud-net;s=http://<host>/zentrust/".
+#
+# Replace before use:
+#   DISK_PASSPHRASE   recovery passphrase for full-disk encryption
+#   ADMIN_SSH_KEY     your SSH public key (password login is disabled)
+#   ADMIN_HASH        a crypt(3) hash for the console user (mkpasswd -m sha-512);
+#                     it is only for the local console, SSH takes keys only
+autoinstall:
+  version: 1
+  source:
+    id: ubuntu-server-minimal
+  locale: en_US.UTF-8
+  keyboard:
+    layout: us
+  timezone: Etc/UTC
+  identity:
+    hostname: zentrust
+    username: ztadmin
+    password: "ADMIN_HASH"
+  ssh:
+    install-server: true
+    allow-pw: false
+    authorized-keys:
+      - "ADMIN_SSH_KEY"
+  # Full-disk encryption (LUKS2 under LVM). The late commands bind it to the
+  # TPM so the appliance boots unattended; the passphrase stays as recovery.
+  storage:
+    layout:
+      name: lvm
+      password: "DISK_PASSPHRASE"
+  packages:
+    - postgresql
+    - nftables
+    - apparmor
+    - apparmor-utils
+    - auditd
+    - chrony
+    - unattended-upgrades
+    - tpm2-tools
+    - clevis
+    - clevis-luks
+    - clevis-tpm2
+    - clevis-initramfs
+  updates: security
+  late-commands:
+    # Unlock the disk with the TPM when Secure Boot state (PCR 7) is
+    # unchanged; a changed boot chain falls back to the passphrase.
+    - |
+      curtin in-target --target=/target -- sh -c '
+        dev=$(blkid -t TYPE=crypto_LUKS -o device | head -1)
+        if [ -c /dev/tpmrm0 ] && [ -n "$dev" ]; then
+          printf %s "DISK_PASSPHRASE" | clevis luks bind -y -k - -d "$dev" tpm2 "{\"pcr_bank\":\"sha256\",\"pcr_ids\":\"7\"}"
+          update-initramfs -u -k all
+        fi'
+    - curtin in-target --target=/target -- systemctl disable --now snapd.service snapd.socket || true
+    - curtin in-target --target=/target -- passwd -l root
+    # Put the ZenTrust release (install.sh, appliance/ and the .deb) here, then
+    # run install.sh after the first boot.
+    - mkdir -p /target/opt/zentrust
+  shutdown: reboot

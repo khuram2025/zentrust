@@ -7,6 +7,11 @@ rust-version.workspace = true
 license.workspace = true
 publish.workspace = true
 
+[features]
+default = []
+# Seal the controller's keys to the appliance TPM 2.0 (`serve --tpm`).
+tpm = ["zt-keystore/tpm"]
+
 [[bin]]
 name = "zt-controller"
 path = "src/main.rs"
@@ -43,6 +48,7 @@ tracing.workspace = true
 tracing-subscriber.workspace = true
 uuid.workspace = true
 zt-edge.workspace = true
+zt-keystore.workspace = true
 zt-policy.workspace = true
 zt-tls.workspace = true
 zt-wire.workspace = true
