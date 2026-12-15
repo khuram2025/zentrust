@@ -15,6 +15,8 @@ production network: Phase 0 has no enrolment, authentication or policy (see
   discovery pings; falls back to the relay and returns to direct automatically.
 - `zt-edge`: STUN responder, relay that only sees ciphertext, and a Phase 0
   signalling service.
+- Device keys sealed to the TPM 2.0 on Linux (`zt-node --tpm`, built with
+  `--features tpm`), so a copied key file is useless on another machine.
 - A NAT lab (`lab/nat-lab.sh`) that proves the Phase 0 gate on Linux network
   namespaces: direct through NATs, relay through symmetric NATs, failover and
   recovery, and a public IP change.
@@ -27,9 +29,10 @@ production network: Phase 0 has no enrolment, authentication or policy (see
 | `crates/zt-wire` | Datagram demultiplexing, sealed discovery messages, relay frames, signalling types |
 | `crates/zt-node` | Node library (sans-IO path manager, runtime, key store) and `zt-node` binary |
 | `crates/zt-edge` | Edge library and `zt-edge` binary |
+| `crates/zt-keystore` | Hardware sealing of device secrets (TPM 2.0 backend behind the `tpm` feature) |
 | `docs/spec` | Protocol specification and threat model |
 | `docs/adr` | Architecture decision records |
-| `lab` | NAT traversal lab |
+| `lab` | NAT traversal lab and TPM sealing test |
 
 ## Build and test
 
@@ -38,6 +41,7 @@ cargo build --workspace
 cargo test --workspace          # unit tests + loopback end-to-end tests
 cargo deny check                # licences, advisories, sources
 sudo lab/nat-lab.sh all         # NAT gate test (Linux, root, nftables)
+lab/tpm-test.sh                 # TPM sealing on two software TPMs (swtpm, libtss2-dev)
 ```
 
 ## Try it by hand

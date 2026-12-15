@@ -1,15 +1,16 @@
 //! Device key storage.
 //!
-//! Phase 0 keeps the node's WireGuard and discovery secrets in one file
-//! readable only by its owner. ADR 0003 describes the hardware-bound
-//! replacement (TPM 2.0, Keychain, Keystore); the [`DeviceKeys`] shape is what
-//! that backend will hand to the node.
+//! The node's WireGuard and discovery secrets live in one file readable only
+//! by its owner. With a hardware [`Sealer`] (TPM 2.0 on Linux in Phase 0) the
+//! file holds a sealed blob that only this device's TPM can open, so copying
+//! the file to another machine gives an attacker nothing. See ADR 0003.
 
 use anyhow::{Context, Result, bail};
 use rand::RngCore;
 use std::fs;
 use std::io::Write;
 use std::path::Path;
+use zt_keystore::Sealer;
 
 /// The secrets a node needs.
 pub struct DeviceKeys {
@@ -34,8 +35,23 @@ impl DeviceKeys {
     /// Loads keys from `path`, creating the file with fresh keys and mode
     /// 0600 if it does not exist. Refuses a file that others can read.
     pub fn load_or_create(path: &Path) -> Result<Self> {
+        Self::load_or_create_with(path, None)
+    }
+
+    /// Like [`DeviceKeys::load_or_create`], but with `sealer` the file holds
+    /// the secrets sealed to this device's hardware.
+    pub fn load_or_create_with(path: &Path, mut sealer: Option<&mut dyn Sealer>) -> Result<Self> {
         if !path.exists() {
             let keys = Self::generate();
+            let mut plain = Vec::with_capacity(64);
+            plain.extend_from_slice(&keys.wg_secret);
+            plain.extend_from_slice(&keys.disco_secret);
+            let contents = match sealer.as_deref_mut() {
+                Some(s) => s
+                    .seal(&plain)
+                    .with_context(|| format!("sealing keys with {}", s.name()))?,
+                None => plain,
+            };
             let mut opts = fs::OpenOptions::new();
             opts.write(true).create_new(true);
             #[cfg(unix)]
@@ -46,8 +62,7 @@ impl DeviceKeys {
             let mut f = opts
                 .open(path)
                 .with_context(|| format!("creating key file {}", path.display()))?;
-            f.write_all(&keys.wg_secret)?;
-            f.write_all(&keys.disco_secret)?;
+            f.write_all(&contents)?;
             f.sync_all()?;
             return Ok(keys);
         }
@@ -63,7 +78,17 @@ impl DeviceKeys {
                 );
             }
         }
-        let b = fs::read(path).with_context(|| format!("reading {}", path.display()))?;
+        let raw = fs::read(path).with_context(|| format!("reading {}", path.display()))?;
+        let b = match sealer {
+            Some(s) => s.unseal(&raw).with_context(|| {
+                format!(
+                    "unsealing {} with {} (was it created on another device?)",
+                    path.display(),
+                    s.name()
+                )
+            })?,
+            None => raw,
+        };
         if b.len() != 64 {
             bail!("key file {} is corrupt", path.display());
         }
@@ -80,6 +105,45 @@ impl DeviceKeys {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Stand-in for a TPM: "seals" by XOR with a device-specific byte.
+    struct FakeSealer(u8);
+    impl Sealer for FakeSealer {
+        fn seal(&mut self, s: &[u8]) -> Result<Vec<u8>, zt_keystore::Error> {
+            let mut v = vec![b'F', self.0];
+            v.extend(s.iter().map(|b| b ^ self.0));
+            Ok(v)
+        }
+        fn unseal(&mut self, b: &[u8]) -> Result<Vec<u8>, zt_keystore::Error> {
+            match b {
+                [b'F', d, rest @ ..] if *d == self.0 => {
+                    Ok(rest.iter().map(|x| x ^ self.0).collect())
+                }
+                _ => Err(zt_keystore::Error::Refused("other device".into())),
+            }
+        }
+        fn name(&self) -> &'static str {
+            "fake"
+        }
+    }
+
+    #[test]
+    fn sealed_key_file_round_trips_and_is_bound_to_the_device() {
+        let dir = std::env::temp_dir().join(format!("zt-keys-sealed-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let p = dir.join("node.key");
+        let _ = fs::remove_file(&p);
+        let a = DeviceKeys::load_or_create_with(&p, Some(&mut FakeSealer(7))).unwrap();
+        let raw = fs::read(&p).unwrap();
+        assert!(
+            !raw.windows(32).any(|w| w == a.wg_secret),
+            "secret not stored in the clear"
+        );
+        let b = DeviceKeys::load_or_create_with(&p, Some(&mut FakeSealer(7))).unwrap();
+        assert_eq!(a.wg_secret, b.wg_secret);
+        assert!(DeviceKeys::load_or_create_with(&p, Some(&mut FakeSealer(9))).is_err());
+        fs::remove_dir_all(&dir).unwrap();
+    }
 
     #[test]
     fn creates_then_reloads_same_keys_with_private_mode() {

@@ -45,6 +45,30 @@ struct Args {
     /// Never use a direct path (diagnostics).
     #[arg(long)]
     relay_only: bool,
+    /// Seal the key file to this TPM 2.0 (TCTI string, for example
+    /// `device:/dev/tpmrm0`). Requires a build with `--features tpm`.
+    #[arg(long)]
+    tpm: Option<String>,
+}
+
+#[cfg(feature = "tpm")]
+fn load_keys(args: &Args) -> Result<DeviceKeys> {
+    match &args.tpm {
+        Some(tcti) => {
+            let mut tpm = zt_keystore::tpm::TpmSealer::open(tcti)?;
+            info!(%tcti, "device keys sealed to TPM");
+            DeviceKeys::load_or_create_with(&args.key_file, Some(&mut tpm))
+        }
+        None => DeviceKeys::load_or_create(&args.key_file),
+    }
+}
+
+#[cfg(not(feature = "tpm"))]
+fn load_keys(args: &Args) -> Result<DeviceKeys> {
+    if args.tpm.is_some() {
+        anyhow::bail!("this build has no TPM support; rebuild with --features tpm");
+    }
+    DeviceKeys::load_or_create(&args.key_file)
 }
 
 #[tokio::main]
@@ -55,7 +79,7 @@ async fn main() -> Result<()> {
         )
         .init();
     let args = Args::parse();
-    let keys = DeviceKeys::load_or_create(&args.key_file)?;
+    let keys = load_keys(&args)?;
 
     let dev = tun_rs::DeviceBuilder::new()
         .name(&args.tun_name)

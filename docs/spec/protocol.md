@@ -21,8 +21,9 @@ Each node holds two X25519 key pairs:
   Keeping it separate means a discovery bug can never expose WireGuard key
   material.
 
-Phase 0 stores both secrets in one file with mode 0600 (`zt-node --key-file`).
-ADR 0003 covers the hardware-bound replacement.
+Both secrets are kept in one file with mode 0600 (`zt-node --key-file`). On
+Linux with `--tpm`, the file holds a blob sealed to the device's TPM 2.0 that
+no other machine can open (ADR 0003).
 
 Each node has one overlay IPv4 address in `100.64.0.0/10`. Phase 0 takes it
 from the command line; Phase 1 has the controller allocate it.

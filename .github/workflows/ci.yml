@@ -61,6 +61,19 @@ jobs:
           name: nat-lab-logs
           path: lab/out/
 
+  tpm:
+    name: TPM key sealing (software TPMs)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - run: rustup show active-toolchain || rustup toolchain install
+      - uses: Swatinem/rust-cache@v2
+      - run: sudo apt-get update && sudo apt-get install -y swtpm swtpm-tools libtss2-dev pkg-config
+      - run: cargo clippy -p zt-keystore -p zt-node --features zt-keystore/tpm,zt-node/tpm --all-targets --locked -- -D warnings
+      - run: lab/tpm-test.sh
+
   build-other-platforms:
     name: build ${{ matrix.os }}
     strategy:
