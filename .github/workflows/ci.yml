@@ -79,7 +79,9 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [windows-latest, macos-latest]
+        # macOS is a Phase 3 platform. It joins this matrix then; until then
+        # hosted macOS capacity queues would only block every pull request.
+        os: [windows-latest]
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
