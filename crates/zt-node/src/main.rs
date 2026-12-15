@@ -94,6 +94,12 @@ enum Cmd {
         /// Do not download client updates the administrator offers.
         #[arg(long)]
         no_auto_update: bool,
+        /// Send internet traffic through this exit gateway (a device that
+        /// advertises 0.0.0.0/0; a rule must allow 0.0.0.0/0 to it). While
+        /// it is unreachable, internet traffic stops rather than leaking.
+        /// Linux only so far.
+        #[arg(long)]
+        exit_node: Option<String>,
         /// Run under the Windows service control manager (set by the
         /// installer's service registration).
         #[arg(long, hide = true)]
@@ -194,6 +200,7 @@ struct UpOpts {
     advertise_routes: Vec<zt_policy::Ipv4Net>,
     no_dns: bool,
     no_auto_update: bool,
+    exit_node: Option<String>,
 }
 
 async fn run_up(args: &Args, o: UpOpts, stop: impl std::future::Future<Output = ()>) -> Result<()> {
@@ -206,6 +213,7 @@ async fn run_up(args: &Args, o: UpOpts, stop: impl std::future::Future<Output = 
         advertise_routes,
         no_dns,
         no_auto_update,
+        exit_node,
     } = o;
     let enr = Enrolment::load(&args.state_dir)?;
     let overlay_net = enr.overlay_net;
@@ -233,6 +241,7 @@ async fn run_up(args: &Args, o: UpOpts, stop: impl std::future::Future<Output = 
         relay_only,
         status_file: Some(status_file.unwrap_or_else(|| args.state_dir.join("status.json"))),
         lock_file: Some(args.state_dir.join("lock.json")),
+        exit_node: exit_node.clone(),
     };
     let mut handle = node::spawn(cfg).await?;
     let ipc_path = args.control_socket.clone();
@@ -254,6 +263,15 @@ async fn run_up(args: &Args, o: UpOpts, stop: impl std::future::Future<Output = 
         }),
     ));
 
+    if exit_node.is_some() && !os::set_exit(tun_name, true) {
+        // Fail closed: the user asked for internet traffic to go through
+        // the exit, so do not run with it going anywhere else.
+        os::set_exit(tun_name, false);
+        anyhow::bail!(
+            "could not set up routing through the exit gateway \
+             (Linux only, needs CAP_NET_ADMIN); not starting"
+        );
+    }
     let gateway = !advertise_routes.is_empty();
     if gateway {
         os::enable_gateway(tun_name, overlay_net, &advertise_routes);
@@ -331,6 +349,9 @@ async fn run_up(args: &Args, o: UpOpts, stop: impl std::future::Future<Output = 
     };
     os_task.abort();
     ipc_task.abort();
+    if exit_node.is_some() {
+        os::set_exit(tun_name, false);
+    }
     #[cfg(unix)]
     let _ = std::fs::remove_file(&args.control_socket);
     if !no_dns {
@@ -357,6 +378,7 @@ fn up_opts(cmd: &Cmd) -> Option<UpOpts> {
             advertise_routes,
             no_dns,
             no_auto_update,
+            exit_node,
             windows_service: _,
         } => Some(UpOpts {
             port: *port,
@@ -367,6 +389,7 @@ fn up_opts(cmd: &Cmd) -> Option<UpOpts> {
             advertise_routes: advertise_routes.clone(),
             no_dns: *no_dns,
             no_auto_update: *no_auto_update,
+            exit_node: exit_node.clone(),
         }),
         _ => None,
     }

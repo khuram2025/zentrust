@@ -306,6 +306,37 @@ hosts behind the gateway need no route back. Only packets that passed the
 gateway node's own policy filter reach its tunnel interface, so the
 forwarding rule never widens what the policy allows.
 
+**Exit gateways.** A device that advertises `0.0.0.0/0` and has it approved
+is an exit gateway: it carries internet traffic for devices that choose it.
+The policy treats it apart from ordinary gateways:
+
+- A rule reaches an exit gateway only when it names exactly
+  `net:0.0.0.0/0`. Rules for narrower networks never fall back to an exit.
+- `0.0.0.0/0` in a grant, a peer's allowed addresses or a node's routes
+  means the public internet only. It never covers private (RFC 1918),
+  shared (100.64.0.0/10, where the overlay lives), loopback, link-local,
+  multicast or reserved addresses. So an internet grant opens neither the
+  exit gateway itself, nor other devices, nor the networks around the
+  gateway; and an exit cannot pass off a private source address as an
+  internet reply.
+- A client uses an exit only when started with `--exit-node NAME`, and only
+  while that device is in its map; `exit_via` in the status shows it. Other
+  devices that see the exit in their map ignore its default route.
+
+On Linux the client then marks its own UDP and control sockets with fwmark
+`0x5a54` and adds policy routing rules: marked packets use the main table
+(the tunnel and the controller stay on the physical network), routes more
+specific than the default stay in the main table (the local LAN stays
+local), and everything else goes to table 5274, whose default route is the
+tunnel. IPv6 gets an unreachable default in the same table, so IPv6 cannot
+leak around the exit (on kernels without IPv6 these rules are skipped). If
+the rules cannot be added, the client refuses to start. If the exit goes away, internet traffic stops rather
+than leaving unprotected (fail closed); restarting without `--exit-node`
+removes the rules. Exit gateways themselves forward and masquerade like
+other gateways, with an extra nftables rule that drops forwarding to
+private and reserved ranges. Exit clients on Windows and macOS are future
+work; the gateway side is Linux only, as for other gateways.
+
 ### 8.9 Network lock
 
 The map carries the lock chain (`lock`, oldest first) and each peer's

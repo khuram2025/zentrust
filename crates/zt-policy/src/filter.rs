@@ -141,7 +141,7 @@ fn parse(p: &[u8]) -> Option<Meta> {
 fn allowed(acl: &[(Ipv4Net, Vec<Port>)], m: &Meta) -> bool {
     let dport = m.ports.map(|(_, d)| d);
     acl.iter().any(|(net, ports)| {
-        net.contains(m.dst)
+        net.covers(m.dst)
             && ports.iter().any(|p| {
                 if m.ports.is_none() && matches!(m.proto, Proto::Tcp | Proto::Udp) {
                     // a later fragment: only "any" can vouch for it

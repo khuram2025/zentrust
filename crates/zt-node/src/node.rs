@@ -77,6 +77,9 @@ pub struct NodeConfig {
     /// Where the trusted network lock state is kept. Without it the lock
     /// state lives only in memory (tests).
     pub lock_file: Option<PathBuf>,
+    /// Send internet traffic through this peer (an exit gateway). Without
+    /// it, 0.0.0.0/0 routes in the map are ignored.
+    pub exit_node: Option<String>,
 }
 
 /// Status of one peer, as reported in the status file.
@@ -142,6 +145,10 @@ pub struct Status {
     /// The network lock this device enforces, if any.
     #[serde(default)]
     pub lock: Option<zt_wire::lock::LockState>,
+    /// The exit gateway internet traffic goes through, when it is in the
+    /// map and policy allows it.
+    #[serde(default)]
+    pub exit_via: Option<String>,
 }
 
 /// A running node.
@@ -250,6 +257,11 @@ pub async fn spawn(cfg: NodeConfig) -> Result<NodeHandle> {
     let sock = UdpSocket::bind(cfg.listen)
         .await
         .with_context(|| format!("binding UDP {}", cfg.listen))?;
+    // Linux: mark our own packets so exit-gateway policy routing sends
+    // them over the physical network, not into the tunnel. Needs
+    // CAP_NET_ADMIN; without it there is no exit routing either.
+    #[cfg(target_os = "linux")]
+    let _ = socket2::SockRef::from(&sock).set_mark(crate::os::FWMARK);
     let sock = Arc::new(sock);
     let wg_secret = StaticSecret::from(cfg.wg_secret);
     let wg_public = Key32(PublicKey::from(&wg_secret).to_bytes());
@@ -676,7 +688,15 @@ impl Runtime {
             return;
         };
         let res = peer.tunn.handle_incoming_packet(wg);
-        let owns = |ip: Ipv4Addr| peer.info.allowed_ips.iter().any(|n| n.contains(ip));
+        // An exit gateway owns public addresses only, and only for the
+        // device that chose it.
+        let exit = self.cfg.exit_node.as_deref() == Some(peer.info.name.as_str());
+        let owns = |ip: Ipv4Addr| {
+            peer.info
+                .allowed_ips
+                .iter()
+                .any(|n| n.covers(ip) && (n.prefix_len() != 0 || exit))
+        };
         let queued: Vec<WgKind> = peer.tunn.get_queued_packets(|| OVERLAY_MTU).collect();
         match res {
             TunnResult::WriteToNetwork(msg) => self.send_wg(&key, msg, now).await,
@@ -746,7 +766,7 @@ impl Runtime {
     fn route(&self, dst: Ipv4Addr) -> Option<Key32> {
         self.routes
             .iter()
-            .find(|(net, _)| net.contains(dst))
+            .find(|(net, _)| net.covers(dst))
             .map(|(_, k)| *k)
     }
 
@@ -897,6 +917,13 @@ impl Runtime {
                 }
             };
             for net in &info.allowed_ips {
+                if net.prefix_len() == 0 {
+                    // an exit gateway: used only when chosen by name
+                    if self.cfg.exit_node.as_deref() == Some(info.name.as_str()) {
+                        self.routes.push((*net, info.wg_key));
+                    }
+                    continue;
+                }
                 self.routes.push((*net, info.wg_key));
                 if !map.overlay_net.overlaps(net) {
                     extra_routes.push(*net);
@@ -1035,6 +1062,12 @@ impl Runtime {
             reflexive: self.reflexive,
             peers,
             lock: self.lock.clone(),
+            exit_via: self
+                .routes
+                .iter()
+                .find(|(n, _)| n.prefix_len() == 0)
+                .and_then(|(_, k)| self.peers.get(k))
+                .map(|p| p.info.name.clone()),
         };
         if let Some(path) = &self.cfg.status_file {
             write_status_file(path, &status);

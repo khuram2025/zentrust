@@ -514,7 +514,7 @@ async fn record_hello(
 ) -> anyhow::Result<()> {
     let mut routes: Vec<String> = routes
         .iter()
-        .filter(|r| r.prefix_len() >= 8)
+        .filter(|r| r.prefix_len() >= 8 || r.prefix_len() == 0)
         .map(|r| r.to_string())
         .collect();
     routes.sort();

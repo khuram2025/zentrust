@@ -32,6 +32,7 @@ rand.workspace = true
 rpassword.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+socket2 = { version = "0.6", features = ["all"] }
 sha2.workspace = true
 tokio.workspace = true
 tokio-rustls.workspace = true

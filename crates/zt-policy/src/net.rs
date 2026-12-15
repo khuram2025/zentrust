@@ -40,11 +40,39 @@ impl Ipv4Net {
         u32::from(ip) & mask(self.len) == u32::from(self.addr)
     }
 
+    /// Whether traffic to `ip` may use this prefix. The same as
+    /// [`contains`](Self::contains), except that the default route
+    /// `0.0.0.0/0` (an exit gateway) stands for the public internet only:
+    /// it never covers private, shared (100.64.0.0/10, where the overlay
+    /// lives), loopback, link-local, multicast or reserved addresses. So a
+    /// grant to the internet does not open the exit gateway itself, other
+    /// devices, or the networks behind the gateway.
+    pub fn covers(&self, ip: Ipv4Addr) -> bool {
+        self.contains(ip) && (self.len != 0 || is_public(ip))
+    }
+
     /// Whether the two prefixes share any address.
     pub fn overlaps(&self, other: &Ipv4Net) -> bool {
         let l = self.len.min(other.len);
         u32::from(self.addr) & mask(l) == u32::from(other.addr) & mask(l)
     }
+}
+
+/// Whether `ip` is a public internet address.
+pub fn is_public(ip: Ipv4Addr) -> bool {
+    let o = ip.octets();
+    !(ip.is_private()
+        || ip.is_loopback()
+        || ip.is_link_local()
+        || ip.is_multicast()
+        || ip.is_broadcast()
+        || ip.is_unspecified()
+        || ip.is_documentation()
+        || o[0] == 0
+        || (o[0] == 100 && o[1] & 0xc0 == 64)
+        || (o[0] == 192 && o[1] == 0 && o[2] == 0)
+        || (o[0] == 198 && o[1] & 0xfe == 18)
+        || o[0] >= 240)
 }
 
 fn mask(len: u8) -> u32 {
@@ -103,6 +131,23 @@ mod tests {
         assert!(!n.overlaps(&"10.2.0.0/16".parse().unwrap()));
         let any: Ipv4Net = "0.0.0.0/0".parse().unwrap();
         assert!(any.contains("8.8.8.8".parse().unwrap()));
+        assert!(any.covers("8.8.8.8".parse().unwrap()));
+        for ip in [
+            "10.0.0.1",
+            "172.16.4.4",
+            "192.168.1.1",
+            "100.64.0.7",
+            "127.0.0.1",
+            "169.254.1.1",
+            "224.0.0.1",
+            "255.255.255.255",
+            "0.1.2.3",
+            "198.18.0.1",
+        ] {
+            assert!(!any.covers(ip.parse().unwrap()), "{ip}");
+            let host: Ipv4Net = ip.parse().unwrap();
+            assert!(host.covers(ip.parse().unwrap()), "{ip}");
+        }
         assert_eq!(serde_json::to_string(&n).unwrap(), "\"10.1.0.0/16\"");
     }
 }

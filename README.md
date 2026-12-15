@@ -95,6 +95,10 @@ Added in Phase 4:
 - **Network lock.** Administrators' lock keys (`zt-lock`) must sign every
   device, so a compromised appliance cannot add one
   ([ADR 0010](docs/adr/0010-network-lock.md)).
+- **Exit gateways.** A Linux device that advertises `0.0.0.0/0` can carry
+  internet traffic for clients started with `--exit-node NAME`. Such grants
+  cover public addresses only, and clients fail closed if the exit goes
+  away ([protocol 8.8](docs/spec/protocol.md#88-gateways)).
 
 ## Layout
 
@@ -128,7 +132,7 @@ cargo build --workspace --release
 export ZT_TEST_DATABASE_URL=postgres://zentrust:zentrust@localhost:5432/postgres
 cargo test --workspace                        # unit, controller API and mesh end-to-end tests
 cargo deny check                              # licences, advisories, sources
-sudo lab/nat-lab.sh all                       # NAT gate against a real controller (root, nftables, PostgreSQL)
+sudo lab/nat-lab.sh all                       # NAT gate (and exit gateway) against a real controller (root, nftables, PostgreSQL)
 lab/tpm-test.sh                               # TPM sealing on two software TPMs
 console/e2e/run.sh                            # console walkthrough in Chromium (needs Playwright)
 ```

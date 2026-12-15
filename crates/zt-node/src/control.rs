@@ -108,16 +108,34 @@ pub fn parse_url(url: &str) -> Result<(String, u16)> {
     }
 }
 
+/// Connects to the controller. On Linux the socket carries the node's
+/// firewall mark, so an exit gateway's policy routing leaves it on the
+/// physical network.
+async fn connect_marked(host: &str, port: u16) -> std::io::Result<TcpStream> {
+    let mut last = std::io::Error::other(format!("{host} has no address"));
+    for addr in tokio::net::lookup_host((host, port)).await? {
+        let s = if addr.is_ipv4() {
+            tokio::net::TcpSocket::new_v4()?
+        } else {
+            tokio::net::TcpSocket::new_v6()?
+        };
+        #[cfg(target_os = "linux")]
+        let _ = socket2::SockRef::from(&s).set_mark(crate::os::FWMARK);
+        match s.connect(addr).await {
+            Ok(t) => return Ok(t),
+            Err(e) => last = e,
+        }
+    }
+    Err(last)
+}
+
 async fn tls_connect(url: &str, pin: &str, identity: &[u8; 32]) -> Result<TlsStream<TcpStream>> {
     let (host, port) = parse_url(url)?;
     let cfg = zt_tls::device_client_config(pin, identity).map_err(|e| anyhow!("{e}"))?;
-    let tcp = tokio::time::timeout(
-        Duration::from_secs(10),
-        TcpStream::connect((host.as_str(), port)),
-    )
-    .await
-    .map_err(|_| anyhow!("connecting to {host}:{port} timed out"))?
-    .with_context(|| format!("connecting to {host}:{port}"))?;
+    let tcp = tokio::time::timeout(Duration::from_secs(10), connect_marked(&host, port))
+        .await
+        .map_err(|_| anyhow!("connecting to {host}:{port} timed out"))?
+        .with_context(|| format!("connecting to {host}:{port}"))?;
     tcp.set_nodelay(true)?;
     let name = ServerName::try_from(host.clone()).map_err(|_| anyhow!("bad host name {host}"))?;
     let tls = tokio::time::timeout(
