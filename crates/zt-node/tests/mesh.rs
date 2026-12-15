@@ -138,11 +138,13 @@ async fn wait_status(h: &NodeHandle, what: &str, f: impl Fn(&zt_node::Status) ->
     .unwrap_or_else(|_| panic!("never saw {what}: {:?}", h.status.borrow()));
 }
 
+/// Waits until the path to `peer` is `prefix` and a post-quantum key is
+/// agreed with it (no tunnel carries traffic before that).
 async fn wait_path(n: &TestNode, peer: &str, prefix: &str) {
-    wait_status(&n.h, &format!("{peer} via {prefix}"), |s| {
+    wait_status(&n.h, &format!("{peer} via {prefix}, post-quantum"), |s| {
         s.peers
             .iter()
-            .any(|p| p.name == peer && p.path.starts_with(prefix))
+            .any(|p| p.name == peer && p.path.starts_with(prefix) && p.post_quantum)
     })
     .await;
 }

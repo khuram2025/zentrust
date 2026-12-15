@@ -36,6 +36,7 @@ use zt_policy::Ipv4Net;
 use zt_policy::filter::{PacketFilter, PeerAcl};
 use zt_wire::control::{DNS_IP, MapPeer, NetworkMap, PeerEndpoints};
 use zt_wire::disco::{DiscoKey, DiscoMsg};
+use zt_wire::pq;
 use zt_wire::{Datagram, Key32, classify, frame_kind, relay};
 
 /// MTU of the overlay interface. 1280 leaves room for WireGuard (60 bytes)
@@ -47,6 +48,13 @@ const STUN_EVERY: Duration = Duration::from_secs(10);
 const RELAY_REGISTER_EVERY: Duration = Duration::from_secs(10);
 const STATUS_EVERY: Duration = Duration::from_secs(1);
 const KEEPALIVE_SECS: u16 = 25;
+/// A new post-quantum pre-shared key with each peer this often.
+const PQ_REKEY: Duration = Duration::from_secs(300);
+/// Resend an unanswered key exchange after this long.
+const PQ_RETRY: Duration = Duration::from_secs(1);
+/// No WireGuard handshake for this long (sessions renew every two
+/// minutes): the peer may have lost the key, so agree a new one.
+const PQ_STALE: Duration = Duration::from_secs(150);
 
 /// Node configuration.
 #[derive(Clone, Debug)]
@@ -82,6 +90,9 @@ pub struct PeerStatus {
     pub tx_bytes: usize,
     /// Bytes received from this peer (WireGuard layer).
     pub rx_bytes: usize,
+    /// A post-quantum pre-shared key is agreed with this peer.
+    #[serde(default)]
+    pub post_quantum: bool,
 }
 
 /// Where the node stands with the controller.
@@ -172,6 +183,18 @@ struct Peer {
     tunn: Tunn,
     path: PathManager,
     last_path: Path,
+    pq: PqState,
+}
+
+/// Post-quantum pre-shared key exchange with one peer (see `zt_wire::pq`).
+#[derive(Default)]
+struct PqState {
+    /// Our exchange in flight and when we last sent it.
+    pending: Option<(pq::Initiator, Instant)>,
+    /// When the current key was agreed.
+    agreed: Option<Instant>,
+    /// Our last reply as responder, resent if the init is retransmitted.
+    last_reply: Option<([u8; 8], DiscoMsg)>,
 }
 
 fn unix_now() -> u64 {
@@ -417,17 +440,22 @@ impl Runtime {
                     }
                 }
             }
-            Datagram::Frame(frame_kind::DISCO) => self.on_disco(dgram, from, now).await,
+            Datagram::Frame(frame_kind::DISCO) => self.on_disco(dgram, from, now, None).await,
             Datagram::Frame(frame_kind::RELAY_DELIVER) => {
                 if Some(from) != self.edge() {
                     return;
                 }
                 if let Some((src, payload)) = relay::decode_deliver(dgram)
-                    && classify(payload) == Datagram::WireGuard
                     && self.peers.contains_key(&src)
                 {
                     let payload = payload.to_vec();
-                    self.on_wireguard(src, &payload, from, now).await;
+                    match classify(&payload) {
+                        Datagram::WireGuard => self.on_wireguard(src, &payload, from, now).await,
+                        Datagram::Frame(frame_kind::DISCO) => {
+                            self.on_disco(&payload, from, now, Some(src)).await
+                        }
+                        _ => {}
+                    }
                 }
             }
             Datagram::WireGuard => {
@@ -441,10 +469,15 @@ impl Runtime {
         }
     }
 
-    async fn on_disco(&mut self, dgram: &[u8], from: SocketAddr, now: Instant) {
-        if self.cfg.relay_only {
-            return;
-        }
+    /// A sealed discovery frame, directly from `from` or, with `relayed`,
+    /// delivered by the relay on behalf of that peer.
+    async fn on_disco(
+        &mut self,
+        dgram: &[u8],
+        from: SocketAddr,
+        now: Instant,
+        relayed: Option<Key32>,
+    ) {
         let Some(sender) = DiscoKey::sender(dgram) else {
             return;
         };
@@ -452,11 +485,20 @@ impl Runtime {
             return;
         };
         let key = *key;
+        if relayed.is_some_and(|src| src != key) {
+            return; // the relay vouches for a different sender
+        }
         let Some(msg) = self.disco.open(&sender, dgram) else {
             debug!(%from, "disco authentication failed");
             return;
         };
+        let path_probe = matches!(msg, DiscoMsg::Ping { .. } | DiscoMsg::Pong { .. });
+        if path_probe && (self.cfg.relay_only || relayed.is_some()) {
+            return;
+        }
         match msg {
+            DiscoMsg::PqInit { id, ek } => self.on_pq_init(key, id, &ek, now).await,
+            DiscoMsg::PqReply { id, ct } => self.on_pq_reply(key, id, &ct, now).await,
             DiscoMsg::Ping { tx } => {
                 let pong = DiscoMsg::Pong { tx, observed: from };
                 if let Some(sealed) = self.disco.seal(&sender, &pong) {
@@ -475,6 +517,120 @@ impl Runtime {
                 }
             }
         }
+    }
+
+    /// Sends a sealed discovery message to a peer over its current path.
+    async fn send_disco(&mut self, key: &Key32, msg: &DiscoMsg, now: Instant) {
+        let Some(peer) = self.peers.get_mut(key) else {
+            return;
+        };
+        let path = peer.path.path(now);
+        let Some(sealed) = self.disco.seal(&peer.info.disco_key, msg) else {
+            return;
+        };
+        match path {
+            Path::Direct(addr) => self.send_raw(&sealed, addr).await,
+            Path::Relay => {
+                if let Some(edge) = self.edge() {
+                    self.send_raw(&relay::encode_forward(key, &sealed), edge)
+                        .await;
+                }
+            }
+        }
+    }
+
+    async fn on_pq_init(&mut self, key: Key32, id: [u8; 8], ek: &[u8; pq::EK_LEN], now: Instant) {
+        let me = self.wg_public;
+        let Some(p) = self.peers.get_mut(&key) else {
+            return;
+        };
+        if pq::initiates(&me, &key) {
+            // We lead the exchanges with this peer. It starts one only when
+            // it has no key (it restarted, or dropped us for a while): lead
+            // a fresh exchange now, which it answers instead.
+            if p.pq.pending.is_none() {
+                let (init, msg) = pq::Initiator::start();
+                p.pq.pending = Some((init, now));
+                self.send_disco(&key, &msg, now).await;
+            }
+            return;
+        }
+        p.pq.pending = None;
+        let reply = match &p.pq.last_reply {
+            Some((last, reply)) if *last == id => reply.clone(),
+            _ => {
+                let Some((reply, psk)) = pq::respond(id, ek, &me, &key) else {
+                    debug!(peer = %p.info.name, "invalid post-quantum key share");
+                    return;
+                };
+                p.tunn
+                    .set_preshared_key(Some(gotatun_noise::PresharedKey::new(psk)));
+                if p.pq.agreed.is_none() {
+                    info!(peer = %p.info.name, "post-quantum key agreed");
+                }
+                p.pq.agreed = Some(now);
+                p.pq.last_reply = Some((id, reply.clone()));
+                reply
+            }
+        };
+        self.send_disco(&key, &reply, now).await;
+    }
+
+    async fn on_pq_reply(&mut self, key: Key32, id: [u8; 8], ct: &[u8; pq::CT_LEN], now: Instant) {
+        let me = self.wg_public;
+        let Some(p) = self.peers.get_mut(&key) else {
+            return;
+        };
+        let Some((init, _)) = p.pq.pending.take_if(|(i, _)| i.id == id) else {
+            return; // stale or unknown exchange
+        };
+        let psk = init.finish(ct, &me, &key);
+        p.tunn
+            .set_preshared_key(Some(gotatun_noise::PresharedKey::new(psk)));
+        let first = p.pq.agreed.is_none();
+        if first {
+            info!(peer = %p.info.name, "post-quantum key agreed");
+        }
+        p.pq.agreed = Some(now);
+        // The follower set the key when it answered, so both hold it now.
+        // For the first key, or when the peer seems to have lost its key,
+        // handshake at once instead of waiting for WireGuard's retry timer
+        // (earlier attempts used the placeholder key and failed).
+        let live = p.tunn.stats().0.is_some_and(|age| age < PQ_STALE);
+        if (first || !live)
+            && let Some(init) = p.tunn.format_handshake_initiation(true)
+        {
+            self.send_wg(&key, init.into(), now).await;
+        }
+    }
+
+    /// Starts, resends or renews the key exchange with a peer when due.
+    fn pq_due(&mut self, key: &Key32, now: Instant) -> Option<DiscoMsg> {
+        let lead = pq::initiates(&self.wg_public, key);
+        let p = self.peers.get_mut(key)?;
+        if let Some((init, sent)) = &mut p.pq.pending {
+            if now.duration_since(*sent) < PQ_RETRY {
+                return None;
+            }
+            *sent = now;
+            return Some(init.message());
+        }
+        let stale = || p.tunn.stats().0.is_none_or(|age| age > PQ_STALE);
+        let start = match p.pq.agreed {
+            // the follower only starts one when it has no key (after a
+            // restart); the leader's exchange wins any overlap
+            None => true,
+            Some(at) => {
+                lead && (now.duration_since(at) >= PQ_REKEY
+                    || (now.duration_since(at) >= PQ_RETRY * 15 && stale()))
+            }
+        };
+        if !start {
+            return None;
+        }
+        let (init, msg) = pq::Initiator::start();
+        p.pq.pending = Some((init, now));
+        Some(msg)
     }
 
     async fn on_wireguard(&mut self, key: Key32, bytes: &[u8], from: SocketAddr, now: Instant) {
@@ -668,16 +824,20 @@ impl Runtime {
                     info!(peer = %info.name, ip = %info.overlay_ip, "peer added");
                     Peer {
                         info: info.clone(),
+                        // a key the peer does not know until the
+                        // post-quantum exchange agrees a real one: no
+                        // session ever rests on X25519 alone
                         tunn: Tunn::new(
                             self.wg_secret.clone(),
                             PublicKey::from(info.wg_key.0),
-                            None,
+                            Some(gotatun_noise::PresharedKey::new(pq::placeholder())),
                             Some(KEEPALIVE_SECS),
                             self.index_table.clone(),
                             self.rate_limiter.clone(),
                         ),
                         path: PathManager::new(),
                         last_path: Path::Relay,
+                        pq: PqState::default(),
                     }
                 }
             };
@@ -752,10 +912,19 @@ impl Runtime {
                         self.stun_soon = true;
                     }
                     p.last_path = path;
+                    // an exchange sent over the old path may be lost: resend now
+                    if let Some((_, sent)) = &mut p.pq.pending
+                        && let Some(t) = now.checked_sub(PQ_RETRY)
+                    {
+                        *sent = t;
+                    }
                 }
             }
             for msg in out {
                 self.send_wg(&key, msg, now).await;
+            }
+            if let Some(msg) = self.pq_due(&key, now) {
+                self.send_disco(&key, &msg, now).await;
             }
             let Some(peer_disco) = self.peers.get(&key).map(|p| p.info.disco_key) else {
                 continue;
@@ -794,6 +963,7 @@ impl Runtime {
                     handshake_age_secs: hs.map(|d| d.as_secs()),
                     tx_bytes: tx,
                     rx_bytes: rx,
+                    post_quantum: p.pq.agreed.is_some(),
                 }
             })
             .collect();

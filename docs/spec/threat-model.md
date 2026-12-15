@@ -48,7 +48,7 @@ stands in this repository today.
 | T8 | Node is tricked into sending overlay traffic to an unknown destination | Only addresses of listed peers are routed; others dropped | Done |
 | T9 | Any node can join and see every other node | Enrolment needs a setup key or a user's password and TOTP; the control channel is mutually authenticated TLS 1.3 with a pinned controller key; each device gets only the peers policy allows, in a map signed with a pinned key | Done (Phase 1). Phase 2 adds SSO and browser enrolment by a short code that a signed-in user must confirm |
 | T10 | Stolen or copied device key file | Mode 0600 enforced; world-readable key files are refused. With `--tpm`, the file is sealed to the device's TPM and useless elsewhere: TSS on Linux (ADR 0003), a TPM-resident CNG key on Windows, where the installer turns it on by default and the state folder is SYSTEM and Administrators only (ADR 0008) | Done on Linux and Windows (Phase 3); macOS Secure Enclave in Phase 4 |
-| T11 | Recorded traffic decrypted later by a quantum computer | Hybrid ML-KEM into the WireGuard pre-shared key slot | **Phase 4** |
+| T11 | Recorded traffic decrypted later by a quantum computer | Every WireGuard handshake mixes in a pre-shared key agreed through ML-KEM-768 and renewed every 5 minutes; no tunnel runs without one. The control channel uses hybrid X25519MLKEM768 TLS only (ADR 0009) | Done (Phase 4) |
 | T12 | Denial of service with handshake floods | WireGuard cookie mechanism and per-device rate limiter (`gotatun-noise`) | Done in the library; load test in Phase 1 |
 | T13 | Malformed packets crash the parser | Rust with `unsafe_code = "forbid"` in all our crates; parsers return `None` on bad input and are unit-tested with malformed cases | Done; fuzzing in Phase 1 |
 | T14 | Malicious dependency | Licence, advisory and source checks with `cargo deny` in CI; lockfile committed; toolchain pinned | Done. Phase 3: release manifests signed with an offline key that clients have built in (ADR 0007); OS code signing needs certificates from outside parties |
@@ -73,6 +73,12 @@ stands in this repository today.
 | T31 | Private DNS leaks the device inventory | Each device only gets the names of peers it may reach; other names answer NXDOMAIN | Done (Phase 2) |
 
 ## Residual risks
+
+- T11: the ML-KEM exchange between peers is authenticated by the classical
+  discovery seal (X25519), so a quantum attacker who is active during the
+  exchange, not just recording, could still intercept it. Recorded traffic
+  is protected. Signatures (map key, release key, device identities) are
+  Ed25519; moving them to ML-DSA waits for library and hardware support.
 
 - T15: the control socket only answers read-only requests today. Any
   future request that changes state (a tray app's "disconnect") must be

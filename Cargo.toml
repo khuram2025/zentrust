@@ -29,6 +29,7 @@ zt-winsys = { path = "crates/zt-winsys" }
 anyhow = "1"
 jiff = "1"
 ring = "0.17"
+ml-kem = { version = "0.3", default-features = false, features = ["hazmat", "zeroize"] }
 argon2 = "0.6"
 axum = { version = "0.8", features = ["ws"] }
 hmac = "0.13"
