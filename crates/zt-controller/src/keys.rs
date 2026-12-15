@@ -50,7 +50,35 @@ const SEALED: &[u8] = b"ZTSEALED2\n";
 
 /// Where secrets go: plain files, or files sealed to hardware.
 pub struct Store<'a> {
-    sealer: Option<&'a mut dyn Sealer>,
+    sealer: Option<Box<dyn Sealer + 'a>>,
+}
+
+/// A borrowed sealer, so [`Store`] can hold either kind.
+struct Borrowed<'a>(&'a mut dyn Sealer);
+
+impl Sealer for Borrowed<'_> {
+    fn seal(&mut self, secret: &[u8]) -> Result<Vec<u8>, zt_keystore::Error> {
+        self.0.seal(secret)
+    }
+    fn unseal(&mut self, blob: &[u8]) -> Result<Vec<u8>, zt_keystore::Error> {
+        self.0.unseal(blob)
+    }
+    fn name(&self) -> &'static str {
+        self.0.name()
+    }
+}
+
+/// A store for the TPM named by `tpm` (TCTI), or plain files without one.
+pub fn open_store(tpm: Option<&str>) -> Result<Store<'static>> {
+    match tpm.filter(|t| !t.trim().is_empty()) {
+        None => Ok(Store::plain()),
+        #[cfg(feature = "tpm")]
+        Some(tcti) => Ok(Store {
+            sealer: Some(Box::new(zt_keystore::tpm::TpmSealer::open(tcti)?)),
+        }),
+        #[cfg(not(feature = "tpm"))]
+        Some(_) => bail!("this build has no TPM support; rebuild with --features tpm"),
+    }
 }
 
 fn aad(name: &str) -> Vec<u8> {
@@ -116,7 +144,7 @@ impl<'a> Store<'a> {
     /// Files sealed with `sealer`.
     pub fn sealed(sealer: &'a mut dyn Sealer) -> Self {
         Self {
-            sealer: Some(sealer),
+            sealer: Some(Box::new(Borrowed(sealer))),
         }
     }
 
@@ -135,6 +163,16 @@ impl<'a> Store<'a> {
 
     fn write(&mut self, path: &Path, data: &[u8]) -> Result<()> {
         self.write_as(path, &file_name(path), data)
+    }
+
+    /// Reads a secret file, unsealing it if needed (for backups).
+    pub fn read_secret(&mut self, path: &Path) -> Result<Vec<u8>> {
+        self.read(path)
+    }
+
+    /// Writes a new secret file, sealed if this store seals (for restores).
+    pub fn write_secret(&mut self, path: &Path, data: &[u8]) -> Result<()> {
+        self.write(path, data)
     }
 
     fn read(&mut self, path: &Path) -> Result<Vec<u8>> {
@@ -232,17 +270,7 @@ pub fn load_or_create(dir: &Path, names: &[String]) -> Result<Keys> {
 
 /// Loads the keys, sealed to the TPM named by `tpm` when one is given.
 pub fn load(dir: &Path, names: &[String], tpm: Option<&str>) -> Result<Keys> {
-    // an empty value (ZT_TPM= in an environment file) means no TPM
-    match tpm.filter(|t| !t.trim().is_empty()) {
-        None => load_or_create(dir, names),
-        #[cfg(feature = "tpm")]
-        Some(tcti) => {
-            let mut t = zt_keystore::tpm::TpmSealer::open(tcti)?;
-            load_or_create_in(&mut Store::sealed(&mut t), dir, names)
-        }
-        #[cfg(not(feature = "tpm"))]
-        Some(_) => bail!("this build has no TPM support; rebuild with --features tpm"),
-    }
+    load_or_create_in(&mut open_store(tpm)?, dir, names)
 }
 
 /// Like [`load_or_create`], with secrets kept in `store`.

@@ -116,6 +116,17 @@ if [[ ! -f /etc/zentrust/controller.env ]]; then
   chmod 0640 /etc/zentrust/controller.env
 fi
 
+step "daily encrypted backups"
+install -d -m 0700 -o zentrust -g zentrust /var/backups/zentrust
+if [[ ! -f /etc/zentrust/backup.passphrase ]]; then
+  umask 077
+  head -c 24 /dev/urandom | base64 | tr -d '/+=' >/etc/zentrust/backup.passphrase
+  chmod 0600 /etc/zentrust/backup.passphrase
+  echo "Backup passphrase (store it offline; backups cannot be opened without it):"
+  echo "  $(cat /etc/zentrust/backup.passphrase)"
+fi
+systemctl enable --now zentrust-backup.timer
+
 step "start"
 systemctl daemon-reload
 systemctl enable --now zentrust-controller

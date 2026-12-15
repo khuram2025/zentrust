@@ -77,12 +77,15 @@ mkdir -p "$c/usr/share/zentrust"
 cp -r "$root/console/dist" "$c/usr/share/zentrust/console"
 find "$c/usr/share/zentrust/console" -type d -exec chmod 0755 {} + -o -type f -exec chmod 0644 {} +
 install -D -m 0644 "$root/appliance/systemd/zentrust-controller.service" "$c/usr/lib/systemd/system/zentrust-controller.service"
+install -D -m 0644 "$root/appliance/systemd/zentrust-backup.service" "$c/usr/lib/systemd/system/zentrust-backup.service"
+install -D -m 0644 "$root/appliance/systemd/zentrust-backup.timer" "$c/usr/lib/systemd/system/zentrust-backup.timer"
 install -D -m 0644 "$root/appliance/apparmor/usr.bin.zt-controller" "$c/etc/apparmor.d/usr.bin.zt-controller"
 install -D -m 0644 "$root/appliance/controller.env" "$c/usr/share/zentrust/controller.env.example"
 install -D -m 0644 "$root/README.md" "$c/usr/share/doc/zentrust-controller/README.md"
 cp -r "$root/appliance" "$c/usr/share/zentrust/appliance"
 find "$c/usr/share/zentrust/appliance" -type f -exec chmod 0644 {} +
-chmod 0755 "$c/usr/share/zentrust/appliance/install.sh" "$c/usr/share/zentrust/appliance/nftables/zentrust-appliance.nft"
+chmod 0755 "$c/usr/share/zentrust/appliance/install.sh" "$c/usr/share/zentrust/appliance/nftables/zentrust-appliance.nft" \
+  "$c/usr/share/zentrust/appliance/backup.sh" "$c/usr/share/zentrust/appliance/check.sh" "$c/usr/share/zentrust/appliance/standby/"*.sh
 mkdir -p "$c/DEBIAN"
 echo "/etc/apparmor.d/usr.bin.zt-controller" >"$c/DEBIAN/conffiles"
 cat >"$c/DEBIAN/postinst" <<'EOF'

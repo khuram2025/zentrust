@@ -68,6 +68,37 @@ enum Cmd {
     },
     /// Check the audit trail's hash chain.
     VerifyAudit,
+    /// Write an encrypted backup of the database and the controller's keys.
+    Backup {
+        #[arg(long, default_value = "/var/lib/zentrust")]
+        state_dir: PathBuf,
+        /// Where to write it (must not exist).
+        #[arg(long)]
+        out: PathBuf,
+        /// File holding the backup passphrase; prompts when not given.
+        #[arg(long, env = "ZT_BACKUP_PASSPHRASE_FILE")]
+        passphrase_file: Option<PathBuf>,
+    },
+    /// Restore a backup into an empty database and state directory, for
+    /// example on a replacement or standby appliance.
+    Restore {
+        #[arg(long, default_value = "/var/lib/zentrust")]
+        state_dir: PathBuf,
+        #[arg(long = "in")]
+        input: PathBuf,
+        #[arg(long, env = "ZT_BACKUP_PASSPHRASE_FILE")]
+        passphrase_file: Option<PathBuf>,
+        /// Only the keys and certificates (a standby whose database is a
+        /// replica of the primary's).
+        #[arg(long)]
+        keys_only: bool,
+    },
+    /// Check a backup's passphrase and integrity and list what it holds.
+    InspectBackup {
+        file: PathBuf,
+        #[arg(long, env = "ZT_BACKUP_PASSPHRASE_FILE")]
+        passphrase_file: Option<PathBuf>,
+    },
     /// Store a signed client release so it can be offered to devices
     /// (Updates page of the console). The signature must be by a release key
     /// built into this controller.
@@ -133,6 +164,37 @@ fn read_password() -> Result<String> {
     }
 }
 
+/// The backup passphrase, from a file or typed (twice when making one).
+fn passphrase(file: Option<&std::path::Path>, confirm: bool) -> Result<String> {
+    if let Some(f) = file {
+        let s = std::fs::read_to_string(f).with_context(|| format!("reading {}", f.display()))?;
+        return Ok(s.trim_end_matches(['\r', '\n']).to_string());
+    }
+    let a = rpassword::prompt_password("Backup passphrase: ")?;
+    if confirm {
+        let b = rpassword::prompt_password("Again: ")?;
+        anyhow::ensure!(a == b, "passphrases differ");
+    }
+    Ok(a)
+}
+
+fn write_new_private(path: &std::path::Path, data: &[u8]) -> Result<()> {
+    use std::io::Write;
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    let mut f = opts
+        .open(path)
+        .with_context(|| format!("creating {}", path.display()))?;
+    f.write_all(data)?;
+    f.sync_all()?;
+    Ok(())
+}
+
 #[tokio::main]
 async fn main() -> Result<()> {
     tracing_subscriber::fmt()
@@ -184,6 +246,66 @@ async fn main() -> Result<()> {
             shutdown_signal().await?;
             info!("shutting down");
             running.abort();
+            Ok(())
+        }
+        Cmd::Backup {
+            state_dir,
+            out,
+            passphrase_file,
+        } => {
+            let pass = passphrase(passphrase_file.as_deref(), true)?;
+            let db = zt_controller::db::connect(&args.database_url).await?;
+            let mut store = zt_controller::keys::open_store(args.tpm.as_deref())?;
+            let data = zt_controller::backup::create(&db, &state_dir, &mut store, &pass).await?;
+            write_new_private(&out, &data)?;
+            let s = zt_controller::backup::inspect(&data, &pass)?;
+            println!(
+                "wrote {} ({} bytes, {} rows)",
+                out.display(),
+                data.len(),
+                s.rows.values().sum::<usize>()
+            );
+            Ok(())
+        }
+        Cmd::Restore {
+            state_dir,
+            input,
+            passphrase_file,
+            keys_only,
+        } => {
+            let pass = passphrase(passphrase_file.as_deref(), false)?;
+            let data =
+                std::fs::read(&input).with_context(|| format!("reading {}", input.display()))?;
+            if keys_only {
+                let mut store = zt_controller::keys::open_store(args.tpm.as_deref())?;
+                zt_controller::backup::restore_keys(&state_dir, &mut store, &data, &pass)?;
+                println!(
+                    "restored the controller's keys into {}",
+                    state_dir.display()
+                );
+                return Ok(());
+            }
+            let db = zt_controller::db::connect(&args.database_url).await?;
+            let mut store = zt_controller::keys::open_store(args.tpm.as_deref())?;
+            let s =
+                zt_controller::backup::restore(&db, &state_dir, &mut store, &data, &pass).await?;
+            println!(
+                "restored the backup from {} ({} rows); start the controller",
+                s.created_at,
+                s.rows.values().sum::<usize>()
+            );
+            Ok(())
+        }
+        Cmd::InspectBackup {
+            file,
+            passphrase_file,
+        } => {
+            let pass = passphrase(passphrase_file.as_deref(), false)?;
+            let s = zt_controller::backup::inspect(&std::fs::read(&file)?, &pass)?;
+            println!("backup made at {} (Unix time)", s.created_at);
+            for (t, n) in s.rows {
+                println!("  {t}: {n}");
+            }
             Ok(())
         }
         Cmd::AddUpdate {

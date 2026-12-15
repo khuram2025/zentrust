@@ -15,6 +15,7 @@ pub mod admin_api;
 pub mod admin_zt;
 pub mod audit;
 pub mod auth;
+pub mod backup;
 pub mod db;
 pub mod device_api;
 pub mod error;
