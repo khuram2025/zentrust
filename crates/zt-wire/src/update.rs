@@ -52,10 +52,12 @@ pub fn platform_for(os: &str, arch: &str, package_format: Option<&str>) -> Strin
     }
 }
 
-/// The installer kind a platform uses: Debian packages on Linux, Windows
-/// Installer on Windows, installer packages on macOS.
+/// The installer kind a platform uses: Debian packages on Linux (RPM
+/// packages on `linux-<arch>-rpm`), Windows Installer on Windows, installer
+/// packages on macOS.
 pub fn kind_for(platform: &str) -> Option<Kind> {
     match platform.split_once('-')?.0 {
+        "linux" if platform.ends_with("-rpm") => Some(Kind::Rpm),
         "linux" => Some(Kind::Deb),
         "windows" => Some(Kind::Msi),
         "macos" => Some(Kind::Pkg),
@@ -251,6 +253,10 @@ mod tests {
             "windows-x86_64"
         );
         assert_eq!(serde_json::to_string(&Kind::Rpm).unwrap(), "\"rpm\"");
+        // each Linux build takes only its own package format
+        assert_eq!(kind_for("linux-x86_64"), Some(Kind::Deb));
+        assert_eq!(kind_for("linux-x86_64-rpm"), Some(Kind::Rpm));
+        assert_eq!(kind_for("windows-x86_64"), Some(Kind::Msi));
     }
 
     fn manifest(version: &str, data: &[u8]) -> Manifest {
