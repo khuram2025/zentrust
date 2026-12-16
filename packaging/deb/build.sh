@@ -85,9 +85,11 @@ install -D -m 0644 "$root/README.md" "$c/usr/share/doc/zentrust-controller/READM
 cp -r "$root/appliance" "$c/usr/share/zentrust/appliance"
 find "$c/usr/share/zentrust/appliance" -type f -exec chmod 0644 {} +
 chmod 0755 "$c/usr/share/zentrust/appliance/install.sh" "$c/usr/share/zentrust/appliance/nftables/zentrust-appliance.nft" \
-  "$c/usr/share/zentrust/appliance/backup.sh" "$c/usr/share/zentrust/appliance/check.sh" "$c/usr/share/zentrust/appliance/standby/"*.sh
+  "$c/usr/share/zentrust/appliance/backup.sh" "$c/usr/share/zentrust/appliance/check.sh" "$c/usr/share/zentrust/appliance/rollback.sh" "$c/usr/share/zentrust/appliance/standby/"*.sh
 mkdir -p "$c/DEBIAN"
 echo "/etc/apparmor.d/usr.bin.zt-controller" >"$c/DEBIAN/conffiles"
+# keeps a dump of the database before an upgrade, for appliance/rollback.sh
+install -m 0755 "$root/packaging/deb/controller.preinst" "$c/DEBIAN/preinst"
 cat >"$c/DEBIAN/postinst" <<'EOF'
 #!/bin/sh
 set -e

@@ -65,6 +65,33 @@ pin_after=$(sudo -u zentrust env ZT_TPM="$tpm" zt-controller pin --state-dir /va
 [[ $(users) == 1 ]] || fail "the owner was not restored"
 rm -rf /var/lib/zentrust.lost
 
+step "rollback across a database migration (the package's dump, appliance/rollback.sh)"
+# an upgrade (here: the same package again) keeps a dump of the database
+apt-get install -y -q --reinstall "$deb" >/dev/null
+dumps=(/var/backups/zentrust-pre-upgrade/zentrust-db_*.pgdump)
+[[ -f ${dumps[0]} ]] || fail "the upgrade kept no database dump"
+[[ $(stat -c %a:%U "${dumps[0]}") == 600:root ]] || fail "the dump is not root-only: $(stat -c %a:%U "${dumps[0]}")"
+# a newer controller's migration, which this controller does not know
+sudo -u postgres psql -q -d zentrust -v ON_ERROR_STOP=1 \
+  -c "INSERT INTO _sqlx_migrations (version, description, success, checksum, execution_time) VALUES (99999999, 'ci newer controller', true, '\\x00', 0)" \
+  -c "CREATE TABLE ci_newer (x int)"
+systemctl restart zentrust-controller || true
+for _ in $(seq 20); do journalctl -u zentrust-controller --no-pager | grep -q "migration 99999999 from a newer controller" && break; sleep 1; done
+journalctl -u zentrust-controller --no-pager | grep -q "migration 99999999 from a newer controller" \
+  || fail "the controller did not explain the newer database"
+"$root/appliance/rollback.sh" --yes "$deb" || fail "rollback.sh failed"
+/usr/share/zentrust/appliance/rollback.sh --help | grep -q "older zentrust-controller" || fail "rollback.sh is not in the package"
+for _ in $(seq 30); do curl -fsk --max-time 2 https://127.0.0.1:9443/api/oidc/info >/dev/null 2>&1 && break; sleep 1; done
+curl -fsk --max-time 2 https://127.0.0.1:9443/api/oidc/info >/dev/null || fail "the controller did not come back after the rollback"
+[[ $(sudo -u postgres psql -d zentrust -qtAc "SELECT to_regclass('ci_newer') IS NULL") == t ]] || fail "the newer database is still in use"
+[[ $(sudo -u zentrust env ZT_TPM="$tpm" zt-controller pin --state-dir /var/lib/zentrust --name ci.zentrust.test) == "$pin_before" ]] \
+  || fail "the controller has a different identity after the rollback"
+[[ $(users) == 1 ]] || fail "the owner is gone after the rollback"
+kept=$(sudo -u postgres psql -qtAc "SELECT datname FROM pg_database WHERE datname LIKE 'zentrust_before_rollback_%'")
+[[ -n $kept ]] || fail "the newer database was not kept"
+sudo -u postgres dropdb "$kept"
+systemctl is-active --quiet zentrust-backup.timer || fail "the backup timer stopped"
+
 step "no AppArmor denials for ZenTrust"
 n=$(denials)
 [[ $n == 0 ]] || { grep -h 'apparmor="DENIED"' /var/log/audit/audit.log | grep 'profile="zt-' | tail -20; fail "$n AppArmor denials"; }

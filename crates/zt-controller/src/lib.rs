@@ -24,6 +24,7 @@ pub mod httpc;
 pub mod hub;
 pub mod keys;
 pub mod lock;
+pub mod metrics;
 pub mod oidc;
 pub mod policy;
 pub mod ratelimit;
@@ -93,6 +94,7 @@ pub struct App {
     /// The embedded edge's relay, also reachable as a WebSocket on the
     /// device listener (`/v1/relay`) for devices whose network blocks UDP.
     pub relay: Option<Arc<zt_edge::Relay>>,
+    pub metrics: metrics::Metrics,
 }
 
 /// A running controller.
@@ -116,7 +118,7 @@ impl Running {
 const CSP: &str = "default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; connect-src 'self'; font-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'; object-src 'none'";
 
 fn admin_router(app: Arc<App>) -> Router {
-    let mut r = admin_api::router(app.clone());
+    let mut r = admin_api::router(app.clone()).merge(metrics::router(app.clone()));
     if let Some(dir) = &app.cfg.console_dir {
         let index = dir.join("index.html");
         r = r.fallback_service(ServeDir::new(dir).fallback(ServeFile::new(index)));
@@ -145,20 +147,28 @@ fn admin_router(app: Arc<App>) -> Router {
 /// Starts the controller, then, if no edge addresses were configured, uses
 /// the embedded edge's bound address. For tests that bind port 0.
 pub async fn start_with_edge_fixup(mut cfg: Config) -> Result<Running> {
+    let mut bound_edge = None;
     if cfg.edges.is_empty()
         && let Some(a) = cfg.edge_listen
     {
+        // keep the socket: binding, closing and binding the same port again
+        // races with other tests that bind port 0 at the same time
         let udp = std::net::UdpSocket::bind(a)?;
         let bound = udp.local_addr()?;
-        drop(udp);
+        udp.set_nonblocking(true)?;
         cfg.edge_listen = Some(bound);
         cfg.edges = vec![bound];
+        bound_edge = Some(UdpSocket::from_std(udp)?);
     }
-    start(cfg).await
+    start_inner(cfg, bound_edge).await
 }
 
 /// Starts the controller.
 pub async fn start(cfg: Config) -> Result<Running> {
+    start_inner(cfg, None).await
+}
+
+async fn start_inner(cfg: Config, bound_edge: Option<UdpSocket>) -> Result<Running> {
     let db = db::connect(&cfg.database_url)
         .await
         .context("connecting to PostgreSQL")?;
@@ -177,13 +187,14 @@ pub async fn start(cfg: Config) -> Result<Running> {
     let admin_l = TcpListener::bind(cfg.admin_listen)
         .await
         .with_context(|| format!("binding {}", cfg.admin_listen))?;
-    let edge = match cfg.edge_listen {
-        Some(a) => Some(
+    let edge = match (bound_edge, cfg.edge_listen) {
+        (Some(udp), _) => Some(udp),
+        (None, Some(a)) => Some(
             UdpSocket::bind(a)
                 .await
                 .with_context(|| format!("binding UDP {a}"))?,
         ),
-        None => None,
+        (None, None) => None,
     };
     let device_addr = device_l.local_addr()?;
     let admin_addr = admin_l.local_addr()?;
@@ -200,6 +211,7 @@ pub async fn start(cfg: Config) -> Result<Running> {
         enrol_limit: ratelimit::Limiter::new(20, 20),
         oidc: oidc::Cache::default(),
         relay: edge.as_ref().map(|_| zt_edge::Relay::new(map_pub)),
+        metrics: metrics::Metrics::default(),
     });
     let mut tasks = vec![
         tokio::spawn(hub::run(app.clone())),

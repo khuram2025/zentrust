@@ -245,6 +245,8 @@ export interface Settings {
   oidc: OidcConfig | null;
   console_url: string;
   two_person_approval: boolean;
+  lockdown_lan: string[];
+  lockdown_kill_switch: string[];
 }
 
 export interface ChangeRequest {

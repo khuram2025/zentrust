@@ -1,0 +1,61 @@
+#!/bin/sh
+# zentrust-controller preinst. Before an upgrade replaces the controller, it
+# keeps a dump of the controller's database. A newer controller may add
+# database migrations, and an older controller refuses to start on a
+# database that has migrations it does not know. The way back to the older
+# package is this dump plus that package: /usr/share/zentrust/appliance/rollback.sh.
+#
+# The dump stays on this appliance, readable by root only, like the database
+# itself. The newest five are kept. If the dump cannot be made the upgrade
+# stops, so an appliance is never upgraded without a way back; set
+# ZT_SKIP_PRE_UPGRADE_DUMP=1 (sudo ZT_SKIP_PRE_UPGRADE_DUMP=1 apt ...) to
+# upgrade without one.
+set -e
+dir=/var/backups/zentrust-pre-upgrade
+keep=5
+
+dump() {
+  from=$1
+  if [ "${ZT_SKIP_PRE_UPGRADE_DUMP:-}" = 1 ]; then
+    echo "zentrust-controller: ZT_SKIP_PRE_UPGRADE_DUMP=1: no database dump before this upgrade" >&2
+    return 0
+  fi
+  url=$(sed -n 's/^ZT_DATABASE_URL=//p' /etc/zentrust/controller.env 2>/dev/null | tail -n 1)
+  # not configured yet (appliance/install.sh writes the file): nothing to keep
+  [ -n "$url" ] || return 0
+  case $url in
+    postgres:///*|postgresql:///*) ;;
+    *)
+      echo "zentrust-controller: the database is not on this machine; back it up before upgrading" >&2
+      return 0 ;;
+  esac
+  db=${url#*:///}
+  db=${db%%\?*}
+  if ! names=$(runuser -u postgres -- psql -qtAX -c 'SELECT datname FROM pg_database'); then
+    echo "zentrust-controller: PostgreSQL does not answer, so the database cannot be dumped before the upgrade." >&2
+    echo "Start it (systemctl start postgresql) and upgrade again." >&2
+    exit 1
+  fi
+  printf '%s\n' "$names" | grep -qxF "$db" || return 0
+  schema=$(runuser -u postgres -- psql -qtAX -d "$db" \
+    -c 'SELECT coalesce(max(version), 0) FROM _sqlx_migrations WHERE success' 2>/dev/null || echo 0)
+  install -d -m 0700 -o root -g root "$dir"
+  f="$dir/zentrust-db_${from}_schema${schema}_$(date -u +%Y%m%dT%H%M%SZ).pgdump"
+  # written by root from pg_dump's output: only root can read it
+  if ! (umask 077 && runuser -u postgres -- pg_dump -Fc -d "$db" >"$f.part"); then
+    rm -f "$f.part"
+    echo "zentrust-controller: could not dump the database before the upgrade (see above); nothing was changed." >&2
+    echo "Free disk space in $dir or fix PostgreSQL, then upgrade again." >&2
+    exit 1
+  fi
+  mv "$f.part" "$f"
+  echo "zentrust-controller: database from $from kept in $f (for rollback.sh)"
+  # newest first; the names hold no spaces
+  # shellcheck disable=SC2012
+  ls -1t "$dir"/zentrust-db_*.pgdump | tail -n +$((keep + 1)) | xargs -r rm -f --
+}
+
+case "$1" in
+  upgrade) dump "$2" ;;
+esac
+exit 0

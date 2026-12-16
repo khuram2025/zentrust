@@ -121,7 +121,9 @@ pub(crate) async fn count_failure(app: &App, user: &db::UserRow) -> ApiResult<()
     .bind(user.id)
     .fetch_one(&app.db)
     .await?;
+    crate::metrics::Metrics::inc(&app.metrics.sign_in_failures);
     if failed >= MAX_FAILURES {
+        crate::metrics::Metrics::inc(&app.metrics.lockouts);
         sqlx::query("UPDATE users SET failed_logins = 0, locked_until = $2 WHERE id = $1")
             .bind(user.id)
             .bind(now() + LOCKOUT_SECS)

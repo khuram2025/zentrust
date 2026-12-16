@@ -168,6 +168,13 @@ Rollback, if needed:
 | Linux client | `sudo apt install --allow-downgrades ./zentrust-node_0.0.1_amd64.deb`; the enrolment is kept |
 | Windows client | The MSI refuses downgrades: uninstall ZenTrust in Settings, Apps (the enrolment in `C:\ProgramData\ZenTrust` stays), then install the 0.0.1 MSI with the same `ZT_SERVICE_ARGS` as before |
 
+The plain apt downgrade works here because 0.0.1 to 0.0.4 have the same
+database schema. 0.0.5 added a database migration, so going back from 0.0.5
+or later needs `appliance/rollback.sh` and the dump the 0.0.6 (or later)
+package keeps before an upgrade: see
+`docs/operations/backup-and-standby.md`, "Upgrades and rollback". The
+pilot does not move past 0.0.4 until that has passed the lab upgrade check.
+
 ## 6. Rollback
 
 | Situation | Action |

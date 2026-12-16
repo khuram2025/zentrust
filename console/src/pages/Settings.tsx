@@ -1,6 +1,6 @@
 import { useEffect, useState } from "react";
 import { api, OidcConfig, Settings as S, SiemConfig } from "../api";
-import { act, Err, isPending, Page, PendingNote, useLoad } from "../ui";
+import { act, Err, isPending, Page, PendingNote, splitList, useLoad } from "../ui";
 
 const newSiem: SiemConfig = { host: "", port: 6514, tls: true, ca_pem: null };
 
@@ -172,6 +172,22 @@ export default function Settings({ canEdit }: { canEdit: boolean }) {
           <p className="muted small">
             Needs at least two owners or policy admins. Turning it off also needs a second administrator's approval.
           </p>
+        </fieldset>
+
+        <fieldset>
+          <legend>Lockdown on devices</legend>
+          <p className="muted small">
+            Devices matching these (<code>*</code>, <code>group:NAME</code>, <code>tag:NAME</code>, <code>user:ID</code> or{" "}
+            <code>device:ID</code>) must lock down, whatever their users set locally. Clients that support it apply it; older clients ignore it.
+          </p>
+          <label>
+            Block the local network while connected (LAN lockdown)
+            <input disabled={off} value={s.lockdown_lan.join(", ")} placeholder="group:contractors, tag:kiosk" onChange={(e) => set({ lockdown_lan: splitList(e.target.value) })} />
+          </label>
+          <label>
+            Block traffic outside the mesh while the tunnel is down (kill switch)
+            <input disabled={off} value={s.lockdown_kill_switch.join(", ")} placeholder="*" onChange={(e) => set({ lockdown_kill_switch: splitList(e.target.value) })} />
+          </label>
         </fieldset>
 
         {canEdit && <button>Save settings</button>}

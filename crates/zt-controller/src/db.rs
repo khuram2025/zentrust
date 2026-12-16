@@ -87,7 +87,17 @@ pub async fn connect(url: &str) -> anyhow::Result<PgPool> {
         .acquire_timeout(std::time::Duration::from_secs(10))
         .connect(url)
         .await?;
-    MIGRATOR.run(&pool).await?;
+    if let Err(e) = MIGRATOR.run(&pool).await {
+        if let sqlx::migrate::MigrateError::VersionMissing(v) = e {
+            anyhow::bail!(
+                "the database has migration {v} from a newer controller, which this version \
+                 does not know: the package was downgraded without its database. Install the \
+                 newer package again, then go back with /usr/share/zentrust/appliance/rollback.sh, \
+                 which also restores the database dump taken before the upgrade"
+            );
+        }
+        return Err(e.into());
+    }
     Ok(pool)
 }
 
@@ -415,6 +425,12 @@ pub struct Settings {
     pub console_url: String,
     /// Changes to rules and posture checks wait for a second administrator.
     pub two_person_approval: bool,
+    /// Devices that must block their local network while connected
+    /// (selectors: `*`, `group:`, `tag:`, `user:`, `device:`).
+    pub lockdown_lan: Vec<String>,
+    /// Devices that must block traffic outside the mesh when the tunnel
+    /// is down (same selectors).
+    pub lockdown_kill_switch: Vec<String>,
 }
 
 impl Default for Settings {
@@ -433,6 +449,8 @@ impl Default for Settings {
             oidc: None,
             console_url: String::new(),
             two_person_approval: false,
+            lockdown_lan: Vec::new(),
+            lockdown_kill_switch: Vec::new(),
         }
     }
 }
