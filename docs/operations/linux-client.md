@@ -28,6 +28,28 @@ and add it beside the Debian release; RPM clients install it with `dnf`.
 3. `zt-node status` shows the node's state to root and to members of the
    `zentrust-users` group.
 
+## Looking at the client
+
+- `zt-node status` prints the running client's status as JSON, the stable
+  format for scripts; `zt-node status --text` prints it for people.
+- `zt-node peers` lists the peers this device may reach: address, path
+  (`direct <address>` or `relay`), last handshake, traffic and whether the
+  tunnel has a post-quantum key.
+- `zt-node netcheck` explains how the device connects, without changing
+  anything: whether the controller resolves and answers TLS with the
+  pinned key (so the relay over TLS can work), whether UDP reaches the
+  edge and which public address and port the NAT gives (a NAT that keeps
+  the local port usually allows direct paths), and whether the router
+  offers NAT-PMP, PCP or UPnP port mapping. It exits with 1 if a check
+  fails. Run it with sudo, since the state directory is root only; it
+  uses a throwaway TLS key, never the device's own.
+- `zt-node version` prints the version and the platform the client takes
+  updates for.
+
+The client notices a new local address (a new DHCP lease or network)
+within about 3 seconds, republishes its addresses and checks its public
+address again.
+
 ## LAN lockdown and kill switch
 
 Two optional protections, both off by default. Add them to `ZT_NODE_ARGS`

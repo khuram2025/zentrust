@@ -121,6 +121,9 @@ Added after Phase 4:
   `--kill-switch` keeps mesh traffic (and, with an exit gateway, internet
   traffic) from leaving outside the tunnel even while the client is
   stopped or booting ([Linux client](docs/operations/linux-client.md)).
+- **Client tools.** `zt-node status --text`, `zt-node peers` and
+  `zt-node netcheck` (controller, UDP and NAT behaviour, router port
+  mapping); the client follows local address changes within seconds.
 - **RPM package.** `zentrust-node` for RHEL 9 and newer, its rebuilds and
   Fedora, built on AlmaLinux 9 and install-tested on AlmaLinux and Fedora
   in CI; it takes signed RPM updates under the platform `linux-x86_64-rpm`.

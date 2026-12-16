@@ -11,6 +11,8 @@
 //!   gateway carries the device's internet traffic.
 //! - [`lockdown`]: LAN lockdown and the kill switch (Linux), with
 //!   [`winlock`] doing the same on Windows through the filtering platform.
+//! - [`report`]: readable status and peer tables for the CLI.
+//! - [`netcheck`]: connectivity diagnostics (`zt-node netcheck`).
 
 pub mod bypass;
 pub mod control;
@@ -18,11 +20,13 @@ pub mod dns;
 pub mod ipc;
 pub mod keys;
 pub mod lockdown;
+pub mod netcheck;
 pub mod node;
 pub mod os;
 pub mod path;
 pub mod portmap;
 pub mod posture;
+pub mod report;
 pub mod updater;
 pub mod winlock;
 
