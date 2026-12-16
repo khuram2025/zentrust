@@ -9,10 +9,14 @@
 //!
 //! Backends:
 //! - [`tpm::TpmSealer`] (feature `tpm`): TPM 2.0 through the TCG TSS.
-//! - Windows (CNG Platform Crypto Provider), macOS/iOS (Keychain, Secure
-//!   Enclave) and Android (Keystore) follow in Phase 1 and Phase 4 behind the
-//!   same [`Sealer`] trait.
+//! - [`cng::Cng`] (Windows): a TPM-resident RSA key through the CNG Platform
+//!   Crypto Provider wraps an [`envelope`] key.
+//! - macOS (Secure Enclave) and mobile follow behind the same [`Sealer`]
+//!   trait.
 
+#[cfg(windows)]
+pub mod cng;
+pub mod envelope;
 #[cfg(feature = "tpm")]
 pub mod tpm;
 

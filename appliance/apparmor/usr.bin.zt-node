@@ -1,0 +1,83 @@
+# AppArmor profile for the ZenTrust client on Linux. It may manage the
+# tunnel, routes, DNS and gateway rules, read what health checks need, and
+# run the few tools that do that; nothing else.
+abi <abi/3.0>,
+
+include <tunables/global>
+
+profile zt-node /usr/bin/zt-node flags=(enforce) {
+  include <abstractions/base>
+  include <abstractions/nameservice>
+  include <abstractions/ssl_certs>
+  include <abstractions/dbus-strict>
+
+  capability net_admin,
+  capability net_raw,
+  # health checks read other processes' names
+  capability sys_ptrace,
+  capability dac_read_search,
+  ptrace read,
+
+  network inet stream,
+  network inet6 stream,
+  network inet dgram,
+  network inet6 dgram,
+  network netlink raw,
+  network unix stream,
+  network unix dgram,
+
+  /usr/bin/zt-node mr,
+
+  /dev/net/tun rw,
+  /dev/tpmrm0 rw,
+
+  owner /var/lib/zentrust-node/ rw,
+  owner /var/lib/zentrust-node/** rwk,
+  /etc/zentrust/ r,
+  /etc/zentrust/** r,
+  /{,var/}run/zentrust/ rw,
+  /{,var/}run/zentrust/** rw,
+
+  # tools the node runs, each confined to this profile's rules
+  /usr/{,s}bin/ip ix,
+  /usr/{,s}bin/nft ix,
+  /usr/bin/resolvectl ix,
+  /usr/{,s}bin/ufw ix,
+  /usr/bin/python3* ix,
+  /usr/lib/python3/** r,
+  /etc/ufw/** r,
+  /lib/ufw/** r,
+
+  # apply-update (run by the root update unit) installs a release that it
+  # has verified; package installs cannot be confined by this profile. The
+  # client service itself lacks the capabilities to install anything.
+  /usr/bin/apt-get Ux,
+
+  # gateway mode turns on forwarding
+  @{PROC}/sys/net/ipv4/ip_forward rw,
+
+  # health checks
+  @{PROC}/ r,
+  @{PROC}/*/comm r,
+  @{PROC}/*/stat r,
+  @{PROC}/sys/kernel/osrelease r,
+  @{PROC}/mounts r,
+  @{PROC}/@{pid}/mounts r,
+  @{PROC}/@{pid}/cgroup r,
+  @{PROC}/@{pid}/mountinfo r,
+  /etc/os-release r,
+  /usr/lib/os-release r,
+  /sys/block/ r,
+  /sys/block/** r,
+  /sys/devices/** r,
+  /sys/fs/cgroup/** r,
+  # file checks name arbitrary paths; reading (never writing) is allowed
+  /** r,
+
+  # systemd-resolved over D-Bus for split DNS
+  dbus send bus=system path=/org/freedesktop/resolve1 interface=org.freedesktop.resolve1.Manager,
+  dbus send bus=system path=/org/freedesktop/DBus interface=org.freedesktop.DBus member={Hello,AddMatch,RemoveMatch,GetNameOwner},
+
+  deny @{PROC}/*/mem rw,
+  deny /etc/shadow r,
+}

@@ -86,7 +86,7 @@ jobs:
       - run: rustup show active-toolchain || rustup toolchain install
       - uses: Swatinem/rust-cache@v2
       - run: sudo apt-get update && sudo apt-get install -y swtpm swtpm-tools libtss2-dev pkg-config
-      - run: cargo clippy -p zt-keystore -p zt-node --features zt-keystore/tpm,zt-node/tpm --all-targets --locked -- -D warnings
+      - run: cargo clippy -p zt-keystore -p zt-node -p zt-controller --features zt-keystore/tpm,zt-node/tpm,zt-controller/tpm --all-targets --locked -- -D warnings
       - run: lab/tpm-test.sh
 
   console:
@@ -147,14 +147,46 @@ jobs:
           name: console-e2e-screenshots
           path: console/e2e-out/
 
+  appliance:
+    name: appliance checks and Debian packages
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - run: sudo apt-get update && sudo apt-get install -y nftables apparmor shellcheck lintian libtss2-dev python3-yaml
+      - run: sudo appliance/check.sh
+      - run: rustup show active-toolchain || rustup toolchain install
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo build --release --locked --features tpm -p zt-controller -p zt-node
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: console/package-lock.json
+      - working-directory: console
+        run: npm ci && npm run build
+      - run: packaging/deb/build.sh dist
+      - run: lintian --fail-on error --suppress-tags maintainer-script-calls-systemctl,no-manual-page,unusual-interpreter dist/*.deb
+      - name: install the packages
+        run: |
+          sudo apt-get install -y ./dist/zentrust-controller_*.deb ./dist/zentrust-node_*.deb
+          id zentrust
+          sudo test -f /etc/zentrust/controller.env
+          test "$(sudo stat -c %a:%G /etc/zentrust)" = 750:zentrust
+          zt-controller --version
+          zt-node --version
+      - uses: actions/upload-artifact@v4
+        with:
+          name: debian-packages
+          path: dist/*.deb
+
   build-other-platforms:
     name: build ${{ matrix.os }}
     strategy:
       fail-fast: false
       matrix:
-        # macOS is a Phase 3 platform. It joins this matrix then; until then
-        # hosted macOS capacity queues would only block every pull request.
-        os: [windows-latest]
+        os: [windows-latest, macos-latest]
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
@@ -164,3 +196,42 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - run: cargo build --workspace --locked
       - run: cargo test --workspace --locked --lib
+      - name: Windows installer (unsigned)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          dotnet tool install --global wix --version 5.0.2
+          cargo build -p zt-node --release --locked
+          $version = (cargo metadata --no-deps --format-version 1 | ConvertFrom-Json).packages | Where-Object name -eq 'zt-node' | Select-Object -ExpandProperty version
+          packaging\windows\build-msi.ps1 -Exe target\release\zt-node.exe -Version $version -Out zentrust-node.msi
+      - name: Windows installer and service smoke test
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          # no TPM on hosted runners: install with the software key provider
+          $p = Start-Process msiexec -Wait -PassThru -ArgumentList '/i','zentrust-node.msi','/qn','/l*v','msi.log','ZT_SERVICE_ARGS="--tpm software up --windows-service"'
+          if ($p.ExitCode -ne 0) { Get-Content msi.log -Tail 80; throw "install failed: $($p.ExitCode)" }
+          Start-Sleep -Seconds 3
+          $svc = Get-Service ZenTrust
+          if ($svc.Status -ne 'Running') { throw "service is $($svc.Status)" }
+          $acl = (Get-Acl 'C:\ProgramData\ZenTrust').Access | Where-Object { $_.IdentityReference -match 'Users' }
+          if ($acl) { throw "state folder is readable by users" }
+          & 'C:\Program Files\ZenTrust\zt-node.exe' --version
+          $p = Start-Process msiexec -Wait -PassThru -ArgumentList '/x','zentrust-node.msi','/qn'
+          if ($p.ExitCode -ne 0) { throw "uninstall failed: $($p.ExitCode)" }
+          if (Get-Service ZenTrust -ErrorAction SilentlyContinue) { throw "service left behind" }
+      - if: runner.os == 'Windows'
+        uses: actions/upload-artifact@v4
+        with:
+          name: zentrust-node-windows
+          path: zentrust-node.msi
+      - name: macOS installer package (unsigned)
+        if: runner.os == 'macOS'
+        run: |
+          cargo build -p zt-node --release --locked
+          packaging/macos/build-pkg.sh target/release/zt-node "$(cargo metadata --no-deps --format-version 1 | jq -r '.packages[] | select(.name=="zt-node") | .version')" zentrust-node.pkg
+      - if: runner.os == 'macOS'
+        uses: actions/upload-artifact@v4
+        with:
+          name: zentrust-node-macos
+          path: zentrust-node.pkg

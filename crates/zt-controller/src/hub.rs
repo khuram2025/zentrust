@@ -201,6 +201,7 @@ pub async fn recompute(app: &App) -> anyhow::Result<Option<i64>> {
     let views = compile(&inputs.rules, &inputs.devices);
     let labels = policy::dns_labels(&snap.devices);
     let ttl = settings.map_ttl_secs.max(60);
+    let offers = crate::updates::offered(&app.db).await?;
 
     let mut conns = app.hub.conns.lock().await;
     let mut gone = Vec::new();
@@ -254,6 +255,7 @@ pub async fn recompute(app: &App) -> anyhow::Result<Option<i64>> {
             });
         }
         let posture = policy::checks_for(&snap, dev);
+        let update = crate::updates::pick(&offers, &dev.platform, &dev.client_version);
         let dns = settings.dns_enabled.then(|| DnsConfig {
             domain: settings.dns_domain.clone(),
             records: policy::dns_records(
@@ -274,6 +276,7 @@ pub async fn recompute(app: &App) -> anyhow::Result<Option<i64>> {
                     &posture,
                     settings.posture_interval_secs,
                     &dns,
+                    &update,
                 ))
                 .unwrap_or_default(),
             );
@@ -298,6 +301,7 @@ pub async fn recompute(app: &App) -> anyhow::Result<Option<i64>> {
             posture,
             posture_interval_secs: settings.posture_interval_secs,
             dns,
+            update,
         };
         let peer_ids: BTreeSet<Uuid> = map.peers.iter().map(|p| p.id).collect();
         let endpoints = ControllerMsg::Endpoints {

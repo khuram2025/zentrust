@@ -10,6 +10,7 @@ pub mod control;
 pub mod disco;
 pub mod key;
 pub mod relay;
+pub mod update;
 
 pub use key::Key32;
 

@@ -45,6 +45,17 @@ async fn join_with(
     relay_only: bool,
     routes: Vec<zt_policy::Ipv4Net>,
 ) -> TestNode {
+    join_full(ctl, name, key, relay_only, routes, None).await
+}
+
+async fn join_full(
+    ctl: &zt_controller::Running,
+    name: &str,
+    key: &str,
+    relay_only: bool,
+    routes: Vec<zt_policy::Ipv4Net>,
+    updater: Option<zt_node::updater::UpdaterConfig>,
+) -> TestNode {
     let keys = DeviceKeys::generate();
     let url = format!("https://localhost:{}", ctl.device_addr.port());
     let enr = control::enrol(
@@ -76,6 +87,7 @@ async fn join_with(
         h.control.clone(),
         None,
         routes,
+        updater,
     ));
     TestNode { h, enr }
 }
@@ -352,6 +364,7 @@ async fn expired_map_fails_closed() {
         posture: vec![],
         posture_interval_secs: 300,
         dns: None,
+        update: None,
     };
     h.control.send(Update::Map(Box::new(map))).await.unwrap();
     wait_status(&h, "map applied", |s| {
@@ -747,4 +760,122 @@ async fn browser_enrolment_by_code() {
     .await;
     assert!(s == 404 || s == 410, "{s}");
     ctl.abort();
+}
+
+/// The administrator offers a signed client release; the device downloads it
+/// over its pinned channel, checks it against the release key built into it
+/// and stages it for the root update unit. Releases the device's keys do
+/// not trust never reach it, and a file changed on the controller is
+/// refused.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn signed_client_update_is_offered_and_staged() {
+    use sha2::Digest;
+    use zt_wire::update::{Kind, Manifest, SignedManifest, hex, this_platform};
+    logs();
+    let Some(db) = testing::fresh_database().await else {
+        return;
+    };
+    let ctl = testing::controller(db).await;
+    let k = testing::setup_key(&ctl.app, &["lab"], true).await;
+    let release = ed25519_dalek::SigningKey::from_bytes(&[42; 32]);
+    let trusted = vec![zt_wire::control::public_key(&release)];
+    let staging = testing::temp_dir("updates");
+    let a = join_full(
+        &ctl,
+        "laptop",
+        &k,
+        false,
+        vec![],
+        Some(zt_node::updater::UpdaterConfig {
+            dir: staging.clone(),
+            keys: trusted.clone(),
+            current: env!("CARGO_PKG_VERSION").into(),
+            install_now: false,
+        }),
+    )
+    .await;
+    // wait until the controller knows the device's platform
+    let id = a.enr.device_id;
+    eventually("device reports its platform", || async {
+        sqlx::query_scalar::<_, String>("SELECT platform FROM devices WHERE id = $1")
+            .bind(id)
+            .fetch_one(&ctl.app.db)
+            .await
+            .unwrap()
+            == this_platform()
+    })
+    .await;
+
+    let package = b"pretend this is zentrust-node_9.0.0.deb".to_vec();
+    let manifest = |version: &str| Manifest {
+        product: "zt-node".into(),
+        platform: this_platform(),
+        version: version.into(),
+        kind: Kind::Deb,
+        file_name: "zentrust-node.deb".into(),
+        sha256: hex(&sha2::Sha256::digest(&package)),
+        size: package.len() as u64,
+        released_at: 0,
+    };
+    // the controller refuses releases its keys do not trust
+    let rogue = ed25519_dalek::SigningKey::from_bytes(&[7; 32]);
+    let forged = SignedManifest::sign(&manifest("9.0.0"), &rogue);
+    assert!(
+        zt_controller::updates::add(
+            &ctl.app.db,
+            &ctl.app.cfg.state_dir,
+            &trusted,
+            &forged,
+            &package
+        )
+        .await
+        .is_err()
+    );
+    let signed = SignedManifest::sign(&manifest("9.0.0"), &release);
+    let m = zt_controller::updates::add(
+        &ctl.app.db,
+        &ctl.app.cfg.state_dir,
+        &trusted,
+        &signed,
+        &package,
+    )
+    .await
+    .unwrap();
+    // added but not offered: nothing happens
+    sleep(Duration::from_secs(2)).await;
+    assert!(!staging.join("pending").exists());
+    sqlx::query("UPDATE updates SET offered = TRUE WHERE sha256 = $1")
+        .bind(&m.sha256)
+        .execute(&ctl.app.db)
+        .await
+        .unwrap();
+    ctl.app.hub.mark_dirty();
+    eventually("update staged", || async {
+        staging.join("pending").exists()
+    })
+    .await;
+    let staged = staging.join(format!("zentrust-{}.deb", m.sha256));
+    assert_eq!(std::fs::read(&staged).unwrap(), package);
+
+    // a file altered on the controller is refused by the device
+    std::fs::remove_file(staging.join("pending")).unwrap();
+    std::fs::remove_file(&staged).unwrap();
+    std::fs::write(
+        zt_controller::updates::dir(&ctl.app.cfg.state_dir).join(&m.sha256),
+        b"tampered on the controller",
+    )
+    .unwrap();
+    // withdraw and offer again, so the device is sent the offer once more
+    for offered in [false, true] {
+        sqlx::query("UPDATE updates SET offered = $2 WHERE sha256 = $1")
+            .bind(&m.sha256)
+            .bind(offered)
+            .execute(&ctl.app.db)
+            .await
+            .unwrap();
+        ctl.app.hub.mark_dirty();
+        sleep(Duration::from_millis(1500)).await;
+    }
+    sleep(Duration::from_secs(2)).await;
+    assert!(!staging.join("pending").exists(), "tampered file staged");
 }

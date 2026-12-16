@@ -25,3 +25,4 @@ export ZT_TEST_TPM_TCTI="swtpm:host=127.0.0.1,port=2321"
 export ZT_TEST_TPM_TCTI_OTHER="swtpm:host=127.0.0.1,port=2331"
 cd "$ROOT"
 cargo test -p zt-keystore --features tpm -- --nocapture --test-threads=1
+cargo test -p zt-controller --features tpm --test tpm_keys -- --nocapture

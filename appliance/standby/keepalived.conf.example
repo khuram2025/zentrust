@@ -1,0 +1,34 @@
+# keepalived on both appliances: the controller's address (the name devices
+# enrol with resolves to it) moves to the standby when the primary fails.
+# Copy to /etc/keepalived/keepalived.conf and adjust the marked values.
+global_defs {
+    enable_script_security
+    script_user root
+}
+
+vrrp_script controller_up {
+    script "/usr/bin/systemctl is-active --quiet zentrust-controller"
+    interval 2
+    fall 3
+    rise 2
+}
+
+vrrp_instance ZENTRUST {
+    state BACKUP                 # both start as BACKUP; priority decides
+    nopreempt                    # a recovered primary does not take over by itself
+    interface eth0               # CHANGE: the interface devices reach
+    virtual_router_id 61
+    priority 150                 # CHANGE: 150 on the primary, 100 on the standby
+    advert_int 1
+    authentication {
+        auth_type PASS
+        auth_pass CHANGE-ME      # CHANGE: same on both, at most 8 characters
+    }
+    virtual_ipaddress {
+        192.0.2.10/24            # CHANGE: the controller's service address
+    }
+    track_script {
+        controller_up
+    }
+    notify_master "/usr/share/zentrust/appliance/standby/promote.sh"
+}

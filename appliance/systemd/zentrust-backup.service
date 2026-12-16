@@ -1,0 +1,34 @@
+[Unit]
+Description=Encrypted backup of the ZenTrust controller
+After=postgresql.service
+ConditionPathExists=/etc/zentrust/backup.passphrase
+
+[Service]
+Type=oneshot
+User=zentrust
+Group=zentrust
+SupplementaryGroups=tss
+EnvironmentFile=/etc/zentrust/controller.env
+# The passphrase file stays root-only; systemd hands the service a copy.
+LoadCredential=passphrase:/etc/zentrust/backup.passphrase
+ExecStart=/usr/share/zentrust/appliance/backup.sh
+StateDirectory=zentrust
+UMask=0077
+NoNewPrivileges=yes
+ProtectSystem=strict
+ReadWritePaths=/var/backups/zentrust
+ProtectHome=yes
+PrivateTmp=yes
+PrivateNetwork=no
+DevicePolicy=closed
+DeviceAllow=/dev/tpmrm0 rw
+CapabilityBoundingSet=
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictAddressFamilies=AF_UNIX
+RestrictNamespaces=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+SystemCallArchitectures=native
+SystemCallFilter=@system-service

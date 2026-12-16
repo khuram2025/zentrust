@@ -125,7 +125,7 @@ export interface Rule extends RuleBody {
 
 export type CheckSpec =
   | { kind: "client_version"; min: string }
-  | { kind: "os_version"; min_windows_build?: number | null; min_linux_kernel?: string | null }
+  | { kind: "os_version"; min_windows_build?: number | null; min_linux_kernel?: string | null; min_macos?: string | null }
   | { kind: "firewall" }
   | { kind: "disk_encryption" }
   | { kind: "process"; names: string[] }

@@ -150,6 +150,36 @@ async fn post_json(
     Ok((status, res.into_body().collect().await?.to_bytes()))
 }
 
+/// Downloads `path` over the pinned, device-authenticated connection,
+/// refusing bodies larger than `max` bytes.
+pub async fn get_bytes(
+    url: &str,
+    pin: &str,
+    identity: &[u8; 32],
+    path: &str,
+    max: u64,
+) -> Result<Vec<u8>> {
+    let (host, port) = parse_url(url)?;
+    let tls = tls_connect(url, pin, identity).await?;
+    let (mut sender, conn) = hyper::client::conn::http1::handshake(TokioIo::new(tls)).await?;
+    tokio::spawn(conn);
+    let http = hyper::Request::get(path)
+        .header(hyper::header::HOST, format!("{host}:{port}"))
+        .body(Full::new(Bytes::new()))?;
+    let res = sender.send_request(http).await?;
+    let status = res.status().as_u16();
+    let limit = usize::try_from(max.saturating_add(1)).unwrap_or(usize::MAX);
+    let body = http_body_util::Limited::new(res.into_body(), limit)
+        .collect()
+        .await
+        .map_err(|e| anyhow!("download failed: {e}"))?
+        .to_bytes();
+    if status != 200 {
+        bail!("{}", error_of(status, &body));
+    }
+    Ok(body.to_vec())
+}
+
 fn error_of(status: u16, bytes: &[u8]) -> String {
     serde_json::from_slice::<serde_json::Value>(bytes)
         .ok()
@@ -242,7 +272,9 @@ pub async fn run(
     out: mpsc::Sender<Update>,
     cache: Option<PathBuf>,
     routes: Vec<Ipv4Net>,
+    updater: Option<crate::updater::UpdaterConfig>,
 ) -> Stopped {
+    let updater = updater.map(|u| (Arc::new(u), Arc::new(tokio::sync::Mutex::new(()))));
     let mut last_serial = None;
     let mut posture = Posture::default();
     if let Some(p) = &cache
@@ -277,6 +309,7 @@ pub async fn run(
             &mut last_serial,
             &routes,
             &mut posture,
+            &updater,
         )
         .await
         {
@@ -290,6 +323,34 @@ pub async fn run(
         tokio::time::sleep(backoff + jitter).await;
         backoff = (backoff * 2).min(Duration::from_secs(30));
     }
+}
+
+/// Fetches an offered update in the background, one at a time.
+fn start_update(
+    enr: &Enrolment,
+    identity: &[u8; 32],
+    cfg: &Arc<crate::updater::UpdaterConfig>,
+    busy: &Arc<tokio::sync::Mutex<()>>,
+    offer: zt_wire::update::SignedManifest,
+) {
+    let Ok(guard) = busy.clone().try_lock_owned() else {
+        return;
+    };
+    let (cfg, url, pin, identity) = (
+        cfg.clone(),
+        enr.controller.clone(),
+        enr.pin.clone(),
+        *identity,
+    );
+    tokio::spawn(async move {
+        let _guard = guard;
+        let download = |sha: String, size: u64| async move {
+            get_bytes(&url, &pin, &identity, &format!("/v1/updates/{sha}"), size).await
+        };
+        if let Err(e) = crate::updater::fetch(&cfg, &offer, download).await {
+            warn!(error = %e, "offered update refused");
+        }
+    });
 }
 
 /// The posture checks in force and when to run them next.
@@ -331,6 +392,10 @@ async fn session(
     last_serial: &mut Option<u64>,
     routes: &[Ipv4Net],
     posture: &mut Posture,
+    updater: &Option<(
+        Arc<crate::updater::UpdaterConfig>,
+        Arc<tokio::sync::Mutex<()>>,
+    )>,
 ) -> Result<Stopped> {
     let (host, port) = parse_url(&enr.controller)?;
     let tls = tls_connect(&enr.controller, &enr.pin, identity).await?;
@@ -345,6 +410,7 @@ async fn session(
         have_serial: *last_serial,
         candidates: candidates.borrow_and_update().clone(),
         routes: routes.to_vec(),
+        platform: zt_wire::update::this_platform(),
     };
     sink.send(Message::Text(serde_json::to_string(&hello)?.into()))
         .await?;
@@ -372,6 +438,9 @@ async fn session(
                             Ok(m) => {
                                 *last_serial = Some(m.serial);
                                 posture.update(&m);
+                                if let (Some((cfg, busy)), Some(offer)) = (updater, &m.update) {
+                                    start_update(enr, identity, cfg, busy, offer.clone());
+                                }
                                 if let Some(p) = cache
                                     && let Err(e) = write_atomic(p, &serde_json::to_vec(&map)?)
                                 {

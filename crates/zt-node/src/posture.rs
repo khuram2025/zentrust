@@ -41,7 +41,12 @@ fn run(kind: &CheckKind) -> (bool, String) {
         CheckKind::OsVersion {
             min_windows_build,
             min_linux_kernel,
-        } => os_version(*min_windows_build, min_linux_kernel.as_deref()),
+            min_macos,
+        } => os_version(
+            *min_windows_build,
+            min_linux_kernel.as_deref(),
+            min_macos.as_deref(),
+        ),
         CheckKind::Firewall => firewall(),
         CheckKind::DiskEncryption => disk_encryption(),
         CheckKind::Process { names } => process(names),
@@ -94,7 +99,11 @@ fn output(program: &str, args: &[&str]) -> Option<String> {
     Some(String::from_utf8_lossy(&out.stdout).into_owned())
 }
 
-fn os_version(min_build: Option<u32>, min_kernel: Option<&str>) -> (bool, String) {
+fn os_version(
+    min_build: Option<u32>,
+    min_kernel: Option<&str>,
+    min_macos: Option<&str>,
+) -> (bool, String) {
     if cfg!(windows) {
         let Some(min) = min_build else {
             return (true, "no Windows requirement".into());
@@ -123,6 +132,17 @@ fn os_version(min_build: Option<u32>, min_kernel: Option<&str>) -> (bool, String
                 (version_at_least(k, min), format!("kernel {k}, need {min}"))
             }
             Err(_) => (false, "could not read the kernel version".into()),
+        }
+    } else if cfg!(target_os = "macos") {
+        let Some(min) = min_macos else {
+            return (true, "no macOS requirement".into());
+        };
+        match output("sw_vers", &["-productVersion"]) {
+            Some(v) if !v.trim().is_empty() => {
+                let v = v.trim();
+                (version_at_least(v, min), format!("macOS {v}, need {min}"))
+            }
+            _ => (false, "could not read the macOS version".into()),
         }
     } else {
         (false, "not supported on this platform".into())
@@ -175,6 +195,16 @@ fn firewall() -> (bool, String) {
             return (true, "iptables INPUT policy DROP".into());
         }
         (false, "no host firewall drops inbound traffic".into())
+    } else if cfg!(target_os = "macos") {
+        // "Firewall is enabled. (State = 1)"; 2 means block all incoming
+        match output(
+            "/usr/libexec/ApplicationFirewall/socketfilterfw",
+            &["--getglobalstate"],
+        ) {
+            Some(s) if s.contains("enabled") => (true, "application firewall on".into()),
+            Some(_) => (false, "application firewall off".into()),
+            None => (false, "could not read the firewall state".into()),
+        }
     } else {
         (false, "not supported on this platform".into())
     }
@@ -215,6 +245,13 @@ fn disk_encryption() -> (bool, String) {
             _ => (false, "could not read BitLocker status".into()),
         };
     }
+    if cfg!(target_os = "macos") {
+        return match output("fdesetup", &["status"]) {
+            Some(s) if s.contains("FileVault is On") => (true, "FileVault on".into()),
+            Some(s) if !s.trim().is_empty() => (false, s.trim().to_string()),
+            _ => (false, "could not read FileVault status".into()),
+        };
+    }
     #[cfg(target_os = "linux")]
     {
         let Ok(mounts) = std::fs::read_to_string("/proc/mounts") else {
@@ -249,6 +286,14 @@ fn running_processes() -> Vec<String> {
             .lines()
             .filter_map(|l| l.split(',').next())
             .map(|n| n.trim_matches('"').to_ascii_lowercase())
+            .collect()
+    } else if cfg!(target_os = "macos") {
+        // executable names without their path
+        output("ps", &["-axco", "comm="])
+            .unwrap_or_default()
+            .lines()
+            .map(|l| l.trim().to_ascii_lowercase())
+            .filter(|l| !l.is_empty())
             .collect()
     } else {
         std::fs::read_dir("/proc")

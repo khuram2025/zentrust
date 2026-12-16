@@ -21,7 +21,7 @@ use gotatun_noise::rate_limiter::RateLimiter;
 use gotatun_noise::{Tunn, TunnResult};
 use gotatun_packet::{Packet, WgKind};
 use rand::RngCore;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::path::PathBuf;
@@ -68,7 +68,7 @@ pub struct NodeConfig {
 }
 
 /// Status of one peer, as reported in the status file.
-#[derive(Clone, Debug, Serialize, PartialEq, Eq)]
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub struct PeerStatus {
     /// Peer name.
     pub name: String,
@@ -85,7 +85,7 @@ pub struct PeerStatus {
 }
 
 /// Where the node stands with the controller.
-#[derive(Clone, Copy, Debug, Default, Serialize, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum MeshState {
     /// No network map yet.
@@ -102,7 +102,7 @@ pub enum MeshState {
 }
 
 /// Node status.
-#[derive(Clone, Debug, Default, Serialize, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
 pub struct Status {
     /// Device name.
     pub name: String,

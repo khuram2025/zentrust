@@ -1,0 +1,46 @@
+#!/usr/sbin/nft -f
+# Host firewall for the ZenTrust appliance. Installed as
+# /etc/nftables.conf by appliance/install.sh, which fills in the
+# management network. Everything not listed here is dropped.
+
+flush ruleset
+
+define MGMT_NET = 192.0.2.0/24     # replaced at install: who may reach SSH and the console
+
+table inet zentrust_host {
+  set ssh_ratelimit {
+    type ipv4_addr
+    flags dynamic, timeout
+    timeout 1m
+  }
+
+  chain input {
+    type filter hook input priority filter; policy drop;
+
+    iif "lo" accept
+    ct state established,related accept
+    ct state invalid drop
+
+    # ICMP and ICMPv6 needed for path MTU discovery and neighbour discovery
+    ip protocol icmp icmp type { echo-request, destination-unreachable, time-exceeded } limit rate 20/second accept
+    ip6 nexthdr icmpv6 icmpv6 type { echo-request, destination-unreachable, packet-too-big, time-exceeded, nd-neighbor-solicit, nd-neighbor-advert, nd-router-advert } accept
+
+    # Devices: enrolment and control channel (TLS), STUN and relay
+    tcp dport { 443, 8443 } accept
+    udp dport 3478 accept
+
+    # Management network only: SSH (rate limited) and the admin console
+    ip saddr $MGMT_NET tcp dport 22 ct state new add @ssh_ratelimit { ip saddr limit rate 10/minute } accept
+    ip saddr $MGMT_NET tcp dport 9443 accept
+
+    limit rate 5/second log prefix "zt-host-drop " level info
+  }
+
+  chain forward {
+    type filter hook forward priority filter; policy drop;
+  }
+
+  chain output {
+    type filter hook output priority filter; policy accept;
+  }
+}

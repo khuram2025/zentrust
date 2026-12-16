@@ -13,8 +13,12 @@ default = []
 tpm = ["dep:tss-esapi"]
 
 [dependencies]
+ring.workspace = true
 thiserror.workspace = true
 tss-esapi = { workspace = true, optional = true }
 
 [lints]
 workspace = true
+
+[target.'cfg(windows)'.dependencies]
+zt-winsys.workspace = true

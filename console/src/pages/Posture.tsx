@@ -22,6 +22,7 @@ interface Draft {
   min: string;
   winBuild: string;
   kernel: string;
+  macos: string;
   names: string;
   path: string;
   sha256: string;
@@ -36,6 +37,7 @@ const empty: Draft = {
   min: "",
   winBuild: "",
   kernel: "",
+  macos: "",
   names: "",
   path: "",
   sha256: "",
@@ -46,7 +48,7 @@ function spec(d: Draft): CheckSpec {
     case "client_version":
       return { kind: d.kind, min: d.min };
     case "os_version":
-      return { kind: d.kind, min_windows_build: d.winBuild ? Number(d.winBuild) : null, min_linux_kernel: d.kernel || null };
+      return { kind: d.kind, min_windows_build: d.winBuild ? Number(d.winBuild) : null, min_linux_kernel: d.kernel || null, min_macos: d.macos || null };
     case "process":
       return { kind: d.kind, names: splitList(d.names) };
     case "file":
@@ -68,6 +70,7 @@ function toDraft(c: PostureCheck): Draft {
     min: s.kind === "client_version" ? s.min : "",
     winBuild: s.kind === "os_version" && s.min_windows_build ? String(s.min_windows_build) : "",
     kernel: s.kind === "os_version" ? s.min_linux_kernel ?? "" : "",
+    macos: s.kind === "os_version" ? s.min_macos ?? "" : "",
     names: s.kind === "process" ? s.names.join(", ") : "",
     path: s.kind === "file" ? s.path : "",
     sha256: s.kind === "file" ? s.sha256 ?? "" : "",
@@ -79,7 +82,7 @@ function describe(s: CheckSpec): string {
     case "client_version":
       return `client ${s.min} or newer`;
     case "os_version":
-      return [s.min_windows_build && `Windows build ${s.min_windows_build}+`, s.min_linux_kernel && `Linux kernel ${s.min_linux_kernel}+`]
+      return [s.min_windows_build && `Windows build ${s.min_windows_build}+`, s.min_linux_kernel && `Linux kernel ${s.min_linux_kernel}+`, s.min_macos && `macOS ${s.min_macos}+`]
         .filter(Boolean)
         .join(", ");
     case "process":
@@ -129,6 +132,7 @@ export default function Posture({ canEdit }: { canEdit: boolean }) {
               <>
                 <label>Lowest Windows build <input inputMode="numeric" value={draft.winBuild} placeholder="19045" onChange={(e) => setDraft({ ...draft, winBuild: e.target.value })} /></label>
                 <label>Lowest Linux kernel <input value={draft.kernel} placeholder="6.8" onChange={(e) => setDraft({ ...draft, kernel: e.target.value })} /></label>
+                <label>Lowest macOS version <input value={draft.macos} placeholder="14.5" onChange={(e) => setDraft({ ...draft, macos: e.target.value })} /></label>
               </>
             )}
             {draft.kind === "process" && <label>Process names <input value={draft.names} placeholder="falcon-sensor, MsMpEng.exe" onChange={(e) => setDraft({ ...draft, names: e.target.value })} /></label>}

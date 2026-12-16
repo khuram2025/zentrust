@@ -15,8 +15,16 @@ use zt_wire::control::EnrolMethod;
 
 #[cfg(windows)]
 const DEFAULT_STATE: &str = r"C:\ProgramData\ZenTrust";
-#[cfg(not(windows))]
+#[cfg(target_os = "macos")]
+const DEFAULT_STATE: &str = "/Library/Application Support/ZenTrust";
+#[cfg(not(any(windows, target_os = "macos")))]
 const DEFAULT_STATE: &str = "/var/lib/zentrust-node";
+
+/// macOS only has `utunN` interfaces; an empty name takes the next free one.
+#[cfg(target_os = "macos")]
+const DEFAULT_TUN: &str = "";
+#[cfg(not(target_os = "macos"))]
+const DEFAULT_TUN: &str = "zt0";
 
 #[derive(Parser, Debug)]
 #[command(version, about = "ZenTrust node")]
@@ -24,10 +32,14 @@ struct Args {
     /// Keys, enrolment and cached map.
     #[arg(long, global = true, default_value = DEFAULT_STATE)]
     state_dir: PathBuf,
-    /// Seal the key file to this TPM 2.0 (TCTI string, for example
-    /// `device:/dev/tpmrm0`). Requires a build with `--features tpm`.
+    /// Seal the key file to this TPM 2.0. Linux: a TCTI string, for example
+    /// `device:/dev/tpmrm0` (needs a build with `--features tpm`). Windows:
+    /// `platform` (the TPM through CNG) or `software` (tests).
     #[arg(long, global = true)]
     tpm: Option<String>,
+    /// Local control socket (Unix) or named pipe (Windows).
+    #[arg(long, global = true, default_value = zt_node::ipc::default_path())]
+    control_socket: PathBuf,
     #[command(subcommand)]
     cmd: Cmd,
 }
@@ -59,8 +71,8 @@ enum Cmd {
         /// Local UDP port (0 picks one).
         #[arg(long, default_value_t = 41641)]
         port: u16,
-        /// TUN interface name.
-        #[arg(long, default_value = "zt0")]
+        /// TUN interface name (macOS: utunN, or empty for the next free one).
+        #[arg(long, default_value = DEFAULT_TUN)]
         tun_name: String,
         /// Status JSON written every second. Defaults to status.json in the
         /// state directory.
@@ -79,12 +91,22 @@ enum Cmd {
         /// Do not configure split DNS for the mesh domain.
         #[arg(long)]
         no_dns: bool,
+        /// Do not download client updates the administrator offers.
+        #[arg(long)]
+        no_auto_update: bool,
+        /// Run under the Windows service control manager (set by the
+        /// installer's service registration).
+        #[arg(long, hide = true)]
+        windows_service: bool,
     },
     /// Print the status the running node last wrote.
     Status,
+    /// Install the staged client update after checking its signature,
+    /// version and file again (run as root by zentrust-update.service).
+    ApplyUpdate,
 }
 
-#[cfg(feature = "tpm")]
+#[cfg(all(feature = "tpm", not(windows)))]
 fn load_keys(path: &Path, tpm: Option<&str>) -> Result<DeviceKeys> {
     match tpm {
         Some(tcti) => {
@@ -96,7 +118,24 @@ fn load_keys(path: &Path, tpm: Option<&str>) -> Result<DeviceKeys> {
     }
 }
 
-#[cfg(not(feature = "tpm"))]
+/// Windows: `--tpm platform` seals the key file with a TPM-resident key
+/// (CNG Platform Crypto Provider); `--tpm software` uses the software
+/// provider instead, for tests on machines without a TPM.
+#[cfg(windows)]
+fn load_keys(path: &Path, tpm: Option<&str>) -> Result<DeviceKeys> {
+    use zt_keystore::cng::{Cng, KEY_NAME, Provider};
+    let provider = match tpm {
+        None => return DeviceKeys::load_or_create(path),
+        Some("platform" | "tpm") => Provider::Tpm,
+        Some("software") => Provider::Software,
+        Some(o) => anyhow::bail!("--tpm on Windows is platform or software, not {o}"),
+    };
+    let mut s = Cng::open(provider, KEY_NAME)?;
+    info!(?provider, "device keys sealed with a CNG key");
+    DeviceKeys::load_or_create_with(path, Some(&mut s))
+}
+
+#[cfg(all(not(feature = "tpm"), not(windows)))]
 fn load_keys(path: &Path, tpm: Option<&str>) -> Result<DeviceKeys> {
     if tpm.is_some() {
         anyhow::bail!("this build has no TPM support; rebuild with --features tpm");
@@ -115,7 +154,20 @@ fn prompt(label: &str) -> Result<String> {
 fn hostname() -> String {
     std::env::var("COMPUTERNAME")
         .or_else(|_| std::fs::read_to_string("/etc/hostname").map(|s| s.trim().to_string()))
-        .unwrap_or_else(|_| "device".into())
+        .ok()
+        .or_else(|| command_line("hostname", &["-s"]))
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "device".into())
+}
+
+fn command_line(program: &str, args: &[&str]) -> Option<String> {
+    let out = std::process::Command::new(program)
+        .args(args)
+        .output()
+        .ok()?;
+    out.status
+        .success()
+        .then(|| String::from_utf8_lossy(&out.stdout).trim().to_string())
 }
 
 fn os_description() -> String {
@@ -125,6 +177,10 @@ fn os_description() -> String {
         && let Some(line) = s.lines().find(|l| l.starts_with("PRETTY_NAME="))
     {
         return format!("{} ({base})", line[12..].trim_matches('"'));
+    }
+    #[cfg(target_os = "macos")]
+    if let Some(v) = command_line("sw_vers", &["-productVersion"]) {
+        return format!("macOS {v} ({base})");
     }
     base
 }
@@ -137,9 +193,10 @@ struct UpOpts {
     relay_only: bool,
     advertise_routes: Vec<zt_policy::Ipv4Net>,
     no_dns: bool,
+    no_auto_update: bool,
 }
 
-async fn run_up(args: &Args, o: UpOpts) -> Result<()> {
+async fn run_up(args: &Args, o: UpOpts, stop: impl std::future::Future<Output = ()>) -> Result<()> {
     let UpOpts {
         port,
         tun_name,
@@ -148,17 +205,22 @@ async fn run_up(args: &Args, o: UpOpts) -> Result<()> {
         relay_only,
         advertise_routes,
         no_dns,
+        no_auto_update,
     } = o;
-    let tun_name = tun_name.as_str();
     let enr = Enrolment::load(&args.state_dir)?;
     let overlay_net = enr.overlay_net;
     let keys = load_keys(&args.state_dir.join("node.key"), args.tpm.as_deref())?;
-    let dev = tun_rs::DeviceBuilder::new()
-        .name(tun_name)
+    let mut builder = tun_rs::DeviceBuilder::new();
+    if !tun_name.is_empty() {
+        builder = builder.name(&tun_name);
+    }
+    let dev = builder
         .ipv4(enr.overlay_ip, enr.overlay_net.prefix_len(), None)
         .mtu(OVERLAY_MTU)
         .build_async()
         .context("creating TUN device (needs root or CAP_NET_ADMIN)")?;
+    let tun_name = dev.name().unwrap_or(tun_name);
+    let tun_name = tun_name.as_str();
     let dev = Arc::new(dev);
     info!(name = %tun_name, ip = %enr.overlay_ip, "TUN device up");
 
@@ -172,6 +234,13 @@ async fn run_up(args: &Args, o: UpOpts) -> Result<()> {
         status_file: Some(status_file.unwrap_or_else(|| args.state_dir.join("status.json"))),
     };
     let mut handle = node::spawn(cfg).await?;
+    let ipc_path = args.control_socket.clone();
+    let ipc_status = handle.status.clone();
+    let ipc_task = tokio::spawn(async move {
+        if let Err(e) = zt_node::ipc::serve(&ipc_path, ipc_status).await {
+            warn!(error = %e, "local control socket unavailable; `zt-node status` falls back to the status file");
+        }
+    });
     let control = tokio::spawn(control::run(
         enr,
         keys.identity_secret,
@@ -179,6 +248,9 @@ async fn run_up(args: &Args, o: UpOpts) -> Result<()> {
         handle.control.clone(),
         Some(args.state_dir.join("map.json")),
         advertise_routes.clone(),
+        (!no_auto_update).then(|| {
+            zt_node::updater::UpdaterConfig::for_this_build(args.state_dir.join("updates"))
+        }),
     ));
 
     let gateway = !advertise_routes.is_empty();
@@ -251,12 +323,15 @@ async fn run_up(args: &Args, o: UpOpts) -> Result<()> {
                 Err(anyhow::anyhow!("control loop stopped"))
             }
         }
-        _ = tokio::signal::ctrl_c() => {
+        _ = stop => {
             info!("shutting down");
             Ok(())
         }
     };
     os_task.abort();
+    ipc_task.abort();
+    #[cfg(unix)]
+    let _ = std::fs::remove_file(&args.control_socket);
     if !no_dns {
         os::set_dns(tun_name, None);
     }
@@ -266,15 +341,105 @@ async fn run_up(args: &Args, o: UpOpts) -> Result<()> {
     result
 }
 
-#[tokio::main]
-async fn main() -> Result<()> {
+fn log_filter() -> tracing_subscriber::EnvFilter {
+    tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| "info".into())
+}
+
+fn up_opts(cmd: &Cmd) -> Option<UpOpts> {
+    match cmd {
+        Cmd::Up {
+            port,
+            tun_name,
+            status_file,
+            no_local_candidates,
+            relay_only,
+            advertise_routes,
+            no_dns,
+            no_auto_update,
+            windows_service: _,
+        } => Some(UpOpts {
+            port: *port,
+            tun_name: tun_name.clone(),
+            status_file: status_file.clone(),
+            no_local_candidates: *no_local_candidates,
+            relay_only: *relay_only,
+            advertise_routes: advertise_routes.clone(),
+            no_dns: *no_dns,
+            no_auto_update: *no_auto_update,
+        }),
+        _ => None,
+    }
+}
+
+fn main() -> Result<()> {
+    let args = Args::parse();
+    #[cfg(windows)]
+    if let Cmd::Up {
+        windows_service: true,
+        ..
+    } = &args.cmd
+    {
+        return windows_service_main(args);
+    }
     tracing_subscriber::fmt()
         .with_writer(std::io::stderr)
-        .with_env_filter(
-            tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| "info".into()),
-        )
+        .with_env_filter(log_filter())
         .init();
-    let args = Args::parse();
+    tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()?
+        .block_on(cli(args))
+}
+
+/// The service control manager starts `zt-node.exe up --windows-service`.
+/// Logs go to node.log in the state directory, which only SYSTEM and
+/// Administrators can read.
+#[cfg(windows)]
+fn windows_service_main(args: Args) -> Result<()> {
+    std::fs::create_dir_all(&args.state_dir)?;
+    let log = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(args.state_dir.join("node.log"))?;
+    tracing_subscriber::fmt()
+        .with_ansi(false)
+        .with_writer(std::sync::Mutex::new(log))
+        .with_env_filter(log_filter())
+        .init();
+    zt_winsys::service::run(
+        "ZenTrust",
+        Box::new(move |stop| {
+            let opts = up_opts(&args.cmd).ok_or("not an up command")?;
+            let rt = tokio::runtime::Builder::new_multi_thread()
+                .enable_all()
+                .build()
+                .map_err(|e| e.to_string())?;
+            rt.block_on(async {
+                let mut stop = std::pin::pin!(stop);
+                // installed but not enrolled yet: wait for `zt-node enrol`
+                let enrolment = args.state_dir.join("enrolment.json");
+                while !enrolment.exists() {
+                    tokio::select! {
+                        _ = &mut stop => return Ok(()),
+                        _ = tokio::time::sleep(std::time::Duration::from_secs(5)) => {}
+                    }
+                }
+                run_up(&args, opts, async {
+                    let _ = stop.await;
+                    info!("service stop requested");
+                })
+                .await
+            })
+            .map_err(|e| {
+                tracing::error!(error = %e, "node stopped");
+                e.to_string()
+            })
+        }),
+    )?;
+    Ok(())
+}
+
+async fn cli(args: Args) -> Result<()> {
     match &args.cmd {
         Cmd::Enrol {
             controller,
@@ -341,30 +506,29 @@ async fn main() -> Result<()> {
             );
             Ok(())
         }
-        Cmd::Up {
-            port,
-            tun_name,
-            status_file,
-            no_local_candidates,
-            relay_only,
-            advertise_routes,
-            no_dns,
-        } => {
-            run_up(
-                &args,
-                UpOpts {
-                    port: *port,
-                    tun_name: tun_name.clone(),
-                    status_file: status_file.clone(),
-                    no_local_candidates: *no_local_candidates,
-                    relay_only: *relay_only,
-                    advertise_routes: advertise_routes.clone(),
-                    no_dns: *no_dns,
-                },
-            )
-            .await
+        Cmd::Up { .. } => {
+            let opts = up_opts(&args.cmd).expect("an up command");
+            run_up(&args, opts, zt_node::os::shutdown_signal()).await
+        }
+        Cmd::ApplyUpdate => {
+            let m = zt_node::updater::apply(
+                &args.state_dir.join("updates"),
+                &zt_wire::update::release_keys(),
+                env!("CARGO_PKG_VERSION"),
+            )?;
+            println!("installed {} {}", m.product, m.version);
+            Ok(())
         }
         Cmd::Status => {
+            use zt_node::ipc::{Reply, Request};
+            match zt_node::ipc::request(&args.control_socket, &Request::Status).await {
+                Ok(Reply::Status(s)) => {
+                    println!("{}", serde_json::to_string_pretty(&s)?);
+                    return Ok(());
+                }
+                Ok(Reply::Error(e)) => anyhow::bail!("the node refused: {e}"),
+                Err(e) => warn!(error = %e, "control socket; reading the status file instead"),
+            }
             let p = args.state_dir.join("status.json");
             let s = std::fs::read_to_string(&p)
                 .with_context(|| format!("reading {} (is the node running?)", p.display()))?;

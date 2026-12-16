@@ -30,6 +30,7 @@ pub fn router(app: Arc<App>) -> Router {
         .route("/v1/enrol/poll", post(enrol_poll))
         .route("/v1/connect", get(connect))
         .route("/v1/health", get(|| async { "ok" }))
+        .route("/v1/updates/{sha}", get(download_update))
         .with_state(app)
 }
 
@@ -454,6 +455,32 @@ async fn connect(
         .on_upgrade(move |socket| session(app, dev.id, socket)))
 }
 
+/// A release file, for enrolled devices only, and only while it is offered.
+async fn download_update(
+    State(app): State<Arc<App>>,
+    Extension(PeerIdentity(identity)): Extension<PeerIdentity>,
+    axum::extract::Path(sha): axum::extract::Path<String>,
+    req: axum::extract::Request,
+) -> ApiResult<Response> {
+    let identity = identity.ok_or_else(|| ApiError::unauthorized("device certificate required"))?;
+    let dev = db::device_by_identity(&app.db, &identity)
+        .await?
+        .ok_or_else(|| ApiError::unauthorized("unknown device"))?;
+    if dev.state != "approved" {
+        return Err(ApiError::forbidden("device not approved"));
+    }
+    if !crate::updates::downloadable(&app.db, &sha).await? {
+        return Err(ApiError::not_found());
+    }
+    let path = crate::updates::dir(&app.cfg.state_dir).join(&sha);
+    use tower::ServiceExt;
+    let res = tower_http::services::ServeFile::new(path)
+        .oneshot(req)
+        .await
+        .map_err(|_| ApiError::not_found())?;
+    Ok(res.map(axum::body::Body::new))
+}
+
 fn usable_candidate(a: &SocketAddr) -> bool {
     a.port() != 0
         && match a.ip() {
@@ -482,6 +509,7 @@ async fn record_hello(
     app: &App,
     id: Uuid,
     client_version: &str,
+    platform: &str,
     routes: &[zt_policy::Ipv4Net],
 ) -> anyhow::Result<()> {
     let mut routes: Vec<String> = routes
@@ -494,17 +522,41 @@ async fn record_hello(
     routes.truncate(64);
     let mut v = client_version.to_string();
     v.truncate(32);
-    let before: Option<Vec<String>> =
-        sqlx::query_scalar("SELECT advertised_routes FROM devices WHERE id = $1")
-            .bind(id)
-            .fetch_optional(&app.db)
-            .await?;
-    sqlx::query("UPDATE devices SET client_version = $2, advertised_routes = $3 WHERE id = $1")
+    let mut platform: String = platform
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_')
+        .collect();
+    platform.truncate(32);
+    let prior: Option<(Vec<String>, String, String)> = sqlx::query_as(
+        "SELECT advertised_routes, client_version, platform FROM devices WHERE id = $1",
+    )
+    .bind(id)
+    .fetch_optional(&app.db)
+    .await?;
+    let before = prior.as_ref().map(|p| p.0.clone());
+    sqlx::query("UPDATE devices SET client_version = $2, advertised_routes = $3, platform = $4 WHERE id = $1")
         .bind(id)
         .bind(&v)
         .bind(&routes)
+        .bind(&platform)
         .execute(&app.db)
         .await?;
+    if let Some((_, old_v, old_p)) = &prior
+        && (old_v != &v || old_p != &platform)
+    {
+        if !old_v.is_empty() && old_v != &v {
+            crate::audit::record(
+                &app.db,
+                &crate::audit::Actor::Device(id),
+                "device.client_version",
+                &id.to_string(),
+                serde_json::json!({ "from": old_v, "to": v }),
+            )
+            .await?;
+        }
+        // the update a device is offered depends on both
+        app.hub.mark_dirty();
+    }
     if before.as_ref() != Some(&routes) {
         crate::audit::record(
             &app.db,
@@ -587,10 +639,11 @@ async fn session(app: Arc<App>, id: Uuid, socket: WebSocket) {
                 candidates,
                 client_version,
                 routes,
+                platform,
                 ..
             }) if version == PROTOCOL_VERSION => {
                 debug!(device = %id, %client_version, "device connected");
-                if let Err(e) = record_hello(&app, id, &client_version, &routes).await {
+                if let Err(e) = record_hello(&app, id, &client_version, &platform, &routes).await {
                     warn!(device = %id, error = %e, "could not record device details");
                 }
                 clean(candidates)

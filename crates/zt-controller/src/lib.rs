@@ -15,6 +15,7 @@ pub mod admin_api;
 pub mod admin_zt;
 pub mod audit;
 pub mod auth;
+pub mod backup;
 pub mod db;
 pub mod device_api;
 pub mod error;
@@ -28,6 +29,7 @@ pub mod schedule;
 pub mod server;
 pub mod siem;
 pub mod testing;
+pub mod updates;
 pub mod util;
 pub mod webauthn;
 
@@ -67,6 +69,12 @@ pub struct Config {
     pub console_dir: Option<PathBuf>,
     /// Overlay network.
     pub overlay_net: Ipv4Net,
+    /// Seal the controller's keys to this TPM (TCTI string, such as
+    /// `device:/dev/tpmrm0`). Needs the `tpm` feature.
+    pub tpm: Option<String>,
+    /// Release keys whose signed client updates this controller accepts
+    /// ([`zt_wire::update::release_keys`] in production builds).
+    pub release_keys: Vec<zt_wire::Key32>,
 }
 
 /// Shared state.
@@ -147,7 +155,7 @@ pub async fn start(cfg: Config) -> Result<Running> {
     let db = db::connect(&cfg.database_url)
         .await
         .context("connecting to PostgreSQL")?;
-    let keys = keys::load_or_create(&cfg.state_dir, &cfg.names)?;
+    let keys = keys::load(&cfg.state_dir, &cfg.names, cfg.tpm.as_deref())?;
     let device_tls = Arc::new(zt_tls::device_server_config(
         keys.device_chain.clone(),
         keys.device_key.clone_key(),

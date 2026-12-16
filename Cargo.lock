@@ -3263,6 +3263,17 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "f4e57b2aae53a240c62b65069a63eaf8d5fa747f5d0d8e670c5210a98847bce4"
 
 [[package]]
+name = "windows-service"
+version = "0.8.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "857224b3b211c6f3616921f081ee54721ee3ad2ace2fac6a6337e032f7b4dcf2"
+dependencies = [
+ "bitflags",
+ "widestring",
+ "windows-sys 0.61.2",
+]
+
+[[package]]
 name = "windows-sys"
 version = "0.52.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3573,6 +3584,7 @@ dependencies = [
  "tracing-subscriber",
  "uuid",
  "zt-edge",
+ "zt-keystore",
  "zt-policy",
  "zt-tls",
  "zt-wire",
@@ -3595,8 +3607,10 @@ dependencies = [
 name = "zt-keystore"
 version = "0.0.1"
 dependencies = [
+ "ring",
  "thiserror 2.0.21",
  "tss-esapi",
+ "zt-winsys",
 ]
 
 [[package]]
@@ -3634,6 +3648,7 @@ dependencies = [
  "zt-policy",
  "zt-stun",
  "zt-tls",
+ "zt-winsys",
  "zt-wire",
 ]
 
@@ -3644,6 +3659,20 @@ dependencies = [
  "serde",
  "serde_json",
  "uuid",
+]
+
+[[package]]
+name = "zt-release"
+version = "0.0.1"
+dependencies = [
+ "anyhow",
+ "base64 0.22.1",
+ "clap",
+ "ed25519-dalek",
+ "rand 0.8.8",
+ "serde_json",
+ "sha2",
+ "zt-wire",
 ]
 
 [[package]]
@@ -3663,6 +3692,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "zt-winsys"
+version = "0.0.1"
+dependencies = [
+ "thiserror 2.0.21",
+ "tokio",
+ "windows-service",
+ "windows-sys 0.61.2",
+]
+
+[[package]]
 name = "zt-wire"
 version = "0.0.1"
 dependencies = [
@@ -3674,6 +3713,8 @@ dependencies = [
  "rand 0.8.8",
  "serde",
  "serde_json",
+ "sha2",
+ "thiserror 2.0.21",
  "uuid",
  "zt-policy",
  "zt-stun",
