@@ -372,6 +372,12 @@ pub struct Settings {
     /// `https://zentrust.example.com:9443`. Passkeys are bound to its host
     /// name. Empty: the host each browser connects to.
     pub console_url: String,
+    /// Devices that must block their local network while connected
+    /// (selectors: `*`, `group:`, `tag:`, `user:`, `device:`).
+    pub lockdown_lan: Vec<String>,
+    /// Devices that must block traffic outside the mesh when the tunnel
+    /// is down (same selectors).
+    pub lockdown_kill_switch: Vec<String>,
 }
 
 impl Default for Settings {
@@ -389,6 +395,8 @@ impl Default for Settings {
             siem: None,
             oidc: None,
             console_url: String::new(),
+            lockdown_lan: Vec::new(),
+            lockdown_kill_switch: Vec::new(),
         }
     }
 }
