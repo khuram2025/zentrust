@@ -1,0 +1,44 @@
+[Unit]
+Description=Restore the ZenTrust kill switch before the network starts
+Documentation=file:///usr/share/doc/zentrust-node/README.md
+# Runs early in boot, before any network is configured, so traffic for the
+# mesh (or, with an exit gateway, for the internet) never leaves outside the
+# tunnel while zentrust-node is not running yet. Only when a client started
+# with --kill-switch left one in place; `zt-node lockdown off` removes it.
+DefaultDependencies=no
+After=local-fs.target
+Before=network-pre.target zentrust-node.service shutdown.target
+Wants=network-pre.target
+Conflicts=shutdown.target
+ConditionPathExists=/var/lib/zentrust-node/kill-switch.json
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/bin/zt-node --state-dir /var/lib/zentrust-node lockdown restore
+CapabilityBoundingSet=CAP_NET_ADMIN
+NoNewPrivileges=yes
+ProtectSystem=strict
+ReadWritePaths=/var/lib/zentrust-node
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+RestrictAddressFamilies=AF_NETLINK AF_UNIX
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+SystemCallErrorNumber=EPERM
+UMask=0077
+
+[Install]
+WantedBy=sysinit.target

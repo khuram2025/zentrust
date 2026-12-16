@@ -208,7 +208,29 @@ jobs:
       - run: rustup show active-toolchain || rustup toolchain install
       - uses: Swatinem/rust-cache@v2
       - run: cargo build --workspace --locked
-      - run: cargo test --workspace --locked --lib
+      # Code under cfg(windows) is invisible to the Linux clippy run.
+      - name: clippy (Windows)
+        if: runner.os == 'Windows'
+        run: cargo clippy --workspace --all-targets --locked -- -D warnings
+      # The runner image ships PostgreSQL as a disabled service (public
+      # default credentials), enough for the controller and mesh tests.
+      - name: PostgreSQL for the end-to-end tests (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $svc = Get-Service 'postgresql*' | Select-Object -First 1
+          Set-Service -Name $svc.Name -StartupType Manual
+          Start-Service -Name $svc.Name
+          & "$env:PGBIN\pg_isready.exe" -h localhost -t 60
+          if ($LASTEXITCODE -ne 0) { throw "PostgreSQL did not start" }
+          "ZT_TEST_DATABASE_URL=postgres://postgres:root@localhost:5432/postgres" | Out-File -Append $env:GITHUB_ENV
+          "ZT_REQUIRE_DB=1" | Out-File -Append $env:GITHUB_ENV
+      - name: tests (Windows, all of them)
+        if: runner.os == 'Windows'
+        run: cargo test --workspace --locked
+      - name: tests (macOS, unit)
+        if: runner.os != 'Windows'
+        run: cargo test --workspace --locked --lib
       - name: Windows installer (unsigned)
         if: runner.os == 'Windows'
         shell: pwsh
@@ -220,6 +242,24 @@ jobs:
           packaging\windows\build-msi.ps1 -Exe target\release\zt-node.exe -Version $version -Out zentrust-node.msi
           # a higher-numbered copy, only to test upgrades below; never uploaded
           packaging\windows\build-msi.ps1 -Exe target\release\zt-node.exe -Version $env:NEXT_MSI_VERSION -Out zentrust-node-next.msi
+      # The installed service enrols with a controller on the runner and
+      # carries ping, routes behind a gateway and split DNS through Wintun.
+      - name: Windows tunnel end to end (installed service)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $p = Start-Process msiexec -Wait -PassThru -ArgumentList @('/i','zentrust-node.msi','/qn','/l*v','msi-e2e.log','ZT_SERVICE_ARGS="--tpm software up --windows-service"')
+          if ($p.ExitCode -ne 0) { Get-Content msi-e2e.log -Tail 80; throw "install failed: $($p.ExitCode)" }
+          try {
+            cargo test -p zt-node --locked --test windows_service -- --ignored --nocapture
+            if ($LASTEXITCODE -ne 0) { throw "the Windows end-to-end test failed" }
+          } finally {
+            Write-Host '--- service log ---'
+            Get-Content 'C:\ProgramData\ZenTrust\node.log' -Tail 120 -ErrorAction SilentlyContinue
+            Start-Process msiexec -Wait -ArgumentList @('/x','zentrust-node.msi','/qn')
+            # the next step starts from a machine that was never enrolled
+            Remove-Item -Recurse -Force 'C:\ProgramData\ZenTrust' -ErrorAction SilentlyContinue
+          }
       - name: Windows installer and service smoke test
         if: runner.os == 'Windows'
         shell: pwsh
