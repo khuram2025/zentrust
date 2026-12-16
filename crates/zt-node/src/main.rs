@@ -10,8 +10,8 @@ use tracing::{info, warn};
 use zt_node::control::{self, Enrolment, Stopped};
 use zt_node::keys::DeviceKeys;
 use zt_node::node::{self, NodeConfig, OVERLAY_MTU};
-use zt_node::os;
 use zt_node::portmap::PortMapping;
+use zt_node::{lockdown, os};
 use zt_wire::control::EnrolMethod;
 
 #[cfg(windows)]
@@ -106,6 +106,19 @@ enum Cmd {
         /// Linux only so far.
         #[arg(long)]
         exit_node: Option<String>,
+        /// While connected, refuse traffic to and from the local network
+        /// (private, link-local and multicast addresses) outside the mesh.
+        /// The mesh, DHCP, local DNS and public addresses keep working.
+        /// Linux only so far.
+        #[arg(long)]
+        lan_lockdown: bool,
+        /// Never let traffic for the mesh (or, with --exit-node, for the
+        /// internet) leave outside the tunnel, even while the client is
+        /// stopped, has crashed or the machine is booting. Stays on until
+        /// `zt-node lockdown off` or a start without this flag. Linux only
+        /// so far.
+        #[arg(long)]
+        kill_switch: bool,
         /// Run under the Windows service control manager (set by the
         /// installer's service registration).
         #[arg(long, hide = true)]
@@ -113,9 +126,25 @@ enum Cmd {
     },
     /// Print the status the running node last wrote.
     Status,
+    /// The LAN lockdown and kill switch while no client runs (root).
+    Lockdown {
+        #[command(subcommand)]
+        action: LockdownCmd,
+    },
     /// Install the staged client update after checking its signature,
     /// version and file again (run as root by zentrust-update.service).
     ApplyUpdate,
+}
+
+#[derive(Subcommand, Debug)]
+enum LockdownCmd {
+    /// Re-apply the saved kill switch (zentrust-killswitch.service runs
+    /// this at boot, before the network comes up).
+    Restore,
+    /// Remove the kill switch and the LAN lockdown.
+    Off,
+    /// Show which protections are in place.
+    Status,
 }
 
 #[cfg(all(feature = "tpm", not(windows)))]
@@ -208,6 +237,8 @@ struct UpOpts {
     no_dns: bool,
     no_auto_update: bool,
     exit_node: Option<String>,
+    lan_lockdown: bool,
+    kill_switch: bool,
 }
 
 async fn run_up(args: &Args, o: UpOpts, stop: impl std::future::Future<Output = ()>) -> Result<()> {
@@ -222,10 +253,35 @@ async fn run_up(args: &Args, o: UpOpts, stop: impl std::future::Future<Output = 
         no_dns,
         no_auto_update,
         exit_node,
+        lan_lockdown,
+        kill_switch,
     } = o;
     let enr = Enrolment::load(&args.state_dir)?;
     let overlay_net = enr.overlay_net;
     let keys = load_keys(&args.state_dir.join("node.key"), args.tpm.as_deref())?;
+    if (lan_lockdown || kill_switch) && !cfg!(target_os = "linux") {
+        anyhow::bail!("--lan-lockdown and --kill-switch are only supported on Linux so far");
+    }
+    // The kill switch closes before anything else happens. It keeps the
+    // networks saved by the last run until the first map says which
+    // networks the mesh routes now.
+    let state_dir = args.state_dir.clone();
+    let kill = if kill_switch {
+        let saved = lockdown::KillSwitch::load(&state_dir);
+        let carried: Vec<zt_policy::Ipv4Net> =
+            saved.as_ref().map(|k| k.nets.clone()).unwrap_or_default();
+        let k = lockdown::KillSwitch::new(overlay_net, &carried, exit_node.is_some());
+        if !lockdown::apply(&state_dir, saved.as_ref(), &k) {
+            anyhow::bail!(
+                "could not set up the kill switch (needs ip and CAP_NET_ADMIN); not starting"
+            );
+        }
+        info!(nets = ?k.nets, exit = k.exit, "kill switch on");
+        Some(k)
+    } else {
+        lockdown::kill_switch_off(&state_dir);
+        None
+    };
     let mut builder = tun_rs::DeviceBuilder::new();
     if !tun_name.is_empty() {
         builder = builder.name(&tun_name);
@@ -252,8 +308,25 @@ async fn run_up(args: &Args, o: UpOpts, stop: impl std::future::Future<Output = 
         lock_file: Some(args.state_dir.join("lock.json")),
         exit_node: exit_node.clone(),
         port_mapping,
+        lockdown: [(lan_lockdown, "lan"), (kill_switch, "kill-switch")]
+            .into_iter()
+            .filter(|(on, _)| *on)
+            .map(|(_, n)| n.to_string())
+            .collect(),
     };
     let mut handle = node::spawn(cfg).await?;
+    if lan_lockdown {
+        let port = handle.status.borrow().local_addr.map_or(port, |a| a.port());
+        if !lockdown::lan_on(tun_name, port) {
+            handle.abort();
+            anyhow::bail!(
+                "could not set up the LAN lockdown (needs nft and CAP_NET_ADMIN); not starting"
+            );
+        }
+    } else {
+        // a client that died with the lockdown on left it behind
+        lockdown::lan_off();
+    }
     let ipc_path = args.control_socket.clone();
     let ipc_status = handle.status.clone();
     let ipc_task = tokio::spawn(async move {
@@ -297,11 +370,23 @@ async fn run_up(args: &Args, o: UpOpts, stop: impl std::future::Future<Output = 
     let mut routes_rx = handle.routes.clone();
     let mut dns_rx = handle.dns_domain.clone();
     let tun_os = tun_name.to_string();
+    let exit = exit_node.is_some();
     let os_task = tokio::spawn(async move {
         let mut current: Vec<zt_policy::Ipv4Net> = Vec::new();
         let mut domain: Option<String> = None;
+        let mut kill = kill;
         loop {
             let want = routes_rx.borrow_and_update().clone();
+            if let Some(old) = &kill {
+                let new = lockdown::KillSwitch::new(overlay_net, &want, exit);
+                if new != *old {
+                    let (dir, o, n) = (state_dir.clone(), old.clone(), new.clone());
+                    let _ =
+                        tokio::task::spawn_blocking(move || lockdown::apply(&dir, Some(&o), &n))
+                            .await;
+                    kill = Some(new);
+                }
+            }
             if want != current {
                 let (t, old, new) = (tun_os.clone(), current.clone(), want.clone());
                 let _ = tokio::task::spawn_blocking(move || os::sync_routes(&t, &old, &new)).await;
@@ -366,7 +451,16 @@ async fn run_up(args: &Args, o: UpOpts, stop: impl std::future::Future<Output = 
     };
     os_task.abort();
     ipc_task.abort();
-    if exit_node.is_some() {
+    if lan_lockdown {
+        lockdown::lan_off();
+    }
+    if kill_switch {
+        // The exit rules stay, pointing at an exit table that is left with
+        // only the kill switch's unreachable default once the tunnel goes.
+        info!(
+            "the kill switch stays on while the client is stopped; `zt-node lockdown off` removes it"
+        );
+    } else if exit_node.is_some() {
         os::set_exit(tun_name, false);
     }
     #[cfg(unix)]
@@ -397,6 +491,8 @@ fn up_opts(cmd: &Cmd) -> Option<UpOpts> {
             no_dns,
             no_auto_update,
             exit_node,
+            lan_lockdown,
+            kill_switch,
             windows_service: _,
         } => Some(UpOpts {
             port: *port,
@@ -409,6 +505,8 @@ fn up_opts(cmd: &Cmd) -> Option<UpOpts> {
             no_dns: *no_dns,
             no_auto_update: *no_auto_update,
             exit_node: exit_node.clone(),
+            lan_lockdown: *lan_lockdown,
+            kill_switch: *kill_switch,
         }),
         _ => None,
     }
@@ -553,6 +651,44 @@ async fn cli(args: Args) -> Result<()> {
             let opts = up_opts(&args.cmd).expect("an up command");
             run_up(&args, opts, zt_node::os::shutdown_signal()).await
         }
+        Cmd::Lockdown { action } => match action {
+            LockdownCmd::Restore => {
+                if lockdown::restore(&args.state_dir)? {
+                    println!("kill switch restored");
+                } else {
+                    println!("no kill switch saved");
+                }
+                Ok(())
+            }
+            LockdownCmd::Off => {
+                lockdown::kill_switch_off(&args.state_dir);
+                lockdown::lan_off();
+                println!("kill switch and LAN lockdown off");
+                Ok(())
+            }
+            LockdownCmd::Status => {
+                match lockdown::KillSwitch::load(&args.state_dir) {
+                    Some(k) => {
+                        let nets: Vec<String> = k.nets.iter().map(|n| n.to_string()).collect();
+                        println!(
+                            "kill switch: on ({}{})",
+                            nets.join(", "),
+                            if k.exit {
+                                ", internet through the exit"
+                            } else {
+                                ""
+                            }
+                        );
+                    }
+                    None => println!("kill switch: off"),
+                }
+                println!(
+                    "LAN lockdown: {}",
+                    if lockdown::lan_active() { "on" } else { "off" }
+                );
+                Ok(())
+            }
+        },
         Cmd::ApplyUpdate => {
             let m = zt_node::updater::apply(
                 &args.state_dir.join("updates"),

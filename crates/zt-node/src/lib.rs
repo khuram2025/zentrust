@@ -7,11 +7,13 @@
 //! - [`keys`]: device key storage, optionally sealed to a TPM.
 //! - [`posture`]: posture checks the controller asks for.
 //! - [`dns`]: the resolver for device names inside the mesh.
+//! - [`lockdown`]: LAN lockdown and the kill switch (Linux).
 
 pub mod control;
 pub mod dns;
 pub mod ipc;
 pub mod keys;
+pub mod lockdown;
 pub mod node;
 pub mod os;
 pub mod path;

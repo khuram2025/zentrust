@@ -402,7 +402,10 @@ tunnel. IPv6 gets an unreachable default in the same table, so IPv6 cannot
 leak around the exit (on kernels without IPv6 these rules are skipped). If
 the rules cannot be added, the client refuses to start. If the exit goes away, internet traffic stops rather
 than leaving unprotected (fail closed); restarting without `--exit-node`
-removes the rules. Exit gateways themselves forward and masquerade like
+removes the rules. With `--kill-switch` the rules stay after the client
+stops and table 5274 keeps an unreachable default (metric 1000000), so
+internet traffic stops rather than falling back to the local router while
+the client is down ([Linux client](../operations/linux-client.md)). Exit gateways themselves forward and masquerade like
 other gateways, with an extra nftables rule that drops forwarding to
 private and reserved ranges. Exit clients on Windows and macOS are future
 work; the gateway side is Linux only, as for other gateways.
@@ -451,6 +454,15 @@ the current keys. Admin API: `GET /api/lock`, `POST /api/lock/updates`,
   closes flows that it no longer allows. Later IP fragments pass only under
   an `any` grant.
 - IPv6 inside the overlay is not carried yet.
+- **LAN lockdown and kill switch** (Linux, optional). `--lan-lockdown`
+  installs nftables table `inet zentrust_lockdown`, which refuses private,
+  shared, link-local and multicast destinations and sources outside the
+  tunnel, except packets of the client's own sockets (fwmark `0x5a54`,
+  copied to the conntrack mark), the WireGuard port, DHCP, IPv6 neighbour
+  discovery and DNS to local resolvers. `--kill-switch` adds an
+  `unreachable` route (metric 1000000) for the overlay, the mesh resolver
+  and each network routed through the mesh, saved in `kill-switch.json`
+  and restored at boot. See the [Linux client](../operations/linux-client.md).
 
 ## 10. Controller integrations
 
