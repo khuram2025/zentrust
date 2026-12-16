@@ -296,7 +296,30 @@ Destinations may also be IPv4 networks (`10.20.0.0/16`) served by a gateway
 The map lists checks as `{name, kind, ...}`. Kinds are `client_version`
 (`min`), `os_version` (`min_windows_build`, `min_linux_kernel`), `firewall`,
 `disk_encryption`, `process` (`names`, at least one running) and `file`
-(`path`, optional `sha256`). Checks can be limited to platforms. The device
+(`path`, optional `sha256`). Checks can be limited to platforms.
+
+Clients from 0.0.4 also run:
+
+| Kind | Fields | Windows | Linux | macOS |
+| --- | --- | --- | --- | --- |
+| `screen_lock` | optional `max_idle_minutes` | machine inactivity limit (`InactivityTimeoutSecs` policy) | GNOME `lock-enabled` and `idle-delay` plus `lock-delay` of every user with a graphical session; no graphical session passes | managed `com.apple.screensaver` profile (`askForPassword`, `idleTime`) |
+| `secure_boot` | | `UEFISecureBootEnabled` | `SecureBoot` EFI variable | not run |
+| `tpm` | | enabled TPM with spec 2.0 (`Win32_Tpm`) | `/sys/class/tpm/tpm0` major version 2 | not run |
+| `domain` | optional `domain` | Active Directory (`Win32_ComputerSystem`) or Entra ID (`dsregcmd`, tenant name) | `realm list`, else `domains` in sssd.conf | `dsconfigad -show` |
+| `registry` | `key` under HKLM, `value`, optional `equals` | `reg query`; DWORD and QWORD compare as numbers, text without case | not run | not run |
+
+The administrator API refuses `secure_boot` and `tpm` unless the platforms
+are Windows, Linux or both, and `registry` unless they are just Windows, so
+such a check never lands on a device that cannot run it.
+
+A map must only hold kinds the client knows: clients before 0.0.4 fail to
+read a map with a newer kind and would reconnect in a loop. The controller
+therefore leaves a kind out of a device's map when the device's reported
+`client_version` is older than the kind's first version (or unknown), and
+counts the check as failing for that device, with a reason such as
+`client 0.0.3 cannot run secure_boot checks; needs 0.0.4`. From 0.0.4 a
+client reads a kind it does not know as `unsupported` and reports it
+failed, so later kinds cannot break it either. The device
 runs them when it connects, when a new map changes the checks, and every
 `posture_interval_secs`
 (30 s to 1 hour, default 5 minutes) and sends `{type: "posture", results:

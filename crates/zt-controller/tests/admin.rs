@@ -382,12 +382,32 @@ async fn zero_trust_controls_over_the_api() {
         json!({ "name": "x y", "spec": { "kind": "firewall" } }),
         json!({ "name": "x", "spec": { "kind": "firewall" }, "platforms": ["beos"] }),
         json!({ "name": "x", "spec": { "kind": "teleport" } }),
+        json!({ "name": "x", "spec": { "kind": "unsupported" } }),
+        json!({ "name": "x", "spec": { "kind": "screen_lock", "max_idle_minutes": 0 } }),
+        json!({ "name": "x", "spec": { "kind": "secure_boot" } }),
+        json!({ "name": "x", "spec": { "kind": "tpm" }, "platforms": ["linux", "macos"] }),
+        json!({ "name": "x", "spec": { "kind": "domain", "domain": " " } }),
+        json!({ "name": "x", "spec": { "kind": "registry", "key": "HKLM\\SOFTWARE\\X", "value": "On" } }),
+        json!({ "name": "x", "spec": { "kind": "registry", "key": "HKCU\\SOFTWARE\\X", "value": "On" }, "platforms": ["windows"] }),
+        json!({ "name": "x", "spec": { "kind": "registry", "key": "HKLM\\", "value": "On" }, "platforms": ["windows"] }),
+        json!({ "name": "x", "spec": { "kind": "registry", "key": "HKLM\\SOFTWARE\\X", "value": "" }, "platforms": ["windows"] }),
     ] {
         assert_eq!(
             owner.post("/api/posture-checks", bad.clone()).await.0,
             400,
             "{bad}"
         );
+    }
+
+    for good in [
+        json!({ "name": "lock", "spec": { "kind": "screen_lock", "max_idle_minutes": 10 } }),
+        json!({ "name": "secure-boot", "spec": { "kind": "secure_boot" }, "platforms": ["windows", "linux"] }),
+        json!({ "name": "tpm", "spec": { "kind": "tpm" }, "platforms": ["windows"] }),
+        json!({ "name": "ad", "spec": { "kind": "domain", "domain": "corp.example" } }),
+        json!({ "name": "defender", "spec": { "kind": "registry", "key": "HKLM\\SOFTWARE\\Policies\\Microsoft\\Windows Defender", "value": "DisableAntiSpyware", "equals": "0" }, "platforms": ["windows"] }),
+    ] {
+        let (s, e) = owner.post("/api/posture-checks", good.clone()).await;
+        assert_eq!(s, 201, "{good}: {e}");
     }
 
     // rules: schedules, posture, isolation and networks are validated

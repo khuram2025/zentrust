@@ -11,7 +11,22 @@ const KINDS: { kind: Kind; label: string }[] = [
   { kind: "disk_encryption", label: "Disk encrypted" },
   { kind: "process", label: "A process is running (EDR, antivirus)" },
   { kind: "file", label: "A file exists" },
+  { kind: "screen_lock", label: "Screen locks when idle (client 0.0.4+)" },
+  { kind: "secure_boot", label: "Secure Boot on (client 0.0.4+)" },
+  { kind: "tpm", label: "TPM 2.0 present (client 0.0.4+)" },
+  { kind: "domain", label: "Joined to a domain (client 0.0.4+)" },
+  { kind: "registry", label: "Windows registry value (client 0.0.4+)" },
 ];
+
+/** Kinds that clients before 0.0.4 cannot run: they count as failed there. */
+const NEW_KINDS: Kind[] = ["screen_lock", "secure_boot", "tpm", "domain", "registry"];
+
+/** Platforms a kind runs on, when it does not run everywhere. */
+const ONLY_ON: Partial<Record<Kind, string[]>> = {
+  secure_boot: ["windows", "linux"],
+  tpm: ["windows", "linux"],
+  registry: ["windows"],
+};
 
 interface Draft {
   name: string;
@@ -26,6 +41,11 @@ interface Draft {
   names: string;
   path: string;
   sha256: string;
+  idle: string;
+  domain: string;
+  regKey: string;
+  regValue: string;
+  regEquals: string;
 }
 
 const empty: Draft = {
@@ -41,6 +61,11 @@ const empty: Draft = {
   names: "",
   path: "",
   sha256: "",
+  idle: "",
+  domain: "",
+  regKey: "",
+  regValue: "",
+  regEquals: "",
 };
 
 function spec(d: Draft): CheckSpec {
@@ -53,6 +78,12 @@ function spec(d: Draft): CheckSpec {
       return { kind: d.kind, names: splitList(d.names) };
     case "file":
       return { kind: d.kind, path: d.path, sha256: d.sha256 || null };
+    case "screen_lock":
+      return { kind: d.kind, max_idle_minutes: d.idle ? Number(d.idle) : null };
+    case "domain":
+      return { kind: d.kind, domain: d.domain || null };
+    case "registry":
+      return { kind: d.kind, key: d.regKey, value: d.regValue, equals: d.regEquals || null };
     default:
       return { kind: d.kind };
   }
@@ -74,6 +105,11 @@ function toDraft(c: PostureCheck): Draft {
     names: s.kind === "process" ? s.names.join(", ") : "",
     path: s.kind === "file" ? s.path : "",
     sha256: s.kind === "file" ? s.sha256 ?? "" : "",
+    idle: s.kind === "screen_lock" && s.max_idle_minutes ? String(s.max_idle_minutes) : "",
+    domain: s.kind === "domain" ? s.domain ?? "" : "",
+    regKey: s.kind === "registry" ? s.key : "",
+    regValue: s.kind === "registry" ? s.value : "",
+    regEquals: s.kind === "registry" ? s.equals ?? "" : "",
   };
 }
 
@@ -93,6 +129,16 @@ function describe(s: CheckSpec): string {
       return "host firewall on";
     case "disk_encryption":
       return "system disk encrypted";
+    case "screen_lock":
+      return s.max_idle_minutes ? `screen locks within ${s.max_idle_minutes} min` : "screen locks when idle";
+    case "secure_boot":
+      return "Secure Boot on";
+    case "tpm":
+      return "TPM 2.0 present";
+    case "domain":
+      return s.domain ? `joined to ${s.domain}` : "joined to a domain";
+    case "registry":
+      return `${s.key}\\${s.value}${s.equals ? ` = ${s.equals}` : " set"}`;
   }
 }
 
@@ -123,7 +169,16 @@ export default function Posture({ canEdit }: { canEdit: boolean }) {
             <label>Description <input value={draft.description} onChange={(e) => setDraft({ ...draft, description: e.target.value })} /></label>
             <label>
               What to check
-              <select value={draft.kind} onChange={(e) => setDraft({ ...draft, kind: e.target.value as Kind })}>
+              <select
+                value={draft.kind}
+                onChange={(e) => {
+                  const kind = e.target.value as Kind;
+                  const only = ONLY_ON[kind];
+                  // kinds that run on some platforms only need them named
+                  const kept = only ? draft.platforms.filter((p) => only.includes(p)) : draft.platforms;
+                  setDraft({ ...draft, kind, platforms: only && kept.length === 0 ? only : kept });
+                }}
+              >
                 {KINDS.map((k) => <option key={k.kind} value={k.kind}>{k.label}</option>)}
               </select>
             </label>
@@ -142,10 +197,24 @@ export default function Posture({ canEdit }: { canEdit: boolean }) {
                 <label>SHA-256 (optional) <input value={draft.sha256} onChange={(e) => setDraft({ ...draft, sha256: e.target.value })} /></label>
               </>
             )}
+            {draft.kind === "screen_lock" && <label>Locks within (minutes, optional) <input inputMode="numeric" value={draft.idle} placeholder="10" onChange={(e) => setDraft({ ...draft, idle: e.target.value })} /></label>}
+            {draft.kind === "domain" && <label>Domain (optional: any) <input value={draft.domain} placeholder="corp.example" onChange={(e) => setDraft({ ...draft, domain: e.target.value })} /></label>}
+            {draft.kind === "registry" && (
+              <>
+                <label>Key <input value={draft.regKey} placeholder={"HKLM\\SOFTWARE\\Policies\\Microsoft\\Windows Defender"} onChange={(e) => setDraft({ ...draft, regKey: e.target.value })} /></label>
+                <label>Value name <input value={draft.regValue} placeholder="DisableAntiSpyware" onChange={(e) => setDraft({ ...draft, regValue: e.target.value })} /></label>
+                <label>Must equal (optional) <input value={draft.regEquals} placeholder="0" onChange={(e) => setDraft({ ...draft, regEquals: e.target.value })} /></label>
+              </>
+            )}
           </div>
+          {NEW_KINDS.includes(draft.kind) && (
+            <p className="muted small">
+              Clients older than 0.0.4 cannot run this check. They keep working, but the check counts as failed for them until they are updated.
+            </p>
+          )}
           <div className="row wrap">
             <span className="muted">Platforms:</span>
-            {["windows", "linux", "macos"].map((p) => (
+            {(ONLY_ON[draft.kind] ?? ["windows", "linux", "macos"]).map((p) => (
               <label key={p} className="check">
                 <input
                   type="checkbox"
@@ -155,7 +224,7 @@ export default function Posture({ canEdit }: { canEdit: boolean }) {
                 {p}
               </label>
             ))}
-            <span className="muted small">(none ticked: all)</span>
+            <span className="muted small">{ONLY_ON[draft.kind] ? "(pick at least one)" : "(none ticked: all)"}</span>
           </div>
           <label className="check">
             <input type="checkbox" checked={draft.required} onChange={(e) => setDraft({ ...draft, required: e.target.checked })} /> Required:

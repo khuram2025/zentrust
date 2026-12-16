@@ -18,6 +18,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use uuid::Uuid;
 use zt_policy::{Device, Ipv4Net, Rule};
 use zt_wire::control::{CheckKind, DnsRecord, PostureCheck, PostureResult};
+use zt_wire::update::compare_versions;
 
 /// Policy inputs at one moment.
 pub struct Inputs {
@@ -47,6 +48,21 @@ fn applies(check: &PostureRow, dev: &DeviceRow) -> bool {
     check.platforms.is_empty() || check.platforms.iter().any(|p| p == platform_of(&dev.os))
 }
 
+/// A check's spec, if this controller can hand it to a device.
+pub fn parse_kind(spec: &serde_json::Value) -> Option<CheckKind> {
+    serde_json::from_value::<CheckKind>(spec.clone())
+        .ok()
+        .filter(|k| *k != CheckKind::Unsupported)
+}
+
+/// Whether the device's client can run this kind. Older clients cannot
+/// even read a map that lists a newer kind, so it is left out of their maps.
+pub fn client_runs(dev: &DeviceRow, kind: &CheckKind) -> bool {
+    let min = kind.min_client_version();
+    min == "0.0.1"
+        || compare_versions(&dev.client_version, min).is_some_and(|o| o != std::cmp::Ordering::Less)
+}
+
 /// The posture checks a device must run.
 pub fn checks_for(snap: &Snapshot, dev: &DeviceRow) -> Vec<PostureCheck> {
     snap.posture
@@ -55,7 +71,7 @@ pub fn checks_for(snap: &Snapshot, dev: &DeviceRow) -> Vec<PostureCheck> {
         .filter_map(|c| {
             Some(PostureCheck {
                 name: c.name.clone(),
-                kind: serde_json::from_value::<CheckKind>(c.spec.clone()).ok()?,
+                kind: parse_kind(&c.spec).filter(|k| client_runs(dev, k))?,
             })
         })
         .collect()
@@ -70,7 +86,27 @@ pub fn fresh_results(dev: &DeviceRow, interval: u64, now: i64) -> Vec<PostureRes
     serde_json::from_value(dev.posture.clone()).unwrap_or_default()
 }
 
-/// Checks the device passes, and required checks it fails.
+/// Why a check that applies to the device cannot run there, if it cannot.
+pub fn cannot_run(c: &PostureRow, dev: &DeviceRow) -> Option<String> {
+    match parse_kind(&c.spec) {
+        // a check whose spec no longer parses cannot be run
+        None => Some("check spec not understood".into()),
+        Some(k) if !client_runs(dev, &k) => Some(format!(
+            "client {} cannot run {} checks; needs {}",
+            if dev.client_version.is_empty() {
+                "of unknown version"
+            } else {
+                &dev.client_version
+            },
+            k.name(),
+            k.min_client_version()
+        )),
+        Some(_) => None,
+    }
+}
+
+/// Checks the device passes, and required checks it fails (with why, when
+/// the device cannot run them).
 fn posture_of(
     snap: &Snapshot,
     dev: &DeviceRow,
@@ -81,15 +117,19 @@ fn posture_of(
     let mut ok = BTreeSet::new();
     let mut failing_required = Vec::new();
     for c in &snap.posture {
-        let pass = !applies(c, dev)
-            || results.iter().any(|r| r.name == c.name && r.ok)
-                // a check whose spec no longer parses cannot be run, so it
-                // cannot pass
-                && serde_json::from_value::<CheckKind>(c.spec.clone()).is_ok();
+        if !applies(c, dev) {
+            ok.insert(c.name.clone());
+            continue;
+        }
+        let why = cannot_run(c, dev);
+        let pass = why.is_none() && results.iter().any(|r| r.name == c.name && r.ok);
         if pass {
             ok.insert(c.name.clone());
         } else if c.required {
-            failing_required.push(c.name.clone());
+            failing_required.push(match why {
+                Some(w) => format!("{} ({w})", c.name),
+                None => c.name.clone(),
+            });
         }
     }
     (ok, failing_required)
@@ -270,5 +310,129 @@ mod tests {
         assert_eq!(label("ثثث"), "device");
         assert_eq!(platform_of("Ubuntu 24.04 LTS (linux x86_64)"), "linux");
         assert_eq!(platform_of("windows x86_64"), "windows");
+    }
+
+    fn device(os: &str, client: &str, posture: serde_json::Value) -> DeviceRow {
+        DeviceRow {
+            id: Uuid::from_u128(1),
+            name: "pc".into(),
+            user_id: None,
+            os: os.into(),
+            wg_key: vec![1; 32],
+            disco_key: vec![2; 32],
+            identity_key: vec![3; 32],
+            overlay_ip: 0x6440_0001,
+            tags: vec![],
+            state: "approved".into(),
+            setup_key_id: None,
+            created_at: 0,
+            approved_at: Some(0),
+            last_seen: Some(0),
+            quarantined: false,
+            quarantine_reason: String::new(),
+            posture,
+            posture_at: Some(1_000),
+            client_version: client.into(),
+            advertised_routes: vec![],
+            approved_routes: vec![],
+            platform: String::new(),
+            lock_sig: None,
+        }
+    }
+
+    fn snapshot(dev: &DeviceRow, checks: Vec<PostureRow>) -> Snapshot {
+        Snapshot {
+            devices: [(dev.id, dev.clone())].into(),
+            groups_of: BTreeMap::new(),
+            rules: vec![],
+            posture: checks,
+            grants: vec![],
+        }
+    }
+
+    fn check(name: &str, spec: serde_json::Value, platforms: &[&str]) -> PostureRow {
+        PostureRow {
+            name: name.into(),
+            description: String::new(),
+            platforms: platforms.iter().map(|p| p.to_string()).collect(),
+            spec,
+            required: true,
+        }
+    }
+
+    #[test]
+    fn older_clients_never_see_newer_check_kinds() {
+        let checks = vec![
+            check("fw", serde_json::json!({ "kind": "firewall" }), &[]),
+            check(
+                "sb",
+                serde_json::json!({ "kind": "secure_boot" }),
+                &["windows", "linux"],
+            ),
+            check(
+                "lock",
+                serde_json::json!({ "kind": "screen_lock", "max_idle_minutes": 10 }),
+                &[],
+            ),
+            check(
+                "future",
+                serde_json::json!({ "kind": "from_the_future" }),
+                &[],
+            ),
+        ];
+        let passed = serde_json::json!([
+            { "name": "fw", "ok": true, "detail": "" },
+            { "name": "sb", "ok": true, "detail": "" },
+            { "name": "lock", "ok": true, "detail": "" },
+            { "name": "future", "ok": true, "detail": "" },
+        ]);
+        for old in ["0.0.1", "0.0.3", "", "garbage"] {
+            let dev = device("Ubuntu 26.04 (linux x86_64)", old, passed.clone());
+            let snap = snapshot(&dev, checks.clone());
+            let names: Vec<String> = checks_for(&snap, &dev)
+                .into_iter()
+                .map(|c| c.name)
+                .collect();
+            assert_eq!(names, ["fw"], "client {old:?}");
+            // what an old client can read: every kind in its map is one it knows
+            let (ok, failing) = posture_of(&snap, &dev, 300, 1_000);
+            assert!(ok.contains("fw") && !ok.contains("sb") && !ok.contains("lock"));
+            assert_eq!(failing.len(), 3, "client {old:?}: {failing:?}");
+            assert!(failing[0].starts_with("sb (client "), "{failing:?}");
+            assert!(failing[0].ends_with("cannot run secure_boot checks; needs 0.0.4)"));
+            assert!(
+                failing
+                    .iter()
+                    .any(|f| f.starts_with("future (check spec not understood"))
+            );
+        }
+        let dev = device("Ubuntu 26.04 (linux x86_64)", "0.0.4", passed);
+        let snap = snapshot(&dev, checks.clone());
+        let names: Vec<String> = checks_for(&snap, &dev)
+            .into_iter()
+            .map(|c| c.name)
+            .collect();
+        assert_eq!(names, ["fw", "sb", "lock"]);
+        let (ok, failing) = posture_of(&snap, &dev, 300, 1_000);
+        assert_eq!(ok.len(), 3);
+        assert_eq!(failing, ["future (check spec not understood)"]);
+    }
+
+    #[test]
+    fn newer_kinds_off_platform_do_not_apply() {
+        let checks = vec![check(
+            "reg",
+            serde_json::json!({ "kind": "registry", "key": "HKLM\\SOFTWARE\\X", "value": "On" }),
+            &["windows"],
+        )];
+        let dev = device(
+            "Ubuntu 26.04 (linux x86_64)",
+            "0.0.1",
+            serde_json::json!([]),
+        );
+        let snap = snapshot(&dev, checks);
+        assert!(checks_for(&snap, &dev).is_empty());
+        let (ok, failing) = posture_of(&snap, &dev, 300, 1_000);
+        assert!(ok.contains("reg") && failing.is_empty());
     }
 }

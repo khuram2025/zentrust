@@ -54,6 +54,21 @@ const PIN = process.env.PIN;
   await p.check('label:has-text("windows") input');
   await p.click('button:has-text("Add check")');
   await p.waitForSelector('td:has-text("edr-running")');
+  // newer kinds: the platforms they run on are picked for you
+  await p.click('button:has-text("New check")');
+  await p.fill('input[placeholder="edr-running"]','secure-boot');
+  await p.selectOption('label:has-text("What to check") select','secure_boot');
+  await p.waitForSelector('text=Clients older than 0.0.4');
+  await p.click('button:has-text("Add check")');
+  await p.waitForSelector('td:has-text("Secure Boot on")');
+  await p.click('button:has-text("New check")');
+  await p.fill('input[placeholder="edr-running"]','defender-on');
+  await p.selectOption('label:has-text("What to check") select','registry');
+  await p.fill('label:has-text("Key") input','HKLM\\SOFTWARE\\Policies\\Microsoft\\Windows Defender');
+  await p.fill('label:has-text("Value name") input','DisableAntiSpyware');
+  await p.fill('label:has-text("Must equal") input','0');
+  await p.click('button:has-text("Add check")');
+  await p.waitForSelector('td:has-text("DisableAntiSpyware = 0")');
   await p.screenshot({path:S('02-health')});
 
   // rules

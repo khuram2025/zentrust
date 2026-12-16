@@ -51,6 +51,18 @@ fn run(kind: &CheckKind) -> (bool, String) {
         CheckKind::DiskEncryption => disk_encryption(),
         CheckKind::Process { names } => process(names),
         CheckKind::File { path, sha256 } => file(path, sha256.as_deref()),
+        CheckKind::ScreenLock { max_idle_minutes } => screen_lock(*max_idle_minutes),
+        CheckKind::SecureBoot => secure_boot(),
+        CheckKind::Tpm => tpm(),
+        CheckKind::Domain { domain } => joined_domain(domain.as_deref()),
+        CheckKind::Registry { key, value, equals } => registry(key, value, equals.as_deref()),
+        CheckKind::Unsupported => (
+            false,
+            format!(
+                "client {} does not know this check; update the client",
+                env!("CARGO_PKG_VERSION")
+            ),
+        ),
     }
 }
 
@@ -362,6 +374,351 @@ fn file(path: &str, sha256: Option<&str>) -> (bool, String) {
     }
 }
 
+/// Runs a PowerShell command and returns its trimmed output.
+fn powershell(command: &str) -> Option<String> {
+    output(
+        "powershell",
+        &["-NoProfile", "-NonInteractive", "-Command", command],
+    )
+    .map(|s| s.trim().to_string())
+}
+
+/// One value from `reg query <key> /v <value>`: its type and data.
+fn reg_value(key: &str, value: &str) -> Option<(String, String)> {
+    let out = output("reg", &["query", key, "/v", value])?;
+    parse_reg_query(&out, value)
+}
+
+/// Finds `    <value>    REG_<TYPE>    <data>` in `reg query` output.
+fn parse_reg_query(out: &str, value: &str) -> Option<(String, String)> {
+    out.lines().find_map(|l| {
+        let l = l.trim_start();
+        if !l.get(..value.len())?.eq_ignore_ascii_case(value) {
+            return None;
+        }
+        let rest = l.get(value.len()..)?;
+        // the name must end here
+        if !rest.starts_with(char::is_whitespace) {
+            return None;
+        }
+        let rest = rest.trim_start();
+        let ty_end = rest.find(char::is_whitespace).unwrap_or(rest.len());
+        let ty = &rest[..ty_end];
+        if !ty.starts_with("REG_") {
+            return None;
+        }
+        Some((ty.to_string(), rest[ty_end..].trim().to_string()))
+    })
+}
+
+/// Reads `0x1A` or `26`.
+fn reg_number(s: &str) -> Option<u64> {
+    let s = s.trim();
+    match s.strip_prefix("0x").or_else(|| s.strip_prefix("0X")) {
+        Some(h) => u64::from_str_radix(h, 16).ok(),
+        None => s.parse().ok(),
+    }
+}
+
+/// Whether registry data matches what the administrator asked for.
+fn reg_matches(ty: &str, data: &str, want: &str) -> bool {
+    if matches!(ty, "REG_DWORD" | "REG_QWORD") {
+        return reg_number(data).is_some() && reg_number(data) == reg_number(want);
+    }
+    data.trim().eq_ignore_ascii_case(want.trim())
+}
+
+fn registry(key: &str, value: &str, equals: Option<&str>) -> (bool, String) {
+    if !cfg!(windows) {
+        return (false, "registry checks run on Windows only".into());
+    }
+    match reg_value(key, value) {
+        None => (false, format!("{value} is not set under {key}")),
+        Some((ty, data)) => match equals {
+            None => (true, format!("{value} is set ({ty})")),
+            Some(want) if reg_matches(&ty, &data, want) => (true, format!("{value} is {data}")),
+            Some(want) => (false, format!("{value} is {data}, need {want}")),
+        },
+    }
+}
+
+/// Seconds as a short text.
+fn idle_text(secs: u64) -> String {
+    if secs.is_multiple_of(60) {
+        format!("{} min", secs / 60)
+    } else {
+        format!("{secs} s")
+    }
+}
+
+/// Judges one idle limit against the administrator's maximum.
+fn lock_within(secs: u64, max_minutes: Option<u32>, what: &str) -> (bool, String) {
+    if secs == 0 {
+        return (false, format!("{what}: never locks"));
+    }
+    match max_minutes {
+        Some(m) if secs > u64::from(m) * 60 => (
+            false,
+            format!("{what}: locks after {}, need {m} min", idle_text(secs)),
+        ),
+        _ => (true, format!("{what}: locks after {}", idle_text(secs))),
+    }
+}
+
+/// GNOME settings of one user, read as that user (the service runs as
+/// root). Reading needs no session bus.
+#[cfg(target_os = "linux")]
+fn gnome_lock(user: &str) -> Option<(bool, u64)> {
+    let get = |schema: &str, key: &str| {
+        output(
+            "runuser",
+            &["-u", user, "--", "gsettings", "get", schema, key],
+        )
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+    };
+    let enabled = get("org.gnome.desktop.screensaver", "lock-enabled")? == "true";
+    // "uint32 300"
+    let idle: u64 = get("org.gnome.desktop.session", "idle-delay")?
+        .rsplit(' ')
+        .next()?
+        .parse()
+        .ok()?;
+    // lock-delay is the grace after the screen blanks
+    let delay: u64 = get("org.gnome.desktop.screensaver", "lock-delay")
+        .and_then(|s| s.rsplit(' ').next()?.parse().ok())
+        .unwrap_or(0);
+    Some((enabled, if idle == 0 { 0 } else { idle + delay }))
+}
+
+/// Users with a graphical session, from `loginctl`.
+#[cfg(target_os = "linux")]
+fn graphical_users() -> Option<Vec<String>> {
+    let list = output("loginctl", &["list-sessions", "--no-legend"])?;
+    let mut users = Vec::new();
+    for id in list.lines().filter_map(|l| l.split_whitespace().next()) {
+        let Some(info) = output(
+            "loginctl",
+            &[
+                "show-session",
+                id,
+                "-p",
+                "Type",
+                "-p",
+                "Name",
+                "-p",
+                "Class",
+            ],
+        ) else {
+            continue;
+        };
+        let field = |k: &str| {
+            info.lines()
+                .find_map(|l| l.strip_prefix(k)?.strip_prefix('='))
+                .unwrap_or("")
+                .to_string()
+        };
+        let graphical = matches!(field("Type").as_str(), "x11" | "wayland" | "mir");
+        let name = field("Name");
+        if graphical && field("Class") == "user" && !name.is_empty() && !users.contains(&name) {
+            users.push(name);
+        }
+    }
+    Some(users)
+}
+
+fn screen_lock(max_minutes: Option<u32>) -> (bool, String) {
+    if cfg!(windows) {
+        // "Interactive logon: Machine inactivity limit", the machine-wide
+        // lock that applies to every user
+        let key = r"HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\System";
+        return match reg_value(key, "InactivityTimeoutSecs").and_then(|(_, d)| reg_number(&d)) {
+            Some(secs) => lock_within(secs, max_minutes, "machine inactivity limit"),
+            None => (false, "no machine inactivity limit is set".into()),
+        };
+    }
+    if cfg!(target_os = "macos") {
+        // a configuration profile that asks for the password on wake
+        let managed = "/Library/Managed Preferences/com.apple.screensaver";
+        let read = |k: &str| {
+            output("defaults", &["read", managed, k]).and_then(|s| s.trim().parse::<u64>().ok())
+        };
+        return match (read("askForPassword"), read("idleTime")) {
+            (Some(1), Some(idle)) => lock_within(idle, max_minutes, "managed screen saver"),
+            (Some(1), None) => (
+                max_minutes.is_none(),
+                "managed password on wake, no idle time".into(),
+            ),
+            _ => (false, "no managed screen lock profile".into()),
+        };
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let Some(users) = graphical_users() else {
+            return (false, "could not list sessions".into());
+        };
+        if users.is_empty() {
+            return (true, "no graphical session".into());
+        }
+        let mut details = Vec::new();
+        let mut all = true;
+        for u in &users {
+            let (ok, d) = match gnome_lock(u) {
+                Some((false, _)) => (false, format!("{u}: lock off")),
+                Some((true, secs)) => lock_within(secs, max_minutes, u),
+                None => (false, format!("{u}: could not read the lock settings")),
+            };
+            all &= ok;
+            details.push(d);
+        }
+        (all, details.join("; "))
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        (false, "not supported on this platform".into())
+    }
+}
+
+/// Whether the SecureBoot EFI variable says on. The file is 4 bytes of
+/// attributes, then the value.
+fn efi_secure_boot(var: &[u8]) -> Option<bool> {
+    var.get(4).map(|b| *b == 1)
+}
+
+fn secure_boot() -> (bool, String) {
+    if cfg!(windows) {
+        let key = r"HKLM\SYSTEM\CurrentControlSet\Control\SecureBoot\State";
+        return match reg_value(key, "UEFISecureBootEnabled").and_then(|(_, d)| reg_number(&d)) {
+            Some(1) => (true, "Secure Boot on".into()),
+            Some(_) => (false, "Secure Boot off".into()),
+            None => (false, "legacy BIOS boot or Secure Boot unknown".into()),
+        };
+    }
+    if cfg!(target_os = "linux") {
+        if std::fs::metadata("/sys/firmware/efi").is_err() {
+            return (false, "legacy BIOS boot".into());
+        }
+        let var = "/sys/firmware/efi/efivars/SecureBoot-8be4df61-93ca-11d2-aa0d-e39a7d1d2f8c";
+        return match std::fs::read(var).ok().as_deref().and_then(efi_secure_boot) {
+            Some(true) => (true, "Secure Boot on".into()),
+            Some(false) => (false, "Secure Boot off".into()),
+            None => (false, "UEFI boot without a SecureBoot variable".into()),
+        };
+    }
+    (false, "not supported on this platform".into())
+}
+
+fn tpm() -> (bool, String) {
+    if cfg!(windows) {
+        // "2.0, 0, 1.38" when a TPM 2.0 is there and enabled
+        let spec = powershell(
+            "$t = Get-CimInstance -Namespace root/cimv2/security/microsofttpm -ClassName Win32_Tpm; \
+             if ($t -and $t.IsEnabled_InitialValue) { $t.SpecVersion }",
+        );
+        return match spec.as_deref() {
+            Some(s) if s.starts_with("2.0") => (true, "TPM 2.0 present".into()),
+            Some(s) if !s.is_empty() => (false, format!("TPM spec {s}, need 2.0")),
+            _ => (false, "no enabled TPM".into()),
+        };
+    }
+    if cfg!(target_os = "linux") {
+        let major = std::fs::read_to_string("/sys/class/tpm/tpm0/tpm_version_major");
+        return match major.as_deref().map(str::trim) {
+            Ok("2") => (true, "TPM 2.0 present".into()),
+            Ok(v) => (false, format!("TPM {v}, need 2.0")),
+            Err(_) => (false, "no TPM".into()),
+        };
+    }
+    (false, "not supported on this platform".into())
+}
+
+/// Whether a joined domain is the one asked for.
+fn domain_matches(joined: &str, want: Option<&str>) -> bool {
+    want.is_none_or(|w| joined.trim().eq_ignore_ascii_case(w.trim()))
+}
+
+/// Realms in `realm list --name-only` or the `domains` line of sssd.conf.
+#[cfg(target_os = "linux")]
+fn linux_domains() -> Vec<String> {
+    if let Some(out) = output("realm", &["list", "--name-only"]) {
+        let realms: Vec<String> = out
+            .lines()
+            .map(|l| l.trim().to_string())
+            .filter(|l| !l.is_empty())
+            .collect();
+        if !realms.is_empty() {
+            return realms;
+        }
+    }
+    std::fs::read_to_string("/etc/sssd/sssd.conf")
+        .ok()
+        .and_then(|conf| {
+            conf.lines().find_map(|l| {
+                let (k, v) = l.split_once('=')?;
+                (k.trim() == "domains").then(|| {
+                    v.split(',')
+                        .map(|d| d.trim().to_string())
+                        .filter(|d| !d.is_empty())
+                        .collect()
+                })
+            })
+        })
+        .unwrap_or_default()
+}
+
+fn joined_domain(want: Option<&str>) -> (bool, String) {
+    let joined: Vec<String> = if cfg!(windows) {
+        let mut v = Vec::new();
+        // "True|corp.example"
+        if let Some(s) = powershell(
+            "$c = Get-CimInstance Win32_ComputerSystem; \"$($c.PartOfDomain)|$($c.Domain)\"",
+        ) && let Some(("True", d)) = s.split_once('|')
+        {
+            v.push(d.to_string());
+        }
+        // Entra ID join: "AzureAdJoined : YES", "TenantName : Contoso"
+        if let Some(s) = output("dsregcmd", &["/status"]) {
+            let field = |k: &str| {
+                s.lines().find_map(|l| {
+                    let (a, b) = l.split_once(':')?;
+                    (a.trim() == k).then(|| b.trim().to_string())
+                })
+            };
+            if field("AzureAdJoined").as_deref() == Some("YES") {
+                v.push(field("TenantName").unwrap_or_else(|| "Entra ID".into()));
+            }
+        }
+        v
+    } else if cfg!(target_os = "macos") {
+        output("dsconfigad", &["-show"])
+            .unwrap_or_default()
+            .lines()
+            .filter_map(|l| {
+                let (a, b) = l.split_once('=')?;
+                (a.trim() == "Active Directory Domain").then(|| b.trim().to_string())
+            })
+            .collect()
+    } else {
+        #[cfg(target_os = "linux")]
+        {
+            linux_domains()
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            Vec::new()
+        }
+    };
+    if joined.is_empty() {
+        return (false, "not joined to a domain".into());
+    }
+    let list = joined.join(", ");
+    match want {
+        _ if joined.iter().any(|d| domain_matches(d, want)) => (true, format!("joined to {list}")),
+        Some(w) => (false, format!("joined to {list}, need {w}")),
+        None => unreachable!("any domain matches None"),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -430,5 +787,65 @@ mod tests {
         let ok: Vec<bool> = results.iter().map(|r| r.ok).collect();
         assert_eq!(ok, vec![true, false, false, true, false], "{results:?}");
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn registry_output() {
+        let out = "\r\nHKEY_LOCAL_MACHINE\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Policies\\System\r\n    InactivityTimeoutSecs    REG_DWORD    0x384\r\n\r\n";
+        let (ty, data) = parse_reg_query(out, "InactivityTimeoutSecs").unwrap();
+        assert_eq!((ty.as_str(), data.as_str()), ("REG_DWORD", "0x384"));
+        assert_eq!(reg_number(&data), Some(900));
+        assert!(reg_matches(&ty, &data, "900"));
+        assert!(reg_matches(&ty, &data, "0x384"));
+        assert!(!reg_matches(&ty, &data, "901"));
+        let s = "    Product Name    REG_SZ    Contoso Agent\r\n";
+        let (ty, data) = parse_reg_query(s, "product name").unwrap();
+        assert_eq!(ty, "REG_SZ");
+        assert!(reg_matches(&ty, &data, "contoso agent"));
+        assert!(parse_reg_query(s, "Product").is_none());
+        assert!(parse_reg_query("ERROR: not found", "X").is_none());
+    }
+
+    #[test]
+    fn lock_limits() {
+        assert!(lock_within(300, Some(10), "u").0);
+        assert!(lock_within(600, Some(10), "u").0);
+        assert!(!lock_within(900, Some(10), "u").0);
+        assert!(!lock_within(0, None, "u").0);
+        assert!(lock_within(3600, None, "u").0);
+        assert_eq!(
+            lock_within(900, Some(10), "u").1,
+            "u: locks after 15 min, need 10 min"
+        );
+    }
+
+    #[test]
+    fn secure_boot_variable() {
+        assert_eq!(efi_secure_boot(&[6, 0, 0, 0, 1]), Some(true));
+        assert_eq!(efi_secure_boot(&[6, 0, 0, 0, 0]), Some(false));
+        assert_eq!(efi_secure_boot(&[6, 0, 0]), None);
+    }
+
+    #[test]
+    fn domains() {
+        assert!(domain_matches("CORP.example", Some("corp.EXAMPLE ")));
+        assert!(domain_matches("corp.example", None));
+        assert!(!domain_matches("corp.example", Some("lab.example")));
+    }
+
+    #[test]
+    fn unknown_kinds_fail_with_a_reason() {
+        let (ok, detail) = run(&CheckKind::Unsupported);
+        assert!(!ok);
+        assert!(detail.contains("update the client"));
+        if !cfg!(windows) {
+            let (ok, detail) = run(&CheckKind::Registry {
+                key: r"HKLM\SOFTWARE".into(),
+                value: "X".into(),
+                equals: None,
+            });
+            assert!(!ok);
+            assert!(detail.contains("Windows only"));
+        }
     }
 }

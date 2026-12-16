@@ -975,6 +975,18 @@ components:
             - { type: object, required: [kind], properties: { kind: { const: disk_encryption } } }
             - { type: object, required: [kind, names], properties: { kind: { const: process }, names: { type: array, items: { type: string } } } }
             - { type: object, required: [kind, path], properties: { kind: { const: file }, path: { type: string }, sha256: { type: [string, "null"] } } }
+            - { type: object, required: [kind], description: Clients from 0.0.4, properties: { kind: { const: screen_lock }, max_idle_minutes: { type: [integer, "null"], minimum: 1, maximum: 1440 } } }
+            - { type: object, required: [kind], description: "Clients from 0.0.4; platforms must be windows and/or linux", properties: { kind: { const: secure_boot } } }
+            - { type: object, required: [kind], description: "Clients from 0.0.4; platforms must be windows and/or linux", properties: { kind: { const: tpm } } }
+            - { type: object, required: [kind], description: Clients from 0.0.4, properties: { kind: { const: domain }, domain: { type: [string, "null"] } } }
+            - type: object
+              required: [kind, key, value]
+              description: "Clients from 0.0.4; platforms must be [windows]"
+              properties:
+                kind: { const: registry }
+                key: { type: string, description: "Under HKLM, such as HKLM\\SOFTWARE\\Policies\\X" }
+                value: { type: string }
+                equals: { type: [string, "null"], description: Numbers compare by value; text without case }
     AccessRequest:
       type: object
       properties:
