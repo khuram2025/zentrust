@@ -23,6 +23,7 @@ tpm = ["zt-keystore/tpm"]
 
 [dependencies]
 anyhow.workspace = true
+base64.workspace = true
 bytes.workspace = true
 clap.workspace = true
 futures-util.workspace = true
@@ -34,7 +35,10 @@ hyper.workspace = true
 hyper-util.workspace = true
 if-addrs.workspace = true
 rand.workspace = true
+ring.workspace = true
 rpassword.workspace = true
+rustls-pki-types = { version = "1.16", features = ["std"] }
+rustls-webpki.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 socket2 = { version = "0.6", features = ["all"] }
@@ -56,6 +60,7 @@ zt-wire.workspace = true
 zt-controller = { path = "../zt-controller" }
 zt-edge.workspace = true
 ed25519-dalek.workspace = true
+rcgen.workspace = true
 sqlx.workspace = true
 
 [target.'cfg(windows)'.dependencies]

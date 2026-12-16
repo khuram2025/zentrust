@@ -547,6 +547,39 @@ mod tests {
     }
 
     #[test]
+    fn device_certificate_and_mdm_checks_need_0_0_13() {
+        let checks = vec![
+            check(
+                "cert",
+                serde_json::json!({ "kind": "device_certificate", "ca_pem": "PEM" }),
+                &["windows"],
+            ),
+            check("mdm", serde_json::json!({ "kind": "mdm" }), &["windows"]),
+        ];
+        let passed = serde_json::json!([
+            { "name": "cert", "ok": true, "detail": "" },
+            { "name": "mdm", "ok": true, "detail": "" },
+        ]);
+        for (version, runs) in [("0.0.12", false), ("0.0.13", true), ("0.1.0", true)] {
+            let dev = device("Windows 11 (windows x86_64)", version, passed.clone());
+            let snap = snapshot(&dev, checks.clone());
+            assert_eq!(checks_for(&snap, &dev).len(), if runs { 2 } else { 0 });
+            let (ok, failing) = posture_of(&snap, &dev, 300, 1_000);
+            if runs {
+                assert_eq!(ok.len(), 2, "{failing:?}");
+            } else {
+                assert_eq!(
+                    failing,
+                    [
+                        "cert (client 0.0.12 cannot run device_certificate checks; needs 0.0.13)",
+                        "mdm (client 0.0.12 cannot run mdm checks; needs 0.0.13)"
+                    ]
+                );
+            }
+        }
+    }
+
+    #[test]
     fn newer_kinds_off_platform_do_not_apply() {
         let checks = vec![check(
             "reg",

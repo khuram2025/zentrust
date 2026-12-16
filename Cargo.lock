@@ -3768,7 +3768,7 @@ checksum = "29666d0abbfad1e3dc4dcf6144730dd3a3ab225bbbdac83319345b1b44ccfc1b"
 
 [[package]]
 name = "zt-controller"
-version = "0.0.12"
+version = "0.0.14"
 dependencies = [
  "anyhow",
  "argon2",
@@ -3788,6 +3788,7 @@ dependencies = [
  "ring",
  "rpassword",
  "rustls",
+ "rustls-webpki",
  "serde",
  "serde_json",
  "sha1 0.11.0",
@@ -3811,7 +3812,7 @@ dependencies = [
 
 [[package]]
 name = "zt-edge"
-version = "0.0.12"
+version = "0.0.14"
 dependencies = [
  "anyhow",
  "clap",
@@ -3826,7 +3827,7 @@ dependencies = [
 
 [[package]]
 name = "zt-keystore"
-version = "0.0.12"
+version = "0.0.14"
 dependencies = [
  "ring",
  "thiserror 2.0.21",
@@ -3836,7 +3837,7 @@ dependencies = [
 
 [[package]]
 name = "zt-lock"
-version = "0.0.12"
+version = "0.0.14"
 dependencies = [
  "anyhow",
  "clap",
@@ -3850,9 +3851,10 @@ dependencies = [
 
 [[package]]
 name = "zt-node"
-version = "0.0.12"
+version = "0.0.14"
 dependencies = [
  "anyhow",
+ "base64 0.22.1",
  "bytes",
  "clap",
  "ed25519-dalek",
@@ -3865,7 +3867,11 @@ dependencies = [
  "hyper-util",
  "if-addrs",
  "rand 0.8.8",
+ "rcgen",
+ "ring",
  "rpassword",
+ "rustls-pki-types",
+ "rustls-webpki",
  "serde",
  "serde_json",
  "sha2",
@@ -3890,7 +3896,7 @@ dependencies = [
 
 [[package]]
 name = "zt-policy"
-version = "0.0.12"
+version = "0.0.14"
 dependencies = [
  "serde",
  "serde_json",
@@ -3899,7 +3905,7 @@ dependencies = [
 
 [[package]]
 name = "zt-release"
-version = "0.0.12"
+version = "0.0.14"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
@@ -3913,11 +3919,11 @@ dependencies = [
 
 [[package]]
 name = "zt-stun"
-version = "0.0.12"
+version = "0.0.14"
 
 [[package]]
 name = "zt-tls"
-version = "0.0.12"
+version = "0.0.14"
 dependencies = [
  "base64 0.22.1",
  "ml-kem",
@@ -3931,7 +3937,7 @@ dependencies = [
 
 [[package]]
 name = "zt-winsys"
-version = "0.0.12"
+version = "0.0.14"
 dependencies = [
  "thiserror 2.0.21",
  "tokio",
@@ -3941,7 +3947,7 @@ dependencies = [
 
 [[package]]
 name = "zt-wire"
-version = "0.0.12"
+version = "0.0.14"
 dependencies = [
  "base64 0.22.1",
  "blake2",

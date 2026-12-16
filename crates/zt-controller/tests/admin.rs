@@ -492,6 +492,8 @@ async fn zero_trust_controls_over_the_api() {
         )
         .await;
     assert_eq!(s, 201, "{e}");
+    // an organisation's CA, for device certificate checks
+    let (ca, _) = zt_tls::controller_identity(vec!["ca.corp.example".into()]).unwrap();
     for bad in [
         json!({ "name": "x", "spec": { "kind": "file", "path": "relative" } }),
         json!({ "name": "x", "spec": { "kind": "process", "names": [] } }),
@@ -507,6 +509,14 @@ async fn zero_trust_controls_over_the_api() {
         json!({ "name": "x", "spec": { "kind": "registry", "key": "HKCU\\SOFTWARE\\X", "value": "On" }, "platforms": ["windows"] }),
         json!({ "name": "x", "spec": { "kind": "registry", "key": "HKLM\\", "value": "On" }, "platforms": ["windows"] }),
         json!({ "name": "x", "spec": { "kind": "registry", "key": "HKLM\\SOFTWARE\\X", "value": "" }, "platforms": ["windows"] }),
+        json!({ "name": "x", "spec": { "kind": "device_certificate", "ca_pem": "not a certificate" }, "platforms": ["windows"] }),
+        json!({ "name": "x", "spec": { "kind": "device_certificate", "ca_pem": ca } }),
+        json!({ "name": "x", "spec": { "kind": "device_certificate", "ca_pem": ca, "path": "device.pem" } }),
+        json!({ "name": "x", "spec": { "kind": "device_certificate", "ca_pem": ca, "path": "/etc/device.pem", "key_path": "key" } }),
+        json!({ "name": "x", "spec": { "kind": "mdm" } }),
+        json!({ "name": "x", "spec": { "kind": "mdm" }, "platforms": ["windows", "linux"] }),
+        json!({ "name": "x", "spec": { "kind": "mdm", "provider": "MS DM Server" }, "platforms": ["windows", "macos"] }),
+        json!({ "name": "x", "spec": { "kind": "mdm", "provider": " " }, "platforms": ["windows"] }),
     ] {
         assert_eq!(
             owner.post("/api/posture-checks", bad.clone()).await.0,
@@ -521,6 +531,10 @@ async fn zero_trust_controls_over_the_api() {
         json!({ "name": "tpm", "spec": { "kind": "tpm" }, "platforms": ["windows"] }),
         json!({ "name": "ad", "spec": { "kind": "domain", "domain": "corp.example" } }),
         json!({ "name": "defender", "spec": { "kind": "registry", "key": "HKLM\\SOFTWARE\\Policies\\Microsoft\\Windows Defender", "value": "DisableAntiSpyware", "equals": "0" }, "platforms": ["windows"] }),
+        json!({ "name": "cert-win", "spec": { "kind": "device_certificate", "ca_pem": ca }, "platforms": ["windows"] }),
+        json!({ "name": "cert", "spec": { "kind": "device_certificate", "ca_pem": ca, "path": "/etc/zentrust/device.pem", "key_path": "/etc/zentrust/device.key" } }),
+        json!({ "name": "intune", "spec": { "kind": "mdm", "provider": "MS DM Server" }, "platforms": ["windows"] }),
+        json!({ "name": "mdm", "spec": { "kind": "mdm" }, "platforms": ["windows", "macos"] }),
     ] {
         let (s, e) = owner.post("/api/posture-checks", good.clone()).await;
         assert_eq!(s, 201, "{good}: {e}");

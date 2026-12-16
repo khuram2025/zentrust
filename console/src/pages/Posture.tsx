@@ -16,6 +16,8 @@ const KINDS: { kind: Kind; label: string }[] = [
   { kind: "tpm", label: "TPM 2.0 present (client 0.0.4+)" },
   { kind: "domain", label: "Joined to a domain (client 0.0.4+)" },
   { kind: "registry", label: "Windows registry value (client 0.0.4+)" },
+  { kind: "device_certificate", label: "Device certificate from your CA (client 0.0.13+)" },
+  { kind: "mdm", label: "Enrolled in MDM (client 0.0.13+)" },
   { kind: "source_network", label: "Connects from a network (checked by the controller)" },
   { kind: "external", label: "Reported by EDR or MDM through the API (checked by the controller)" },
 ];
@@ -23,14 +25,23 @@ const KINDS: { kind: Kind; label: string }[] = [
 /** Kinds the controller judges itself; devices never run them. */
 const SERVER_KINDS: Kind[] = ["source_network", "external"];
 
-/** Kinds that clients before 0.0.4 cannot run: they count as failed there. */
-const NEW_KINDS: Kind[] = ["screen_lock", "secure_boot", "tpm", "domain", "registry"];
+/** The first client that runs a kind, for kinds older clients cannot run: they count as failed there. */
+const FIRST_CLIENT: Partial<Record<Kind, string>> = {
+  screen_lock: "0.0.4",
+  secure_boot: "0.0.4",
+  tpm: "0.0.4",
+  domain: "0.0.4",
+  registry: "0.0.4",
+  device_certificate: "0.0.13",
+  mdm: "0.0.13",
+};
 
 /** Platforms a kind runs on, when it does not run everywhere. */
 const ONLY_ON: Partial<Record<Kind, string[]>> = {
   secure_boot: ["windows", "linux"],
   tpm: ["windows", "linux"],
   registry: ["windows"],
+  mdm: ["windows", "macos"],
 };
 
 interface Draft {
@@ -51,6 +62,10 @@ interface Draft {
   regKey: string;
   regValue: string;
   regEquals: string;
+  caPem: string;
+  certPath: string;
+  keyPath: string;
+  provider: string;
   networks: string;
   attribute: string;
   maxAge: string;
@@ -74,6 +89,10 @@ const empty: Draft = {
   regKey: "",
   regValue: "",
   regEquals: "",
+  caPem: "",
+  certPath: "",
+  keyPath: "",
+  provider: "",
   networks: "",
   attribute: "",
   maxAge: "",
@@ -95,6 +114,10 @@ function spec(d: Draft): CheckSpec {
       return { kind: d.kind, domain: d.domain || null };
     case "registry":
       return { kind: d.kind, key: d.regKey, value: d.regValue, equals: d.regEquals || null };
+    case "device_certificate":
+      return { kind: d.kind, ca_pem: d.caPem, path: d.certPath || null, key_path: d.keyPath || null };
+    case "mdm":
+      return { kind: d.kind, provider: d.provider || null };
     case "source_network":
       return { kind: d.kind, networks: splitList(d.networks) };
     case "external":
@@ -125,6 +148,10 @@ function toDraft(c: PostureCheck): Draft {
     regKey: s.kind === "registry" ? s.key : "",
     regValue: s.kind === "registry" ? s.value : "",
     regEquals: s.kind === "registry" ? s.equals ?? "" : "",
+    caPem: s.kind === "device_certificate" ? s.ca_pem : "",
+    certPath: s.kind === "device_certificate" ? s.path ?? "" : "",
+    keyPath: s.kind === "device_certificate" ? s.key_path ?? "" : "",
+    provider: s.kind === "mdm" ? s.provider ?? "" : "",
     networks: s.kind === "source_network" ? s.networks.join(", ") : "",
     attribute: s.kind === "external" ? s.attribute : "",
     maxAge: s.kind === "external" && s.max_age_minutes ? String(s.max_age_minutes) : "",
@@ -156,7 +183,12 @@ function describe(s: CheckSpec): string {
     case "domain":
       return s.domain ? `joined to ${s.domain}` : "joined to a domain";
     case "registry":
-      return `${s.key}\\${s.value}${s.equals ? ` = ${s.equals}` : " set"}`;    case "source_network":
+      return `${s.key}\\${s.value}${s.equals ? ` = ${s.equals}` : " set"}`;
+    case "device_certificate":
+      return `certificate from your CA${s.path ? ` (${s.path} elsewhere than Windows)` : ""}`;
+    case "mdm":
+      return s.provider ? `enrolled in MDM with ${s.provider}` : "enrolled in MDM";
+    case "source_network":
       return `connects from ${s.networks.join(", ")}`;
     case "external":
       return `${s.attribute} reported true${s.max_age_minutes ? ` within ${s.max_age_minutes} min` : ""}`;
@@ -224,6 +256,13 @@ export default function Posture({ canEdit }: { canEdit: boolean }) {
             )}
             {draft.kind === "screen_lock" && <label>Locks within (minutes, optional) <input inputMode="numeric" value={draft.idle} placeholder="10" onChange={(e) => setDraft({ ...draft, idle: e.target.value })} /></label>}
             {draft.kind === "domain" && <label>Domain (optional: any) <input value={draft.domain} placeholder="corp.example" onChange={(e) => setDraft({ ...draft, domain: e.target.value })} /></label>}
+            {draft.kind === "device_certificate" && (
+              <>
+                <label>Certificate file on Linux and macOS <input value={draft.certPath} placeholder="/etc/pki/zentrust/device.pem" onChange={(e) => setDraft({ ...draft, certPath: e.target.value })} /></label>
+                <label>Key file (optional) <input value={draft.keyPath} placeholder="/etc/pki/zentrust/device.key" onChange={(e) => setDraft({ ...draft, keyPath: e.target.value })} /></label>
+              </>
+            )}
+            {draft.kind === "mdm" && <label>Provider (optional, Windows only) <input value={draft.provider} placeholder="MS DM Server" onChange={(e) => setDraft({ ...draft, provider: e.target.value })} /></label>}
             {draft.kind === "source_network" && (
               <label>Networks <input value={draft.networks} placeholder="198.51.100.0/24, 10.0.0.0/8" onChange={(e) => setDraft({ ...draft, networks: e.target.value })} /></label>
             )}
@@ -241,6 +280,25 @@ export default function Posture({ canEdit }: { canEdit: boolean }) {
               </>
             )}
           </div>
+          {draft.kind === "device_certificate" && (
+            <>
+              <label>
+                Issuing CA certificates (PEM)
+                <textarea rows={6} value={draft.caPem} placeholder={"-----BEGIN CERTIFICATE-----\n...\n-----END CERTIFICATE-----"} onChange={(e) => setDraft({ ...draft, caPem: e.target.value })} />
+              </label>
+              <p className="muted small">
+                The device needs a certificate that chains to one of these CAs, is valid now and allows client authentication. Windows looks in
+                the machine's personal store and needs the private key there. Linux and macOS read the certificate file (intermediates may follow
+                it) and, when you give one, check that the key file matches.
+              </p>
+            </>
+          )}
+          {draft.kind === "mdm" && (
+            <p className="muted small">
+              Windows reads the device's MDM enrolments; the provider is matched against their provider ID (Intune is MS DM Server). macOS asks{" "}
+              <code>profiles status</code>. Linux has no common enrolment to read: use a check reported by your MDM through the API instead.
+            </p>
+          )}
           {draft.kind === "source_network" && (
             <p className="muted small">
               The address the controller sees the device's connection come from. Behind a proxy or load balancer that is the proxy's address.
@@ -252,9 +310,10 @@ export default function Posture({ canEdit }: { canEdit: boolean }) {
               <code>{'{"source": "edr", "devices": [{"device": "<id or name>", "attributes": {"' + (draft.attribute || "edr_healthy") + '": true}}]}'}</code>.
             </p>
           )}
-          {NEW_KINDS.includes(draft.kind) && (
+          {FIRST_CLIENT[draft.kind] && (
             <p className="muted small">
-              Clients older than 0.0.4 cannot run this check. They keep working, but the check counts as failed for them until they are updated.
+              Clients older than {FIRST_CLIENT[draft.kind]} cannot run this check. They keep working, but the check counts as failed for them until
+              they are updated.
             </p>
           )}
           <div className="row wrap">
