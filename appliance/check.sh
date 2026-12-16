@@ -30,7 +30,7 @@ check_unit "$here/systemd/zentrust-backup.service" 2.5
 check_unit "$here/systemd/zentrust-killswitch.service" 2.5
 
 echo "== shell scripts"
-shellcheck -x "$here/install.sh" "$here/check.sh" "$here/backup.sh" "$here/rollback.sh" "$here"/standby/*.sh "$root/packaging/deb/build.sh" "$root/packaging/deb/controller.preinst" "$root"/packaging/rpm/*.sh "$root/console/e2e/run.sh" "$root/lab/ci/appliance-install.sh"
+shellcheck -x "$here/install.sh" "$here/check.sh" "$here/backup.sh" "$here/rollback.sh" "$here"/standby/*.sh "$root/packaging/deb/build.sh" "$root/packaging/deb/controller.preinst" "$root"/packaging/rpm/*.sh "$root/console/e2e/run.sh" "$root/lab/ci/appliance-install.sh" "$root/lab/ldap/test-server.sh"
 
 echo "== autoinstall"
 python3 - "$here/autoinstall/user-data" <<'PY'

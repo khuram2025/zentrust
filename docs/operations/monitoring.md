@@ -58,6 +58,7 @@ No metric carries a user name, device name or address.
 | `zentrust_maps_undelivered_total` | counter | Maps dropped because a device was too slow |
 | `zentrust_sign_in_failures_total` | counter | Wrong passwords or codes for existing users, console and devices |
 | `zentrust_account_lockouts_total` | counter | Accounts locked after repeated failures |
+| `zentrust_ldap_last_sync_timestamp_seconds` | gauge | Last LDAP sync applied successfully (0 if none since start) |
 
 Counters start from zero when the controller restarts.
 

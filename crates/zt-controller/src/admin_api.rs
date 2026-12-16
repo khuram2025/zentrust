@@ -269,6 +269,7 @@ pub fn router(app: Arc<App>) -> Router {
         .merge(crate::lock::admin_routes())
         .merge(crate::tokens::routes())
         .merge(crate::changes::routes())
+        .merge(crate::ldap::routes())
         .layer(middleware::from_fn(guard))
         .with_state(app);
     Router::new().nest("/api", api)
@@ -830,6 +831,8 @@ struct UserView {
     mfa_at: Option<i64>,
     /// Managed by the directory (SCIM).
     scim: bool,
+    /// Synced from LDAP.
+    ldap: bool,
 }
 
 async fn list_users(State(app): State<Arc<App>>, s: Session) -> ApiResult<Json<Vec<UserView>>> {
@@ -865,6 +868,7 @@ async fn list_users(State(app): State<Arc<App>>, s: Session) -> ApiResult<Json<V
                 created_at: u.created_at,
                 mfa_at: u.mfa_at,
                 scim: u.scim,
+                ldap: u.ldap_id.is_some(),
             })
             .collect(),
     ))
@@ -894,13 +898,35 @@ struct NewUser {
     groups: Vec<String>,
 }
 
+/// Sets a user's local groups. Membership of groups SCIM or LDAP manage
+/// comes from the directory: it is kept, and asking for a change is refused.
 async fn set_groups(app: &App, user: Uuid, groups: &[String]) -> ApiResult<()> {
+    let directory: Vec<(String, bool)> = sqlx::query_as(
+        "SELECT g.name, EXISTS (SELECT 1 FROM group_members m WHERE m.group_name = g.name AND m.user_id = $1)
+         FROM groups g WHERE g.scim OR g.ldap_id IS NOT NULL",
+    )
+    .bind(user)
+    .fetch_all(&app.db)
+    .await?;
+    for (name, member) in &directory {
+        if *member != groups.contains(name) {
+            return Err(ApiError::bad(format!(
+                "membership of {name} comes from the directory"
+            )));
+        }
+    }
     let mut tx = app.db.begin().await?;
-    sqlx::query("DELETE FROM group_members WHERE user_id = $1")
-        .bind(user)
-        .execute(&mut *tx)
-        .await?;
+    sqlx::query(
+        "DELETE FROM group_members WHERE user_id = $1 AND group_name IN
+         (SELECT name FROM groups WHERE NOT scim AND ldap_id IS NULL)",
+    )
+    .bind(user)
+    .execute(&mut *tx)
+    .await?;
     for g in groups {
+        if directory.iter().any(|(n, _)| n == g) {
+            continue;
+        }
         let r = sqlx::query("INSERT INTO group_members (group_name, user_id) VALUES ($1, $2)")
             .bind(g)
             .bind(user)
@@ -1020,6 +1046,7 @@ async fn update_user(
     }
     sqlx::query(
         "UPDATE users SET display_name = COALESCE($2, display_name), disabled = COALESCE($3, disabled),
+         ldap_disabled = CASE WHEN $3 IS NULL THEN ldap_disabled ELSE FALSE END,
          admin_role = CASE WHEN $4 THEN $5 ELSE admin_role END WHERE id = $1",
     )
     .bind(id)
@@ -1164,15 +1191,16 @@ struct Group {
 struct GroupView {
     name: String,
     description: String,
-    /// The directory's name for it, when SCIM manages it.
+    /// The directory's name for it, when SCIM or LDAP manages it.
     display_name: Option<String>,
     scim: bool,
+    ldap: bool,
 }
 
 async fn list_groups(State(app): State<Arc<App>>, s: Session) -> ApiResult<Json<Vec<GroupView>>> {
     s.require(Perm::View)?;
     Ok(Json(
-        sqlx::query_as("SELECT name, description, display_name, scim FROM groups ORDER BY name")
+        sqlx::query_as("SELECT name, description, display_name, scim, ldap_id IS NOT NULL AS ldap FROM groups ORDER BY name")
             .fetch_all(&app.db)
             .await?,
     ))
@@ -1387,6 +1415,9 @@ async fn get_settings(State(app): State<Arc<App>>, s: Session) -> ApiResult<Json
     if let Some(o) = &mut st.oidc {
         o.client_secret.clear();
     }
+    if let Some(l) = &mut st.ldap {
+        l.bind_password.clear();
+    }
     Ok(Json(st))
 }
 
@@ -1434,6 +1465,14 @@ async fn put_settings(
             o.client_secret = old.client_secret.clone();
         }
     }
+    if let Some(l) = &mut new.ldap {
+        if l.bind_password.is_empty()
+            && let Some(old) = &old.ldap
+        {
+            l.bind_password = old.bind_password.clone();
+        }
+        l.validate().map_err(ApiError::bad)?;
+    }
     if new.two_person_approval && !old.two_person_approval {
         if crate::changes::approvers(&app).await? < 2 {
             return Err(ApiError::bad(
@@ -1456,6 +1495,9 @@ async fn put_settings(
         let mut v = serde_json::to_value(&new).unwrap_or_default();
         if let Some(o) = v.get_mut("oidc").and_then(|o| o.as_object_mut()) {
             o.insert("client_secret".into(), json!("(hidden)"));
+        }
+        if let Some(l) = v.get_mut("ldap").and_then(|l| l.as_object_mut()) {
+            l.insert("bind_password".into(), json!("(hidden)"));
         }
         v
     })

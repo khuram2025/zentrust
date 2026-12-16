@@ -646,12 +646,17 @@ async fn finish(app: &App, headers: &HeaderMap, q: CallbackQuery, from: &str) ->
             .map(String::from)
             .collect();
         let mut tx = app.db.begin().await?;
-        sqlx::query("DELETE FROM group_members WHERE user_id = $1")
-            .bind(user.id)
-            .execute(&mut *tx)
-            .await?;
+        // groups SCIM or LDAP manage take their members from the directory
         sqlx::query(
-            "INSERT INTO group_members (group_name, user_id) SELECT name, $1 FROM groups WHERE name = ANY($2)",
+            "DELETE FROM group_members WHERE user_id = $1 AND group_name IN
+             (SELECT name FROM groups WHERE NOT scim AND ldap_id IS NULL)",
+        )
+        .bind(user.id)
+        .execute(&mut *tx)
+        .await?;
+        sqlx::query(
+            "INSERT INTO group_members (group_name, user_id) SELECT name, $1 FROM groups
+             WHERE name = ANY($2) AND NOT scim AND ldap_id IS NULL",
         )
         .bind(user.id)
         .bind(&names)

@@ -81,6 +81,8 @@ pub struct UserRow {
     pub mfa_at: Option<i64>,
     /// Created or managed by the directory over SCIM.
     pub scim: bool,
+    /// Synced from LDAP: the user's id in the directory.
+    pub ldap_id: Option<String>,
 }
 
 pub async fn connect(url: &str) -> anyhow::Result<PgPool> {
@@ -115,7 +117,7 @@ macro_rules! device_cols {
 #[macro_export]
 macro_rules! user_cols {
     () => {
-        "id, username, display_name, password_hash, password_reset, totp_secret, totp_pending, totp_last_step, admin_role, disabled, failed_logins, locked_until, created_at, mfa_at, scim"
+        "id, username, display_name, password_hash, password_reset, totp_secret, totp_pending, totp_last_step, admin_role, disabled, failed_logins, locked_until, created_at, mfa_at, scim, ldap_id"
     };
 }
 
@@ -421,6 +423,8 @@ pub struct Settings {
     pub siem: Option<crate::siem::SiemConfig>,
     /// Single sign-on to the console.
     pub oidc: Option<crate::oidc::OidcConfig>,
+    /// Directory sync from LDAP or Active Directory (ADR 0011).
+    pub ldap: Option<crate::ldap::LdapConfig>,
     /// The console's address as browsers use it, such as
     /// `https://zentrust.example.com:9443`. Passkeys are bound to its host
     /// name. Empty: the host each browser connects to.
@@ -449,6 +453,7 @@ impl Default for Settings {
             max_request_minutes: 8 * 60,
             siem: None,
             oidc: None,
+            ldap: None,
             console_url: String::new(),
             two_person_approval: false,
             lockdown_lan: Vec::new(),
