@@ -81,8 +81,22 @@ step "kernel and SSH hardening"
 install -m 0644 "$here/sysctl/90-zentrust.conf" /etc/sysctl.d/90-zentrust.conf
 sysctl -q --system
 if command -v sshd >/dev/null; then
-  install -m 0644 "$here/ssh/90-zentrust.conf" /etc/ssh/sshd_config.d/90-zentrust.conf
-  sshd -t
+  # Keep only the key exchanges this OpenSSH has (ML-KEM needs 9.9 or later;
+  # Ubuntu 24.04 has 9.6), and never leave a file sshd rejects: a later
+  # restart would then lock everyone out.
+  supported=$(ssh -Q kex 2>/dev/null || true)
+  kex=""
+  for k in $(sed -n 's/^KexAlgorithms //p' "$here/ssh/90-zentrust.conf" | tr ',' ' '); do
+    if grep -qxF "$k" <<<"$supported"; then kex="$kex,$k"; fi
+  done
+  [[ -n $kex ]] || { echo "this OpenSSH supports none of the key exchanges in ssh/90-zentrust.conf" >&2; exit 1; }
+  sed "s/^KexAlgorithms .*/KexAlgorithms ${kex#,}/" "$here/ssh/90-zentrust.conf" >/etc/ssh/sshd_config.d/90-zentrust.conf
+  chmod 0644 /etc/ssh/sshd_config.d/90-zentrust.conf
+  if ! sshd -t; then
+    rm -f /etc/ssh/sshd_config.d/90-zentrust.conf
+    echo "sshd rejected the hardened settings; they were removed and SSH is unchanged" >&2
+    exit 1
+  fi
   # Ubuntu starts sshd on demand (ssh.socket): reload only a running one,
   # because reloading a stopped service fails.
   systemctl try-reload-or-restart ssh
