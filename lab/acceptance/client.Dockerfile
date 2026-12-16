@@ -3,7 +3,10 @@
 # with the same arguments as zentrust-node.service.
 FROM ubuntu:26.04
 ENV DEBIAN_FRONTEND=noninteractive
-RUN apt-get update \
+# APT_MIRROR (optional): another Ubuntu mirror, e.g. the CI runner's.
+ARG APT_MIRROR=
+RUN if [ -n "$APT_MIRROR" ]; then sed -i "s#^URIs: .*#URIs: $APT_MIRROR#" /etc/apt/sources.list.d/ubuntu.sources; fi \
+ && apt-get update \
  && apt-get install -y --no-install-recommends iproute2 iputils-ping nftables python3 ca-certificates \
  && rm -rf /var/lib/apt/lists/*
 COPY zentrust-node.deb /tmp/zentrust-node.deb

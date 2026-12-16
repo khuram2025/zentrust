@@ -26,7 +26,7 @@ up() {
   local ctx; ctx=$(mktemp -d)
   cp "$(dirname "$0")/client.Dockerfile" "$ctx/Dockerfile"
   cp "$deb" "$ctx/zentrust-node.deb"
-  docker build -q -t "$IMG" "$ctx" >/dev/null
+  docker build -q --build-arg APT_MIRROR="${ZT_LAB_APT_MIRROR:-}" -t "$IMG" "$ctx" >/dev/null
   rm -rf "$ctx"
   local side wan lan
   for side in a b; do

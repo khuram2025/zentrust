@@ -88,6 +88,26 @@ def install_node(n, where):
     return got
 
 
+def owner_signs_in():
+    """The owner signs in as a person does, with the password and a code from
+    the authenticator set up before the upgrade; without a code the sign-in
+    is refused. A code is single use, so a code already spent waits for the
+    next time step."""
+    pw = open(A.PW_FILE).read().strip()
+    seed = open(os.path.join(A.SECRETS, "admin.totp")).read().strip()
+    s, _ = A.Api().call("POST", "/api/login", {"username": "admin", "password": pw})
+    if s != 401:
+        raise RuntimeError(f"the owner signed in without an authenticator code ({s})")
+    last = None
+    for _ in range(3):
+        s, me = A.Api().call("POST", "/api/login", {"username": "admin", "password": pw, "totp": A.totp(seed)})
+        if s == 200 and isinstance(me, dict) and me.get("mfa_ok"):
+            return "password and the same authenticator: signed in; without a code: refused"
+        last = (s, me)
+        time.sleep(31 - int(time.time()) % 30)
+    raise RuntimeError(f"the owner could not sign in with the authenticator: {last}")
+
+
 def identity():
     """What must survive an upgrade or a rollback."""
     api = ctx["api"]
@@ -95,23 +115,45 @@ def identity():
         "sudo -u zentrust env ZT_TPM=device:/dev/tpmrm0 zt-controller pin --state-dir /var/lib/zentrust --name 203.0.113.10 2>/dev/null"
     ).stdout.strip()
     devices = sorted((d["id"], d["name"], d["state"], d.get("overlay_ip")) for d in api.ok("GET", "/api/devices"))
-    users = sorted(u["username"] for u in api.ok("GET", "/api/users"))
+    users = sorted((u["username"], u.get("role")) for u in api.ok("GET", "/api/users"))
     chain = api.ok("GET", "/api/audit/verify")
-    return {"pin": pin, "devices": devices, "users": users, "audit": chain}
+    settings = api.ok("GET", "/api/settings")
+    # the access rules as an administrator wrote them (fields every version has)
+    rules = sorted((r["id"], r["name"], tuple(r["src"]), tuple(r["dst"]), tuple(r["ports"]), r.get("enabled", True))
+                   for r in api.ok("GET", "/api/rules"))
+    return {"pin": pin, "devices": devices, "users": users, "audit": chain, "settings": settings, "rules": rules,
+            "owner": owner_signs_in() if os.path.exists(os.path.join(A.SECRETS, "admin.totp")) else None}
 
 
-def same_identity(before, after):
+def same_identity(before, after, to_newer=True):
+    """to_newer: after runs the same or a newer version than before (an
+    upgrade, or forward again), so it must still have every setting before
+    had; a rollback to an older version may show fewer."""
     if after["pin"] != before["pin"]:
         raise RuntimeError("the controller pin changed")
     if after["devices"] != before["devices"]:
         raise RuntimeError(f"devices changed: {before['devices']} -> {after['devices']}")
     if after["users"] != before["users"]:
-        raise RuntimeError("users changed")
+        raise RuntimeError(f"users or their roles changed: {before['users']} -> {after['users']}")
     if after["audit"].get("broken_at") is not None:
         raise RuntimeError(f"audit chain broken at {after['audit']['broken_at']}")
     if after["audit"]["entries"] < before["audit"]["entries"]:
         raise RuntimeError("audit entries were lost")
-    return {"pin": "unchanged", "devices_kept": len(after["devices"]), "users_kept": len(after["users"]),
+    # settings both versions know must be the same (a newer version may add
+    # settings with their defaults; an older one does not show those)
+    common = sorted(set(before["settings"]) & set(after["settings"]))
+    changed = [k for k in common if before["settings"][k] != after["settings"][k]]
+    dropped = sorted(set(before["settings"]) - set(after["settings"])) if to_newer else []
+    if changed or dropped or not common:
+        raise RuntimeError(f"settings changed: {changed}, dropped: {dropped}, in common: {len(common)}")
+    if after["rules"] != before["rules"]:
+        raise RuntimeError(f"access rules changed: {before['rules']} -> {after['rules']}")
+    if before["owner"] and not after["owner"]:
+        raise RuntimeError("no owner sign-in check after the change")
+    return {"pin": "unchanged", "devices_kept": len(after["devices"]),
+            "users_kept": f"{len(after['users'])}, same roles",
+            "settings": f"{len(common)} unchanged" + ("" if to_newer else " (those the older version knows)"),
+            "rules_kept": len(after["rules"]), "owner": after["owner"] or "not set up yet",
             "audit_entries": f"{before['audit']['entries']} -> {after['audit']['entries']}, chain intact"}
 
 
@@ -373,7 +415,7 @@ def rollback_appliance():
     else:
         got, secs = install_controller("base")
         how = "apt (no database migration between the versions)"
-    kept = same_identity(before, identity())
+    kept = same_identity(before, identity(), to_newer=False)
     t = A.wait("a (NEXT) and b (BASE) talk", lambda: A.pings("a", "b", 1), 90, 2)
     wait_direct("a", "b", 90)
     both_ways("a", "b")
@@ -427,12 +469,15 @@ def rollback_client():
 
 @step("forward again: appliance and all clients to NEXT")
 def forward_again():
+    # the state a real appliance ends in after a rollback and a new upgrade
+    before = identity()
     got, secs = install_controller("next")
+    kept = same_identity(before, identity())
     vers = {n: install_node(n, "next") for n in ("a", "b", "c")}
     A.wait("a reaches b", lambda: A.pings("a", "b", 1), 60, 1)
     wait_direct("a", "b", 90)
     both_ways("a", "b")
-    return {"appliance": got, "clients": vers, "back_after_seconds": secs}
+    return {"appliance": got, "clients": vers, "back_after_seconds": secs, **kept}
 
 
 @step("health checks: NEXT clients run the newer kinds and report them")
