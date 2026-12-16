@@ -72,16 +72,27 @@ try {
   $rc = Msi @('/x', $Base, '/qn')
   Check 'clean up' ($rc -eq 0) "exit $rc"
 
-  # 3. the gap: BASE did not save its arguments, so an upgrade without them
-  # falls back to the TPM default
+  # 3. an upgrade WITHOUT passing the arguments. What is right depends on
+  # BASE: from 0.0.3 the installer saves them, so the upgrade must keep the
+  # no-TPM setting; 0.0.1 did not save them, so the upgrade falls back to the
+  # TPM default (the documented gap: pass them again).
   $rc = Msi @('/i', $Base, '/qn', "ZT_SERVICE_ARGS=`"$noTpm`"")
   Check 'install BASE without a TPM (again)' ($rc -eq 0 -and (Wait-Running)) "exit $rc"
+  $baseSaved = (Get-ItemProperty 'HKLM:\SOFTWARE\ZenTrust' -ErrorAction SilentlyContinue).ServiceArgs
   $rc = Msi @('/i', $Next, '/qn', '/l*v', "$Out\upgrade-noargs.log")
   $a = SvcArgs
-  Note 'upgrade from BASE without passing the arguments' "exit $rc; service $((Get-Service ZenTrust -ErrorAction SilentlyContinue).Status); arguments now: $a"
-  # either the TPM default is installed, or the upgrade fails because the
-  # service cannot start with it and BASE stays: both mean "pass them again"
-  Check 'documented gap: an upgrade from BASE without the arguments does not keep the no-TPM setting' (($a -match '--tpm platform') -or ($rc -ne 0)) "exit $rc; $a"
+  Note 'upgrade from BASE without passing the arguments' "BASE $baseVersion saved: '$baseSaved'; exit $rc; service $((Get-Service ZenTrust -ErrorAction SilentlyContinue).Status); arguments now: $a"
+  if ($baseSaved -eq $noTpm) {
+    $saved = (Get-ItemProperty 'HKLM:\SOFTWARE\ZenTrust' -ErrorAction SilentlyContinue).ServiceArgs
+    Check 'BASE saved its arguments: an upgrade without them keeps the no-TPM setting' ($rc -eq 0 -and (Wait-Running) -and ($a -match [regex]::Escape($noTpm)) -and ($a -notmatch '--tpm platform') -and $saved -eq $noTpm) "exit $rc; $a; saved '$saved'"
+    Check 'client binary is NEXT after the upgrade without arguments' ((& 'C:\Program Files\ZenTrust\zt-node.exe' --version) -match [regex]::Escape($p.DisplayVersion)) $p.DisplayVersion
+  } elseif (-not $baseSaved) {
+    # either the TPM default is installed, or the upgrade fails because the
+    # service cannot start with it and BASE stays: both mean "pass them again"
+    Check 'documented gap (BASE saved nothing): an upgrade without the arguments does not keep the no-TPM setting' (($a -match '--tpm platform') -or ($rc -ne 0)) "exit $rc; $a"
+  } else {
+    Check 'BASE saved the arguments it was given' $false "saved '$baseSaved', given '$noTpm'"
+  }
   foreach ($m in @($Next, $Base)) { Msi @('/x', $m, '/qn') | Out-Null }
 } finally {
   $results | Set-Content "$Out\results.md"

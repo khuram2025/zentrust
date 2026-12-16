@@ -5,7 +5,8 @@ name: upgrade check
 # is upgraded to. Run it from the Actions tab with the two run ids; on a
 # pull request that changes the check itself it uses the defaults below
 # (BASE run 25, commit 0259d191, 0.0.1, the staged pilot build; NEXT run 37,
-# commit 931177a, 0.0.3).
+# commit 931177a, 0.0.3). The Windows check knows both baseline generations:
+# 0.0.1 did not save the service arguments, 0.0.3 and later do.
 
 on:
   workflow_dispatch:
