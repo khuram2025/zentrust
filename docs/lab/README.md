@@ -96,6 +96,27 @@ Each was invisible to unit tests and CI before the lab:
     rejected file in place: the next sshd restart would have locked
     everyone out. Now filtered by what the local OpenSSH supports.
 11. `sshd -t` failed on machines where sshd had not run yet (`ssh.socket`).
+12. The VMware pilot installer hung on Ubuntu 26.04: with sudo-rs, a
+    background `sudo -n true` keepalive took the terminal from the
+    installer's sudo session and apt-get stopped for good. It now runs one
+    foreground sudo for the whole privileged part.
+13. The pilot installer's 10-minute access safety net could fire while a slow
+    install was still downloading packages, after which the new firewall was
+    applied with no safety net left. It is now 60 minutes during the install
+    and re-armed for 10 minutes after it.
+
+## 3a. Pilot installer on a disposable VM
+
+`lab/vmware/install-lab.sh` (the step the owner runs on the VMware guest)
+was run end to end on a fresh Ubuntu 26.04 VM made by `appliance-vm.sh
+bare`, from an interactive SSH session with the passwords typed at the
+prompts: all 15 privileged checks passed (services, AppArmor enforce,
+default-drop firewall, keys-only SSH, the backup unit, opening the backup,
+restore into a scratch database with the owner present, no AppArmor
+denials). A new SSH connection then ran `confirm-ssh.sh` and the safety net
+stood down. In the earlier run (bug 13) the safety net fired on its own and
+restored the saved firewall and SSH settings. The owner's password was in no
+results file or log the installer wrote.
 
 ## 4. VMware pilot
 
