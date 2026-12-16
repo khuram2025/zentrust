@@ -1,10 +1,14 @@
 # AppArmor profile for the ZenTrust controller. Enforced by default on the
-# appliance; a violation is logged as apparmor="DENIED" in the kernel log.
+# appliance; a violation is logged as apparmor="DENIED" in the audit log
+# (/var/log/audit/audit.log; the kernel log when auditd is not running).
+# attach_disconnected: systemd's sandbox (ProtectSystem, PrivateTmp) gives
+# the service its own mount namespace, where paths such as the PostgreSQL
+# socket look disconnected; without the flag every connect is refused.
 abi <abi/3.0>,
 
 include <tunables/global>
 
-profile zt-controller /usr/bin/zt-controller flags=(enforce) {
+profile zt-controller /usr/bin/zt-controller flags=(enforce, attach_disconnected) {
   include <abstractions/base>
   include <abstractions/nameservice>
   include <abstractions/ssl_certs>

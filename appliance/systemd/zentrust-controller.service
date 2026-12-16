@@ -19,6 +19,7 @@ TimeoutStopSec=15s
 StateDirectory=zentrust
 StateDirectoryMode=0700
 ConfigurationDirectory=zentrust
+ConfigurationDirectoryMode=0750
 UMask=0077
 
 # Only binding ports below 1024 (443 for devices) is allowed; nothing else.

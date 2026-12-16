@@ -10,7 +10,7 @@ root=$(cd "$(dirname "$0")/../.." && pwd)
 out=$(realpath -m "${1:-$root/dist}")
 version=$(sed -n 's/^version = "\(.*\)"/\1/p' "$root/Cargo.toml" | head -1)
 arch=$(dpkg --print-architecture)
-bin="$root/target/release"
+bin="${CARGO_TARGET_DIR:-$root/target}/release"
 for b in zt-controller zt-node; do
   [[ -x $bin/$b ]] || { echo "missing $bin/$b: cargo build --release --features tpm -p zt-controller -p zt-node" >&2; exit 1; }
 done
@@ -97,9 +97,8 @@ if [ "$1" = configure ]; then
     --home /var/lib/zentrust --no-create-home --shell /usr/sbin/nologin zentrust
   getent group tss >/dev/null && adduser zentrust tss >/dev/null || true
   install -d -m 0750 -o root -g zentrust /etc/zentrust
-  if [ ! -f /etc/zentrust/controller.env ]; then
-    install -m 0640 -o root -g zentrust /usr/share/zentrust/controller.env.example /etc/zentrust/controller.env
-  fi
+  # /etc/zentrust/controller.env is written by appliance/install.sh with this
+  # appliance's name and addresses; until then the service does not start.
   if command -v apparmor_parser >/dev/null && [ -d /sys/kernel/security/apparmor ]; then
     apparmor_parser -r -W /etc/apparmor.d/usr.bin.zt-controller || true
   fi

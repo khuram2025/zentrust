@@ -5,7 +5,7 @@ abi <abi/3.0>,
 
 include <tunables/global>
 
-profile zt-node /usr/bin/zt-node flags=(enforce) {
+profile zt-node /usr/bin/zt-node flags=(enforce, attach_disconnected) {
   include <abstractions/base>
   include <abstractions/nameservice>
   include <abstractions/ssl_certs>

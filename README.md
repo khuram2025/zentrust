@@ -4,13 +4,12 @@ On-premises zero trust mesh networking: a self-hosted controller appliance and
 Rust clients that build direct WireGuard tunnels between devices, with a relay
 for networks where a direct path is impossible. No vendor cloud.
 
-**Status: Phase 3 (appliance and clients).** On top of the Phase 2 zero
-trust controls: a hardened Ubuntu appliance image, controller keys sealed to
-the TPM, Debian packages, signed client updates, encrypted backups with a
-warm standby, and Windows (service, TPM-sealed keys, MSI) and macOS (launch
-daemon, pkg) clients. It has
-not been through an external security review yet; see
-[the threat model](docs/spec/threat-model.md) for what is and is not covered.
+**Status: every planned phase is built (Phases 0 to 4); this is a lab candidate.**
+Not yet production ready: it has not had an independent security review or
+penetration test, release artifacts are not code-signed, and TPM sealing has
+been tested on software TPMs only. See [the threat model](docs/spec/threat-model.md)
+for what is and is not covered, and [the lab report](docs/lab/README.md) for
+what was verified where (build only, simulated, or on real machines).
 
 ## What works today
 
