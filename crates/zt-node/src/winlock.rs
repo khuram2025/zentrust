@@ -435,12 +435,15 @@ pub fn kill_switch_active() -> bool {
     }
 }
 
-/// Removes the kill switch filters.
-pub fn kill_switch_off() {
+/// Removes the kill switch filters. Returns false if they could not be
+/// removed.
+pub fn kill_switch_off() -> bool {
     #[cfg(windows)]
     if let Err(e) = replace(KILL_SWITCH_KEYS, &[], true) {
         tracing::warn!(error = %e, "could not remove the kill switch filters");
+        return false;
     }
+    true
 }
 
 /// This program, for the filters that let the client through.

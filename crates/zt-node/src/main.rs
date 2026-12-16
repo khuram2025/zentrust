@@ -758,8 +758,18 @@ async fn cli(args: Args) -> Result<()> {
                 Ok(())
             }
             LockdownCmd::Off => {
-                lockdown::kill_switch_off(&args.state_dir);
-                lockdown::lan_off();
+                let kill = lockdown::kill_switch_off(&args.state_dir);
+                let lan = lockdown::lan_off();
+                if !(kill && lan) {
+                    anyhow::bail!(
+                        "could not remove the {} ({NEEDS})",
+                        match (kill, lan) {
+                            (false, false) => "kill switch and the LAN lockdown",
+                            (false, true) => "kill switch",
+                            _ => "LAN lockdown",
+                        }
+                    );
+                }
                 println!("kill switch and LAN lockdown off");
                 Ok(())
             }
