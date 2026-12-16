@@ -276,6 +276,8 @@ pub async fn recompute(app: &App) -> anyhow::Result<Option<i64>> {
                 &settings.dns_domain,
             ),
         });
+        // Everything that goes into the map below must be in this hash, or a
+        // change to it waits until the current map is half expired.
         let content = {
             let mut h = Sha256::new();
             h.update(
@@ -288,6 +290,7 @@ pub async fn recompute(app: &App) -> anyhow::Result<Option<i64>> {
                     &dns,
                     &update,
                     lock_chain.len(),
+                    lockdowns.get(id),
                 ))
                 .unwrap_or_default(),
             );

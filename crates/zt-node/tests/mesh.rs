@@ -954,13 +954,21 @@ async fn signed_client_update_is_offered_and_staged() {
     })
     .await;
 
-    let package = b"pretend this is zentrust-node_9.0.0.deb".to_vec();
+    // the client only installs its own platform's installer kind
+    let kind = zt_wire::update::kind_for(&this_platform()).expect("a supported platform");
+    let ext = match kind {
+        Kind::Deb => "deb",
+        Kind::Msi => "msi",
+        Kind::Pkg => "pkg",
+        Kind::Rpm => "rpm",
+    };
+    let package = format!("pretend this is zentrust-node_9.0.0.{ext}").into_bytes();
     let manifest = |version: &str| Manifest {
         product: "zt-node".into(),
         platform: this_platform(),
         version: version.into(),
-        kind: Kind::Deb,
-        file_name: "zentrust-node.deb".into(),
+        kind,
+        file_name: format!("zentrust-node.{ext}"),
         sha256: hex(&sha2::Sha256::digest(&package)),
         size: package.len() as u64,
         released_at: 0,
@@ -1002,7 +1010,7 @@ async fn signed_client_update_is_offered_and_staged() {
         staging.join("pending").exists()
     })
     .await;
-    let staged = staging.join(format!("zentrust-{}.deb", m.sha256));
+    let staged = staging.join(format!("zentrust-{}.{ext}", m.sha256));
     assert_eq!(std::fs::read(&staged).unwrap(), package);
 
     // a file altered on the controller is refused by the device
