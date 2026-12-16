@@ -108,6 +108,45 @@ jobs:
       - run: npm audit --audit-level=high
       - run: npm run build
 
+  console-e2e:
+    name: console end to end (Chromium)
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_USER: zentrust
+          POSTGRES_PASSWORD: zentrust
+          POSTGRES_DB: postgres
+        ports: ["5432:5432"]
+        options: >-
+          --health-cmd "pg_isready -U zentrust" --health-interval 5s
+          --health-timeout 5s --health-retries 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - run: rustup show active-toolchain || rustup toolchain install
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo build --locked -p zt-controller -p zt-node
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: console/package-lock.json
+      - working-directory: console
+        run: |
+          npm ci
+          npm run build
+          npm install --no-save playwright@1.63.0
+          npx playwright install --with-deps chromium
+      - run: console/e2e/run.sh
+      - if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: console-e2e-screenshots
+          path: console/e2e-out/
+
   build-other-platforms:
     name: build ${{ matrix.os }}
     strategy:

@@ -9,7 +9,7 @@ use crate::server::{PeerIdentity, RemoteAddr};
 use crate::util::{now, valid_display_name};
 use axum::extract::State;
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
-use axum::response::Response;
+use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Extension, Json, Router};
 use futures_util::{SinkExt, StreamExt};
@@ -17,16 +17,17 @@ use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::mpsc;
-use tracing::{debug, info};
+use tracing::{debug, info, warn};
 use uuid::Uuid;
 use zt_wire::control::{
-    ControllerMsg, DeviceMsg, DeviceState, EnrolMethod, EnrolRequest, EnrolResponse,
+    ControllerMsg, DeviceMsg, DeviceState, EnrolMethod, EnrolPending, EnrolRequest, EnrolResponse,
     PROTOCOL_VERSION,
 };
 
 pub fn router(app: Arc<App>) -> Router {
     Router::new()
         .route("/v1/enrol", post(enrol))
+        .route("/v1/enrol/poll", post(enrol_poll))
         .route("/v1/connect", get(connect))
         .route("/v1/health", get(|| async { "ok" }))
         .with_state(app)
@@ -44,12 +45,12 @@ fn parse_setup_key(s: &str) -> Option<(Uuid, Vec<u8>)> {
 }
 
 /// Who the enrolment is for, once credentials check out.
-struct Enrollee {
-    user: Option<Uuid>,
-    tags: Vec<String>,
-    setup_key: Option<Uuid>,
-    approved: bool,
-    actor: Actor,
+pub(crate) struct Enrollee {
+    pub user: Option<Uuid>,
+    pub tags: Vec<String>,
+    pub setup_key: Option<Uuid>,
+    pub approved: bool,
+    pub actor: Actor,
 }
 
 async fn check_setup_key(app: &App, key: &str) -> ApiResult<Enrollee> {
@@ -180,7 +181,7 @@ async fn enrol(
     Extension(PeerIdentity(identity)): Extension<PeerIdentity>,
     Extension(RemoteAddr(remote)): Extension<RemoteAddr>,
     Json(req): Json<EnrolRequest>,
-) -> ApiResult<Json<EnrolResponse>> {
+) -> ApiResult<Response> {
     if !app.enrol_limit.allow(&remote.ip()) {
         return Err(ApiError::too_many());
     }
@@ -200,6 +201,11 @@ async fn enrol(
     }
     let settings = db::settings(&app.db).await?;
     let who = match &req.auth {
+        EnrolMethod::Browser => {
+            return start_browser_enrolment(&app, &identity, &req, &remote.ip().to_string())
+                .await
+                .map(|p| (axum::http::StatusCode::ACCEPTED, Json(p)).into_response());
+        }
         EnrolMethod::SetupKey { key } => check_setup_key(&app, key).await?,
         EnrolMethod::Password {
             username,
@@ -226,6 +232,38 @@ async fn enrol(
             }
         }
     };
+    let r = create_device(
+        &app,
+        &identity,
+        &NewDevice {
+            name: req.name.clone(),
+            os: req.os.clone(),
+            wg_key: req.wg_key,
+            disco_key: req.disco_key,
+        },
+        who,
+        &remote.ip().to_string(),
+    )
+    .await?;
+    Ok(Json(r).into_response())
+}
+
+/// What a device brings to enrolment besides its identity.
+pub(crate) struct NewDevice {
+    pub name: String,
+    pub os: String,
+    pub wg_key: zt_wire::Key32,
+    pub disco_key: zt_wire::Key32,
+}
+
+/// Creates the device row, allocating an overlay address.
+pub(crate) async fn create_device(
+    app: &App,
+    identity: &zt_wire::Key32,
+    req: &NewDevice,
+    who: Enrollee,
+    from: &str,
+) -> ApiResult<EnrolResponse> {
     // allocate an address; retry if another enrolment took it first
     let id = Uuid::new_v4();
     let mut ip = None;
@@ -280,13 +318,13 @@ async fn enrol(
         &id.to_string(),
         serde_json::json!({
             "name": req.name, "os": req.os, "ip": ip.to_string(),
-            "setup_key": who.setup_key, "approved": who.approved, "from": remote.ip().to_string(),
+            "setup_key": who.setup_key, "approved": who.approved, "from": from,
         }),
     )
     .await?;
     info!(device = %req.name, %ip, approved = who.approved, "device enrolled");
     app.hub.mark_dirty();
-    Ok(Json(EnrolResponse {
+    Ok(EnrolResponse {
         device_id: id,
         overlay_ip: ip,
         overlay_net: app.cfg.overlay_net,
@@ -296,7 +334,107 @@ async fn enrol(
             DeviceState::Pending
         },
         map_key: zt_wire::control::public_key(&app.keys.map_key),
-    }))
+    })
+}
+
+const CODE_ALPHABET: &[u8] = b"ABCDEFGHJKLMNPQRSTUVWXYZ23456789";
+const BROWSER_ENROL_TTL: i64 = 15 * 60;
+
+/// A code that is easy to read out: `XXXX-XXXX` from 32 unambiguous
+/// characters, 40 bits.
+fn new_code() -> String {
+    let r = crate::util::random::<8>();
+    let c: String = r
+        .iter()
+        .map(|b| CODE_ALPHABET[usize::from(*b) % 32] as char)
+        .collect();
+    format!("{}-{}", &c[..4], &c[4..])
+}
+
+async fn start_browser_enrolment(
+    app: &App,
+    identity: &zt_wire::Key32,
+    req: &EnrolRequest,
+    from: &str,
+) -> ApiResult<EnrolPending> {
+    let t = now();
+    sqlx::query("DELETE FROM enrol_requests WHERE expires_at < $1 OR identity_key = $2")
+        .bind(t - 3600)
+        .bind(&identity.0[..])
+        .execute(&app.db)
+        .await?;
+    let code = new_code();
+    let expires_at = t + BROWSER_ENROL_TTL;
+    sqlx::query("INSERT INTO enrol_requests (code, identity_key, wg_key, disco_key, name, os, from_addr, created_at, expires_at) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)")
+        .bind(&code)
+        .bind(&identity.0[..])
+        .bind(&req.wg_key.0[..])
+        .bind(&req.disco_key.0[..])
+        .bind(&req.name)
+        .bind(&req.os)
+        .bind(from)
+        .bind(t)
+        .bind(expires_at)
+        .execute(&app.db)
+        .await?;
+    info!(device = %req.name, %code, "browser enrolment started");
+    Ok(EnrolPending {
+        code,
+        expires_at: expires_at as u64,
+    })
+}
+
+/// The device asks whether a user has claimed it yet.
+async fn enrol_poll(
+    State(app): State<Arc<App>>,
+    Extension(PeerIdentity(identity)): Extension<PeerIdentity>,
+) -> ApiResult<Response> {
+    let identity = identity.ok_or_else(|| ApiError::unauthorized("device certificate required"))?;
+    let row: Option<(String, i64, Option<Uuid>, bool)> = sqlx::query_as(
+        "SELECT code, expires_at, device_id, denied FROM enrol_requests WHERE identity_key = $1",
+    )
+    .bind(&identity.0[..])
+    .fetch_optional(&app.db)
+    .await?;
+    let (code, expires_at, device, denied) = row.ok_or_else(ApiError::not_found)?;
+    if denied {
+        return Err(ApiError::forbidden("the enrolment was refused"));
+    }
+    if let Some(id) = device {
+        let d = db::device(&app.db, id)
+            .await?
+            .ok_or_else(ApiError::not_found)?;
+        sqlx::query("DELETE FROM enrol_requests WHERE identity_key = $1")
+            .bind(&identity.0[..])
+            .execute(&app.db)
+            .await?;
+        return Ok(Json(EnrolResponse {
+            device_id: d.id,
+            overlay_ip: d.ip(),
+            overlay_net: app.cfg.overlay_net,
+            state: if d.state == "approved" {
+                DeviceState::Approved
+            } else {
+                DeviceState::Pending
+            },
+            map_key: zt_wire::control::public_key(&app.keys.map_key),
+        })
+        .into_response());
+    }
+    if expires_at <= now() {
+        return Err(ApiError::new(
+            axum::http::StatusCode::GONE,
+            "the code expired; enrol again",
+        ));
+    }
+    Ok((
+        axum::http::StatusCode::ACCEPTED,
+        Json(EnrolPending {
+            code,
+            expires_at: expires_at as u64,
+        }),
+    )
+        .into_response())
 }
 
 async fn connect(
@@ -337,6 +475,108 @@ fn clean(mut c: Vec<SocketAddr>) -> Vec<SocketAddr> {
     c
 }
 
+/// Stores the client version and the subnet routes the device offers. New
+/// routes wait for an administrator; a route the device stops offering stops
+/// being used at once.
+async fn record_hello(
+    app: &App,
+    id: Uuid,
+    client_version: &str,
+    routes: &[zt_policy::Ipv4Net],
+) -> anyhow::Result<()> {
+    let mut routes: Vec<String> = routes
+        .iter()
+        .filter(|r| r.prefix_len() >= 8)
+        .map(|r| r.to_string())
+        .collect();
+    routes.sort();
+    routes.dedup();
+    routes.truncate(64);
+    let mut v = client_version.to_string();
+    v.truncate(32);
+    let before: Option<Vec<String>> =
+        sqlx::query_scalar("SELECT advertised_routes FROM devices WHERE id = $1")
+            .bind(id)
+            .fetch_optional(&app.db)
+            .await?;
+    sqlx::query("UPDATE devices SET client_version = $2, advertised_routes = $3 WHERE id = $1")
+        .bind(id)
+        .bind(&v)
+        .bind(&routes)
+        .execute(&app.db)
+        .await?;
+    if before.as_ref() != Some(&routes) {
+        crate::audit::record(
+            &app.db,
+            &crate::audit::Actor::Device(id),
+            "device.routes_advertised",
+            &id.to_string(),
+            serde_json::json!({ "routes": routes }),
+        )
+        .await?;
+        app.hub.mark_dirty();
+    }
+    Ok(())
+}
+
+/// Stores posture results. Policy is recomputed only when a pass turns into
+/// a fail or back.
+async fn record_posture(
+    app: &App,
+    id: Uuid,
+    mut results: Vec<zt_wire::control::PostureResult>,
+) -> anyhow::Result<()> {
+    results.truncate(64);
+    for r in &mut results {
+        r.name.truncate(64);
+        if r.detail.len() > 256 {
+            let mut cut = 256;
+            while !r.detail.is_char_boundary(cut) {
+                cut -= 1;
+            }
+            r.detail.truncate(cut);
+        }
+    }
+    let prev: Option<(serde_json::Value, Option<i64>)> =
+        sqlx::query_as("SELECT posture, posture_at FROM devices WHERE id = $1")
+            .bind(id)
+            .fetch_optional(&app.db)
+            .await?;
+    let passing = |v: &[zt_wire::control::PostureResult]| -> Vec<(String, bool)> {
+        let mut p: Vec<_> = v.iter().map(|r| (r.name.clone(), r.ok)).collect();
+        p.sort();
+        p
+    };
+    let before: Vec<zt_wire::control::PostureResult> = prev
+        .as_ref()
+        .and_then(|(v, _)| serde_json::from_value(v.clone()).ok())
+        .unwrap_or_default();
+    sqlx::query("UPDATE devices SET posture = $2, posture_at = $3 WHERE id = $1")
+        .bind(id)
+        .bind(serde_json::to_value(&results)?)
+        .bind(crate::util::now())
+        .execute(&app.db)
+        .await?;
+    let was_stale = prev.is_none_or(|(_, at)| at.is_none());
+    if was_stale || passing(&before) != passing(&results) {
+        let failed: Vec<&str> = results
+            .iter()
+            .filter(|r| !r.ok)
+            .map(|r| r.name.as_str())
+            .collect();
+        crate::audit::record(
+            &app.db,
+            &crate::audit::Actor::Device(id),
+            "device.posture",
+            &id.to_string(),
+            serde_json::json!({ "failed": failed }),
+        )
+        .await?;
+        app.hub.mark_dirty();
+    }
+    Ok(())
+}
+
 async fn session(app: Arc<App>, id: Uuid, socket: WebSocket) {
     let (mut sink, mut stream) = socket.split();
     let hello = tokio::time::timeout(Duration::from_secs(10), stream.next()).await;
@@ -346,9 +586,13 @@ async fn session(app: Arc<App>, id: Uuid, socket: WebSocket) {
                 version,
                 candidates,
                 client_version,
+                routes,
                 ..
             }) if version == PROTOCOL_VERSION => {
                 debug!(device = %id, %client_version, "device connected");
+                if let Err(e) = record_hello(&app, id, &client_version, &routes).await {
+                    warn!(device = %id, error = %e, "could not record device details");
+                }
                 clean(candidates)
             }
             _ => {
@@ -381,6 +625,11 @@ async fn session(app: Arc<App>, id: Uuid, socket: WebSocket) {
                     Some(Ok(Message::Text(t))) => match serde_json::from_str::<DeviceMsg>(&t) {
                         Ok(DeviceMsg::Candidates { candidates }) => {
                             app.hub.update_candidates(id, clean(candidates)).await;
+                        }
+                        Ok(DeviceMsg::Posture { results }) => {
+                            if let Err(e) = record_posture(&app, id, results).await {
+                                warn!(device = %id, error = %e, "could not record posture");
+                            }
                         }
                         Ok(DeviceMsg::Hello { .. }) | Err(_) => {
                             debug!(device = %id, "unexpected message; closing");

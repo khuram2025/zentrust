@@ -12,17 +12,24 @@
 //! directory (see [`keys`]).
 
 pub mod admin_api;
+pub mod admin_zt;
 pub mod audit;
 pub mod auth;
 pub mod db;
 pub mod device_api;
 pub mod error;
+pub mod httpc;
 pub mod hub;
 pub mod keys;
+pub mod oidc;
+pub mod policy;
 pub mod ratelimit;
+pub mod schedule;
 pub mod server;
+pub mod siem;
 pub mod testing;
 pub mod util;
+pub mod webauthn;
 
 use anyhow::{Context, Result};
 use axum::Router;
@@ -70,6 +77,7 @@ pub struct App {
     pub hub: hub::Hub,
     pub login_limit: ratelimit::Limiter<IpAddr>,
     pub enrol_limit: ratelimit::Limiter<IpAddr>,
+    pub oidc: oidc::Cache,
 }
 
 /// A running controller.
@@ -175,9 +183,11 @@ pub async fn start(cfg: Config) -> Result<Running> {
         hub: hub::Hub::new(),
         login_limit: ratelimit::Limiter::new(10, 10),
         enrol_limit: ratelimit::Limiter::new(20, 20),
+        oidc: oidc::Cache::default(),
     });
     let mut tasks = vec![
         tokio::spawn(hub::run(app.clone())),
+        tokio::spawn(siem::run(app.clone())),
         tokio::spawn(server::serve(
             device_l,
             device_tls,

@@ -31,3 +31,17 @@ pub fn valid_display_name(s: &str) -> bool {
     let n = s.chars().count();
     (1..=64).contains(&n) && s.chars().all(|c| !c.is_control()) && s.trim() == s
 }
+
+/// A DNS domain of letters, digits and dashes, such as `zt.internal`.
+pub fn valid_domain(s: &str) -> bool {
+    !s.is_empty()
+        && s.len() <= 200
+        && s.split('.').all(|l| {
+            !l.is_empty()
+                && l.len() <= 63
+                && !l.starts_with('-')
+                && !l.ends_with('-')
+                && l.chars()
+                    .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-')
+        })
+}

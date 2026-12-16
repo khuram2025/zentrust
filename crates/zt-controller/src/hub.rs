@@ -7,7 +7,7 @@
 //! hold the device in their map.
 
 use crate::App;
-use crate::db::{DeviceRow, Snapshot};
+use crate::policy;
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeSet, HashMap};
 use std::net::SocketAddr;
@@ -17,9 +17,9 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tokio::sync::{Mutex, Notify, mpsc};
 use tracing::{debug, info, warn};
 use uuid::Uuid;
-use zt_policy::{Device, Ipv4Net, compile};
+use zt_policy::{Ipv4Net, compile};
 use zt_wire::control::{
-    Access, ControllerMsg, MapPeer, NetworkMap, PeerEndpoints, RelayToken, SignedMap,
+    ControllerMsg, DnsConfig, MapPeer, NetworkMap, PeerEndpoints, RelayToken, SignedMap,
 };
 
 struct Conn {
@@ -124,7 +124,10 @@ impl Hub {
         if conns.get(&id).is_some_and(|c| c.conn_id == conn_id) {
             conns.remove(&id);
             // peers keep the device's last candidates; they age out on the
-            // peers themselves
+            // peers themselves. Recompute so that routes served by this
+            // device move to a connected gateway, if there is one.
+            drop(conns);
+            self.mark_dirty();
         }
     }
 
@@ -151,55 +154,52 @@ impl Hub {
     }
 }
 
-/// Runs the recompute loop until the process exits.
+/// Runs the recompute loop until the process exits. Besides changes, it
+/// wakes when a schedule, validity period or just-in-time grant starts or
+/// ends, and at least once a minute.
 pub async fn run(app: Arc<App>) {
-    let mut periodic = tokio::time::interval(Duration::from_secs(60));
-    periodic.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    let mut wait = Duration::from_secs(60);
     loop {
         tokio::select! {
             _ = app.hub.dirty.notified() => {
                 // let a burst of changes settle into one recompute
                 tokio::time::sleep(Duration::from_millis(100)).await;
             }
-            _ = periodic.tick() => {}
+            _ = tokio::time::sleep(wait) => {}
         }
-        if let Err(e) = recompute(&app).await {
-            warn!(error = %e, "policy recompute failed");
-            tokio::time::sleep(Duration::from_secs(1)).await;
-            app.hub.mark_dirty();
+        match recompute(&app).await {
+            Ok(next) => {
+                let now = unix_now() as i64;
+                wait = match next {
+                    Some(t) if t > now => Duration::from_secs((t - now) as u64 + 1),
+                    Some(_) => Duration::from_secs(1),
+                    None => Duration::from_secs(60),
+                }
+                .min(Duration::from_secs(60));
+            }
+            Err(e) => {
+                warn!(error = %e, "policy recompute failed");
+                tokio::time::sleep(Duration::from_secs(1)).await;
+                app.hub.mark_dirty();
+            }
         }
     }
 }
 
-fn policy_device(d: &DeviceRow, snap: &Snapshot) -> Device {
-    Device {
-        id: d.id,
-        ip: d.ip(),
-        user: d.user_id,
-        groups: d
-            .user_id
-            .and_then(|u| snap.groups_of.get(&u).cloned())
-            .unwrap_or_default(),
-        tags: d.tags.iter().cloned().collect(),
-        active: d.state == "approved",
-    }
-}
-
-/// Recompiles policy and pushes maps where needed.
-pub async fn recompute(app: &App) -> anyhow::Result<()> {
+/// Recompiles policy and pushes maps where needed. Returns the next time
+/// policy changes by itself.
+pub async fn recompute(app: &App) -> anyhow::Result<Option<i64>> {
     // Connections registered after this point may belong to devices the
     // snapshot below does not show yet; they are left for the next round,
     // which their registration has already requested.
     let first_unseen = app.hub.next_conn.load(Ordering::Relaxed);
     let snap = crate::db::snapshot(&app.db).await?;
     let settings = crate::db::settings(&app.db).await?;
-    let devices: Vec<Device> = snap
-        .devices
-        .values()
-        .map(|d| policy_device(d, &snap))
-        .collect();
-    let views = compile(&snap.rules, &devices);
     let now = unix_now();
+    let online: BTreeSet<Uuid> = app.hub.conns.lock().await.keys().copied().collect();
+    let inputs = policy::build(&snap, settings.posture_interval_secs, &online, now as i64);
+    let views = compile(&inputs.rules, &inputs.devices);
+    let labels = policy::dns_labels(&snap.devices);
     let ttl = settings.map_ttl_secs.max(60);
 
     let mut conns = app.hub.conns.lock().await;
@@ -240,34 +240,43 @@ pub async fn recompute(app: &App) -> anyhow::Result<()> {
             let Some(p) = snap.devices.get(pid) else {
                 continue;
             };
+            let mut allowed_ips = vec![Ipv4Net::host(p.ip())];
+            allowed_ips.extend(acc.routed_nets(p.ip()));
             peers.push(MapPeer {
                 id: p.id,
                 name: p.name.clone(),
                 wg_key: p.wg(),
                 disco_key: p.disco(),
                 overlay_ip: p.ip(),
-                allowed_ips: vec![Ipv4Net::host(p.ip())],
-                outbound: if acc.outbound.is_empty() {
-                    vec![]
-                } else {
-                    vec![Access {
-                        net: Ipv4Net::host(p.ip()),
-                        ports: acc.outbound.clone(),
-                    }]
-                },
-                inbound: if acc.inbound.is_empty() {
-                    vec![]
-                } else {
-                    vec![Access {
-                        net: Ipv4Net::host(dev.ip()),
-                        ports: acc.inbound.clone(),
-                    }]
-                },
+                allowed_ips,
+                outbound: acc.outbound.clone(),
+                inbound: acc.inbound.clone(),
             });
         }
+        let posture = policy::checks_for(&snap, dev);
+        let dns = settings.dns_enabled.then(|| DnsConfig {
+            domain: settings.dns_domain.clone(),
+            records: policy::dns_records(
+                &labels,
+                &snap,
+                *id,
+                view.peers.keys().copied(),
+                &settings.dns_domain,
+            ),
+        });
         let content = {
             let mut h = Sha256::new();
-            h.update(serde_json::to_vec(&(&peers, dev.ip(), &app.cfg.edges)).unwrap_or_default());
+            h.update(
+                serde_json::to_vec(&(
+                    &peers,
+                    dev.ip(),
+                    &app.cfg.edges,
+                    &posture,
+                    settings.posture_interval_secs,
+                    &dns,
+                ))
+                .unwrap_or_default(),
+            );
             let d: [u8; 32] = h.finalize().into();
             d
         };
@@ -286,6 +295,9 @@ pub async fn recompute(app: &App) -> anyhow::Result<()> {
             peers,
             edges: app.cfg.edges.clone(),
             relay_token: RelayToken::issue(&app.keys.map_key, &dev.wg(), expires_at),
+            posture,
+            posture_interval_secs: settings.posture_interval_secs,
+            dns,
         };
         let peer_ids: BTreeSet<Uuid> = map.peers.iter().map(|p| p.id).collect();
         let endpoints = ControllerMsg::Endpoints {
@@ -317,5 +329,5 @@ pub async fn recompute(app: &App) -> anyhow::Result<()> {
     for id in gone {
         conns.remove(&id);
     }
-    Ok(())
+    Ok(inputs.next_change)
 }

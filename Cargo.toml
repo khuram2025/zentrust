@@ -25,6 +25,8 @@ gotatun-crypto = { version = "0.1.0", default-features = false, features = ["rin
 zt-edge = { path = "crates/zt-edge" }
 
 anyhow = "1"
+jiff = "1"
+ring = "0.17"
 argon2 = "0.6"
 axum = { version = "0.8", features = ["ws"] }
 hmac = "0.13"

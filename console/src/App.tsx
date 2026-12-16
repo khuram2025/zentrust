@@ -10,18 +10,38 @@ import SetupKeys from "./pages/SetupKeys";
 import Audit from "./pages/Audit";
 import Settings from "./pages/Settings";
 import MyDevices from "./pages/MyDevices";
+import Posture from "./pages/Posture";
+import Requests from "./pages/Requests";
+import MyAccess from "./pages/MyAccess";
+import Account from "./pages/Account";
 
-type PageId = "overview" | "devices" | "users" | "rules" | "keys" | "audit" | "settings" | "mine";
+type PageId =
+  | "overview"
+  | "devices"
+  | "users"
+  | "rules"
+  | "posture"
+  | "requests"
+  | "keys"
+  | "audit"
+  | "settings"
+  | "mine"
+  | "access"
+  | "account";
 
 const PAGES: { id: PageId; label: string; admin: boolean }[] = [
   { id: "overview", label: "Overview", admin: true },
   { id: "devices", label: "Devices", admin: true },
   { id: "users", label: "Users and groups", admin: true },
   { id: "rules", label: "Access rules", admin: true },
+  { id: "posture", label: "Device health", admin: true },
+  { id: "requests", label: "Access requests", admin: true },
   { id: "keys", label: "Setup keys", admin: true },
   { id: "audit", label: "Audit trail", admin: true },
   { id: "settings", label: "Settings", admin: true },
   { id: "mine", label: "My devices", admin: false },
+  { id: "access", label: "Request access", admin: false },
+  { id: "account", label: "Sign-in and passkeys", admin: false },
 ];
 
 export default function App() {
@@ -75,7 +95,11 @@ export default function App() {
         {page === "keys" && <SetupKeys canEdit={can(me, "keys")} />}
         {page === "audit" && <Audit />}
         {page === "settings" && <Settings canEdit={can(me, "admins")} />}
+        {page === "posture" && <Posture canEdit={can(me, "rules")} />}
+        {page === "requests" && <Requests me={me} canDecide={can(me, "rules")} />}
         {page === "mine" && <MyDevices />}
+        {page === "access" && <MyAccess />}
+        {page === "account" && <Account me={me} />}
       </main>
     </div>
   );

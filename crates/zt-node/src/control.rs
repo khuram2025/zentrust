@@ -28,8 +28,8 @@ use zt_policy::Ipv4Net;
 use zt_tls::rustls::pki_types::ServerName;
 use zt_wire::Key32;
 use zt_wire::control::{
-    ControllerMsg, DeviceMsg, DeviceState, EnrolMethod, EnrolRequest, EnrolResponse,
-    PROTOCOL_VERSION, SignedMap,
+    ControllerMsg, DeviceMsg, DeviceState, EnrolMethod, EnrolPending, EnrolRequest, EnrolResponse,
+    NetworkMap, PROTOCOL_VERSION, PostureCheck, SignedMap,
 };
 
 /// What a device remembers about its enrolment. Not secret.
@@ -130,8 +130,37 @@ async fn tls_connect(url: &str, pin: &str, identity: &[u8; 32]) -> Result<TlsStr
     Ok(tls)
 }
 
+async fn post_json(
+    url: &str,
+    pin: &str,
+    identity: &[u8; 32],
+    path: &str,
+    body: Vec<u8>,
+) -> Result<(u16, Bytes)> {
+    let (host, port) = parse_url(url)?;
+    let tls = tls_connect(url, pin, identity).await?;
+    let (mut sender, conn) = hyper::client::conn::http1::handshake(TokioIo::new(tls)).await?;
+    tokio::spawn(conn);
+    let http = hyper::Request::post(path)
+        .header(hyper::header::HOST, format!("{host}:{port}"))
+        .header(hyper::header::CONTENT_TYPE, "application/json")
+        .body(Full::new(Bytes::from(body)))?;
+    let res = sender.send_request(http).await?;
+    let status = res.status().as_u16();
+    Ok((status, res.into_body().collect().await?.to_bytes()))
+}
+
+fn error_of(status: u16, bytes: &[u8]) -> String {
+    serde_json::from_slice::<serde_json::Value>(bytes)
+        .ok()
+        .and_then(|v| v.get("error").and_then(|e| e.as_str()).map(String::from))
+        .unwrap_or_else(|| format!("HTTP {status}"))
+}
+
 /// Enrols this device. `name`, `os` and the keys describe it; `auth` is a
-/// setup key or a user's credentials.
+/// setup key, a user's credentials, or [`EnrolMethod::Browser`], in which
+/// case `on_code` gets the code to show the user and this waits until a
+/// user claims the device in the console or the code expires.
 pub async fn enrol(
     url: &str,
     pin: &str,
@@ -139,6 +168,7 @@ pub async fn enrol(
     name: &str,
     os: &str,
     auth: EnrolMethod,
+    on_code: impl Fn(&EnrolPending),
 ) -> Result<Enrolment> {
     use gotatun_crypto::x25519::{PublicKey, StaticSecret};
     let wg_key = Key32(PublicKey::from(&StaticSecret::from(keys.wg_secret)).to_bytes());
@@ -150,24 +180,33 @@ pub async fn enrol(
         disco_key,
         auth,
     };
-    let (host, port) = parse_url(url)?;
-    let tls = tls_connect(url, pin, &keys.identity_secret).await?;
-    let (mut sender, conn) = hyper::client::conn::http1::handshake(TokioIo::new(tls)).await?;
-    tokio::spawn(conn);
-    let body = serde_json::to_vec(&req)?;
-    let http = hyper::Request::post("/v1/enrol")
-        .header(hyper::header::HOST, format!("{host}:{port}"))
-        .header(hyper::header::CONTENT_TYPE, "application/json")
-        .body(Full::new(Bytes::from(body)))?;
-    let res = sender.send_request(http).await?;
-    let status = res.status();
-    let bytes = res.into_body().collect().await?.to_bytes();
-    if !status.is_success() {
-        let msg = serde_json::from_slice::<serde_json::Value>(&bytes)
-            .ok()
-            .and_then(|v| v.get("error").and_then(|e| e.as_str()).map(String::from))
-            .unwrap_or_else(|| status.to_string());
-        bail!("enrolment refused: {msg}");
+    let (mut status, mut bytes) = post_json(
+        url,
+        pin,
+        &keys.identity_secret,
+        "/v1/enrol",
+        serde_json::to_vec(&req)?,
+    )
+    .await?;
+    let mut shown = None;
+    while status == 202 {
+        let p: EnrolPending = serde_json::from_slice(&bytes)?;
+        if shown.as_ref() != Some(&p.code) {
+            on_code(&p);
+            shown = Some(p.code.clone());
+        }
+        tokio::time::sleep(Duration::from_secs(2)).await;
+        (status, bytes) =
+            match post_json(url, pin, &keys.identity_secret, "/v1/enrol/poll", vec![]).await {
+                Ok(r) => r,
+                Err(e) => {
+                    debug!(error = %e, "enrolment poll failed; retrying");
+                    (202, bytes)
+                }
+            };
+    }
+    if !(200..300).contains(&status) {
+        bail!("enrolment refused: {}", error_of(status, &bytes));
     }
     let r: EnrolResponse = serde_json::from_slice(&bytes)?;
     if r.state == DeviceState::Pending {
@@ -202,8 +241,10 @@ pub async fn run(
     mut candidates: watch::Receiver<Vec<SocketAddr>>,
     out: mpsc::Sender<Update>,
     cache: Option<PathBuf>,
+    routes: Vec<Ipv4Net>,
 ) -> Stopped {
     let mut last_serial = None;
+    let mut posture = Posture::default();
     if let Some(p) = &cache
         && let Ok(bytes) = std::fs::read(p)
         && let Ok(signed) = serde_json::from_slice::<SignedMap>(&bytes)
@@ -215,6 +256,7 @@ pub async fn run(
                     "using cached network map until the controller answers"
                 );
                 last_serial = Some(map.serial);
+                posture.update(&map);
                 if out.send(Update::Map(Box::new(map))).await.is_err() {
                     return Stopped::RuntimeGone;
                 }
@@ -224,6 +266,8 @@ pub async fn run(
     }
     let mut backoff = Duration::from_secs(1);
     loop {
+        // report posture soon after every reconnect
+        posture.due = tokio::time::Instant::now() + Duration::from_secs(1);
         match session(
             &enr,
             &identity,
@@ -231,6 +275,8 @@ pub async fn run(
             &out,
             &cache,
             &mut last_serial,
+            &routes,
+            &mut posture,
         )
         .await
         {
@@ -246,6 +292,36 @@ pub async fn run(
     }
 }
 
+/// The posture checks in force and when to run them next.
+struct Posture {
+    checks: Vec<PostureCheck>,
+    interval: Duration,
+    due: tokio::time::Instant,
+}
+
+impl Default for Posture {
+    fn default() -> Self {
+        Self {
+            checks: Vec::new(),
+            interval: Duration::from_secs(300),
+            due: tokio::time::Instant::now(),
+        }
+    }
+}
+
+impl Posture {
+    /// Takes the checks from a new map; runs them right away if they changed.
+    fn update(&mut self, map: &NetworkMap) {
+        let interval = Duration::from_secs(map.posture_interval_secs.clamp(30, 3600));
+        if map.posture != self.checks || interval != self.interval {
+            self.checks = map.posture.clone();
+            self.interval = interval;
+            self.due = tokio::time::Instant::now();
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 async fn session(
     enr: &Enrolment,
     identity: &[u8; 32],
@@ -253,6 +329,8 @@ async fn session(
     out: &mpsc::Sender<Update>,
     cache: &Option<PathBuf>,
     last_serial: &mut Option<u64>,
+    routes: &[Ipv4Net],
+    posture: &mut Posture,
 ) -> Result<Stopped> {
     let (host, port) = parse_url(&enr.controller)?;
     let tls = tls_connect(&enr.controller, &enr.pin, identity).await?;
@@ -266,6 +344,7 @@ async fn session(
         client_version: env!("CARGO_PKG_VERSION").into(),
         have_serial: *last_serial,
         candidates: candidates.borrow_and_update().clone(),
+        routes: routes.to_vec(),
     };
     sink.send(Message::Text(serde_json::to_string(&hello)?.into()))
         .await?;
@@ -292,6 +371,7 @@ async fn session(
                         match map.verify(&enr.map_key, enr.device_id, *last_serial, unix_now()) {
                             Ok(m) => {
                                 *last_serial = Some(m.serial);
+                                posture.update(&m);
                                 if let Some(p) = cache
                                     && let Err(e) = write_atomic(p, &serde_json::to_vec(&map)?)
                                 {
@@ -318,6 +398,21 @@ async fn session(
                 if out.send(update).await.is_err() {
                     return Ok(Stopped::RuntimeGone);
                 }
+            }
+            _ = tokio::time::sleep_until(posture.due), if !posture.checks.is_empty() => {
+                let checks = posture.checks.clone();
+                let results = tokio::task::spawn_blocking(move || crate::posture::run_all(&checks))
+                    .await
+                    .unwrap_or_default();
+                let failed: Vec<&str> = results.iter().filter(|r| !r.ok).map(|r| r.name.as_str()).collect();
+                if failed.is_empty() {
+                    debug!(checks = results.len(), "posture checks pass");
+                } else {
+                    warn!(?failed, "posture checks fail");
+                }
+                posture.due = tokio::time::Instant::now() + posture.interval;
+                let msg = DeviceMsg::Posture { results };
+                sink.send(Message::Text(serde_json::to_string(&msg)?.into())).await?;
             }
             changed = candidates.changed() => {
                 if changed.is_err() {

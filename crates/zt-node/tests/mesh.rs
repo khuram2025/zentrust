@@ -35,6 +35,16 @@ fn logs() {
 }
 
 async fn join(ctl: &zt_controller::Running, name: &str, key: &str, relay_only: bool) -> TestNode {
+    join_with(ctl, name, key, relay_only, vec![]).await
+}
+
+async fn join_with(
+    ctl: &zt_controller::Running,
+    name: &str,
+    key: &str,
+    relay_only: bool,
+    routes: Vec<zt_policy::Ipv4Net>,
+) -> TestNode {
     let keys = DeviceKeys::generate();
     let url = format!("https://localhost:{}", ctl.device_addr.port());
     let enr = control::enrol(
@@ -44,6 +54,7 @@ async fn join(ctl: &zt_controller::Running, name: &str, key: &str, relay_only: b
         name,
         "test",
         EnrolMethod::SetupKey { key: key.into() },
+        |_| {},
     )
     .await
     .expect("enrolment");
@@ -64,6 +75,7 @@ async fn join(ctl: &zt_controller::Running, name: &str, key: &str, relay_only: b
         h.candidates.clone(),
         h.control.clone(),
         None,
+        routes,
     ));
     TestNode { h, enr }
 }
@@ -337,6 +349,9 @@ async fn expired_map_fails_closed() {
             &zt_wire::Key32([0; 32]),
             now + 2,
         ),
+        posture: vec![],
+        posture_interval_secs: 300,
+        dns: None,
     };
     h.control.send(Update::Map(Box::new(map))).await.unwrap();
     wait_status(&h, "map applied", |s| {
@@ -347,4 +362,389 @@ async fn expired_map_fails_closed() {
         s.state == MeshState::MapExpired && s.peers.is_empty()
     })
     .await;
+}
+
+// ---- zero trust controls ----------------------------------------------------
+
+async fn sql(ctl: &zt_controller::Running, q: &str) {
+    sqlx::query(sqlx::AssertSqlSafe(q.to_string()))
+        .execute(&ctl.app.db)
+        .await
+        .unwrap_or_else(|e| panic!("{q}: {e}"));
+    ctl.app.hub.mark_dirty();
+}
+
+fn unix_now() -> i64 {
+    zt_controller::util::now()
+}
+
+async fn reaches(from: &TestNode, to: &mut TestNode, dst: Ipv4Addr) -> bool {
+    // drain anything queued
+    while to.h.to_os.try_recv().is_ok() {}
+    let p = ping(from.ip(), dst, b"probe");
+    from.h.from_os.send(p.clone()).await.unwrap();
+    matches!(
+        timeout(Duration::from_millis(1500), to.h.to_os.recv()).await,
+        Ok(Some(got)) if got == p
+    )
+}
+
+async fn reaches_node(from: &TestNode, to: &mut TestNode) -> bool {
+    let ip = to.ip();
+    reaches(from, to, ip).await
+}
+
+async fn eventually(what: &str, mut f: impl AsyncFnMut() -> bool) {
+    let deadline = std::time::Instant::now() + Duration::from_secs(20);
+    while std::time::Instant::now() < deadline {
+        if f().await {
+            return;
+        }
+        sleep(Duration::from_millis(300)).await;
+    }
+    panic!("never saw: {what}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn time_limited_grant_ends_even_without_the_controller() {
+    logs();
+    let Some(db) = testing::fresh_database().await else {
+        return;
+    };
+    let ctl = testing::controller(db).await;
+    let k = testing::setup_key(&ctl.app, &["lab"], true).await;
+    let rule = testing::add_rule(&ctl.app, &["tag:lab"], &["tag:lab"], &["icmp"]).await;
+    let until = unix_now() + 6;
+    sql(
+        &ctl,
+        &format!("UPDATE rules SET valid_until = {until} WHERE id = '{rule}'"),
+    )
+    .await;
+    let a = join(&ctl, "a", &k, false).await;
+    let mut b = join(&ctl, "b", &k, false).await;
+    wait_path(&a, "b", "direct").await;
+    assert!(
+        reaches_node(&a, &mut b).await,
+        "allowed while the rule runs"
+    );
+    // the controller goes away; the device still holds a valid map
+    ctl.abort();
+    while unix_now() <= until {
+        sleep(Duration::from_millis(200)).await;
+    }
+    sleep(Duration::from_millis(500)).await;
+    assert_eq!(a.h.status.borrow().state, MeshState::Up);
+    assert!(
+        !reaches_node(&a, &mut b).await,
+        "the grant ended on the device itself"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn just_in_time_grant_opens_and_closes_access() {
+    logs();
+    let Some(db) = testing::fresh_database().await else {
+        return;
+    };
+    let ctl = testing::controller(db.clone()).await;
+    let uid = zt_controller::create_user(&db, "dev", "correct horse 123", None)
+        .await
+        .unwrap();
+    let ck = testing::setup_key(&ctl.app, &["client"], true).await;
+    let dk = testing::setup_key(&ctl.app, &["db"], true).await;
+    let rule = testing::add_rule(&ctl.app, &["tag:client"], &["tag:db"], &["icmp"]).await;
+    sql(
+        &ctl,
+        &format!("UPDATE rules SET requestable = TRUE WHERE id = '{rule}'"),
+    )
+    .await;
+    let a = join(&ctl, "a", &ck, false).await;
+    let mut b = join(&ctl, "b", &dk, false).await;
+    let a_id = a.enr.device_id;
+    sql(
+        &ctl,
+        &format!("UPDATE devices SET user_id = '{uid}' WHERE id = '{a_id}'"),
+    )
+    .await;
+    wait_status(&a.h, "a up", |s| s.state == MeshState::Up).await;
+    sleep(Duration::from_secs(1)).await;
+    assert!(
+        a.h.status.borrow().peers.is_empty(),
+        "requestable grants nothing yet"
+    );
+    let req = uuid::Uuid::new_v4();
+    sql(&ctl, &format!(
+        "INSERT INTO access_requests (id, rule_id, user_id, reason, minutes, state, created_at, expires_at) VALUES ('{req}', '{rule}', '{uid}', 'test', 10, 'approved', 0, {})",
+        unix_now() + 600
+    ))
+    .await;
+    wait_path(&a, "b", "direct").await;
+    assert!(reaches_node(&a, &mut b).await);
+    sql(
+        &ctl,
+        &format!("UPDATE access_requests SET state = 'cancelled' WHERE id = '{req}'"),
+    )
+    .await;
+    wait_status(&a.h, "grant withdrawn", |s| s.peers.is_empty()).await;
+    assert!(!reaches_node(&a, &mut b).await);
+    ctl.abort();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn posture_gates_access_and_failing_required_checks_quarantine() {
+    logs();
+    let Some(db) = testing::fresh_database().await else {
+        return;
+    };
+    let ctl = testing::controller(db).await;
+    let marker = testing::temp_dir("posture").join("compliant");
+    std::fs::write(&marker, b"yes").unwrap();
+    sql(&ctl, &format!(
+        "INSERT INTO posture_checks (name, spec, required, created_at) VALUES ('marker', '{{\"kind\":\"file\",\"path\":\"{}\"}}', FALSE, 0)",
+        marker.display()
+    ))
+    .await;
+    let ck = testing::setup_key(&ctl.app, &["client"], true).await;
+    let dk = testing::setup_key(&ctl.app, &["db"], true).await;
+    let pk = testing::setup_key(&ctl.app, &["patch"], true).await;
+    let r = testing::add_rule(&ctl.app, &["tag:client"], &["tag:db"], &["icmp"]).await;
+    sql(
+        &ctl,
+        &format!("UPDATE rules SET require_posture = '{{marker}}' WHERE id = '{r}'"),
+    )
+    .await;
+    let fix = testing::add_rule(&ctl.app, &["tag:client"], &["tag:patch"], &["icmp"]).await;
+    sql(
+        &ctl,
+        &format!("UPDATE rules SET remediation = TRUE WHERE id = '{fix}'"),
+    )
+    .await;
+    let a = join(&ctl, "a", &ck, false).await;
+    let mut b = join(&ctl, "b", &dk, false).await;
+    let mut p = join(&ctl, "p", &pk, false).await;
+    // a reports the marker and gets the database
+    wait_path(&a, "b", "direct").await;
+    assert!(reaches_node(&a, &mut b).await);
+    // a required check that a fails quarantines it: only remediation remains
+    sql(&ctl, "INSERT INTO posture_checks (name, spec, required, created_at) VALUES ('edr', '{\"kind\":\"process\",\"names\":[\"no-such-edr-agent\"]}', TRUE, 0)").await;
+    wait_status(&a.h, "a quarantined", |s| {
+        s.peers.len() == 1 && s.peers[0].name == "p"
+    })
+    .await;
+    assert!(!reaches_node(&a, &mut b).await);
+    wait_path(&a, "p", "direct").await;
+    assert!(reaches_node(&a, &mut p).await, "remediation still works");
+    let row: (serde_json::Value,) = sqlx::query_as("SELECT posture FROM devices WHERE id = $1")
+        .bind(a.enr.device_id)
+        .fetch_one(&ctl.app.db)
+        .await
+        .unwrap();
+    assert!(row.0.to_string().contains("no-such-edr-agent"), "{}", row.0);
+    ctl.abort();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn gateway_reaches_networks_behind_it() {
+    logs();
+    let Some(db) = testing::fresh_database().await else {
+        return;
+    };
+    let ctl = testing::controller(db).await;
+    let ck = testing::setup_key(&ctl.app, &["client"], true).await;
+    let gk = testing::setup_key(&ctl.app, &["gw"], true).await;
+    testing::add_rule(&ctl.app, &["tag:client"], &["net:10.9.0.0/24"], &["icmp"]).await;
+    let lan: zt_policy::Ipv4Net = "10.9.0.0/24".parse().unwrap();
+    let mut a = join(&ctl, "a", &ck, false).await;
+    let mut gw = join_with(&ctl, "gw", &gk, false, vec![lan]).await;
+    let host: Ipv4Addr = "10.9.0.5".parse().unwrap();
+    wait_status(&gw.h, "gw up", |s| s.state == MeshState::Up).await;
+    sleep(Duration::from_secs(1)).await;
+    assert!(
+        a.h.status.borrow().peers.is_empty(),
+        "route not approved yet"
+    );
+    let gw_id = gw.enr.device_id;
+    sql(
+        &ctl,
+        &format!("UPDATE devices SET approved_routes = '{{10.9.0.0/24}}' WHERE id = '{gw_id}'"),
+    )
+    .await;
+    wait_path(&a, "gw", "direct").await;
+    assert_eq!(
+        *a.h.routes.borrow(),
+        vec![lan],
+        "a routes the LAN into the mesh"
+    );
+    // a reaches a host behind the gateway, and the host's reply comes back
+    eventually("ping through the gateway", async || {
+        reaches(&a, &mut gw, host).await
+    })
+    .await;
+    let reply = ping(host, a.ip(), b"probe");
+    gw.h.from_os.send(reply.clone()).await.unwrap();
+    delivered(&mut a, &reply).await;
+    // other networks and other ports stay closed
+    assert!(!reaches(&a, &mut gw, "10.9.1.5".parse().unwrap()).await);
+    a.h.from_os.send(syn(a.ip(), host, 22)).await.unwrap();
+    not_delivered(&mut gw).await;
+    // the gateway's own address is not part of the grant
+    assert!(!reaches_node(&a, &mut gw).await);
+    ctl.abort();
+}
+
+fn dns_query(src: Ipv4Addr, name: &str) -> Vec<u8> {
+    let mut q = vec![0xab, 0xcd, 0x01, 0x00, 0, 1, 0, 0, 0, 0, 0, 0];
+    for l in name.split('.') {
+        q.push(l.len() as u8);
+        q.extend_from_slice(l.as_bytes());
+    }
+    q.extend_from_slice(&[0, 0, 1, 0, 1]);
+    let total = 28 + q.len();
+    let mut p = vec![0x45, 0, 0, 0, 0, 0, 0x40, 0, 64, 17, 0, 0];
+    p[2..4].copy_from_slice(&(total as u16).to_be_bytes());
+    p.extend_from_slice(&src.octets());
+    p.extend_from_slice(&zt_wire::control::DNS_IP.octets());
+    p.extend_from_slice(&5353u16.to_be_bytes());
+    p.extend_from_slice(&53u16.to_be_bytes());
+    p.extend_from_slice(&((8 + q.len()) as u16).to_be_bytes());
+    p.extend_from_slice(&[0, 0]);
+    p.extend_from_slice(&q);
+    p
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn mesh_dns_answers_peer_names_only() {
+    logs();
+    let Some(db) = testing::fresh_database().await else {
+        return;
+    };
+    let ctl = testing::controller(db).await;
+    let ck = testing::setup_key(&ctl.app, &["client"], true).await;
+    let dk = testing::setup_key(&ctl.app, &["db"], true).await;
+    testing::add_rule(&ctl.app, &["tag:client"], &["tag:db"], &["icmp"]).await;
+    let mut a = join(&ctl, "laptop", &ck, false).await;
+    let b = join(&ctl, "Billing DB", &dk, false).await;
+    let hk = testing::setup_key(&ctl.app, &["other"], true).await;
+    let _c = join(&ctl, "hidden", &hk, false).await;
+    wait_path(&a, "Billing DB", "direct").await;
+    wait_status(&a.h, "dns domain", |_| a.h.dns_domain.borrow().is_some()).await;
+    a.h.from_os
+        .send(dns_query(a.ip(), "billing-db.zt.internal"))
+        .await
+        .unwrap();
+    let r = timeout(Duration::from_secs(5), a.h.to_os.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(&r[r.len() - 4..], &b.ip().octets(), "A record for the peer");
+    a.h.from_os
+        .send(dns_query(a.ip(), "hidden.zt.internal"))
+        .await
+        .unwrap();
+    let r = timeout(Duration::from_secs(5), a.h.to_os.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        r[28 + 3] & 0x0f,
+        3,
+        "a device a cannot reach does not exist"
+    );
+    ctl.abort();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn browser_enrolment_by_code() {
+    logs();
+    let Some(db) = testing::fresh_database().await else {
+        return;
+    };
+    let ctl = testing::controller(db.clone()).await;
+    let uid = zt_controller::create_user(&db, "dev", "correct horse 123", None)
+        .await
+        .unwrap();
+    let cookie = testing::session_cookie(&ctl.app, uid).await;
+    let keys = DeviceKeys::generate();
+    let url = format!("https://localhost:{}", ctl.device_addr.port());
+    let (code_tx, mut code_rx) = tokio::sync::mpsc::unbounded_channel();
+    let pin = ctl.app.keys.pin.clone();
+    let enrolment = tokio::spawn(async move {
+        control::enrol(
+            &url,
+            &pin,
+            &keys,
+            "laptop",
+            "linux test",
+            EnrolMethod::Browser,
+            |p| {
+                let _ = code_tx.send(p.code.clone());
+            },
+        )
+        .await
+    });
+    let code = timeout(Duration::from_secs(10), code_rx.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(code.len(), 9, "{code}");
+    // a wrong code finds nothing; the right one shows the device
+    let (s, _) =
+        testing::admin_call(&ctl, "GET", "/api/me/enrol/AAAA-AAAA", Some(&cookie), None).await;
+    assert_eq!(s, 404);
+    let typed = code.to_lowercase().replace('-', "");
+    let (s, d) = testing::admin_call(
+        &ctl,
+        "GET",
+        &format!("/api/me/enrol/{typed}"),
+        Some(&cookie),
+        None,
+    )
+    .await;
+    assert_eq!((s, d["name"].as_str()), (200, Some("laptop")), "{d}");
+    // without a session nothing happens
+    let (s, _) = testing::admin_call(
+        &ctl,
+        "POST",
+        &format!("/api/me/enrol/{code}/approve"),
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(s, 401);
+    let (s, r) = testing::admin_call(
+        &ctl,
+        "POST",
+        &format!("/api/me/enrol/{code}/approve"),
+        Some(&cookie),
+        None,
+    )
+    .await;
+    assert_eq!(s, 200, "{r}");
+    let enr = timeout(Duration::from_secs(10), enrolment)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert_eq!(enr.overlay_ip.to_string(), r["ip"].as_str().unwrap());
+    let owner: Option<uuid::Uuid> = sqlx::query_scalar("SELECT user_id FROM devices WHERE id = $1")
+        .bind(enr.device_id)
+        .fetch_one(&ctl.app.db)
+        .await
+        .unwrap();
+    assert_eq!(
+        owner,
+        Some(uid),
+        "the device belongs to the user who entered the code"
+    );
+    // the code cannot be used twice
+    let (s, _) = testing::admin_call(
+        &ctl,
+        "POST",
+        &format!("/api/me/enrol/{code}/approve"),
+        Some(&cookie),
+        None,
+    )
+    .await;
+    assert!(s == 404 || s == 410, "{s}");
+    ctl.abort();
 }

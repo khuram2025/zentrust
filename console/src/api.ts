@@ -54,6 +54,20 @@ export interface Device {
   created_at: number;
   last_seen: number | null;
   online: boolean;
+  client_version: string;
+  quarantine: string | null;
+  quarantined_by_admin: boolean;
+  posture: PostureResult[] | null;
+  posture_at: number | null;
+  advertised_routes: string[];
+  approved_routes: string[];
+  dns_name: string | null;
+}
+
+export interface PostureResult {
+  name: string;
+  ok: boolean;
+  detail: string;
 }
 
 export interface User {
@@ -73,14 +87,122 @@ export interface Group {
   description: string;
 }
 
-export interface Rule {
-  id: string;
+export type Day = "mon" | "tue" | "wed" | "thu" | "fri" | "sat" | "sun";
+export const DAYS: Day[] = ["mon", "tue", "wed", "thu", "fri", "sat", "sun"];
+
+export interface Window {
+  days: Day[];
+  start: string;
+  end: string;
+}
+
+export interface Schedule {
+  tz: string;
+  windows: Window[];
+}
+
+export interface RuleBody {
   name: string;
   enabled: boolean;
   position: number;
   src: string[];
   dst: string[];
   ports: string[];
+  action: "allow" | "isolate";
+  schedule: Schedule | null;
+  valid_from: number | null;
+  valid_until: number | null;
+  require_posture: string[];
+  remediation: boolean;
+  requestable: boolean;
+  max_request_minutes: number;
+}
+
+export interface Rule extends RuleBody {
+  id: string;
+  status: "active" | "off_schedule" | "not_started" | "ended" | "disabled" | "requestable";
+}
+
+export type CheckSpec =
+  | { kind: "client_version"; min: string }
+  | { kind: "os_version"; min_windows_build?: number | null; min_linux_kernel?: string | null }
+  | { kind: "firewall" }
+  | { kind: "disk_encryption" }
+  | { kind: "process"; names: string[] }
+  | { kind: "file"; path: string; sha256?: string | null };
+
+export interface PostureCheck {
+  name: string;
+  description: string;
+  platforms: string[];
+  spec: CheckSpec;
+  required: boolean;
+}
+
+export interface AccessRequest {
+  id: string;
+  rule_id: string;
+  rule_name: string;
+  user_id: string;
+  username: string;
+  reason: string;
+  minutes: number;
+  state: "pending" | "approved" | "denied" | "cancelled" | "revoked";
+  created_at: number;
+  decided_by: string | null;
+  decided_at: number | null;
+  expires_at: number | null;
+}
+
+export interface Requestable {
+  id: string;
+  name: string;
+  dst: string[];
+  ports: string[];
+  max_minutes: number;
+  status: Rule["status"];
+}
+
+export interface Passkey {
+  id: string;
+  name: string;
+  created_at: number;
+  last_used: number | null;
+}
+
+export interface SiemConfig {
+  host: string;
+  port: number;
+  tls: boolean;
+  ca_pem: string | null;
+}
+
+export interface OidcConfig {
+  issuer: string;
+  client_id: string;
+  client_secret: string;
+  redirect_url: string;
+  username_claim: string;
+  groups_claim: string | null;
+  auto_create: boolean;
+  trust_idp_mfa: boolean;
+  ca_pem: string | null;
+  label: string;
+}
+
+export interface Settings {
+  require_device_approval: boolean;
+  require_mfa_for_enrolment: boolean;
+  map_ttl_secs: number;
+  session_idle_secs: number;
+  session_max_secs: number;
+  posture_interval_secs: number;
+  dns_enabled: boolean;
+  dns_domain: string;
+  max_request_minutes: number;
+  siem: SiemConfig | null;
+  oidc: OidcConfig | null;
+  console_url: string;
 }
 
 export interface SetupKey {
@@ -120,4 +242,75 @@ export function can(me: Me, what: "devices" | "keys" | "users" | "groups" | "rul
     auditor: [],
   };
   return table[r].includes(what);
+}
+
+/** Request state as the user sees it: approved grants that ran out read as ended. */
+export function requestState(r: AccessRequest): string {
+  if (r.state === "approved" && r.expires_at && r.expires_at * 1000 <= Date.now()) return "ended";
+  return r.state;
+}
+
+// ---- base64url, for WebAuthn ------------------------------------------------
+
+export function b64u(buf: ArrayBuffer | Uint8Array): string {
+  const bytes = buf instanceof Uint8Array ? buf : new Uint8Array(buf);
+  let s = "";
+  for (const b of bytes) s += String.fromCharCode(b);
+  return btoa(s).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
+}
+
+export function unb64u(s: string): Uint8Array<ArrayBuffer> {
+  const t = atob(s.replace(/-/g, "+").replace(/_/g, "/") + "===".slice((s.length + 3) % 4));
+  const out = new Uint8Array(t.length);
+  for (let i = 0; i < t.length; i++) out[i] = t.charCodeAt(i);
+  return out;
+}
+
+/** Signs in with a passkey; the server sets the session cookie. */
+export async function passkeySignIn(): Promise<void> {
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  const o = await api.post<any>("/passkeys/login/begin");
+  const cred = (await navigator.credentials.get({
+    publicKey: {
+      challenge: unb64u(o.challenge),
+      rpId: o.rpId,
+      timeout: o.timeout,
+      userVerification: o.userVerification,
+      allowCredentials: [],
+    },
+  })) as PublicKeyCredential | null;
+  if (!cred) throw new Error("no passkey was chosen");
+  const r = cred.response as AuthenticatorAssertionResponse;
+  await api.post("/passkeys/login/finish", {
+    id: b64u(cred.rawId),
+    client_data_json: b64u(r.clientDataJSON),
+    authenticator_data: b64u(r.authenticatorData),
+    signature: b64u(r.signature),
+    user_handle: r.userHandle ? b64u(r.userHandle) : null,
+  });
+}
+
+/** Registers a new passkey for the signed-in user. */
+export async function passkeyRegister(name: string): Promise<void> {
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  const o = await api.post<any>("/me/passkeys/begin");
+  const cred = (await navigator.credentials.create({
+    publicKey: {
+      challenge: unb64u(o.challenge),
+      rp: o.rp,
+      user: { id: unb64u(o.user.id), name: o.user.name, displayName: o.user.displayName },
+      pubKeyCredParams: o.pubKeyCredParams,
+      timeout: o.timeout,
+      attestation: "none",
+      authenticatorSelection: o.authenticatorSelection,
+      excludeCredentials: o.excludeCredentials.map((c: { id: string }) => ({ type: "public-key", id: unb64u(c.id) })),
+    },
+  })) as PublicKeyCredential | null;
+  if (!cred) throw new Error("no passkey was created");
+  const r = cred.response as AuthenticatorAttestationResponse;
+  await api.post("/me/passkeys/finish", {
+    name,
+    client_data_json: b64u(r.clientDataJSON),
+    attestation_object: b64u(r.attestationObject),
+  });
 }

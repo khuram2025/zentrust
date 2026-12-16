@@ -2,8 +2,26 @@ import { Fragment, useState } from "react";
 import { api, Device, when } from "../api";
 import { act, Badge, Err, Page, splitList, useLoad } from "../ui";
 
+interface Grant {
+  net: string;
+  ports: string[];
+  until?: number;
+}
+
 interface Access {
-  peers: { id: string; name: string; ip: string; outbound: string[]; inbound: string[] }[];
+  peers: { id: string; name: string; ip: string; outbound: Grant[]; inbound: Grant[] }[];
+}
+
+/** One line per grant; the peer's own address is left out as it is implied. */
+function grants(gs: Grant[], peerIp: string): string {
+  if (gs.length === 0) return "—";
+  return gs
+    .map((g) => {
+      const where = g.net === `${peerIp}/32` ? "" : `${g.net}: `;
+      const until = g.until ? ` (until ${new Date(g.until * 1000).toLocaleTimeString()})` : "";
+      return `${where}${g.ports.join(", ")}${until}`;
+    })
+    .join("; ");
 }
 
 export default function Devices({ canEdit, canTag }: { canEdit: boolean; canTag: boolean }) {
@@ -35,7 +53,11 @@ export default function Devices({ canEdit, canTag }: { canEdit: boolean; canTag:
                 </td>
                 <td>{d.user ?? d.tags.map((t) => <Badge key={t} kind="tag">tag:{t}</Badge>)}</td>
                 <td><code>{d.ip}</code></td>
-                <td><Badge kind={d.state}>{d.state}</Badge></td>
+                <td>
+                  <Badge kind={d.state}>{d.state}</Badge>{" "}
+                  {d.quarantine && <Badge kind="revoked">quarantined</Badge>}
+                  {d.advertised_routes.some((r) => !d.approved_routes.includes(r)) && <Badge kind="pending">routes waiting</Badge>}
+                </td>
                 <td>{d.online ? "now" : when(d.last_seen)}</td>
                 <td className="row-actions">
                   {canEdit && d.state === "pending" && <button onClick={() => run(() => api.post(`/devices/${d.id}/approve`))}>Approve</button>}
@@ -64,7 +86,9 @@ export default function Devices({ canEdit, canTag }: { canEdit: boolean; canTag:
 }
 
 function DeviceDetail({ d, canEdit, canTag, onChange }: { d: Device; canEdit: boolean; canTag: boolean; onChange: () => void }) {
-  const { data } = useLoad(() => api.get<Access>(`/devices/${d.id}/access`), [d.id]);
+  const { data } = useLoad(() => api.get<Access>(`/devices/${d.id}/access`), [d.id, d.quarantine, d.approved_routes.join()]);
+  const [reason, setReason] = useState("");
+  const [routes, setRoutes] = useState<string[]>(d.approved_routes);
   const [name, setName] = useState(d.name);
   const [tags, setTags] = useState(d.tags.join(", "));
   const [err, setErr] = useState<string | null>(null);
@@ -79,6 +103,72 @@ function DeviceDetail({ d, canEdit, canTag, onChange }: { d: Device; canEdit: bo
         </div>
       )}
       <Err msg={err} />
+      <div className="device-facts">
+        {d.dns_name && <span>Name in the mesh: <code>{d.dns_name}</code></span>}
+        {d.client_version && <span>Client {d.client_version}</span>}
+      </div>
+
+      <h3>Quarantine</h3>
+      {d.quarantine && (
+        <div className="row wrap">
+          <Badge kind="revoked">quarantined</Badge>
+          <span>{d.quarantine}</span>
+          {canEdit && d.quarantined_by_admin && <button onClick={() => run(() => api.post(`/devices/${d.id}/release`))}>Release</button>}
+          {!d.quarantined_by_admin && <span className="muted small">Lifts by itself once the device passes its required checks.</span>}
+        </div>
+      )}
+      {!d.quarantine && <p className="muted">Not quarantined.</p>}
+      {canEdit && !d.quarantined_by_admin && (
+        <div className="row wrap">
+          <input placeholder="reason, e.g. suspected malware" value={reason} onChange={(e) => setReason(e.target.value)} />
+          <button className="danger" onClick={() => run(() => api.post(`/devices/${d.id}/quarantine`, { reason }))}>Quarantine</button>
+          <span className="muted small">Only rules kept open for quarantined devices apply until you release it.</span>
+        </div>
+      )}
+
+      <h3>Health checks</h3>
+      {!d.posture || d.posture.length === 0 ? (
+        <p className="muted">No results yet.</p>
+      ) : (
+        <>
+          <table className="compact">
+            <thead><tr><th>Check</th><th>Result</th><th>Found</th></tr></thead>
+            <tbody>
+              {d.posture.map((r) => (
+                <tr key={r.name}>
+                  <td>{r.name}</td>
+                  <td><Badge kind={r.ok ? "approved" : "revoked"}>{r.ok ? "pass" : "fail"}</Badge></td>
+                  <td className="small">{r.detail}</td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+          <p className="muted small">Reported {when(d.posture_at)}</p>
+        </>
+      )}
+
+      {(d.advertised_routes.length > 0 || d.approved_routes.length > 0) && (
+        <>
+          <h3>Networks behind this device</h3>
+          <p className="muted small">The device offers to route these. Traffic flows only to approved networks that a rule allows.</p>
+          <div className="row wrap">
+            {[...new Set([...d.advertised_routes, ...d.approved_routes])].map((r) => (
+              <label key={r} className="check">
+                <input
+                  type="checkbox"
+                  disabled={!canTag}
+                  checked={routes.includes(r)}
+                  onChange={(e) => setRoutes(e.target.checked ? [...routes, r] : routes.filter((x) => x !== r))}
+                />{" "}
+                <code>{r}</code>
+                {!d.advertised_routes.includes(r) && <span className="muted small"> (no longer offered)</span>}
+              </label>
+            ))}
+            {canTag && <button onClick={() => run(() => api.put(`/devices/${d.id}/routes`, { approved: routes }))}>Save routes</button>}
+          </div>
+        </>
+      )}
+
       <h3>What policy allows</h3>
       {data && data.peers.length === 0 && <p className="muted">Nothing. No rule lets this device talk to any other.</p>}
       {data && data.peers.length > 0 && (
@@ -88,8 +178,8 @@ function DeviceDetail({ d, canEdit, canTag, onChange }: { d: Device; canEdit: bo
             {data.peers.map((p) => (
               <tr key={p.id}>
                 <td>{p.name} <code>{p.ip}</code></td>
-                <td>{p.outbound.join(", ") || "—"}</td>
-                <td>{p.inbound.join(", ") || "—"}</td>
+                <td>{grants(p.outbound, p.ip)}</td>
+                <td>{grants(p.inbound, d.ip)}</td>
               </tr>
             ))}
           </tbody>
