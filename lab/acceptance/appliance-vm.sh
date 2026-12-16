@@ -4,6 +4,7 @@
 # bridge (203.0.113.10/24), installed with the real appliance installer.
 #
 #   lab/acceptance/appliance-vm.sh fresh <dir> <controller.deb> <owner-password-file>
+#   lab/acceptance/appliance-vm.sh bare <dir>     (a fresh VM, nothing installed)
 #   lab/acceptance/appliance-vm.sh stop <dir>
 #
 # <dir> holds ubuntu-26.04-server-cloudimg-amd64.img (checked against
@@ -25,8 +26,9 @@ stop() {
 
 case $cmd in
   stop) stop ;;
-  fresh)
-    deb=$(realpath "${3:?controller .deb}") pwfile=$(realpath "${4:?owner password file}")
+  fresh|bare)
+    deb="" pwfile=""
+    if [[ $cmd == fresh ]]; then deb=$(realpath "${3:?controller .deb}") pwfile=$(realpath "${4:?owner password file}"); fi
     stop
     rm -rf tpm appliance.qcow2 seed.iso
     qemu-img create -q -f qcow2 -F qcow2 -b ubuntu-26.04-server-cloudimg-amd64.img appliance.qcow2 20G
@@ -69,6 +71,7 @@ UD
     echo "booting ($accel)"
     for _ in $(seq 180); do ssh_vm 'cloud-init status --wait >/dev/null 2>&1; test -f /var/lib/cloud/instance/boot-finished' 2>/dev/null && break; sleep 10; done
     ssh_vm 'ip -4 -br addr show lab0' || { echo "the VM did not come up" >&2; exit 1; }
+    [[ $cmd == bare ]] && exit 0
     pkgroot=$(mktemp -d)
     dpkg-deb -x "$deb" "$pkgroot"
     tar -C "$pkgroot/usr/share/zentrust" -czf "$dir/appliance-files.tgz" appliance
@@ -79,5 +82,5 @@ UD
     # the console owner; the password arrives on standard input, never on a command line
     ssh_vm "sudo -u zentrust env ZT_DATABASE_URL='postgres:///zentrust?host=/var/run/postgresql' zt-controller create-user --username admin --role owner" <"$pwfile"
     ;;
-  *) echo "usage: $0 fresh <dir> <controller.deb> <owner-password-file> | stop <dir>" >&2; exit 2 ;;
+  *) echo "usage: $0 fresh <dir> <controller.deb> <owner-password-file> | bare <dir> | stop <dir>" >&2; exit 2 ;;
 esac
