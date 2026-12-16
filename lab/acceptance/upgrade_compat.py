@@ -7,7 +7,8 @@ example the build staged for the VMware pilot) and drives:
   1. the appliance upgraded in place to NEXT with apt (old clients keep
      working, identity, devices and audit trail kept),
   2. old clients on the new controller, and old and new clients mixed,
-     on the direct path and on the UDP relay,
+     on the direct path and on the UDP relay; old clients with a health
+     check kind they do not know (from 0.0.4),
   3. the relay over TLS: no UDP at all, an HTTPS-only network (port 443),
      and a relay connection that dies silently,
   4. rollback: the appliance and a client back to BASE with apt, enrolment
@@ -185,6 +186,51 @@ def old_clients_new_controller():
     return {"clients": node_version("a"), "direct_after_seconds": t, **relay_detour("a", "b")}
 
 
+def version_tuple(v):
+    core = v.split()[-1].split("-")[0]
+    return tuple(int(x) for x in core.split("."))
+
+
+def newer_kinds():
+    """Whether the NEXT controller has the health check kinds from 0.0.4."""
+    return version_tuple(deb("controller", "next")[1]) >= (0, 0, 4)
+
+
+def device(n):
+    return next(d for d in ctx["api"].ok("GET", "/api/devices") if d["id"] == A.DEV_ID[n])
+
+
+SB = {"name": "lab-secure-boot", "description": "newer kind", "platforms": ["linux"], "spec": {"kind": "secure_boot"}}
+
+
+@step("compatibility: a health check kind BASE clients do not know (secure_boot)")
+def newer_checks_old_clients():
+    if not newer_kinds():
+        return {"not_applicable": f"NEXT is {deb('controller', 'next')[1]}; the newer kinds start in 0.0.4"}
+    api = ctx["api"]
+    serial = A.status("a").get("map_serial") or 0
+    api.ok("POST", "/api/posture-checks", {**SB, "required": False})
+    listed = [c["name"] for c in api.ok("GET", f"/api/devices/{A.DEV_ID['a']}/access").get("posture_checks") or []]
+    if "lab-secure-boot" in listed:
+        raise RuntimeError(f"a BASE client was handed a kind it cannot read: {listed}")
+    # required: a is quarantined, so it gets a new map while the check exists
+    api.ok("PUT", "/api/posture-checks/lab-secure-boot", {**SB, "required": True})
+    A.wait("a quarantined", lambda: device("a")["quarantine"], 60, 2)
+    reason = device("a")["quarantine"]
+    if "cannot run secure_boot checks; needs 0.0.4" not in reason:
+        raise RuntimeError(f"unexpected quarantine reason: {reason}")
+    A.wait("a takes the new map", lambda: (A.status("a").get("map_serial") or 0) > serial, 60, 1)
+    A.wait("a cut off from b", lambda: not A.pings("a", "b", 1), 30)
+    if A.status("a").get("state") != "up":
+        raise RuntimeError(f"a is {A.status('a').get('state')} with the newer check in place")
+    api.ok("DELETE", "/api/posture-checks/lab-secure-boot")
+    t0 = time.time()
+    A.wait("a released", lambda: not device("a")["quarantine"], 60, 2)
+    A.wait("a reaches b", lambda: A.pings("a", "b", 1), 30)
+    return {"clients": node_version("a"), "left_out_of_map": True, "reason": reason,
+            "map_accepted": "yes (serial went up, connection kept)", "released_after_seconds": round(time.time() - t0, 1)}
+
+
 @step("compatibility: NEXT client a with BASE client b, direct and UDP relay", kind="simulated")
 def mixed_clients():
     old = node_version("a")
@@ -308,6 +354,32 @@ def forward_again():
     return {"appliance": got, "clients": vers, "back_after_seconds": secs}
 
 
+@step("health checks: NEXT clients run the newer kinds and report them")
+def newer_checks_new_clients():
+    if not newer_kinds():
+        return {"not_applicable": f"NEXT is {deb('controller', 'next')[1]}; the newer kinds start in 0.0.4"}
+    api = ctx["api"]
+    kinds = {
+        "lab-secure-boot": {"kind": "secure_boot"},
+        "lab-tpm": {"kind": "tpm"},
+        "lab-screen-lock": {"kind": "screen_lock", "max_idle_minutes": 15},
+        "lab-domain": {"kind": "domain"},
+    }
+    for name, spec in kinds.items():
+        api.ok("POST", "/api/posture-checks", {"name": name, "platforms": ["linux"], "required": False, "spec": spec})
+    def reported():
+        got = {r["name"]: r for r in (device("a").get("posture") or [])}
+        return got if all(n in got for n in kinds) else None
+    try:
+        A.wait("a reports the newer checks", reported, 90, 2)
+        got = reported()
+    finally:
+        for name in kinds:
+            api.ok("DELETE", f"/api/posture-checks/{name}")
+    # the lab client is a container: what it finds is recorded, not judged
+    return {"client": node_version("a"), "results": {n: f"{'pass' if r['ok'] else 'fail'}: {r['detail']}" for n, r in got.items()}}
+
+
 def main():
     if not (BASE_DIR and NEXT_DIR):
         sys.exit("set ZT_BASE_DIR and ZT_NEXT_DIR")
@@ -315,8 +387,9 @@ def main():
     A.log_f = open(os.path.join(A.OUT, "run.log"), "w")
     only = sys.argv[1:]
     first = [A.check_appliance, A.mfa, A.policy_setup, A.enrol_all, A.direct]
-    ours = [baseline, upgrade_appliance, old_clients_new_controller, mixed_clients, tls_relay_no_udp,
-            https_only, dead_relay_connection, rollback_appliance, rollback_client, forward_again]
+    ours = [baseline, upgrade_appliance, old_clients_new_controller, newer_checks_old_clients, mixed_clients,
+            tls_relay_no_udp, https_only, dead_relay_connection, rollback_appliance, rollback_client, forward_again,
+            newer_checks_new_clients]
     # the regular acceptance on the upgraded appliance (upgrade is ours)
     after = [A.check_appliance, A.rbac, A.policy_setup, A.enrol_all, A.direct, A.default_deny, A.isolation,
              A.time_limit, A.posture, A.relay, A.roam, A.revoke, A.reenrol, A.backup_restore]
