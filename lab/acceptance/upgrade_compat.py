@@ -255,7 +255,13 @@ def tls_relay_no_udp():
         A.wait("relay path a->b", lambda: A.path_to("a", "b").startswith("relay"), 30)
         both_ways("a", "b")
         c_state = A.status("c")
-        c_note = f"BASE client c (same network) has no relay over TLS: state {c_state.get('state')}, relay transport {c_state.get('relay_transport') or 'n/a'}"
+        # 0.0.1 has no relay over TLS (and reports no transport); 0.0.3 has
+        if c_state.get("relay_transport"):
+            c_note = (f"BASE client c ({node_version('c')}, same network) also relays over TLS: "
+                      f"state {c_state.get('state')}, relay transport {c_state.get('relay_transport')}")
+        else:
+            c_note = (f"BASE client c ({node_version('c')}, same network) has no relay over TLS: "
+                      f"state {c_state.get('state')}, relay transport n/a")
     finally:
         unrestrict("udp")
     t2 = A.wait("a back on UDP", lambda: transport("a") == "udp", 90)
