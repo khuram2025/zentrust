@@ -288,6 +288,9 @@ def policy_setup():
     api = ctx["api"]
     for r in api.ok("GET", "/api/rules"):
         api.ok("DELETE", f"/api/rules/{r['id']}")
+    # a posture check left by an earlier run would quarantine the new clients
+    for c in api.ok("GET", "/api/posture-checks"):
+        api.ok("DELETE", f"/api/posture-checks/{c['name']}")
     keys = {}
     for tag in ("lab", "other"):
         keys[tag] = api.ok("POST", "/api/setup-keys", {"name": f"acceptance-{tag}", "tags": [tag], "reusable": True, "expires_in_hours": 4})["key"]
@@ -392,6 +395,7 @@ def posture():
     reason = quarantined("a")
     client("a", "touch /etc/zt-lab-compliant")
     client("b", "touch /etc/zt-lab-compliant")
+    client("c", "touch /etc/zt-lab-compliant")
     t1 = time.time()
     wait("released", lambda: not quarantined("a") and not quarantined("b"), 60, 2)
     wait("a reaches b again", lambda: pings("a", "b", 1), 30)
@@ -400,6 +404,7 @@ def posture():
     wait("manual quarantine cuts b", lambda: not pings("a", "b", 1), 30)
     api.ok("POST", f"/api/devices/{DEV_ID['b']}/release", {})
     wait("manual release", lambda: pings("a", "b", 1), 30)
+    api.ok("DELETE", "/api/posture-checks/lab-compliance")
     return {"quarantined_after_seconds": tq, "reason": reason, "released_after_fix_seconds": tr, "manual_quarantine": "works"}
 
 
@@ -468,14 +473,24 @@ def backup_restore():
         "sudo install -d -m 0700 -o zentrust -g zentrust /var/lib/zentrust"
     )
     r = appliance(
-        "set -e; sudo cat /etc/zentrust/backup.passphrase | sudo -u zentrust env "
+        "set -eo pipefail; sudo cat /etc/zentrust/backup.passphrase | sudo -u zentrust env "
         "ZT_DATABASE_URL='postgres:///zentrust?host=/var/run/postgresql' ZT_TPM=device:/dev/tpmrm0 "
-        f"zt-controller restore --state-dir /var/lib/zentrust --passphrase-file /dev/stdin --in /var/backups/zentrust/{name} 2>&1 | tail -2;"
+        f"zt-controller restore --state-dir /var/lib/zentrust --passphrase-file - --in /var/backups/zentrust/{name} 2>&1 | tail -2;"
         "sudo systemctl start zentrust-controller; sleep 3; systemctl is-active zentrust-controller",
         check=False,
     )
-    if r.returncode != 0 or not r.stdout.strip().endswith("active"):
-        appliance("sudo systemctl stop zentrust-controller; sudo rm -rf /var/lib/zentrust; sudo mv /var/lib/zentrust.lost /var/lib/zentrust; sudo systemctl start zentrust-controller", check=False)
+    if r.returncode != 0 or "restored the backup" not in r.stdout or not r.stdout.strip().endswith("active"):
+        # put the lost data back: the database from the same backup, the old keys
+        appliance(
+            "set -eo pipefail; sudo systemctl stop zentrust-controller;"
+            "sudo -u postgres dropdb zentrust; sudo -u postgres createdb -O zentrust zentrust;"
+            "sudo rm -rf /var/lib/zentrust; sudo install -d -m 0700 -o zentrust -g zentrust /var/lib/zentrust;"
+            "sudo install -m 0600 -o zentrust -g zentrust /etc/zentrust/backup.passphrase /var/lib/zentrust/.restore-pass;"
+            "sudo -u zentrust env ZT_DATABASE_URL='postgres:///zentrust?host=/var/run/postgresql' ZT_TPM=device:/dev/tpmrm0 "
+            f"zt-controller restore --state-dir /var/lib/zentrust --passphrase-file /var/lib/zentrust/.restore-pass --in /var/backups/zentrust/{name};"
+            "sudo rm -f /var/lib/zentrust/.restore-pass; sudo rm -rf /var/lib/zentrust.lost; sudo systemctl start zentrust-controller",
+            check=False,
+        )
         raise RuntimeError(f"restore failed: {r.stdout[-400:]} {r.stderr[-400:]}")
     pin_after = appliance("sudo -u zentrust env ZT_TPM=device:/dev/tpmrm0 zt-controller pin --state-dir /var/lib/zentrust --name 203.0.113.10 2>/dev/null").stdout.strip()
     wait("API back", lambda: ctx["api"].call("GET", "/api/devices")[0] == 200, 60, 2)

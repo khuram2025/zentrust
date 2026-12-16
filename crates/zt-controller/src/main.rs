@@ -75,7 +75,8 @@ enum Cmd {
         /// Where to write it (must not exist).
         #[arg(long)]
         out: PathBuf,
-        /// File holding the backup passphrase; prompts when not given.
+        /// File holding the backup passphrase ("-" for standard input); prompts
+        /// when not given.
         #[arg(long, env = "ZT_BACKUP_PASSPHRASE_FILE")]
         passphrase_file: Option<PathBuf>,
     },
@@ -167,8 +168,19 @@ fn read_password() -> Result<String> {
 /// The backup passphrase, from a file or typed (twice when making one).
 fn passphrase(file: Option<&std::path::Path>, confirm: bool) -> Result<String> {
     if let Some(f) = file {
-        let s = std::fs::read_to_string(f).with_context(|| format!("reading {}", f.display()))?;
-        return Ok(s.trim_end_matches(['\r', '\n']).to_string());
+        // "-" is standard input, read without opening a path, so it also
+        // works under the AppArmor profile (which allows no /dev/stdin).
+        let s = if f == std::path::Path::new("-") {
+            let mut s = String::new();
+            std::io::Read::read_to_string(&mut std::io::stdin().lock(), &mut s)
+                .context("reading the passphrase from standard input")?;
+            s
+        } else {
+            std::fs::read_to_string(f).with_context(|| format!("reading {}", f.display()))?
+        };
+        let s = s.trim_end_matches(['\r', '\n']).to_string();
+        anyhow::ensure!(!s.is_empty(), "the backup passphrase is empty");
+        return Ok(s);
     }
     let a = rpassword::prompt_password("Backup passphrase: ")?;
     if confirm {

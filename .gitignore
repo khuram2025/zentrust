@@ -8,3 +8,4 @@ console/e2e-out/
 
 # compiler output must never sit next to the sources (Vite would load it first)
 console/src/**/*.js
+__pycache__/

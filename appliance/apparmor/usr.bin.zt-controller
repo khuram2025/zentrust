@@ -29,12 +29,23 @@ profile zt-controller /usr/bin/zt-controller flags=(enforce, attach_disconnected
   owner /var/lib/zentrust/ rw,
   owner /var/lib/zentrust/** rwk,
 
+  # encrypted backups (zentrust-backup.service, and restore from them);
+  # the backup passphrase arrives as a systemd credential
+  owner /var/backups/zentrust/ rw,
+  owner /var/backups/zentrust/** rw,
+  /var/backups/zentrust/*.ztbackup r,
+  /{,var/}run/credentials/zentrust-backup.service/ r,
+  /{,var/}run/credentials/zentrust-backup.service/passphrase r,
+
   # the console's static files
   /usr/share/zentrust/console/ r,
   /usr/share/zentrust/console/** r,
 
   # PostgreSQL over its local socket
   /{,var/}run/postgresql/.s.PGSQL.* rw,
+
+  # password and passphrase prompts of the command line tools
+  /dev/tty rw,
 
   # TPM resource manager, for sealed keys
   /dev/tpmrm0 rw,
