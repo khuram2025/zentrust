@@ -31,8 +31,25 @@ pub fn release_keys() -> Vec<Key32> {
 }
 
 /// The platform this binary was built for, such as `linux-x86_64`.
+///
+/// A Linux client built for RPM-based distributions
+/// (`ZT_PACKAGE_FORMAT=rpm` at build time) reports `linux-x86_64-rpm`, so the
+/// controller offers it RPM releases and never Debian ones; earlier clients
+/// and Debian builds keep `linux-x86_64`.
 pub fn this_platform() -> String {
-    format!("{}-{}", std::env::consts::OS, std::env::consts::ARCH)
+    platform_for(
+        std::env::consts::OS,
+        std::env::consts::ARCH,
+        option_env!("ZT_PACKAGE_FORMAT"),
+    )
+}
+
+/// The platform name for an OS, architecture and Linux package format.
+pub fn platform_for(os: &str, arch: &str, package_format: Option<&str>) -> String {
+    match package_format {
+        Some("rpm") if os == "linux" => format!("{os}-{arch}-rpm"),
+        _ => format!("{os}-{arch}"),
+    }
 }
 
 /// The installer kind a platform uses: Debian packages on Linux, Windows
@@ -56,6 +73,8 @@ pub enum Kind {
     Msi,
     /// macOS installer package.
     Pkg,
+    /// RPM package (RHEL, Fedora and their rebuilds).
+    Rpm,
 }
 
 /// One release file.
@@ -217,6 +236,22 @@ pub fn compare_versions(a: &str, b: &str) -> Option<Ordering> {
 mod tests {
     use super::*;
     use crate::control::public_key;
+
+    #[test]
+    fn platforms() {
+        assert_eq!(platform_for("linux", "x86_64", None), "linux-x86_64");
+        assert_eq!(platform_for("linux", "x86_64", Some("deb")), "linux-x86_64");
+        assert_eq!(
+            platform_for("linux", "x86_64", Some("rpm")),
+            "linux-x86_64-rpm"
+        );
+        // the package format only means something on Linux
+        assert_eq!(
+            platform_for("windows", "x86_64", Some("rpm")),
+            "windows-x86_64"
+        );
+        assert_eq!(serde_json::to_string(&Kind::Rpm).unwrap(), "\"rpm\"");
+    }
 
     fn manifest(version: &str, data: &[u8]) -> Manifest {
         use sha2::Digest;

@@ -192,6 +192,25 @@ jobs:
             dist/*.deb
             dist/SHA256SUMS
 
+  rpm:
+    name: RPM package (AlmaLinux 9 build; AlmaLinux and Fedora install)
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - run: packaging/rpm/ci.sh dist
+      - name: checksums
+        run: |
+          (cd dist && sha256sum -- *.rpm > SHA256SUMS && cat SHA256SUMS)
+          while read -r h f; do echo "::notice title=sha256 $f::$h"; done < dist/SHA256SUMS
+      - uses: actions/upload-artifact@v4
+        with:
+          name: rpm-packages
+          path: |
+            dist/*.rpm
+            dist/SHA256SUMS
+
   build-other-platforms:
     name: build ${{ matrix.os }}
     strategy:
