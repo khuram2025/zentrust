@@ -1,6 +1,6 @@
 [package]
 name = "zt-winsys"
-description = "The one ZenTrust crate allowed unsafe code: small, reviewed wrappers over Windows APIs (service control, CNG key storage, routes, socket options, pipe security, tray icon)"
+description = "The one ZenTrust crate allowed unsafe code: small, reviewed wrappers over Windows APIs (service control, CNG key storage, routes, socket options, pipe security, filtering platform, tray icon)"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
