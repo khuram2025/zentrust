@@ -48,7 +48,8 @@ What happens, in order:
 1. Without privilege: OS check, checksums, an SSH key is present, the SSH
    session comes from the guest's LAN. Any failure stops here with nothing
    changed.
-2. `sudo` asks for the password on the terminal (never in a log or chat).
+2. `sudo` asks for the password once, on the terminal (never in a log or
+   chat); everything privileged then runs in that one sudo session.
 3. The current firewall and SSH settings are saved under
    `/var/backups/zentrust-lab-preinstall-<time>/`, and a timer is armed that
    puts them back: 60 minutes while the install runs (in case it stops
@@ -87,7 +88,7 @@ in as `admin`, and set up TOTP when asked: nothing else is allowed before MFA.
 | # | Check | How | Expected |
 | --- | --- | --- | --- |
 | 1 | Setup keys | Console, Setup keys: `pilot-win` (tag `pilot`), `pilot-linux` (tag `pilot`) | Keys shown once |
-| 2 | Windows enrolment | Install the MSI (SmartScreen warns: unsigned lab build), then `zt-node enrol --controller https://<guest>:8443 --pin <pin> --setup-key <key> --name pilot-win` in an elevated prompt, `sc start ZenTrustNode` | Device listed, state up |
+| 2 | Windows enrolment | Install the MSI as administrator (SmartScreen or Smart App Control may warn or block: unsigned lab build). On a VM without a virtual TPM: `msiexec /i zentrust-node.msi ZT_SERVICE_ARGS="up --windows-service"`. Then, in an elevated prompt, `zt-node enrol --controller https://<guest>:8443 --pin <pin> --setup-key <key> --name pilot-win` (add `--tpm platform` before `enrol` when the VM has a TPM). The `ZenTrust` service joins within seconds; `Get-Service ZenTrust`, `zt-node status` | Device listed, state up |
 | 3 | Linux enrolment | `sudo apt install ./zentrust-node_*.deb`, `sudo zt-node enrol ...`, `sudo systemctl enable --now zentrust-node` | Device listed, state up |
 | 4 | Default deny | No rule yet: ping the other device's 100.64.x.x address | No reply |
 | 5 | Allow rule | Rule `tag:pilot -> tag:pilot icmp` | Ping works within seconds; `zt-node status` shows `direct` (or `relay` behind a hard NAT) |
