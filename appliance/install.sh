@@ -92,6 +92,9 @@ if command -v sshd >/dev/null; then
   [[ -n $kex ]] || { echo "this OpenSSH supports none of the key exchanges in ssh/90-zentrust.conf" >&2; exit 1; }
   sed "s/^KexAlgorithms .*/KexAlgorithms ${kex#,}/" "$here/ssh/90-zentrust.conf" >/etc/ssh/sshd_config.d/90-zentrust.conf
   chmod 0644 /etc/ssh/sshd_config.d/90-zentrust.conf
+  # sshd -t needs its privilege separation directory, which only exists
+  # once sshd has run (with ssh.socket, after the first connection)
+  install -d -m 0755 /run/sshd
   if ! sshd -t; then
     rm -f /etc/ssh/sshd_config.d/90-zentrust.conf
     echo "sshd rejected the hardened settings; they were removed and SSH is unchanged" >&2
