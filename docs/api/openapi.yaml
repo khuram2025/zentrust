@@ -149,7 +149,7 @@ paths:
   /api/me/totp/verify:
     post:
       tags: [Sign-in]
-      summary: Complete a single sign-on session with TOTP when the identity provider's MFA is not trusted
+      summary: Verify a fresh TOTP code, to complete a sign-in without MFA or to renew MFA for rules that need it recently
       x-zentrust-permission: self
       requestBody: { $ref: "#/components/requestBodies/Code" }
       responses:
@@ -289,6 +289,36 @@ paths:
       x-zentrust-permission: self
       responses:
         "200": { description: Rules, content: { application/json: { schema: { type: array, items: { type: object } } } } }
+  /api/me/mfa-rules:
+    get:
+      tags: [Self-service]
+      summary: Rules that need recent MFA and cover you, and until when each is open for your devices
+      description: >-
+        open_until is null when your last MFA is too old for the rule; sign in
+        again or verify a fresh code at /api/me/totp/verify to reopen it.
+      x-zentrust-permission: self
+      responses:
+        "200":
+          description: Your last MFA and the rules
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  mfa_at: { type: [integer, "null"], description: Unix seconds }
+                  rules:
+                    type: array
+                    items:
+                      type: object
+                      properties:
+                        id: { type: string, format: uuid }
+                        name: { type: string }
+                        dst: { type: array, items: { type: string } }
+                        ports: { type: array, items: { type: string } }
+                        mfa_max_age_minutes: { type: integer }
+                        requestable: { type: boolean }
+                        status: { type: string }
+                        open_until: { type: [integer, "null"], description: Unix seconds }
   /api/me/requests:
     get:
       tags: [Self-service]
@@ -871,6 +901,7 @@ components:
         mfa_ok: { type: boolean }
         totp_enabled: { type: boolean }
         password_reset: { type: boolean }
+        mfa_at: { type: [integer, "null"], description: When you last completed MFA (Unix seconds) }
     IdOnly:
       type: object
       properties:
@@ -907,6 +938,7 @@ components:
         disabled: { type: boolean }
         totp_enabled: { type: boolean }
         locked: { type: boolean, description: Locked after repeated failed sign-ins }
+        mfa_at: { type: [integer, "null"], description: When the user last completed MFA (Unix seconds) }
         created_at: { type: integer }
     Group:
       type: object
@@ -949,6 +981,14 @@ components:
         remediation: { type: boolean, default: false, description: Also applies to quarantined devices }
         requestable: { type: boolean, default: false, description: Grants nothing until a just-in-time request is approved }
         max_request_minutes: { type: integer, default: 60 }
+        mfa_max_age_minutes:
+          type: [integer, "null"]
+          minimum: 5
+          maximum: 43200
+          description: >-
+            Source users must have completed MFA within this many minutes.
+            Devices without a user never match. Each user's grant ends when
+            their MFA grows too old, also on devices that are offline.
     Rule:
       allOf:
         - $ref: "#/components/schemas/RuleBody"

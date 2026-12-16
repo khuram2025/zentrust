@@ -1,5 +1,5 @@
 import { useState } from "react";
-import { api, Day, DAYS, PostureCheck, Rule, RuleBody, Window, when } from "../api";
+import { api, Day, DAYS, minutesText, PostureCheck, Rule, RuleBody, Window, when } from "../api";
 import { act, Badge, Err, Page, splitList, useLoad } from "../ui";
 
 type Draft = {
@@ -19,6 +19,8 @@ type Draft = {
   remediation: boolean;
   requestable: boolean;
   maxMinutes: number;
+  mfaFresh: boolean;
+  mfaHours: number;
 };
 
 const localTz = Intl.DateTimeFormat().resolvedOptions().timeZone || "UTC";
@@ -40,6 +42,8 @@ const empty: Draft = {
   remediation: false,
   requestable: false,
   maxMinutes: 60,
+  mfaFresh: false,
+  mfaHours: 8,
 };
 
 // <input type="datetime-local"> works in the browser's own time zone
@@ -72,6 +76,7 @@ function toBody(d: Draft): RuleBody {
     remediation: d.action === "isolate" ? false : d.remediation,
     requestable: d.action === "isolate" ? false : d.requestable,
     max_request_minutes: d.maxMinutes,
+    mfa_max_age_minutes: d.action === "allow" && d.mfaFresh ? Math.round(d.mfaHours * 60) : null,
   };
 }
 
@@ -93,6 +98,8 @@ function toDraft(r: Rule): Draft {
     remediation: r.remediation,
     requestable: r.requestable,
     maxMinutes: r.max_request_minutes,
+    mfaFresh: r.mfa_max_age_minutes != null,
+    mfaHours: r.mfa_max_age_minutes != null ? r.mfa_max_age_minutes / 60 : 8,
   };
 }
 
@@ -161,6 +168,7 @@ export default function Rules({ canEdit }: { canEdit: boolean }) {
                 {r.require_posture.length > 0 && <div>needs {r.require_posture.join(", ")}</div>}
                 {r.remediation && <div>reachable while quarantined</div>}
                 {r.requestable && <div>on request, up to {r.max_request_minutes} min</div>}
+                {r.mfa_max_age_minutes != null && <div>MFA within {minutesText(r.mfa_max_age_minutes)}</div>}
               </td>
               <td className="row-actions">
                 {canEdit && (
@@ -195,7 +203,8 @@ function RuleForm(props: {
     const w = d.windows[i];
     setWindow(i, { days: w.days.includes(day) ? w.days.filter((x) => x !== day) : [...w.days, day] });
   };
-  const ok = d.name && d.src && d.dst && (isolate || d.ports);
+  const mfaOk = !d.mfaFresh || (d.mfaHours * 60 >= 5 && d.mfaHours <= 720);
+  const ok = d.name && d.src && d.dst && (isolate || d.ports) && mfaOk;
   return (
     <form className="card rule-editor" onSubmit={(e) => { e.preventDefault(); props.onSave(); }}>
       <div className="grid2">
@@ -264,6 +273,23 @@ function RuleForm(props: {
                 </label>
               ))}
             </div>
+          )}
+          <label className="check">
+            <input type="checkbox" checked={d.mfaFresh} onChange={(e) => set({ mfaFresh: e.target.checked })} /> Recent MFA: the
+            user must have signed in with MFA within a set time (devices without a user never match)
+          </label>
+          {d.mfaFresh && (
+            <label>
+              MFA within (hours)
+              <input
+                type="number"
+                min={0.25}
+                max={720}
+                step={0.25}
+                value={d.mfaHours}
+                onChange={(e) => set({ mfaHours: Number(e.target.value) })}
+              />
+            </label>
           )}
           <label className="check">
             <input type="checkbox" checked={d.remediation} onChange={(e) => set({ remediation: e.target.checked })} /> Keep this open for

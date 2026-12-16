@@ -174,9 +174,10 @@ See [the runbook](vmware-pilot.md). Results are added here after the pilot.
 
 Engineering gaps against the plan (in scope, not built yet):
 
-- Posture: MDM enrolment and device certificate checks, and "MFA within N
-  hours". (Screen lock, Secure Boot, TPM, domain and registry checks are
-  done in 0.0.4; router port mapping with PCP, NAT-PMP and UPnP in 0.0.5.)
+- Posture: MDM enrolment and device certificate checks. (Screen lock,
+  Secure Boot, TPM, domain and registry checks are done in 0.0.4; router
+  port mapping with PCP, NAT-PMP and UPnP in 0.0.5; "MFA within N hours"
+  per rule after 0.0.5, see ADR 0006.)
 - Directory sync (SCIM, LDAP), two-person approval, optional LAN lockdown.
 - Exit gateways on Windows and macOS.
 

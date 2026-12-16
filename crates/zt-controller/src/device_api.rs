@@ -184,7 +184,11 @@ pub async fn check_password(
     if good && let Some(secret) = &user.totp_secret {
         match totp.and_then(|c| auth::verify_totp(secret, c, t, user.totp_last_step)) {
             // a code works once, even for two sign-ins at the same moment
-            Some(step) if use_totp_step(app, user.id, step).await? => mfa_ok = true,
+            Some(step) if use_totp_step(app, user.id, step).await? => {
+                db::record_mfa(&app.db, user.id).await?;
+                app.hub.mark_dirty();
+                mfa_ok = true;
+            }
             _ => good = false,
         }
     }

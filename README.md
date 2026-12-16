@@ -129,8 +129,7 @@ Planned but not built yet; see [the lab report](docs/lab/README.md#remaining):
 
 - Router port mapping (UPnP, NAT-PMP, PCP) to get more direct paths.
 - Posture checks for screen lock, Secure Boot and TPM presence, Windows
-  registry values, domain or MDM membership, device certificates; and
-  "MFA within the last N hours" per rule.
+  registry values, domain or MDM membership, device certificates.
 - Directory sync (SCIM or LDAP), two-person approval for sensitive changes.
 - LAN lockdown and the kill switch on Windows and macOS, and turning them on
   from the appliance (Linux client flags only today).
