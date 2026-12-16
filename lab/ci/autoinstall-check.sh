@@ -66,8 +66,17 @@ iso=$(grep -oE 'ubuntu-26\.04[.0-9]*-live-server-amd64\.iso' "$work/SHA256SUMS" 
 [[ -n $iso ]] || { echo "no live-server ISO in SHA256SUMS" >&2; exit 1; }
 curl -fsSL -o "$work/$iso" "$rel/$iso"
 (cd "$work" && grep " \*\?$iso\$" SHA256SUMS | sed 's/ \*/  /' | sha256sum -c -) | tee -a "$out/tested-files.txt"
-xorriso -osirrox on -indev "$work/$iso" -extract /casper/vmlinuz "$work/vmlinuz" -extract /casper/initrd "$work/initrd" 2>/dev/null
-chmod u+w "$work/vmlinuz" "$work/initrd"
+# The installer boots from the ISO through its own shim and GRUB, as on a
+# real machine, so the TPM's PCR 7 at install time (when the disk key is
+# bound to it) matches what the installed system measures. Only GRUB's menu
+# changes: autoinstall without the confirmation prompt, console on serial.
+xorriso -osirrox on -indev "$work/$iso" -extract /boot/grub/grub.cfg "$work/grub.cfg" 2>/dev/null
+chmod u+w "$work/grub.cfg"
+sed -i -e 's/^set timeout=.*/set timeout=1/' \
+  -e 's#^\(\s*linux\s\+/casper/vmlinuz\)\s#\1 autoinstall ds=nocloud console=ttyS0,115200 #' "$work/grub.cfg"
+grep -q 'vmlinuz autoinstall ds=nocloud' "$work/grub.cfg" || { echo "could not add the autoinstall arguments to GRUB's menu" >&2; exit 1; }
+xorriso -indev "$work/$iso" -outdev "$work/autoinstall.iso" -map "$work/grub.cfg" /boot/grub/grub.cfg -boot_image any replay 2>"$work/xorriso.log" \
+  || { cat "$work/xorriso.log" >&2; exit 1; }
 
 echo "== the shipped autoinstall file, with this run's throwaway secrets"
 ssh-keygen -q -t ed25519 -N "" -f "$secrets/key"
@@ -109,9 +118,9 @@ echo "== unattended install (the installer reboots at the end; QEMU stops there)
 t0=$(date +%s)
 rc=0
 timeout 75m qemu-system-x86_64 "${common[@]}" -no-reboot \
-  -drive file="$work/$iso",media=cdrom,readonly=on -drive file="$secrets/seed.iso",format=raw,if=virtio \
-  -kernel "$work/vmlinuz" -initrd "$work/initrd" -append "autoinstall ds=nocloud console=ttyS0,115200" \
+  -drive file="$work/autoinstall.iso",media=cdrom,readonly=on -drive file="$secrets/seed.iso",format=raw,if=virtio \
   -serial file:"$out/install-console.log" || rc=$?
+rm -f "$work/autoinstall.iso"
 mins=$(( ($(date +%s) - t0) / 60 ))
 # QEMU ends with 0 when the installer reboots (-no-reboot); a failed install
 # waits for input until the timeout
@@ -144,7 +153,12 @@ if s=$(boot first); then
   record "first boot unlocks the encrypted disk with the TPM, no passphrase typed" PASS "SSH after ${s} s"
 else
   record "first boot unlocks the encrypted disk with the TPM, no passphrase typed" FAIL "no SSH; see boot-first-console.log"
-  tail -30 "$out/boot-first-console.log" 2>/dev/null | sed 's/\x1b\[[0-9;]*[a-zA-Z]//g'
+  echo "-- disk unlock messages at boot"
+  grep -aiE 'crypt|clevis|unlock|tpm|luks|passphrase' "$out/boot-first-console.log" 2>/dev/null | sed 's/\x1b\[[0-9;]*[a-zA-Z]//g' | tail -40
+  echo "-- disk unlock messages during the install"
+  grep -aiE 'clevis|cryptsetup|initramfs|tpm' "$out/install-console.log" 2>/dev/null | sed 's/\x1b\[[0-9;]*[a-zA-Z]//g' | tail -30
+  echo "-- end of the boot console"
+  tail -15 "$out/boot-first-console.log" 2>/dev/null | sed 's/\x1b\[[0-9;]*[a-zA-Z]//g'
   exit 1
 fi
 
