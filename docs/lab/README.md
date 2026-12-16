@@ -174,15 +174,35 @@ See [the runbook](vmware-pilot.md). Results are added here after the pilot.
 
 Engineering gaps against the plan (in scope, not built yet):
 
-- Identity: custom admin roles. (OIDC and SAML sign-in, passkeys, SCIM 2.0
-  provisioning, LDAP or Active Directory sync, recent-MFA rules and
-  two-person approval are done; see docs/operations/single-sign-on.md and
-  docs/operations/directory-sync.md.)
+- Identity: custom admin roles. (OIDC sign-in, passkeys, SCIM 2.0
+  provisioning, recent-MFA rules and two-person approval are done; see
+  docs/operations/single-sign-on.md and docs/operations/directory-sync.md.)
+- Not yet run on disposable machines: the unattended appliance install in a
+  VM.
+
+On hold, not for use (owner, 2026-12-16): LDAP or Active Directory sync
+(0.0.14) and SAML sign-in (0.0.15). Both are merged and off unless an
+administrator configures them; no tests beyond CI. The pilot build 0.0.12
+has neither.
+
+0.0.17 (the owner's console theme) carries both, still off. Upgrades to it
+from 0.0.1 and from 0.0.12 were tested, with rollback. The owner kept the
+same password and authenticator through upgrade, rollback and forward again,
+and settings and access rules were unchanged. Files and results are in
+[results/2026-12-16-ci-artifacts-0.0.17.md](results/2026-12-16-ci-artifacts-0.0.17.md).
+
+Deferred by the owner on 2026-12-16 (not being worked on; the existing code
+stays):
+
 - macOS: exit gateway, LAN lockdown and kill switch. (Router port mapping
   is done in 0.0.5; LAN lockdown, kill switch and exit gateways on Linux and
   Windows, also when the appliance requires them, by 0.0.11.)
-- Not yet run on disposable machines: a warm standby pair with failover, a
-  load test toward 2,000 devices, the unattended appliance install in a VM.
+- Mobile clients.
+- Warm standby failover: untested, do not rely on it. Reading the
+  `appliance/standby` scripts against a two-appliance setup found problems
+  that stop a standby from working (fixes parked in draft PR #55). Run a
+  single appliance and restore from its encrypted backups.
+- The load test toward 2,000 devices.
 
 Outside dependencies (need the owner or a third party):
 
@@ -192,4 +212,3 @@ Outside dependencies (need the owner or a third party):
   Apple Developer ID with notarization.
 - A pilot on machines with real TPMs.
 - An HSM or offline ceremony for the release signing key.
-- Mobile clients, deferred by decision until after the first release.

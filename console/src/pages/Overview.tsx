@@ -23,7 +23,10 @@ export default function Overview() {
         <>
           <div className="tiles">
             <div className="tile"><b>{data.devices.approved ?? 0}</b><span>devices</span></div>
-            <div className="tile"><b>{data.online}</b><span>online now</span></div>
+            <div className="tile">
+              <b>{data.online}</b><span>online now</span>
+              <meter aria-label="devices online" min={0} max={Math.max(data.devices.approved ?? 0, 1)} value={data.online} />
+            </div>
             <div className="tile"><b>{data.devices.pending ?? 0}</b><span>awaiting approval</span></div>
             <div className="tile"><b>{data.users}</b><span>users</span></div>
             <div className="tile"><b>{data.rules}</b><span>active rules</span></div>

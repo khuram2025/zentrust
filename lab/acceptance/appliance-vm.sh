@@ -7,6 +7,10 @@
 #   lab/acceptance/appliance-vm.sh bare <dir>     (a fresh VM, nothing installed)
 #   lab/acceptance/appliance-vm.sh stop <dir>
 #
+# ZT_LAB_APT_MIRROR (optional) points the VM's apt at another Ubuntu mirror,
+# such as the one the CI runner uses, so that a main archive mirror caught
+# mid-sync does not fail the lab.
+#
 # <dir> holds ubuntu-26.04-server-cloudimg-amd64.img (checked against
 # Ubuntu's SHA256SUMS beforehand) and labkey (an SSH key pair). "fresh"
 # throws away any earlier VM disk and TPM in <dir>. KVM is used when
@@ -31,6 +35,10 @@ case $cmd in
     if [[ $cmd == fresh ]]; then deb=$(realpath "${3:?controller .deb}") pwfile=$(realpath "${4:?owner password file}"); fi
     stop
     rm -rf tpm appliance.qcow2 seed.iso
+    apt_cfg=""
+    if [[ -n ${ZT_LAB_APT_MIRROR:-} ]]; then
+      apt_cfg=$(printf 'apt:\n  primary:\n    - arches: [default]\n      uri: %s\n  security:\n    - arches: [default]\n      uri: %s\n' "$ZT_LAB_APT_MIRROR" "$ZT_LAB_APT_MIRROR")
+    fi
     qemu-img create -q -f qcow2 -F qcow2 -b ubuntu-26.04-server-cloudimg-amd64.img appliance.qcow2 20G
     cat >user-data <<UD
 #cloud-config
@@ -55,6 +63,7 @@ write_files:
             addresses: [203.0.113.10/24]
 runcmd:
   - netplan apply
+$apt_cfg
 UD
     printf 'instance-id: zt-lab-%s\nlocal-hostname: zt-appliance-lab\n' "$(date +%s)" >meta-data
     cloud-localds seed.iso user-data meta-data
@@ -77,6 +86,12 @@ UD
     tar -C "$pkgroot/usr/share/zentrust" -czf "$dir/appliance-files.tgz" appliance
     rm -rf "$pkgroot"
     scp_vm "$deb" "$dir/appliance-files.tgz" lab@127.0.0.1:/tmp/
+    # A mirror caught mid-sync makes apt-get update fail for a while; wait
+    # for clean indexes so the shipped installer's own update succeeds.
+    for try in 1 2 3 4 5; do
+      ssh_vm 'sudo apt-get update -q 2>&1 | tail -3; exit ${PIPESTATUS[0]}' </dev/null && break
+      echo "apt indexes not clean yet (try $try of 5); waiting 60 s"; sleep 60
+    done
     # the installer from inside the package, exactly as shipped
     ssh_vm "set -e; cd /tmp; tar -xzf appliance-files.tgz; sudo ./appliance/install.sh --name 203.0.113.10 --public-ip 203.0.113.10 --mgmt-net 10.0.2.0/24 --deb /tmp/$(basename "$deb")" </dev/null | tee "$dir/install.log"
     # the console owner; the password arrives on standard input, never on a command line

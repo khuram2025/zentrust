@@ -34,8 +34,21 @@ echo "== the files under test"
 
 echo "== lab tools"
 export DEBIAN_FRONTEND=noninteractive
-apt-get update -qq
+apt-get update -qq || echo "apt-get update reported errors; using the indexes it got"
 apt-get install -y -qq qemu-system-x86 qemu-utils cloud-image-utils swtpm swtpm-tools nftables python3 >/dev/null
+# The lab's appliance VM and client images use this host's Ubuntu mirror
+# (on GitHub runners the Azure one, listed in a mirror+file: list), so one
+# mirror caught mid-sync does not fail the lab.
+if [[ -z ${ZT_LAB_APT_MIRROR:-} ]]; then
+  host_mirror=$(awk '/^URIs:/ {print $2; exit}' /etc/apt/sources.list.d/ubuntu.sources 2>/dev/null || true)
+  if [[ $host_mirror == mirror+file:* ]]; then
+    host_mirror=$(awk '/^http/ {print $1; exit}' "${host_mirror#mirror+file:}" 2>/dev/null || true)
+  fi
+  if [[ $host_mirror == http* ]]; then
+    export ZT_LAB_APT_MIRROR=$host_mirror
+    echo "lab apt mirror: $ZT_LAB_APT_MIRROR"
+  fi
+fi
 if [[ -e /dev/kvm ]]; then chmod 0666 /dev/kvm; echo "KVM available"; else echo "no KVM: TCG (slow)"; fi
 
 echo "== Ubuntu 26.04 cloud image, checked against Ubuntu's SHA256SUMS"
