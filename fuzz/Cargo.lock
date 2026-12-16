@@ -3673,7 +3673,7 @@ checksum = "29666d0abbfad1e3dc4dcf6144730dd3a3ab225bbbdac83319345b1b44ccfc1b"
 
 [[package]]
 name = "zt-controller"
-version = "0.0.15"
+version = "0.0.17"
 dependencies = [
  "anyhow",
  "argon2",
@@ -3720,7 +3720,7 @@ dependencies = [
 
 [[package]]
 name = "zt-edge"
-version = "0.0.15"
+version = "0.0.17"
 dependencies = [
  "anyhow",
  "clap",
@@ -3733,7 +3733,7 @@ dependencies = [
 
 [[package]]
 name = "zt-keystore"
-version = "0.0.15"
+version = "0.0.17"
 dependencies = [
  "ring",
  "thiserror 2.0.21",
@@ -3742,7 +3742,7 @@ dependencies = [
 
 [[package]]
 name = "zt-node"
-version = "0.0.15"
+version = "0.0.17"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
@@ -3782,7 +3782,7 @@ dependencies = [
 
 [[package]]
 name = "zt-policy"
-version = "0.0.15"
+version = "0.0.17"
 dependencies = [
  "serde",
  "uuid",
@@ -3790,11 +3790,11 @@ dependencies = [
 
 [[package]]
 name = "zt-stun"
-version = "0.0.15"
+version = "0.0.17"
 
 [[package]]
 name = "zt-tls"
-version = "0.0.15"
+version = "0.0.17"
 dependencies = [
  "base64 0.22.1",
  "ml-kem",
@@ -3808,7 +3808,7 @@ dependencies = [
 
 [[package]]
 name = "zt-winsys"
-version = "0.0.15"
+version = "0.0.17"
 dependencies = [
  "thiserror 2.0.21",
  "tokio",
@@ -3818,7 +3818,7 @@ dependencies = [
 
 [[package]]
 name = "zt-wire"
-version = "0.0.15"
+version = "0.0.17"
 dependencies = [
  "base64 0.22.1",
  "blake2",
