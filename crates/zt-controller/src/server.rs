@@ -26,6 +26,10 @@ pub struct RemoteAddr(pub SocketAddr);
 /// every handler already relies on.
 pub const MAX_BODY: usize = 2 * 1024 * 1024;
 
+/// How long a request body may take to arrive once its headers are in
+/// (the headers themselves have 15 s). Then the answer is 408.
+pub const BODY_TIMEOUT: Duration = Duration::from_secs(20);
+
 /// Accepts TLS connections on `listener` and serves `router` on each, with
 /// [`PeerIdentity`] and [`RemoteAddr`] in every request's extensions.
 ///
@@ -78,12 +82,14 @@ pub async fn serve(
                     let router = router.clone();
                     async move {
                         let (parts, body) = req.into_parts();
-                        let body = match Limited::new(body, MAX_BODY).collect().await {
-                            Ok(b) => axum::body::Body::from(b.to_bytes()),
-                            Err(e) if e.is::<http_body_util::LengthLimitError>() => {
+                        let read = Limited::new(body, MAX_BODY).collect();
+                        let body = match tokio::time::timeout(BODY_TIMEOUT, read).await {
+                            Ok(Ok(b)) => axum::body::Body::from(b.to_bytes()),
+                            Ok(Err(e)) if e.is::<http_body_util::LengthLimitError>() => {
                                 return Ok(StatusCode::PAYLOAD_TOO_LARGE.into_response());
                             }
-                            Err(_) => return Ok(StatusCode::BAD_REQUEST.into_response()),
+                            Ok(Err(_)) => return Ok(StatusCode::BAD_REQUEST.into_response()),
+                            Err(_) => return Ok(StatusCode::REQUEST_TIMEOUT.into_response()),
                         };
                         router
                             .oneshot(hyper::Request::from_parts(parts, body))
