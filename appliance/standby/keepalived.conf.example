@@ -6,8 +6,10 @@ global_defs {
     script_user root
 }
 
+# Healthy: the controller runs (primary), or this is a replica ready to be
+# promoted (standby). See vrrp-check.sh.
 vrrp_script controller_up {
-    script "/usr/bin/systemctl is-active --quiet zentrust-controller"
+    script "/usr/share/zentrust/appliance/standby/vrrp-check.sh"
     interval 2
     fall 3
     rise 2
@@ -17,7 +19,7 @@ vrrp_instance ZENTRUST {
     state BACKUP                 # both start as BACKUP; priority decides
     nopreempt                    # a recovered primary does not take over by itself
     interface eth0               # CHANGE: the interface devices reach
-    virtual_router_id 61
+    virtual_router_id 61         # CHANGE if another VRRP group on that network uses 61
     priority 150                 # CHANGE: 150 on the primary, 100 on the standby
     advert_int 1
     authentication {

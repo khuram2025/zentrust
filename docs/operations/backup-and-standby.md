@@ -92,31 +92,81 @@ operating system and PostgreSQL themselves.
 ## Warm standby
 
 A standby appliance keeps a streaming replica of the primary's PostgreSQL and
-a copy of the controller's keys, with its controller stopped. keepalived
-moves the controller's service address to it when the primary stops
-answering, and `promote.sh` then promotes the database and starts the
-controller.
+a copy of the controller's keys, with its controller stopped and disabled.
+keepalived holds the controller's service address (the address the name
+devices enrol with resolves to) on the primary, and moves it to the standby
+when the primary stops answering or its controller stops; `promote.sh` then
+promotes the database and starts the controller there.
 
-1. Install both appliances with `install.sh`, using the same `--name`.
-2. On the primary, allow replication from the standby (see the header of
-   `appliance/standby/setup-replica.sh`).
-3. On the standby:
+The scripts are in `/usr/share/zentrust/appliance/standby/`. The examples
+use 10.0.0.11 for the primary, 10.0.0.12 for the standby and 10.0.0.10 for
+the service address; all three are on the network devices reach.
+
+1. Install both appliances with `install.sh`, both with the service
+   address: `--name` (or a DNS name that resolves to it) and `--public-ip`.
+2. On the primary (asks for a new replicator password of at least 16
+   characters, or takes `--password-file`):
+
+   ```sh
+   sudo /usr/share/zentrust/appliance/standby/prepare-primary.sh \
+        --listen 10.0.0.11 --standby 10.0.0.12 --service-address 10.0.0.10
+   ```
+
+   PostgreSQL then also listens on 10.0.0.11 (restarted once, and the
+   controller with it), and only the standby may replicate from it, over
+   TLS with that password. A replication slot keeps the changes the standby
+   has not received yet, at most 4 GB: a standby that is away longer must be
+   set up again. The host firewall lets the standby in for replication and
+   VRRP (`/etc/zentrust/nftables.d/standby.nft`).
+3. Take a backup on the primary and copy it to the standby, for the keys:
+   `sudo systemctl start zentrust-backup.service`, then the newest file in
+   `/var/backups/zentrust`.
+4. On the standby (asks for the replicator password and the primary's
+   backup passphrase, or takes `--password-file` and `--passphrase-file`):
 
    ```sh
    sudo /usr/share/zentrust/appliance/standby/setup-replica.sh \
-        --primary 10.0.0.11 --backup latest.ztbackup
+        --primary 10.0.0.11 --service-address 10.0.0.10 --backup latest.ztbackup
    ```
 
-4. Install keepalived on both, from
-   `appliance/standby/keepalived.conf.example` (priority 150 on the primary,
-   100 on the standby, same password).
+   It checks the passphrase first, copies the primary's database, waits
+   until the replica streams, and writes the primary's keys (sealed to the
+   standby's own TPM when it has one). Its own earlier database and state
+   directory are kept beside the new ones as `*.before-standby-<time>`.
+5. Install keepalived on both (`apt install keepalived`) with
+   `appliance/standby/keepalived.conf.example` as
+   `/etc/keepalived/keepalived.conf`: priority 150 on the primary, 100 on
+   the standby, the same password, the service address and the interface.
+   Start it on the primary first.
+
+Both scripts also bind the relay and STUN listener (UDP 3478) to the service
+address (`bind-service-address.sh`): bound to every address, its replies
+would leave from the appliance's own address, which the NATs in front of
+devices drop.
 
 Failover takes a few seconds for keepalived plus the devices' reconnect
 backoff (at most 30 seconds). Devices keep their tunnels while the
 controller is away: their maps stay valid for the map lifetime (12 hours by
-default), so a failover does not interrupt traffic between devices.
+default), so a failover does not interrupt traffic between devices. The
+standby has the same keys, so the same pin, and every user, device, rule,
+API token and audit entry, up to the last change the replica received.
 
-After a failover the old primary must not come back as a primary: rebuild it
-as the new standby with `setup-replica.sh` pointing at the new primary.
-keepalived is set to `nopreempt` so a recovered primary does not take the
-address back by itself.
+After a failover the old primary must not come back as a primary: keepalived
+is set to `nopreempt`, so a recovered primary does not take the address back
+by itself. Rebuild it as the new standby: stop keepalived on it, run
+`prepare-primary.sh` on the new primary (with its own address and the old
+primary's), then `setup-replica.sh` on the old primary pointing at the new
+one, and start keepalived again.
+
+Upgrades: upgrade the standby first (its controller stays stopped and
+disabled; an upgrade keeps that), then the primary. An upgrade of the
+primary restarts its controller, which keepalived may count as a failure if
+it takes longer than about 6 seconds; stop keepalived on the standby while
+the primary upgrades and start it again after.
+
+keepalived cannot tell a dead primary from a network split between the two
+appliances: put them on the same switch, and if the standby takes over
+while the primary still runs, rebuild the primary as the standby as above.
+
+`lab/ci/standby-check.sh` tests all of this on two appliance VMs (see
+`.github/workflows/standby-check.yml`).

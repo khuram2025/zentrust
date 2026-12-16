@@ -1,0 +1,71 @@
+name: standby check
+
+# The warm standby failover run (lab/ci/standby-check.sh): two appliance VMs
+# from the EXACT packages of a CI run (not rebuilt), the primary's power cut,
+# the standby taking over, and the old primary rebuilt as the new standby.
+# Run it from the Actions tab with a CI run id. A pull request that changes
+# the standby scripts or this check runs it on the pinned 0.0.12 packages
+# (CI run 192) with the pull request's appliance/standby scripts.
+
+on:
+  workflow_dispatch:
+    inputs:
+      run:
+        description: CI run id with the packages
+        required: true
+  pull_request:
+    paths:
+      - .github/workflows/standby-check.yml
+      - lab/ci/standby-check.sh
+      - lab/acceptance/standby_failover.py
+      - lab/acceptance/appliance-vm.sh
+      - appliance/standby/**
+
+permissions:
+  contents: read
+  actions: read
+
+jobs:
+  standby:
+    name: warm standby failover (two Ubuntu 26.04 appliance VMs)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    env:
+      PKG_RUN: ${{ github.event_name == 'workflow_dispatch' && inputs.run || '49831122655' }}
+      SCRIPTS: ${{ github.event_name == 'workflow_dispatch' && '' || 'appliance/standby' }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v4
+        with:
+          name: debian-packages
+          path: pkg
+          run-id: ${{ env.PKG_RUN }}
+          github-token: ${{ github.token }}
+      - name: the files under test
+        run: |
+          (cd pkg && sha256sum -- *.deb) | while read -r h f; do echo "::notice title=$f::$h"; done
+          if [ -f pkg/SHA256SUMS ]; then (cd pkg && sha256sum -c SHA256SUMS); fi
+      - name: warm standby failover
+        run: sudo lab/ci/standby-check.sh pkg out ${SCRIPTS:+"$SCRIPTS"}
+      - name: summary
+        if: always()
+        run: |
+          {
+            echo "## Warm standby failover"
+            echo "Packages from CI run $PKG_RUN${SCRIPTS:+, standby scripts from this commit}"
+            echo '```'; sudo cat out/tested-files.txt 2>/dev/null || true; echo '```'
+            sudo cat out/run/results.md 2>/dev/null || echo "no results"
+          } >> "$GITHUB_STEP_SUMMARY"
+          sudo chown -R "$(id -u)" out 2>/dev/null || true
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: standby-check-${{ env.PKG_RUN }}
+          path: |
+            out/tested-files.txt
+            out/run/results.json
+            out/run/results.md
+            out/run/run.log
+            out/install-*.log
