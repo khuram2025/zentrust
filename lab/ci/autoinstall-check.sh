@@ -48,6 +48,15 @@ PY
   rm -rf "$secrets"
 }
 trap finish EXIT
+# Console output shown in the job log: colour codes removed and this run's
+# throwaway secrets redacted (the installer echoes its late-commands).
+clean() {
+  local v args=(-e 's/\x1b\[[0-9;]*[a-zA-Z]//g')
+  for v in "${diskpass:-}" "${adminpass:-}" "${hash:-}"; do
+    [[ -n $v ]] && args+=(-e "s#$(printf '%s' "$v" | sed 's/[][\\.*^$#/]/\\&/g')#[redacted]#g")
+  done
+  sed "${args[@]}"
+}
 
 echo "== the files under test"
 (cd "$pkg" && sha256sum -- "$(basename "$ctl")") | tee "$out/tested-files.txt"
@@ -126,7 +135,7 @@ mins=$(( ($(date +%s) - t0) / 60 ))
 # waits for input until the timeout
 if [[ $rc != 0 ]]; then
   record "unattended install from the ISO" FAIL "exit $rc after ${mins} min; see install-console.log"
-  tail -40 "$out/install-console.log" | sed 's/\x1b\[[0-9;]*[a-zA-Z]//g'
+  tail -40 "$out/install-console.log" | clean
   exit 1
 fi
 record "unattended install from the ISO" PASS "no input, ${mins} min"
@@ -154,11 +163,11 @@ if s=$(boot first); then
 else
   record "first boot unlocks the encrypted disk with the TPM, no passphrase typed" FAIL "no SSH; see boot-first-console.log"
   echo "-- disk unlock messages at boot"
-  grep -aiE 'crypt|clevis|unlock|tpm|luks|passphrase' "$out/boot-first-console.log" 2>/dev/null | sed 's/\x1b\[[0-9;]*[a-zA-Z]//g' | tail -40
+  grep -aiE 'crypt|clevis|unlock|tpm|luks|passphrase' "$out/boot-first-console.log" 2>/dev/null | clean | tail -40
   echo "-- disk unlock messages during the install"
-  grep -aiE 'clevis|cryptsetup|initramfs|tpm' "$out/install-console.log" 2>/dev/null | sed 's/\x1b\[[0-9;]*[a-zA-Z]//g' | tail -30
+  grep -aiE 'clevis|cryptsetup|initramfs|tpm' "$out/install-console.log" 2>/dev/null | clean | tail -30
   echo "-- end of the boot console"
-  tail -15 "$out/boot-first-console.log" 2>/dev/null | sed 's/\x1b\[[0-9;]*[a-zA-Z]//g'
+  tail -15 "$out/boot-first-console.log" 2>/dev/null | clean
   exit 1
 fi
 
@@ -175,7 +184,10 @@ chk "SSH: keys only" "sshd -T | grep -E '^passwordauthentication '" "passwordaut
 chk "root password locked" "passwd -S root | cut -d' ' -f2" "L"
 chk "snapd not running" "systemctl is-active snapd.service; true" "inactive"
 chk "minimal server with the appliance packages" "dpkg-query -W -f '\${db:Status-Status} ' postgresql nftables apparmor auditd chrony unattended-upgrades tpm2-tools clevis-luks" "installed installed installed installed installed installed installed installed"
+chk "dracut kept, with the clevis unlock hook (26.04)" "dpkg-query -W -f '\${db:Status-Status} ' dracut clevis-dracut" "installed installed"
 chk "Ubuntu 26.04" ". /etc/os-release; echo \$VERSION_ID" "26.04"
+chk "the recovery passphrase is not stored in plain text on the system" \
+  "printf '%s' $(printf %q "$diskpass") >/run/zt-pass; l=\$(grep -rlF -f /run/zt-pass /etc /var/log /var/lib/cloud /root /home /opt 2>/dev/null); rm -f /run/zt-pass; echo \"files with it: \$(printf '%s' \"\$l\" | grep -c .)\"; printf '%s\\n' \"\$l\"" "files with it: 0"
 
 echo "== ZenTrust installed with appliance/install.sh from the package"
 pkgroot=$(mktemp -d)
@@ -190,7 +202,7 @@ if asroot "cd /tmp && tar -xzf appliance-files.tgz && ./appliance/install.sh --n
   record "appliance/install.sh on the autoinstalled system" PASS "$(( $(date +%s) - t0 )) s"
 else
   record "appliance/install.sh on the autoinstalled system" FAIL "see appliance-install.log"
-  tail -30 "$out/appliance-install.log"
+  tail -30 "$out/appliance-install.log" | clean
   exit 1
 fi
 appliance_checks() { # when
