@@ -1,0 +1,20 @@
+[package]
+name = "zt-keystore"
+description = "Device secret protection: seal ZenTrust device keys to hardware (TPM 2.0) so they cannot be copied off the device"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[features]
+default = []
+# TPM 2.0 backend through the TCG TSS (libtss2). Linux first; see docs/adr/0003.
+tpm = ["dep:tss-esapi"]
+
+[dependencies]
+thiserror.workspace = true
+tss-esapi = { workspace = true, optional = true }
+
+[lints]
+workspace = true

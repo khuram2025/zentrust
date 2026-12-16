@@ -1,0 +1,23 @@
+[package]
+name = "zt-wire"
+description = "On-wire formats shared by ZenTrust nodes and edge: datagram demultiplexing, sealed discovery messages, relay frames, signalling messages"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+base64.workspace = true
+blake2.workspace = true
+chacha20poly1305.workspace = true
+gotatun-crypto.workspace = true
+rand.workspace = true
+serde.workspace = true
+zt-stun.workspace = true
+
+[dev-dependencies]
+serde_json.workspace = true
+
+[lints]
+workspace = true
