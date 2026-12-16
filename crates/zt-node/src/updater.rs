@@ -138,8 +138,9 @@ fn apply_with(
         let m = signed.verify_for(keys, PRODUCT, &this_platform(), current)?;
         let data = std::fs::read(file_path(dir, &m))?;
         m.check_file(&data)?;
-        let copy = PrivateCopy::new(dir, &m, &data)?;
+        let mut copy = PrivateCopy::new(dir, &m, &data)?;
         install(&m, &copy.file)?;
+        copy.keep = installs_in_background(&m);
         Ok(m)
     })();
     let _ = std::fs::remove_file(pending(dir));
@@ -159,6 +160,9 @@ fn apply_with(
 struct PrivateCopy {
     dir: Option<PathBuf>,
     file: PathBuf,
+    /// Leave the file when dropped: an installer still reads it (Windows,
+    /// where msiexec runs on after this returns). [`tidy`] removes it later.
+    keep: bool,
 }
 
 impl PrivateCopy {
@@ -182,7 +186,11 @@ impl PrivateCopy {
         };
         #[cfg(not(target_os = "linux"))]
         let (dir, file) = (None, staging.join(&name));
-        let copy = Self { dir, file };
+        let copy = Self {
+            dir,
+            file,
+            keep: false,
+        };
         let mut f = std::fs::OpenOptions::new();
         f.write(true).create_new(true);
         #[cfg(unix)]
@@ -201,6 +209,9 @@ impl PrivateCopy {
 
 impl Drop for PrivateCopy {
     fn drop(&mut self) {
+        if self.keep {
+            return;
+        }
         let _ = std::fs::remove_file(&self.file);
         if let Some(d) = &self.dir {
             let _ = std::fs::remove_dir(d);
@@ -208,7 +219,76 @@ impl Drop for PrivateCopy {
     }
 }
 
+/// Whether [`install`] only starts the installer and returns (an MSI on
+/// Windows).
+fn installs_in_background(m: &Manifest) -> bool {
+    cfg!(windows) && m.kind == Kind::Msi
+}
+
+/// Removes private copies an earlier background install left behind
+/// (older than ten minutes, so never one an installer is still reading).
+/// Run when the node starts, which after an upgrade is the new version.
+pub fn tidy(dir: &Path) {
+    tidy_older_than(dir, std::time::Duration::from_secs(600));
+}
+
+fn tidy_older_than(dir: &Path, age: std::time::Duration) {
+    let Ok(rd) = std::fs::read_dir(dir) else {
+        return;
+    };
+    let old = std::time::SystemTime::now() - age;
+    for e in rd.filter_map(|e| e.ok()) {
+        let name = e.file_name().to_string_lossy().into_owned();
+        // zentrust-<sha256>-<tag>.<ext>: a copy; the staged file has no tag
+        // (msiexec's log beside it stays, for diagnosing a failed update)
+        let copy = name
+            .strip_prefix("zentrust-")
+            .and_then(|r| r.rsplit_once('.'))
+            .filter(|(_, ext)| matches!(*ext, "msi" | "pkg" | "deb"))
+            .and_then(|(stem, _)| stem.split_once('-'))
+            .is_some_and(|(sha, tag)| sha.len() == 64 && tag.len() == 32);
+        let stale = e
+            .metadata()
+            .and_then(|m| m.modified())
+            .is_ok_and(|t| t <= old);
+        if copy && stale && std::fs::remove_file(e.path()).is_ok() {
+            info!(file = %name, "removed an installed update's copy");
+        }
+    }
+}
+
+/// Windows: the MSI stops this very service (its ServiceControl) and waits
+/// for it to stop, while the service could only stop once msiexec returned:
+/// waiting here would deadlock until the MSI gives up and rolls back. So
+/// msiexec starts on its own (detached, in its own process group), outlives
+/// the service, replaces the files and starts the service again, or rolls
+/// back and starts the old one. Its log goes next to the package.
+#[cfg(windows)]
+fn start_msi(file: &Path) -> Result<()> {
+    use std::os::windows::process::CommandExt as _;
+    const DETACHED_PROCESS: u32 = 0x0000_0008;
+    const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
+    let log = file.with_extension("log");
+    std::process::Command::new("msiexec")
+        .arg("/i")
+        .arg(file)
+        .args(["/qn", "/norestart", "/l*v"])
+        .arg(&log)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .creation_flags(DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP)
+        .spawn()
+        .context("starting msiexec")?;
+    info!(log = %log.display(), "msiexec started; the service restarts when it is done");
+    Ok(())
+}
+
 fn install(m: &Manifest, file: &Path) -> Result<()> {
+    #[cfg(windows)]
+    if installs_in_background(m) {
+        return start_msi(file);
+    }
     let path = file.to_string_lossy().into_owned();
     let (program, args): (&str, Vec<String>) = match m.kind {
         Kind::Deb => (
@@ -377,7 +457,19 @@ mod tests {
         })
         .unwrap();
         assert_eq!(got.version, "0.2.0");
-        assert!(!given.unwrap().exists(), "private copy removed afterwards");
+        let given = given.unwrap();
+        if installs_in_background(&m) {
+            // Windows: msiexec still reads the copy after apply returns; the
+            // next start removes it, and only it
+            assert!(given.exists(), "copy removed under the running installer");
+            tidy(&dir);
+            assert!(given.exists(), "a fresh copy was tidied away");
+            tidy_older_than(&dir, std::time::Duration::ZERO);
+            assert!(!given.exists(), "stale copy left behind");
+            assert!(staged.exists(), "tidy removed the staged file");
+        } else {
+            assert!(!given.exists(), "private copy removed afterwards");
+        }
         std::fs::remove_dir_all(&dir).unwrap();
     }
 }
