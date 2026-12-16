@@ -433,13 +433,20 @@ async fn session(
     sink.send(Message::Text(serde_json::to_string(&hello)?.into()))
         .await?;
     info!(controller = %enr.controller, "control channel up");
+    // The controller pings every 25 seconds. The deadline moves only when
+    // something arrives, so other work in this loop (posture checks, new
+    // candidates) cannot keep a dead connection looking alive.
+    let mut deadline = tokio::time::Instant::now() + CONTROL_IDLE;
     loop {
         tokio::select! {
-            msg = tokio::time::timeout(Duration::from_secs(70), stream.next()) => {
+            _ = tokio::time::sleep_until(deadline) => {
+                bail!("controller silent for {}s", CONTROL_IDLE.as_secs());
+            }
+            msg = stream.next() => {
+                deadline = tokio::time::Instant::now() + CONTROL_IDLE;
                 let msg = match msg {
-                    Err(_) => bail!("controller silent for 70s"),
-                    Ok(None) => bail!("controller closed the channel"),
-                    Ok(Some(m)) => m?,
+                    None => bail!("controller closed the channel"),
+                    Some(m) => m?,
                 };
                 let text = match msg {
                     Message::Text(t) => t,
@@ -512,6 +519,13 @@ async fn session(
     }
 }
 
+/// How long the control channel may stay silent before it is treated as dead
+/// (the controller pings every 25 seconds).
+const CONTROL_IDLE: Duration = Duration::from_secs(70);
+/// Keepalive on the relay over TLS, and how long it may stay silent.
+const RELAY_PING: Duration = Duration::from_secs(20);
+const RELAY_IDLE: Duration = Duration::from_secs(60);
+
 /// Keeps the relay-over-TLS connection (a WebSocket to the controller's
 /// device listener, `/v1/relay`) up while the runtime asks for it, that is
 /// while UDP to the edge is blocked. Frames are passed through unchanged;
@@ -556,8 +570,13 @@ pub async fn relay_stream(
         if events.send(StreamEvent::Up(tx)).await.is_err() {
             return;
         }
-        let mut ping = tokio::time::interval(Duration::from_secs(20));
+        let mut ping = tokio::time::interval(RELAY_PING);
         ping.tick().await;
+        // A connection that died without a FIN or RST (a NAT or firewall
+        // that silently drops it) is noticed when nothing at all, not even
+        // the answer to our pings, has arrived for RELAY_IDLE. The deadline
+        // moves only when something is received.
+        let mut deadline = tokio::time::Instant::now() + RELAY_IDLE;
         loop {
             tokio::select! {
                 out = rx.recv() => {
@@ -566,15 +585,22 @@ pub async fn relay_stream(
                         break;
                     }
                 }
-                msg = tokio::time::timeout(Duration::from_secs(60), stream.next()) => match msg {
-                    Ok(Some(Ok(Message::Binary(b)))) => {
-                        if events.send(StreamEvent::Frame(b.to_vec())).await.is_err() {
-                            return;
+                msg = stream.next() => {
+                    deadline = tokio::time::Instant::now() + RELAY_IDLE;
+                    match msg {
+                        Some(Ok(Message::Binary(b))) => {
+                            if events.send(StreamEvent::Frame(b.to_vec())).await.is_err() {
+                                return;
+                            }
                         }
+                        Some(Ok(Message::Ping(_) | Message::Pong(_))) => {}
+                        _ => break,
                     }
-                    Ok(Some(Ok(Message::Ping(_) | Message::Pong(_)))) => {}
-                    _ => break,
-                },
+                }
+                _ = tokio::time::sleep_until(deadline) => {
+                    warn!("relay over TLS silent for {}s; reconnecting", RELAY_IDLE.as_secs());
+                    break;
+                }
                 _ = ping.tick() => {
                     if sink.send(Message::Ping(Vec::new().into())).await.is_err() {
                         break;

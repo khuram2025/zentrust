@@ -156,9 +156,17 @@ paths are still tried, so a network that blocks only the edge's port can
 still go direct. The node reports `relay_transport` (`udp` or `tcp`) in its
 status.
 
-Where networks allow only port 443, run the device listener there
-(`--device-listen 0.0.0.0:443`); the appliance firewall already opens 443.
-A stand-alone `zt-edge` serves UDP only.
+Both ends ping every 20 seconds, and either end treats the stream as dead
+when nothing at all has arrived for 60 seconds, so a connection that a
+network drops silently (no FIN or RST) is replaced within about a minute
+instead of when TCP gives up. The control channel does the same after 70
+seconds of silence (the controller pings every 25).
+
+Where networks allow only port 443: the appliance firewall redirects TCP 443
+to the device listener (8443), so devices can enrol with
+`https://<appliance>` and use the control channel and the relay over TLS on
+443 (appliances installed before 0.0.3 get the redirect when the controller
+package is upgraded). A stand-alone `zt-edge` serves UDP only.
 
 ## 8. Control plane
 

@@ -105,6 +105,32 @@ if [ "$1" = configure ]; then
   if command -v apparmor_parser >/dev/null && [ -d /sys/kernel/security/apparmor ]; then
     apparmor_parser -r -W /etc/apparmor.d/usr.bin.zt-controller || true
   fi
+  # Appliances installed before 0.0.3: devices may also use 443, redirected
+  # to the device listener (appliance/nftables/zentrust-appliance.nft). Only
+  # the ZenTrust appliance firewall is changed, only by adding that table,
+  # and only if the result passes `nft -c`.
+  if [ -f /etc/nftables.conf ] && command -v nft >/dev/null \
+     && grep -q '^table inet zentrust_host' /etc/nftables.conf \
+     && ! grep -q 'zentrust_devices_443' /etc/nftables.conf; then
+    t=$(mktemp)
+    cat /etc/nftables.conf >"$t"
+    cat >>"$t" <<'NFT'
+
+# Devices on networks that allow only HTTPS reach the device listener
+# (8443) on 443 too: enrolment, the control channel and the relay over TLS.
+table inet zentrust_devices_443 {
+  chain prerouting {
+    type nat hook prerouting priority dstnat; policy accept;
+    tcp dport 443 redirect to :8443
+  }
+}
+NFT
+    if nft -c -f "$t"; then
+      cat "$t" >/etc/nftables.conf
+      nft -f /etc/nftables.conf || true
+    fi
+    rm -f "$t"
+  fi
   if [ -d /run/systemd/system ]; then
     systemctl daemon-reload
     systemctl enable zentrust-controller.service >/dev/null

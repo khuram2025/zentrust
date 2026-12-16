@@ -118,6 +118,32 @@ stood down. In the earlier run (bug 13) the safety net fired on its own and
 restored the saved firewall and SSH settings. The owner's password was in no
 results file or log the installer wrote.
 
+## 3b. Upgrade from the staged pilot build to 0.0.3
+
+The upgrade the pilot will do was run in the disposable lab first, on a fresh
+appliance installed from the build staged for the pilot (commit 0259d191,
+0.0.1). Steps: upgrade the appliance to 0.0.3 with apt, run old clients on
+the new controller, mix old and new clients, test the relay over TLS (no UDP,
+an HTTPS-only network on port 443, a connection that dies silently), roll
+the appliance and a client back to 0.0.1 with apt, move forward again, then
+run the full acceptance on the upgraded appliance. Results:
+[results/2026-12-16-upgrade-0.0.3.md](results/2026-12-16-upgrade-0.0.3.md).
+Everything passed. One step needed a test fix and a rerun.
+
+The upgrade work found these, now fixed in 0.0.3:
+
+14. A relay-over-TLS connection that a network dropped silently was never
+    noticed. The read timeout restarted with every keepalive ping. Both ends
+    now ping and close the stream after 60 s of silence. The control
+    channel's timeout had the same flaw.
+15. TCP 443 was open in the appliance firewall, but nothing listened there,
+    so an HTTPS-only network could not reach the controller. The firewall
+    now redirects 443 to the device listener. The controller package adds
+    the redirect to appliances installed before 0.0.3.
+16. A Windows MSI upgrade went back to the TPM setting on machines installed
+    without a TPM. 0.0.3 saves the arguments. The first upgrade from 0.0.1
+    still has to pass them again.
+
 ## 4. VMware pilot
 
 See [the runbook](vmware-pilot.md). Results are added here after the pilot.
@@ -126,6 +152,7 @@ See [the runbook](vmware-pilot.md). Results are added here after the pilot.
 
 | Item | Status |
 | --- | --- |
+| Upgrade 0.0.1 to 0.0.3 on the VMware guest and pilot clients | Pending (runbook section 5a); done in the disposable lab only |
 | Windows client on a real Windows machine | Build only (CI). Needs a Windows machine for the pilot; the MSI is unsigned, so Smart App Control or WDAC may block it |
 | macOS client on a real Mac | Build only (CI) |
 | TPM sealing on hardware TPMs (Linux and Windows) | Software TPM only |

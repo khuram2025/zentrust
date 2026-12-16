@@ -1,6 +1,6 @@
 <!--
   ZenTrust client installer (WiX Toolset v5).
-    wix build -arch x64 -d Version=0.0.1 -d BinDir=dist zentrust-node.wxs -o zentrust-node.msi
+    wix build -arch x64 -d Version=0.0.3 -d BinDir=dist zentrust-node.wxs -o zentrust-node.msi
   BinDir holds zt-node.exe and wintun.dll (unmodified, from wintun.net).
 
   Installs the ZenTrust service (LocalSystem). The service starts at once
@@ -8,14 +8,27 @@
     "C:\Program Files\ZenTrust\zt-node.exe" enrol (plus controller and pin)
   The device keys are sealed to the TPM by default. Machines without a
   TPM set ZT_SERVICE_ARGS to the same arguments without the TPM option
-  (docs/operations/windows-and-macos-clients.md).
+  (docs/operations/windows-and-macos-clients.md); upgrades keep them.
+  Downgrades are refused: to go back, uninstall (the state folder with the
+  enrolment stays) and install the older package.
 -->
 <Wix xmlns="http://wixtoolset.org/schemas/v4/wxs">
   <Package Name="ZenTrust" Manufacturer="ZenTrust" Version="$(var.Version)"
            UpgradeCode="8b46a078-89d5-44cb-9a77-56aa23c6ac07" Scope="perMachine" Compressed="yes">
     <MajorUpgrade DowngradeErrorMessage="A newer version of ZenTrust is already installed." />
     <MediaTemplate EmbedCab="yes" />
-    <Property Id="ZT_SERVICE_ARGS" Value="--tpm platform up --windows-service" />
+    <!-- The service arguments: from the command line if given, else the ones
+         an earlier install saved (so an upgrade keeps a no-TPM setting), else
+         the TPM default. Saved under HKLM\SOFTWARE\ZenTrust. -->
+    <Property Id="ZT_SERVICE_ARGS" Secure="yes" />
+    <Property Id="ZT_SAVED_SERVICE_ARGS" Secure="yes">
+      <RegistrySearch Id="SavedServiceArgs" Root="HKLM" Key="SOFTWARE\ZenTrust" Name="ServiceArgs"
+                      Type="raw" Bitness="always64" />
+    </Property>
+    <SetProperty Id="ZT_SERVICE_ARGS" Action="ZtArgsFromSaved" Value="[ZT_SAVED_SERVICE_ARGS]"
+                 After="AppSearch" Sequence="both" Condition="NOT ZT_SERVICE_ARGS AND ZT_SAVED_SERVICE_ARGS" />
+    <SetProperty Id="ZT_SERVICE_ARGS" Action="ZtArgsDefault" Value="--tpm platform up --windows-service"
+                 After="ZtArgsFromSaved" Sequence="both" Condition="NOT ZT_SERVICE_ARGS" />
 
     <StandardDirectory Id="ProgramFiles64Folder">
       <Directory Id="INSTALLFOLDER" Name="ZenTrust">
@@ -29,6 +42,10 @@
                           Remove="uninstall" Wait="yes" />
           <Environment Id="Path" Name="PATH" Value="[INSTALLFOLDER]" Part="last" Action="set"
                        System="yes" Permanent="no" />
+        </Component>
+        <Component Id="SavedArgs" Bitness="always64">
+          <RegistryValue Root="HKLM" Key="SOFTWARE\ZenTrust" Name="ServiceArgs" Type="string"
+                         Value="[ZT_SERVICE_ARGS]" KeyPath="yes" />
         </Component>
         <Component Id="Wintun" Bitness="always64">
           <File Id="WintunDll" Source="$(var.BinDir)\wintun.dll" KeyPath="yes" />
@@ -51,6 +68,7 @@
     <Feature Id="Main" Title="ZenTrust">
       <ComponentRef Id="Node" />
       <ComponentRef Id="Wintun" />
+      <ComponentRef Id="SavedArgs" />
       <ComponentRef Id="State" />
     </Feature>
   </Package>

@@ -191,7 +191,7 @@ cat <<EOF
 
 ZenTrust is running.
   Console:  https://$name:9443  (from $mgmt_net only)
-  Devices:  https://$name:8443  with pin $pin
+  Devices:  https://$name:8443  with pin $pin  (also on 443, for networks that allow only HTTPS)
   Relay:    $public_ip:3478/udp
 Check the hardening with: systemd-analyze security zentrust-controller
 EOF

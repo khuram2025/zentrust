@@ -108,6 +108,37 @@ networks (both clients are on one LAN unless one is moved), hardware TPM
 sealing on the guest (it has no virtual TPM unless one is added in VMware),
 code signing, and behaviour under load.
 
+## 5a. Upgrade to 0.0.3 (relay over TLS)
+
+The staged pilot set is 0.0.1 from commit 0259d191. 0.0.3 adds the relay
+over TLS (#13) and the fixes in #14. The same upgrade, the mixed-version
+combinations and the rollback were run in the disposable lab first
+(`docs/lab/results/2026-12-16-upgrade-0.0.3.md`). Keep the 0.0.3 files in a
+**separate** directory, for example `~/zentrust-lab/verified-0.0.3`, and
+leave the staged 0.0.1 set as it is: it is the rollback package.
+
+Order: VMware snapshot of the guest and of each client VM, then the
+appliance, then the Linux client, then the Windows client. Old clients keep
+working on the new appliance, and new clients on the old one, so nothing has
+to happen at the same moment.
+
+| # | Step | How | Expected |
+| --- | --- | --- | --- |
+| U1 | Check the files | `sha256sum -c SHA256SUMS` in the 0.0.3 directory (the file comes inside the CI artifact; the same sums are annotations on the CI run) | All OK |
+| U2 | Appliance | `sudo apt install ./zentrust-controller_0.0.3_amd64.deb` | Console back in about 1.5 minutes; `zt-controller --version` 0.0.3; same pin; same devices; audit chain intact (console, Audit, Verify); SSH session kept |
+| U3 | Port 443 | `sudo nft list table inet zentrust_devices_443` | The package added the 443 redirect to the device listener |
+| U4 | Linux client | `sudo apt install ./zentrust-node_0.0.3_amd64.deb` | Service restarted, same device, traffic back within seconds |
+| U5 | Windows client | As administrator: `msiexec /i zentrust-node.msi`. On a VM **without** a TPM, add `ZT_SERVICE_ARGS="up --windows-service"` once more: 0.0.1 did not save it (0.0.3 does, so later upgrades keep it) | `Get-Service ZenTrust` running, same device, `zt-node --version` 0.0.3 |
+| U6 | Relay over TLS | On the Linux client: `echo 'table inet zt_pilot_udpblock { chain out { type filter hook output priority 0; meta l4proto udp drop; } }' \| sudo nft -f -` (this also blocks DNS on that client for the test), wait 30 s, `zt-node status`, ping the Windows client; then `sudo nft delete table inet zt_pilot_udpblock` | `relay_transport: tcp` and ping works; back to `udp` and `direct` within seconds after the delete |
+
+Rollback, if needed:
+
+| What | How |
+| --- | --- |
+| Appliance | `sudo apt install --allow-downgrades ./zentrust-controller_0.0.1_amd64.deb` from the staged set (same database, keys and devices; the 443 redirect stays and is harmless), or revert the VMware snapshot |
+| Linux client | `sudo apt install --allow-downgrades ./zentrust-node_0.0.1_amd64.deb`; the enrolment is kept |
+| Windows client | The MSI refuses downgrades: uninstall ZenTrust in Settings, Apps (the enrolment in `C:\ProgramData\ZenTrust` stays), then install the 0.0.1 MSI with the same `ZT_SERVICE_ARGS` as before |
+
 ## 6. Rollback
 
 | Situation | Action |
@@ -131,6 +162,7 @@ apt purge zentrust-node`.
 - [ ] Windows client enrolled and up
 - [ ] Linux client enrolled and up
 - [ ] Default deny, allow, time limit, posture, quarantine, revocation, re-enrol
-- [ ] Upgrade to the next lab build
+- [ ] Upgrade to 0.0.3 (section 5a): appliance, Linux client, Windows client
+- [ ] Relay over TLS with UDP blocked on the Linux client (U6)
 - [ ] Results file written; no secrets or addresses in it
 - [ ] After the pilot: snapshot revert or clean removal decided

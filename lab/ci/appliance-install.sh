@@ -33,6 +33,7 @@ for u in zentrust-controller postgresql nftables zentrust-backup.timer; do
 done
 aa-status 2>/dev/null | grep -A50 'in enforce mode' | grep -q zt-controller || fail "zt-controller is not confined in enforce mode"
 nft list ruleset | grep -q 'policy drop' || fail "the firewall has no default drop"
+nft list table inet zentrust_devices_443 | grep -q "redirect to :8443" || fail "devices on 443 are not redirected to the device listener"
 
 env_value() { sed -n "s/^$1=//p" /etc/zentrust/controller.env | tail -1; }
 db_url=$(env_value ZT_DATABASE_URL)
