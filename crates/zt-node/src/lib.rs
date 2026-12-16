@@ -7,7 +7,10 @@
 //! - [`keys`]: device key storage, optionally sealed to a TPM.
 //! - [`posture`]: posture checks the controller asks for.
 //! - [`dns`]: the resolver for device names inside the mesh.
+//! - [`bypass`]: keeps the node's own traffic off the tunnel when an exit
+//!   gateway carries the device's internet traffic.
 
+pub mod bypass;
 pub mod control;
 pub mod dns;
 pub mod ipc;

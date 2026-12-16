@@ -251,12 +251,98 @@ pub fn exit_commands(tun: &str, on: bool) -> Vec<Vec<String>> {
         .collect()
 }
 
+/// The `netsh` commands that send internet traffic into the tunnel
+/// (Windows). Two half routes (`/1`) beat any default route without
+/// touching it, and stay behind the more specific LAN routes and routes
+/// behind gateways, as Linux's `suppress_prefixlength 0` does. IPv6 internet
+/// traffic goes into the tunnel too, where the node drops it, rather than
+/// leaking around the exit gateway. The node's own sockets are kept on the
+/// physical network by `bypass`.
+pub fn windows_exit_commands(tun: &str, on: bool) -> Vec<Vec<String>> {
+    let verb = if on { "add" } else { "delete" };
+    [
+        ("ipv4", "0.0.0.0/1"),
+        ("ipv4", "128.0.0.0/1"),
+        ("ipv6", "::/1"),
+        ("ipv6", "8000::/1"),
+    ]
+    .into_iter()
+    .map(|(family, prefix)| {
+        let mut c = vec![
+            "interface".to_string(),
+            family.to_string(),
+            verb.to_string(),
+            "route".to_string(),
+            format!("prefix={prefix}"),
+            format!("interface={tun}"),
+        ];
+        if on {
+            c.push("metric=0".into());
+            c.push("store=active".into());
+        }
+        c
+    })
+    .collect()
+}
+
+#[cfg(windows)]
+fn set_exit_windows(tun: &str, on: bool) -> bool {
+    let quiet = |c: &[String]| {
+        let _ = Command::new("netsh")
+            .args(c)
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+    };
+    if !on {
+        for c in windows_exit_commands(tun, false) {
+            quiet(&c);
+        }
+        crate::bypass::stop();
+        return true;
+    }
+    // start clean in case a previous run did not stop cleanly
+    for c in windows_exit_commands(tun, false) {
+        quiet(&c);
+    }
+    let mut ok = true;
+    for c in windows_exit_commands(tun, true) {
+        let args: Vec<&str> = c.iter().map(String::as_str).collect();
+        if run("netsh", &args) {
+            continue;
+        }
+        if c[1] == "ipv6" && !crate::bypass::has_ipv6_default() {
+            // no IPv6 internet here, so none can leak
+            warn!("could not route IPv6 into the tunnel; this machine has no IPv6 default route");
+            continue;
+        }
+        ok = false;
+    }
+    if ok {
+        info!("internet traffic goes through the exit gateway");
+    }
+    ok
+}
+
 /// Sends internet traffic through the tunnel (to the chosen exit gateway),
-/// or stops doing so. Linux only for now.
+/// or stops doing so. Linux and Windows (where `bypass::start` must have
+/// run first, so the node's own sockets stay off the tunnel).
 pub fn set_exit(tun: &str, on: bool) -> bool {
+    #[cfg(windows)]
+    {
+        set_exit_windows(tun, on)
+    }
+    #[cfg(not(windows))]
+    {
+        set_exit_linux(tun, on)
+    }
+}
+
+#[cfg_attr(windows, allow(dead_code))]
+fn set_exit_linux(tun: &str, on: bool) -> bool {
     if !cfg!(target_os = "linux") {
         if on {
-            warn!("using an exit gateway is only supported on Linux so far");
+            warn!("using an exit gateway is supported on Linux and Windows only");
         }
         return false;
     }
@@ -413,6 +499,32 @@ mod tests {
             .collect();
         assert!(off.iter().all(|c| !c.contains(" add ")));
         assert!(off.contains(&"-4 rule del pref 5250 lookup 5274".to_string()));
+    }
+
+    #[test]
+    fn windows_exit_routes() {
+        let on: Vec<String> = windows_exit_commands("zt0", true)
+            .iter()
+            .map(|c| c.join(" "))
+            .collect();
+        assert_eq!(
+            on,
+            [
+                "interface ipv4 add route prefix=0.0.0.0/1 interface=zt0 metric=0 store=active",
+                "interface ipv4 add route prefix=128.0.0.0/1 interface=zt0 metric=0 store=active",
+                "interface ipv6 add route prefix=::/1 interface=zt0 metric=0 store=active",
+                "interface ipv6 add route prefix=8000::/1 interface=zt0 metric=0 store=active",
+            ]
+        );
+        let off: Vec<String> = windows_exit_commands("zt0", false)
+            .iter()
+            .map(|c| c.join(" "))
+            .collect();
+        assert!(
+            off.iter()
+                .all(|c| c.contains(" delete route ") && !c.contains("store"))
+        );
+        assert_eq!(off.len(), 4);
     }
 
     #[test]
