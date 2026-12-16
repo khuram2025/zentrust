@@ -599,6 +599,18 @@ def diagnose():
     except OSError as e:
         out["oidc_info_now"] = f"no answer: {e}"
     out["console_sockets"] = wsl("ss -tnoi state all '( sport = :9443 )'", check=False).stdout.strip()[-1500:]
+    # each client's own account of its paths (path changes are logged at info)
+    win_log = os.path.join(os.environ.get("ProgramData", r"C:\ProgramData"), "ZenTrust", "node.log")
+    try:
+        with open(win_log, "rb") as f:
+            lines = f.read().decode(errors="replace").splitlines()
+        out["win_node_log"] = "\n".join(lines[-60:])
+    except OSError as e:
+        out["win_node_log"] = f"not readable: {e}"
+    for n in ("l1", "l2"):
+        if f"node-{n}" in PROCS:
+            out[f"{n}_node_log"] = log_tail(f"node-{n}", 3000)
+    out["paths_now"] = paths()
     # the server ends an idle connection after 15 s and logs it at debug
     time.sleep(20)
     if "controller" in PROCS:
