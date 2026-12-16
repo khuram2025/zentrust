@@ -1,0 +1,133 @@
+# VMware pilot runbook: Windows and Linux clients
+
+A reproducible pilot of a ZenTrust lab build on a dedicated VMware
+Workstation guest, with one Windows and one Linux client. It is a **lab**
+procedure: the build is unsigned and uses a lab release key, and nothing here
+is a production deployment.
+
+Keep private details out of tickets, chat and commits: the guest's address,
+account names, passwords, the backup passphrase and setup keys stay on the
+PC and the guest.
+
+## 1. Prerequisites
+
+| What | Why |
+| --- | --- |
+| A dedicated Ubuntu Server 24.04 or 26.04 guest (amd64, 2+ vCPU, 4 GB RAM, 10 GB free) with nothing else on it | The installer replaces the host firewall (`flush ruleset`), hardens SSH and installs PostgreSQL |
+| A VMware snapshot of the guest taken **before** the install, verified complete | The full rollback |
+| SSH from the managing PC with a key (not a password), and sudo (with password) on the guest | SSH becomes keys-only; sudo asks for the password once, in the install session |
+| The managing PC on the guest's LAN | SSH and the console are allowed only from the guest's own LAN |
+| VMware console access to the guest | Recovery if SSH is lost |
+| The build: `zentrust-controller_*.deb`, `zentrust-node_*.deb`, the Windows `.msi`, and `SHA256SUMS` | Checked before anything is installed |
+| From the repository at the same commit: `lab/vmware/install-lab.sh`, `confirm-ssh.sh`, `undo-access.sh` | The installer and its safety net |
+| Client machines: a Windows 10/11 x64 machine and an Ubuntu 24.04/26.04 machine, on any network that can reach the guest's UDP 3478 and TCP 8443 | The pilot clients |
+
+## 2. Stage the build (no privilege)
+
+On the PC, in a dedicated folder (not shared with other projects):
+
+```powershell
+# check the downloaded files against SHA256SUMS
+Get-FileHash -Algorithm SHA256 .\zentrust-*.deb, .\zentrust-node-*.msi
+ssh <guest> 'mkdir -p ~/zentrust-lab'
+scp SHA256SUMS zentrust-controller_*.deb zentrust-node_*.deb lab\vmware\*.sh <guest>:zentrust-lab/
+```
+
+The guest checks the files again (`sha256sum -c`) before it changes anything.
+
+## 3. Install (one interactive step, by the owner)
+
+From the PC, in PowerShell or a terminal:
+
+```powershell
+ssh -t <guest> 'bash ~/zentrust-lab/install-lab.sh'; ssh <guest> 'bash ~/zentrust-lab/confirm-ssh.sh'
+```
+
+What happens, in order:
+
+1. Without privilege: OS check, checksums, an SSH key is present, the SSH
+   session comes from the guest's LAN. Any failure stops here with nothing
+   changed.
+2. `sudo` asks for the password on the terminal (never in a log or chat).
+3. The current firewall and SSH settings are saved under
+   `/var/backups/zentrust-lab-preinstall-<time>/`, and a timer is armed: in 10
+   minutes it puts them back unless step 6 has happened.
+4. The appliance installer from inside the package runs: PostgreSQL,
+   nftables (SSH and console only from the guest's LAN; device ports 8443/TCP
+   and 3478/UDP open), SSH keys-only, AppArmor enforce, auditd, the daily
+   encrypted backup, unattended security updates (with automatic reboot at
+   03:30 guest time). It asks for a **new password for the console owner
+   `admin`**, twice.
+5. Privileged checks, each printed PASS or FAIL: services active, controller
+   answers three times in a row, AppArmor enforces `zt-controller`, firewall
+   default drop, SSH keys-only, the backup unit makes a backup, the backup
+   opens with its passphrase, it restores into a scratch database and state
+   directory (then removed), no ZenTrust AppArmor denials. Then the version
+   and the **device pin**.
+6. The second `ssh` is a new connection: it proves SSH still works under the
+   new firewall and settings, and stands the 10-minute timer down.
+
+Results (no secrets) are in `~/zentrust-lab/results/install-<time>.txt` on
+the guest. The backup passphrase is in `/etc/zentrust/backup.passphrase`
+(root only): copy it somewhere safe offline.
+
+## 4. Console and first sign-in
+
+```powershell
+ssh -N -L 9443:127.0.0.1:9443 <guest>
+```
+
+Open `https://127.0.0.1:9443`, accept the self-signed certificate (lab), sign
+in as `admin`, and set up TOTP when asked: nothing else is allowed before MFA.
+
+## 5. Pilot checks
+
+| # | Check | How | Expected |
+| --- | --- | --- | --- |
+| 1 | Setup keys | Console, Setup keys: `pilot-win` (tag `pilot`), `pilot-linux` (tag `pilot`) | Keys shown once |
+| 2 | Windows enrolment | Install the MSI (SmartScreen warns: unsigned lab build), then `zt-node enrol --controller https://<guest>:8443 --pin <pin> --setup-key <key> --name pilot-win` in an elevated prompt, `sc start ZenTrustNode` | Device listed, state up |
+| 3 | Linux enrolment | `sudo apt install ./zentrust-node_*.deb`, `sudo zt-node enrol ...`, `sudo systemctl enable --now zentrust-node` | Device listed, state up |
+| 4 | Default deny | No rule yet: ping the other device's 100.64.x.x address | No reply |
+| 5 | Allow rule | Rule `tag:pilot -> tag:pilot icmp` | Ping works within seconds; `zt-node status` shows `direct` (or `relay` behind a hard NAT) |
+| 6 | Time limit | Rule with "valid until" 2 minutes ahead | Ping stops at that time, even with the guest unreachable |
+| 7 | Posture | Posture check: Linux, file `/etc/zt-pilot`, required | Linux device quarantined until the file exists |
+| 8 | Quarantine | Console, device, Quarantine / Release | Traffic stops / resumes |
+| 9 | Revocation | Revoke the Linux device | Its peers drop it within seconds; its status says revoked |
+| 10 | Re-enrol | Enrol the Linux device again with a new key | Works |
+| 11 | Backup and restore | Done by the installer (step 3.5) | PASS lines in the results file |
+| 12 | Upgrade | `scp` the next lab packages, `sudo apt install ./zentrust-controller_<next>.deb` | Same devices, same pin, service healthy |
+
+Record times and PASS/FAIL in `~/zentrust-lab/results/pilot-<date>.md` (no
+addresses or keys).
+
+What a pilot like this does **not** show: NAT traversal across different
+networks (both clients are on one LAN unless one is moved), hardware TPM
+sealing on the guest (it has no virtual TPM unless one is added in VMware),
+code signing, and behaviour under load.
+
+## 6. Rollback
+
+| Situation | Action |
+| --- | --- |
+| SSH lost after the install | Wait: 10 minutes after the install the timer restores the old firewall and SSH settings. Or use the VMware console. |
+| Undo the access settings by hand | `sudo /usr/local/sbin/zentrust-lab-undo-access /var/backups/zentrust-lab-preinstall-<time> /nonexistent <time>` |
+| Remove ZenTrust, keep the guest | `sudo apt purge zentrust-controller`, then the line above; PostgreSQL and the hardening packages stay |
+| Back to exactly before the install | VMware: revert to the pre-install snapshot (`ZenTrust-before-lab-install-<date>`). This loses everything since, including pilot results on the guest: copy `~/zentrust-lab/results` off first. |
+
+Clients: Windows, uninstall "ZenTrust node" in Settings, Apps; Linux, `sudo
+apt purge zentrust-node`.
+
+## 7. Checklist
+
+- [ ] Snapshot taken before the install and verified complete
+- [ ] Build files match `SHA256SUMS` on the PC and on the guest
+- [ ] Install step: all PASS, version and pin printed
+- [ ] New SSH connection confirmed within 10 minutes
+- [ ] Backup passphrase copied offline
+- [ ] Console: owner signed in with TOTP
+- [ ] Windows client enrolled and up
+- [ ] Linux client enrolled and up
+- [ ] Default deny, allow, time limit, posture, quarantine, revocation, re-enrol
+- [ ] Upgrade to the next lab build
+- [ ] Results file written; no secrets or addresses in it
+- [ ] After the pilot: snapshot revert or clean removal decided
