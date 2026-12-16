@@ -421,8 +421,12 @@ stops and table 5274 keeps an unreachable default (metric 1000000), so
 internet traffic stops rather than falling back to the local router while
 the client is down ([Linux client](../operations/linux-client.md)). Exit gateways themselves forward and masquerade like
 other gateways, with an extra nftables rule that drops forwarding to
-private and reserved ranges. Exit clients on Windows and macOS are future
-work; the gateway side is Linux only, as for other gateways.
+private and reserved ranges. Windows exit clients route the internet
+through the tunnel with two half routes on the tunnel adapter and pin the
+node's own sockets to the physical interface (`IP_UNICAST_IF`)
+([Windows and macOS clients](../operations/windows-and-macos-clients.md)).
+macOS exit clients are future work; the gateway side is Linux only, as for
+other gateways.
 
 ### 8.9 Network lock
 
