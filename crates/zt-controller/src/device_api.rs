@@ -106,6 +106,54 @@ async fn check_setup_key(app: &App, key: &str) -> ApiResult<Enrollee> {
     })
 }
 
+/// Locks an account for this long after [`MAX_FAILURES`] failed attempts.
+pub(crate) const LOCKOUT_SECS: i64 = 15 * 60;
+/// Failed sign-in attempts (password or code) before the account locks.
+pub(crate) const MAX_FAILURES: i32 = 5;
+
+/// Counts one failed attempt against `user`, and locks the account once
+/// [`MAX_FAILURES`] have piled up. The count is kept by the database, so
+/// attempts made in parallel are all counted.
+pub(crate) async fn count_failure(app: &App, user: &db::UserRow) -> ApiResult<()> {
+    let failed: i32 = sqlx::query_scalar(
+        "UPDATE users SET failed_logins = failed_logins + 1 WHERE id = $1 RETURNING failed_logins",
+    )
+    .bind(user.id)
+    .fetch_one(&app.db)
+    .await?;
+    if failed >= MAX_FAILURES {
+        sqlx::query("UPDATE users SET failed_logins = 0, locked_until = $2 WHERE id = $1")
+            .bind(user.id)
+            .bind(now() + LOCKOUT_SECS)
+            .execute(&app.db)
+            .await?;
+        audit::record(
+            &app.db,
+            &Actor::User(user.username.clone()),
+            "user.locked",
+            &user.username,
+            serde_json::json!({ "failures": failed }),
+        )
+        .await?;
+    }
+    Ok(())
+}
+
+/// Takes TOTP time step `step` for `user` unless that step or a later one
+/// was already used. False means the code was used already (perhaps by a
+/// request running at the same moment).
+pub(crate) async fn use_totp_step(app: &App, user: Uuid, step: i64) -> ApiResult<bool> {
+    Ok(
+        sqlx::query("UPDATE users SET totp_last_step = $2 WHERE id = $1 AND totp_last_step < $2")
+            .bind(user)
+            .bind(step)
+            .execute(&app.db)
+            .await?
+            .rows_affected()
+            == 1,
+    )
+}
+
 /// Checks a username, password and TOTP code, with lockout after repeated
 /// failures. Shared by enrolment and console sign-in.
 pub async fn check_password(
@@ -133,36 +181,13 @@ pub async fn check_password(
     let mut good = ok && !user.disabled;
     if good && let Some(secret) = &user.totp_secret {
         match totp.and_then(|c| auth::verify_totp(secret, c, t, user.totp_last_step)) {
-            Some(step) => {
-                sqlx::query("UPDATE users SET totp_last_step = $2 WHERE id = $1")
-                    .bind(user.id)
-                    .bind(step)
-                    .execute(&app.db)
-                    .await?;
-                mfa_ok = true;
-            }
-            None => good = false,
+            // a code works once, even for two sign-ins at the same moment
+            Some(step) if use_totp_step(app, user.id, step).await? => mfa_ok = true,
+            _ => good = false,
         }
     }
     if !good {
-        let failed = user.failed_logins + 1;
-        let lock = if failed >= 5 { t + 15 * 60 } else { 0 };
-        sqlx::query("UPDATE users SET failed_logins = $2, locked_until = $3 WHERE id = $1")
-            .bind(user.id)
-            .bind(if lock > 0 { 0 } else { failed })
-            .bind(lock)
-            .execute(&app.db)
-            .await?;
-        if lock > 0 {
-            audit::record(
-                &app.db,
-                &Actor::User(user.username.clone()),
-                "user.locked",
-                &user.username,
-                serde_json::json!({ "failures": failed }),
-            )
-            .await?;
-        }
+        count_failure(app, &user).await?;
         return Err(if user.disabled && ok {
             ApiError::forbidden("account disabled")
         } else {
@@ -184,7 +209,7 @@ async fn enrol(
     Extension(RemoteAddr(remote)): Extension<RemoteAddr>,
     Json(req): Json<EnrolRequest>,
 ) -> ApiResult<Response> {
-    if !app.enrol_limit.allow(&remote.ip()) {
+    if !app.enrol_limit.allow_ip(remote.ip()) {
         return Err(ApiError::too_many());
     }
     let identity = identity.ok_or_else(|| {
