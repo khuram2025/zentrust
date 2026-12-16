@@ -25,7 +25,9 @@ jobs:
     runs-on: ubuntu-latest
     services:
       postgres:
-        image: postgres:16
+        # Docker's official image through its public.ecr.aws mirror (same
+        # digests); Docker Hub rate-limits shared runners
+        image: public.ecr.aws/docker/library/postgres:16
         env:
           POSTGRES_USER: zentrust
           POSTGRES_PASSWORD: zentrust
@@ -61,9 +63,14 @@ jobs:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
-      - uses: EmbarkStudios/cargo-deny-action@v2
+      # cargo-deny as its prebuilt release binary (checksum checked by the
+      # installer) instead of the action, which builds on a Docker Hub image;
+      # same checks, same deny.toml
+      - run: rustup show active-toolchain || rustup toolchain install
+      - uses: taiki-e/install-action@v2
         with:
-          command: check advisories bans licenses sources
+          tool: cargo-deny@0.22.2
+      - run: cargo deny check advisories bans licenses sources
 
   nat-lab:
     name: NAT traversal gate (network namespaces)
@@ -122,7 +129,9 @@ jobs:
     runs-on: ubuntu-latest
     services:
       postgres:
-        image: postgres:16
+        # Docker's official image through its public.ecr.aws mirror (same
+        # digests); Docker Hub rate-limits shared runners
+        image: public.ecr.aws/docker/library/postgres:16
         env:
           POSTGRES_USER: zentrust
           POSTGRES_PASSWORD: zentrust
@@ -273,7 +282,11 @@ jobs:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
+      # Docker's official images through public.ecr.aws (same digests)
       - run: packaging/rpm/ci.sh dist
+        env:
+          ZT_RPM_BUILD_IMAGE: public.ecr.aws/docker/library/almalinux:9
+          ZT_RPM_TEST_IMAGES: public.ecr.aws/docker/library/almalinux:9 public.ecr.aws/docker/library/fedora:latest
       - name: checksums
         run: |
           (cd dist && sha256sum -- *.rpm > SHA256SUMS && cat SHA256SUMS)
