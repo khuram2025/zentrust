@@ -1,0 +1,358 @@
+//! Talking to the controller: enrolment and the live control channel.
+//!
+//! Every connection is TLS 1.3 to a controller whose public key the device
+//! pinned at enrolment, with the device's identity certificate as the client
+//! certificate. Network maps are checked against the pinned map key before
+//! the runtime sees them, and the last good map is cached on disk so the
+//! device keeps working through a controller outage until the map expires.
+
+use crate::node::Update;
+use anyhow::{Context, Result, anyhow, bail};
+use futures_util::{SinkExt, StreamExt};
+use http_body_util::{BodyExt, Full};
+use hyper::body::Bytes;
+use hyper_util::rt::TokioIo;
+use serde::{Deserialize, Serialize};
+use std::net::{Ipv4Addr, SocketAddr};
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use tokio::net::TcpStream;
+use tokio::sync::{mpsc, watch};
+use tokio_rustls::TlsConnector;
+use tokio_rustls::client::TlsStream;
+use tokio_tungstenite::tungstenite::Message;
+use tracing::{debug, info, warn};
+use uuid::Uuid;
+use zt_policy::Ipv4Net;
+use zt_tls::rustls::pki_types::ServerName;
+use zt_wire::Key32;
+use zt_wire::control::{
+    ControllerMsg, DeviceMsg, DeviceState, EnrolMethod, EnrolRequest, EnrolResponse,
+    PROTOCOL_VERSION, SignedMap,
+};
+
+/// What a device remembers about its enrolment. Not secret.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Enrolment {
+    /// `https://host:port` of the controller's device API.
+    pub controller: String,
+    /// Pin of the controller's TLS key.
+    pub pin: String,
+    /// Assigned device id.
+    pub device_id: Uuid,
+    /// Assigned overlay address.
+    pub overlay_ip: Ipv4Addr,
+    /// Overlay prefix.
+    pub overlay_net: Ipv4Net,
+    /// Pinned map signing key.
+    pub map_key: Key32,
+    /// Device name.
+    pub name: String,
+}
+
+impl Enrolment {
+    /// Reads `enrolment.json` from the state directory.
+    pub fn load(dir: &Path) -> Result<Self> {
+        let p = dir.join("enrolment.json");
+        let s =
+            std::fs::read(&p).with_context(|| format!("reading {} (enrol first)", p.display()))?;
+        Ok(serde_json::from_slice(&s)?)
+    }
+
+    /// Writes `enrolment.json`.
+    pub fn save(&self, dir: &Path) -> Result<()> {
+        write_atomic(
+            &dir.join("enrolment.json"),
+            &serde_json::to_vec_pretty(self)?,
+        )
+    }
+}
+
+fn write_atomic(path: &Path, data: &[u8]) -> Result<()> {
+    let tmp = path.with_extension("tmp");
+    std::fs::write(&tmp, data)?;
+    std::fs::rename(&tmp, path)?;
+    Ok(())
+}
+
+fn unix_now() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+/// Splits `https://host[:port]` into host and port.
+pub fn parse_url(url: &str) -> Result<(String, u16)> {
+    let rest = url
+        .strip_prefix("https://")
+        .ok_or_else(|| anyhow!("controller URL must start with https://"))?;
+    let rest = rest.trim_end_matches('/');
+    if rest.contains('/') || rest.is_empty() {
+        bail!("controller URL must be https://host[:port]");
+    }
+    if let Some(v6) = rest.strip_prefix('[') {
+        let (h, p) = v6
+            .split_once(']')
+            .ok_or_else(|| anyhow!("bad IPv6 address"))?;
+        let port = match p.strip_prefix(':') {
+            Some(p) => p.parse()?,
+            None => 443,
+        };
+        return Ok((h.to_string(), port));
+    }
+    match rest.rsplit_once(':') {
+        Some((h, p)) => Ok((h.to_string(), p.parse().context("bad port")?)),
+        None => Ok((rest.to_string(), 443)),
+    }
+}
+
+async fn tls_connect(url: &str, pin: &str, identity: &[u8; 32]) -> Result<TlsStream<TcpStream>> {
+    let (host, port) = parse_url(url)?;
+    let cfg = zt_tls::device_client_config(pin, identity).map_err(|e| anyhow!("{e}"))?;
+    let tcp = tokio::time::timeout(
+        Duration::from_secs(10),
+        TcpStream::connect((host.as_str(), port)),
+    )
+    .await
+    .map_err(|_| anyhow!("connecting to {host}:{port} timed out"))?
+    .with_context(|| format!("connecting to {host}:{port}"))?;
+    tcp.set_nodelay(true)?;
+    let name = ServerName::try_from(host.clone()).map_err(|_| anyhow!("bad host name {host}"))?;
+    let tls = tokio::time::timeout(
+        Duration::from_secs(10),
+        TlsConnector::from(Arc::new(cfg)).connect(name, tcp),
+    )
+    .await
+    .map_err(|_| anyhow!("TLS handshake timed out"))?
+    .context("TLS handshake (is the pin right?)")?;
+    Ok(tls)
+}
+
+/// Enrols this device. `name`, `os` and the keys describe it; `auth` is a
+/// setup key or a user's credentials.
+pub async fn enrol(
+    url: &str,
+    pin: &str,
+    keys: &crate::keys::DeviceKeys,
+    name: &str,
+    os: &str,
+    auth: EnrolMethod,
+) -> Result<Enrolment> {
+    use gotatun_crypto::x25519::{PublicKey, StaticSecret};
+    let wg_key = Key32(PublicKey::from(&StaticSecret::from(keys.wg_secret)).to_bytes());
+    let disco_key = zt_wire::disco::DiscoKey::from_secret_bytes(keys.disco_secret).public();
+    let req = EnrolRequest {
+        name: name.to_string(),
+        os: os.to_string(),
+        wg_key,
+        disco_key,
+        auth,
+    };
+    let (host, port) = parse_url(url)?;
+    let tls = tls_connect(url, pin, &keys.identity_secret).await?;
+    let (mut sender, conn) = hyper::client::conn::http1::handshake(TokioIo::new(tls)).await?;
+    tokio::spawn(conn);
+    let body = serde_json::to_vec(&req)?;
+    let http = hyper::Request::post("/v1/enrol")
+        .header(hyper::header::HOST, format!("{host}:{port}"))
+        .header(hyper::header::CONTENT_TYPE, "application/json")
+        .body(Full::new(Bytes::from(body)))?;
+    let res = sender.send_request(http).await?;
+    let status = res.status();
+    let bytes = res.into_body().collect().await?.to_bytes();
+    if !status.is_success() {
+        let msg = serde_json::from_slice::<serde_json::Value>(&bytes)
+            .ok()
+            .and_then(|v| v.get("error").and_then(|e| e.as_str()).map(String::from))
+            .unwrap_or_else(|| status.to_string());
+        bail!("enrolment refused: {msg}");
+    }
+    let r: EnrolResponse = serde_json::from_slice(&bytes)?;
+    if r.state == DeviceState::Pending {
+        info!("enrolled; an administrator must approve this device before it joins");
+    }
+    Ok(Enrolment {
+        controller: url.to_string(),
+        pin: pin.to_string(),
+        device_id: r.device_id,
+        overlay_ip: r.overlay_ip,
+        overlay_net: r.overlay_net,
+        map_key: r.map_key,
+        name: name.to_string(),
+    })
+}
+
+/// Why the control loop stopped for good.
+#[derive(Debug)]
+pub enum Stopped {
+    /// The controller revoked the device.
+    Revoked,
+    /// The runtime went away.
+    RuntimeGone,
+}
+
+/// Keeps the control channel up, forwarding verified updates to the
+/// runtime, until the device is revoked or the runtime stops. A cached map in
+/// `cache` is applied first if it is still valid.
+pub async fn run(
+    enr: Enrolment,
+    identity: [u8; 32],
+    mut candidates: watch::Receiver<Vec<SocketAddr>>,
+    out: mpsc::Sender<Update>,
+    cache: Option<PathBuf>,
+) -> Stopped {
+    let mut last_serial = None;
+    if let Some(p) = &cache
+        && let Ok(bytes) = std::fs::read(p)
+        && let Ok(signed) = serde_json::from_slice::<SignedMap>(&bytes)
+    {
+        match signed.verify(&enr.map_key, enr.device_id, None, unix_now()) {
+            Ok(map) => {
+                info!(
+                    serial = map.serial,
+                    "using cached network map until the controller answers"
+                );
+                last_serial = Some(map.serial);
+                if out.send(Update::Map(Box::new(map))).await.is_err() {
+                    return Stopped::RuntimeGone;
+                }
+            }
+            Err(e) => debug!(error = %e, "cached map not usable"),
+        }
+    }
+    let mut backoff = Duration::from_secs(1);
+    loop {
+        match session(
+            &enr,
+            &identity,
+            &mut candidates,
+            &out,
+            &cache,
+            &mut last_serial,
+        )
+        .await
+        {
+            Ok(stop) => return stop,
+            Err(e) => warn!(error = %e, "control channel down; retrying in {}s", backoff.as_secs()),
+        }
+        if out.is_closed() {
+            return Stopped::RuntimeGone;
+        }
+        let jitter = Duration::from_millis(u64::from(rand::random::<u16>()) % 500);
+        tokio::time::sleep(backoff + jitter).await;
+        backoff = (backoff * 2).min(Duration::from_secs(30));
+    }
+}
+
+async fn session(
+    enr: &Enrolment,
+    identity: &[u8; 32],
+    candidates: &mut watch::Receiver<Vec<SocketAddr>>,
+    out: &mpsc::Sender<Update>,
+    cache: &Option<PathBuf>,
+    last_serial: &mut Option<u64>,
+) -> Result<Stopped> {
+    let (host, port) = parse_url(&enr.controller)?;
+    let tls = tls_connect(&enr.controller, &enr.pin, identity).await?;
+    let url = format!("wss://{host}:{port}/v1/connect");
+    let (ws, _) = tokio_tungstenite::client_async(url, tls)
+        .await
+        .context("control channel handshake")?;
+    let (mut sink, mut stream) = ws.split();
+    let hello = DeviceMsg::Hello {
+        version: PROTOCOL_VERSION.into(),
+        client_version: env!("CARGO_PKG_VERSION").into(),
+        have_serial: *last_serial,
+        candidates: candidates.borrow_and_update().clone(),
+    };
+    sink.send(Message::Text(serde_json::to_string(&hello)?.into()))
+        .await?;
+    info!(controller = %enr.controller, "control channel up");
+    loop {
+        tokio::select! {
+            msg = tokio::time::timeout(Duration::from_secs(70), stream.next()) => {
+                let msg = match msg {
+                    Err(_) => bail!("controller silent for 70s"),
+                    Ok(None) => bail!("controller closed the channel"),
+                    Ok(Some(m)) => m?,
+                };
+                let text = match msg {
+                    Message::Text(t) => t,
+                    Message::Ping(_) | Message::Pong(_) => {
+                        sink.flush().await?;
+                        continue;
+                    }
+                    Message::Close(_) => bail!("controller closed the channel"),
+                    _ => continue,
+                };
+                let update = match serde_json::from_str::<ControllerMsg>(&text)? {
+                    ControllerMsg::Map { map } => {
+                        match map.verify(&enr.map_key, enr.device_id, *last_serial, unix_now()) {
+                            Ok(m) => {
+                                *last_serial = Some(m.serial);
+                                if let Some(p) = cache
+                                    && let Err(e) = write_atomic(p, &serde_json::to_vec(&map)?)
+                                {
+                                    warn!(error = %e, "could not cache the network map");
+                                }
+                                Update::Map(Box::new(m))
+                            }
+                            Err(e) => {
+                                warn!(error = %e, "network map rejected");
+                                continue;
+                            }
+                        }
+                    }
+                    ControllerMsg::Endpoints { peers } => Update::Endpoints(peers),
+                    ControllerMsg::Pending => Update::Pending,
+                    ControllerMsg::Revoked => {
+                        let _ = out.send(Update::Revoked).await;
+                        if let Some(p) = cache {
+                            let _ = std::fs::remove_file(p);
+                        }
+                        return Ok(Stopped::Revoked);
+                    }
+                };
+                if out.send(update).await.is_err() {
+                    return Ok(Stopped::RuntimeGone);
+                }
+            }
+            changed = candidates.changed() => {
+                if changed.is_err() {
+                    return Ok(Stopped::RuntimeGone);
+                }
+                let msg = DeviceMsg::Candidates { candidates: candidates.borrow_and_update().clone() };
+                sink.send(Message::Text(serde_json::to_string(&msg)?.into())).await?;
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn urls() {
+        assert_eq!(
+            parse_url("https://ctl.example:8443").unwrap(),
+            ("ctl.example".into(), 8443)
+        );
+        assert_eq!(
+            parse_url("https://ctl.example/").unwrap(),
+            ("ctl.example".into(), 443)
+        );
+        assert_eq!(
+            parse_url("https://10.0.0.1:8443").unwrap(),
+            ("10.0.0.1".into(), 8443)
+        );
+        assert_eq!(
+            parse_url("https://[fd00::1]:8443").unwrap(),
+            ("fd00::1".into(), 8443)
+        );
+        assert!(parse_url("http://ctl.example").is_err());
+        assert!(parse_url("https://ctl.example/x").is_err());
+    }
+}

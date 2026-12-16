@@ -1,21 +1,18 @@
-//! Edge service: STUN responder, relay, and Phase 0 signalling.
+//! Edge service: STUN responder and relay.
 //!
 //! The relay forwards opaque WireGuard ciphertext between registered nodes. It
-//! holds no keys and cannot read or alter traffic without WireGuard noticing.
-//! The signalling service shares every node's description with every other
-//! node; in Phase 1 the controller replaces it with policy-filtered, signed
-//! network maps over mutually authenticated TLS.
+//! holds no keys and no policy, and cannot read or alter traffic without
+//! WireGuard noticing. A node may register only with a relay token that the
+//! controller signed for its WireGuard key, so the relay serves enrolled
+//! devices only. The edge needs nothing but the controller's public map key,
+//! which is why it can run alone in a DMZ.
 
 use anyhow::Result;
 use std::collections::HashMap;
 use std::net::SocketAddr;
-use std::sync::Arc;
-use std::time::{Duration, Instant};
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
-use tokio::net::{TcpListener, TcpStream, UdpSocket};
-use tokio::sync::{Mutex, broadcast};
-use tracing::{debug, info, warn};
-use zt_wire::signal::{ClientMsg, NodeInfo, ServerMsg};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use tokio::net::UdpSocket;
+use tracing::{debug, info};
 use zt_wire::{Datagram, Key32, classify, frame_kind, relay};
 
 /// A relay registration expires if not refreshed for this long.
@@ -54,8 +51,16 @@ impl RelayTable {
     }
 }
 
-/// Serves STUN and relay frames on `udp` until an error occurs.
-pub async fn serve_udp(udp: UdpSocket) -> Result<()> {
+fn unix_now() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+/// Serves STUN and relay frames on `udp` until an error occurs. Relay
+/// registrations must carry a token signed by `map_key`.
+pub async fn serve_udp(udp: UdpSocket, map_key: Key32) -> Result<()> {
     let mut table = RelayTable::default();
     let mut buf = vec![0u8; 65536];
     let mut last_expire = Instant::now();
@@ -75,8 +80,14 @@ pub async fn serve_udp(udp: UdpSocket) -> Result<()> {
                 }
             }
             Datagram::Frame(frame_kind::RELAY_REGISTER) => {
-                if let Some(key) = relay::decode_register(d) {
-                    table.register(key, from, now);
+                let Some((key, token)) = relay::decode_register(d) else {
+                    continue;
+                };
+                match token.verify(&map_key, &key, unix_now()) {
+                    Ok(()) => table.register(key, from, now),
+                    Err(e) => {
+                        debug!(%from, key = %key.short(), error = %e, "relay registration refused")
+                    }
                 }
             }
             Datagram::Frame(frame_kind::RELAY_FORWARD) => {
@@ -104,125 +115,6 @@ pub async fn serve_udp(udp: UdpSocket) -> Result<()> {
             }
             _ => {}
         }
-    }
-}
-
-struct Coordinator {
-    nodes: HashMap<Key32, (u64, NodeInfo)>,
-    next_conn: u64,
-}
-
-/// Serves Phase 0 signalling on `tcp` until an error occurs.
-pub async fn serve_tcp(tcp: TcpListener) -> Result<()> {
-    let coord = Arc::new(Mutex::new(Coordinator {
-        nodes: HashMap::new(),
-        next_conn: 0,
-    }));
-    let (changed, _) = broadcast::channel::<()>(64);
-    loop {
-        let (stream, peer) = tcp.accept().await?;
-        let coord = coord.clone();
-        let changed = changed.clone();
-        tokio::spawn(async move {
-            if let Err(e) = session(stream, coord, changed).await {
-                debug!(%peer, error = %e, "signalling session ended");
-            }
-        });
-    }
-}
-
-async fn session(
-    stream: TcpStream,
-    coord: Arc<Mutex<Coordinator>>,
-    changed: broadcast::Sender<()>,
-) -> Result<()> {
-    stream.set_nodelay(true)?;
-    let (r, mut w) = stream.into_split();
-    let mut lines = BufReader::new(r).lines();
-    let Some(first) = lines.next_line().await? else {
-        return Ok(());
-    };
-    let ClientMsg::Hello { node } = serde_json::from_str(&first)? else {
-        anyhow::bail!("expected hello");
-    };
-    let key = node.wg_key;
-    let conn = {
-        let mut c = coord.lock().await;
-        c.next_conn += 1;
-        let id = c.next_conn;
-        info!(name = %node.name, key = %key.short(), ip = %node.overlay_ip, "node joined");
-        c.nodes.insert(key, (id, node));
-        id
-    };
-    let mut rx = changed.subscribe();
-    let _ = changed.send(());
-    let result: Result<()> = async {
-        send_peers(&mut w, &coord, &key).await?;
-        loop {
-            tokio::select! {
-                line = lines.next_line() => {
-                    let Some(line) = line? else { return Ok(()) };
-                    match serde_json::from_str::<ClientMsg>(&line)? {
-                        ClientMsg::Candidates { candidates } => {
-                            if let Some((_, n)) = coord.lock().await.nodes.get_mut(&key) {
-                                n.candidates = candidates;
-                            }
-                            let _ = changed.send(());
-                        }
-                        ClientMsg::Hello { .. } => anyhow::bail!("duplicate hello"),
-                    }
-                }
-                r = rx.recv() => {
-                    match r {
-                        Ok(()) | Err(broadcast::error::RecvError::Lagged(_)) => {
-                            send_peers(&mut w, &coord, &key).await?;
-                        }
-                        Err(broadcast::error::RecvError::Closed) => return Ok(()),
-                    }
-                }
-            }
-        }
-    }
-    .await;
-    {
-        let mut c = coord.lock().await;
-        if c.nodes.get(&key).is_some_and(|(id, _)| *id == conn)
-            && let Some((_, n)) = c.nodes.remove(&key)
-        {
-            info!(name = %n.name, "node left");
-        }
-    }
-    let _ = changed.send(());
-    if let Err(e) = &result {
-        warn!(key = %key.short(), error = %e, "signalling session error");
-    }
-    result
-}
-
-async fn send_peers(
-    w: &mut tokio::net::tcp::OwnedWriteHalf,
-    coord: &Mutex<Coordinator>,
-    me: &Key32,
-) -> Result<()> {
-    let peers: Vec<NodeInfo> = coord
-        .lock()
-        .await
-        .nodes
-        .iter()
-        .filter(|(k, _)| *k != me)
-        .map(|(_, (_, n))| n.clone())
-        .collect();
-    let mut s = serde_json::to_vec(&ServerMsg::Peers { peers })?;
-    s.push(b'\n');
-    w.write_all(&s).await?;
-    Ok(())
-}
-
-/// Runs the UDP and TCP services together.
-pub async fn serve(udp: UdpSocket, tcp: TcpListener) -> Result<()> {
-    tokio::select! {
-        r = serve_udp(udp) => r,
-        r = serve_tcp(tcp) => r,
     }
 }
 

@@ -1,0 +1,438 @@
+//! The device-facing API: enrolment and the live control channel.
+
+use crate::App;
+use crate::audit::{self, Actor};
+use crate::auth;
+use crate::db;
+use crate::error::{ApiError, ApiResult};
+use crate::server::{PeerIdentity, RemoteAddr};
+use crate::util::{now, valid_display_name};
+use axum::extract::State;
+use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
+use axum::response::Response;
+use axum::routing::{get, post};
+use axum::{Extension, Json, Router};
+use futures_util::{SinkExt, StreamExt};
+use std::net::{IpAddr, SocketAddr};
+use std::sync::Arc;
+use std::time::Duration;
+use tokio::sync::mpsc;
+use tracing::{debug, info};
+use uuid::Uuid;
+use zt_wire::control::{
+    ControllerMsg, DeviceMsg, DeviceState, EnrolMethod, EnrolRequest, EnrolResponse,
+    PROTOCOL_VERSION,
+};
+
+pub fn router(app: Arc<App>) -> Router {
+    Router::new()
+        .route("/v1/enrol", post(enrol))
+        .route("/v1/connect", get(connect))
+        .route("/v1/health", get(|| async { "ok" }))
+        .with_state(app)
+}
+
+fn parse_setup_key(s: &str) -> Option<(Uuid, Vec<u8>)> {
+    let rest = s.trim().strip_prefix("ztsk_")?;
+    let (id, secret) = rest.split_once('_')?;
+    let id = Uuid::try_parse(id).ok()?;
+    use base64::Engine as _;
+    let secret = base64::engine::general_purpose::URL_SAFE_NO_PAD
+        .decode(secret)
+        .ok()?;
+    (secret.len() == 32).then_some((id, secret))
+}
+
+/// Who the enrolment is for, once credentials check out.
+struct Enrollee {
+    user: Option<Uuid>,
+    tags: Vec<String>,
+    setup_key: Option<Uuid>,
+    approved: bool,
+    actor: Actor,
+}
+
+async fn check_setup_key(app: &App, key: &str) -> ApiResult<Enrollee> {
+    let refuse = || ApiError::unauthorized("setup key not valid");
+    let (id, secret) = parse_setup_key(key).ok_or_else(refuse)?;
+    let mut tx = app.db.begin().await?;
+    #[derive(sqlx::FromRow)]
+    struct Row {
+        secret_hash: Vec<u8>,
+        tags: Vec<String>,
+        reusable: bool,
+        uses: i32,
+        expires_at: i64,
+        revoked: bool,
+    }
+    let row: Option<Row> = sqlx::query_as(
+        "SELECT secret_hash, tags, reusable, uses, expires_at, revoked FROM setup_keys WHERE id = $1 FOR UPDATE",
+    )
+    .bind(id)
+    .fetch_optional(&mut *tx)
+    .await?;
+    let Some(Row {
+        secret_hash: hash,
+        tags,
+        reusable,
+        uses,
+        expires_at,
+        revoked,
+    }) = row
+    else {
+        return Err(refuse());
+    };
+    if !auth::constant_time_eq(&auth::sha256(&secret), &hash)
+        || revoked
+        || expires_at <= now()
+        || (!reusable && uses > 0)
+    {
+        return Err(refuse());
+    }
+    sqlx::query("UPDATE setup_keys SET uses = uses + 1 WHERE id = $1")
+        .bind(id)
+        .execute(&mut *tx)
+        .await?;
+    tx.commit().await?;
+    Ok(Enrollee {
+        user: None,
+        tags,
+        setup_key: Some(id),
+        approved: true,
+        actor: Actor::System,
+    })
+}
+
+/// Checks a username, password and TOTP code, with lockout after repeated
+/// failures. Shared by enrolment and console sign-in.
+pub async fn check_password(
+    app: &App,
+    username: &str,
+    password: &str,
+    totp: Option<&str>,
+) -> ApiResult<(db::UserRow, bool)> {
+    let refuse = || ApiError::unauthorized("wrong username, password or code");
+    let user = db::user_by_name(&app.db, username).await?;
+    let ok = auth::verify_password(
+        user.as_ref().and_then(|u| u.password_hash.as_deref()),
+        password,
+    );
+    let Some(user) = user else {
+        return Err(refuse());
+    };
+    let t = now();
+    if user.locked_until > t {
+        return Err(ApiError::forbidden(
+            "account locked after repeated failures; try again later",
+        ));
+    }
+    let mut mfa_ok = false;
+    let mut good = ok && !user.disabled;
+    if good && let Some(secret) = &user.totp_secret {
+        match totp.and_then(|c| auth::verify_totp(secret, c, t, user.totp_last_step)) {
+            Some(step) => {
+                sqlx::query("UPDATE users SET totp_last_step = $2 WHERE id = $1")
+                    .bind(user.id)
+                    .bind(step)
+                    .execute(&app.db)
+                    .await?;
+                mfa_ok = true;
+            }
+            None => good = false,
+        }
+    }
+    if !good {
+        let failed = user.failed_logins + 1;
+        let lock = if failed >= 5 { t + 15 * 60 } else { 0 };
+        sqlx::query("UPDATE users SET failed_logins = $2, locked_until = $3 WHERE id = $1")
+            .bind(user.id)
+            .bind(if lock > 0 { 0 } else { failed })
+            .bind(lock)
+            .execute(&app.db)
+            .await?;
+        if lock > 0 {
+            audit::record(
+                &app.db,
+                &Actor::User(user.username.clone()),
+                "user.locked",
+                &user.username,
+                serde_json::json!({ "failures": failed }),
+            )
+            .await?;
+        }
+        return Err(if user.disabled && ok {
+            ApiError::forbidden("account disabled")
+        } else {
+            refuse()
+        });
+    }
+    if user.failed_logins != 0 {
+        sqlx::query("UPDATE users SET failed_logins = 0 WHERE id = $1")
+            .bind(user.id)
+            .execute(&app.db)
+            .await?;
+    }
+    Ok((user, mfa_ok))
+}
+
+async fn enrol(
+    State(app): State<Arc<App>>,
+    Extension(PeerIdentity(identity)): Extension<PeerIdentity>,
+    Extension(RemoteAddr(remote)): Extension<RemoteAddr>,
+    Json(req): Json<EnrolRequest>,
+) -> ApiResult<Json<EnrolResponse>> {
+    if !app.enrol_limit.allow(&remote.ip()) {
+        return Err(ApiError::too_many());
+    }
+    let identity = identity.ok_or_else(|| {
+        ApiError::unauthorized("enrolment needs a device certificate on the TLS connection")
+    })?;
+    if !valid_display_name(&req.name) {
+        return Err(ApiError::bad(
+            "device names are 1 to 64 printable characters",
+        ));
+    }
+    if req.os.len() > 128 {
+        return Err(ApiError::bad("os too long"));
+    }
+    if db::device_by_identity(&app.db, &identity).await?.is_some() {
+        return Err(ApiError::conflict("this device is already enrolled"));
+    }
+    let settings = db::settings(&app.db).await?;
+    let who = match &req.auth {
+        EnrolMethod::SetupKey { key } => check_setup_key(&app, key).await?,
+        EnrolMethod::Password {
+            username,
+            password,
+            totp,
+        } => {
+            let (user, mfa_ok) = check_password(&app, username, password, totp.as_deref()).await?;
+            if user.password_reset {
+                return Err(ApiError::forbidden(
+                    "sign in to the console and change your password first",
+                ));
+            }
+            if settings.require_mfa_for_enrolment && !mfa_ok {
+                return Err(ApiError::forbidden(
+                    "set up an authenticator app in the console before enrolling devices",
+                ));
+            }
+            Enrollee {
+                user: Some(user.id),
+                tags: vec![],
+                setup_key: None,
+                approved: !settings.require_device_approval,
+                actor: Actor::User(user.username),
+            }
+        }
+    };
+    // allocate an address; retry if another enrolment took it first
+    let id = Uuid::new_v4();
+    let mut ip = None;
+    for _ in 0..5 {
+        let candidate = db::allocate_ip(&app.db, app.cfg.overlay_net).await?;
+        let state = if who.approved { "approved" } else { "pending" };
+        let t = now();
+        let r = sqlx::query(
+            "INSERT INTO devices (id, name, user_id, os, wg_key, disco_key, identity_key, overlay_ip, tags, state, setup_key_id, created_at, approved_at)
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13)",
+        )
+        .bind(id)
+        .bind(&req.name)
+        .bind(who.user)
+        .bind(&req.os)
+        .bind(&req.wg_key.0[..])
+        .bind(&req.disco_key.0[..])
+        .bind(&identity.0[..])
+        .bind(crate::util::ip_to_db(candidate))
+        .bind(&who.tags)
+        .bind(state)
+        .bind(who.setup_key)
+        .bind(t)
+        .bind(who.approved.then_some(t))
+        .execute(&app.db)
+        .await;
+        match r {
+            Ok(_) => {
+                ip = Some(candidate);
+                break;
+            }
+            Err(sqlx::Error::Database(d)) if d.is_unique_violation() => {
+                if d.constraint() == Some("devices_overlay_ip_key") {
+                    continue;
+                }
+                return Err(ApiError::conflict(
+                    "this device's keys are already enrolled",
+                ));
+            }
+            Err(e) => return Err(e.into()),
+        }
+    }
+    let ip = ip.ok_or_else(|| ApiError::conflict("could not allocate an address; retry"))?;
+    let actor = match who.actor {
+        Actor::System => Actor::Device(id),
+        a => a,
+    };
+    audit::record(
+        &app.db,
+        &actor,
+        "device.enrol",
+        &id.to_string(),
+        serde_json::json!({
+            "name": req.name, "os": req.os, "ip": ip.to_string(),
+            "setup_key": who.setup_key, "approved": who.approved, "from": remote.ip().to_string(),
+        }),
+    )
+    .await?;
+    info!(device = %req.name, %ip, approved = who.approved, "device enrolled");
+    app.hub.mark_dirty();
+    Ok(Json(EnrolResponse {
+        device_id: id,
+        overlay_ip: ip,
+        overlay_net: app.cfg.overlay_net,
+        state: if who.approved {
+            DeviceState::Approved
+        } else {
+            DeviceState::Pending
+        },
+        map_key: zt_wire::control::public_key(&app.keys.map_key),
+    }))
+}
+
+async fn connect(
+    State(app): State<Arc<App>>,
+    Extension(PeerIdentity(identity)): Extension<PeerIdentity>,
+    ws: WebSocketUpgrade,
+) -> ApiResult<Response> {
+    let identity = identity.ok_or_else(|| ApiError::unauthorized("device certificate required"))?;
+    let dev = db::device_by_identity(&app.db, &identity)
+        .await?
+        .ok_or_else(|| ApiError::unauthorized("unknown device"))?;
+    if dev.state == "revoked" {
+        return Err(ApiError::forbidden("device revoked"));
+    }
+    Ok(ws
+        .max_message_size(64 * 1024)
+        .on_upgrade(move |socket| session(app, dev.id, socket)))
+}
+
+fn usable_candidate(a: &SocketAddr) -> bool {
+    a.port() != 0
+        && match a.ip() {
+            IpAddr::V4(v4) => {
+                !(v4.is_unspecified()
+                    || v4.is_multicast()
+                    || v4.is_broadcast()
+                    || (v4.octets()[0] == 100 && (v4.octets()[1] & 0xC0) == 64))
+            }
+            IpAddr::V6(v6) => !(v6.is_unspecified() || v6.is_multicast()),
+        }
+}
+
+fn clean(mut c: Vec<SocketAddr>) -> Vec<SocketAddr> {
+    c.retain(usable_candidate);
+    c.sort();
+    c.dedup();
+    c.truncate(16);
+    c
+}
+
+async fn session(app: Arc<App>, id: Uuid, socket: WebSocket) {
+    let (mut sink, mut stream) = socket.split();
+    let hello = tokio::time::timeout(Duration::from_secs(10), stream.next()).await;
+    let candidates = match hello {
+        Ok(Some(Ok(Message::Text(t)))) => match serde_json::from_str::<DeviceMsg>(&t) {
+            Ok(DeviceMsg::Hello {
+                version,
+                candidates,
+                client_version,
+                ..
+            }) if version == PROTOCOL_VERSION => {
+                debug!(device = %id, %client_version, "device connected");
+                clean(candidates)
+            }
+            _ => {
+                let _ = sink.close().await;
+                return;
+            }
+        },
+        _ => return,
+    };
+    let (tx, mut rx) = mpsc::channel::<ControllerMsg>(64);
+    let conn = app.hub.register(id, tx, candidates).await;
+    db::touch_device(&app.db, id).await;
+    let mut ping = tokio::time::interval(Duration::from_secs(25));
+    ping.tick().await;
+    loop {
+        tokio::select! {
+            out = rx.recv() => {
+                let Some(msg) = out else { break };
+                let revoked = msg == ControllerMsg::Revoked;
+                let Ok(text) = serde_json::to_string(&msg) else { break };
+                if sink.send(Message::Text(text.into())).await.is_err() {
+                    break;
+                }
+                if revoked {
+                    break;
+                }
+            }
+            incoming = stream.next() => {
+                match incoming {
+                    Some(Ok(Message::Text(t))) => match serde_json::from_str::<DeviceMsg>(&t) {
+                        Ok(DeviceMsg::Candidates { candidates }) => {
+                            app.hub.update_candidates(id, clean(candidates)).await;
+                        }
+                        Ok(DeviceMsg::Hello { .. }) | Err(_) => {
+                            debug!(device = %id, "unexpected message; closing");
+                            break;
+                        }
+                    },
+                    Some(Ok(Message::Ping(_) | Message::Pong(_))) => {}
+                    Some(Ok(Message::Binary(_))) => break,
+                    Some(Ok(Message::Close(_))) | None | Some(Err(_)) => break,
+                }
+            }
+            _ = ping.tick() => {
+                if sink.send(Message::Ping(Vec::new().into())).await.is_err() {
+                    break;
+                }
+            }
+        }
+    }
+    let _ = sink.close().await;
+    app.hub.unregister(id, conn).await;
+    db::touch_device(&app.db, id).await;
+    debug!(device = %id, "device disconnected");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn setup_key_format() {
+        let id = Uuid::new_v4();
+        use base64::Engine as _;
+        let s = format!(
+            "ztsk_{}_{}",
+            id.simple(),
+            base64::engine::general_purpose::URL_SAFE_NO_PAD.encode([5u8; 32])
+        );
+        assert_eq!(parse_setup_key(&s), Some((id, vec![5u8; 32])));
+        assert_eq!(parse_setup_key("ztsk_nope_x"), None);
+        assert_eq!(parse_setup_key(&s.replace("ztsk_", "zt_")), None);
+    }
+
+    #[test]
+    fn candidates_are_cleaned() {
+        let c = clean(vec![
+            "10.0.0.2:41641".parse().unwrap(),
+            "100.64.0.9:41641".parse().unwrap(),
+            "224.0.0.1:41641".parse().unwrap(),
+            "0.0.0.0:41641".parse().unwrap(),
+            "10.0.0.2:41641".parse().unwrap(),
+            "203.0.113.5:0".parse().unwrap(),
+        ]);
+        assert_eq!(c, vec!["10.0.0.2:41641".parse().unwrap()]);
+    }
+}

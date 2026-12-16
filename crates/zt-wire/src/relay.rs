@@ -1,6 +1,7 @@
 //! Relay frames. The relay only ever sees WireGuard ciphertext and the two
 //! node keys it routes between.
 
+use crate::control::RelayToken;
 use crate::{FRAME_MAGIC, Key32, frame_kind};
 
 const HDR: usize = FRAME_MAGIC.len() + 1;
@@ -23,16 +24,15 @@ fn split(buf: &[u8], kind: u8) -> Option<(Key32, &[u8])> {
 }
 
 /// Node to relay: register `node` at the source address of this datagram.
-pub fn encode_register(node: &Key32) -> Vec<u8> {
-    frame(frame_kind::RELAY_REGISTER, node, &[])
+/// The controller-issued token proves the node is enrolled.
+pub fn encode_register(node: &Key32, token: &RelayToken) -> Vec<u8> {
+    frame(frame_kind::RELAY_REGISTER, node, &token.to_bytes())
 }
 
-/// Parses a register frame.
-pub fn decode_register(buf: &[u8]) -> Option<Key32> {
-    match split(buf, frame_kind::RELAY_REGISTER)? {
-        (k, []) => Some(k),
-        _ => None,
-    }
+/// Parses a register frame. The caller verifies the token.
+pub fn decode_register(buf: &[u8]) -> Option<(Key32, RelayToken)> {
+    let (k, rest) = split(buf, frame_kind::RELAY_REGISTER)?;
+    Some((k, RelayToken::from_bytes(rest)?))
 }
 
 /// Node to relay: forward `payload` to `dst`.
@@ -62,7 +62,12 @@ mod tests {
     #[test]
     fn round_trips_and_kind_checks() {
         let k = Key32([3; 32]);
-        assert_eq!(decode_register(&encode_register(&k)), Some(k));
+        let t = RelayToken {
+            expires_at: 9,
+            sig: [4; 64],
+        };
+        assert_eq!(decode_register(&encode_register(&k, &t)), Some((k, t)));
+        assert_eq!(decode_register(&encode_register(&k, &t)[..50]), None);
         let f = encode_forward(&k, b"ciphertext");
         assert_eq!(decode_forward(&f), Some((k, &b"ciphertext"[..])));
         assert_eq!(decode_deliver(&f), None);

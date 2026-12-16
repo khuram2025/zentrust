@@ -1,25 +1,28 @@
-//! `zt-edge`: STUN, relay and Phase 0 signalling in one process.
+//! `zt-edge`: STUN and relay. Runs beside the controller or alone in a DMZ.
 
 use anyhow::{Context, Result};
 use clap::Parser;
 use std::net::SocketAddr;
-use tokio::net::{TcpListener, UdpSocket};
+use tokio::net::UdpSocket;
 use tracing::info;
+use zt_wire::Key32;
 
 #[derive(Parser, Debug)]
-#[command(version, about = "ZenTrust edge: STUN + relay + signalling (Phase 0)")]
+#[command(version, about = "ZenTrust edge: STUN and relay")]
 struct Args {
     /// UDP address for STUN and relay.
     #[arg(long, default_value = "0.0.0.0:3478")]
     udp: SocketAddr,
-    /// TCP address for signalling.
-    #[arg(long, default_value = "0.0.0.0:7000")]
-    tcp: SocketAddr,
+    /// The controller's map key (base64), as `zt-controller` prints it.
+    /// Relay registrations must carry a token signed with it.
+    #[arg(long, env = "ZT_MAP_KEY")]
+    map_key: String,
 }
 
 #[tokio::main]
 async fn main() -> Result<()> {
     tracing_subscriber::fmt()
+        .with_writer(std::io::stderr)
         .with_env_filter(
             tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| "info".into()),
         )
@@ -28,12 +31,10 @@ async fn main() -> Result<()> {
     let udp = UdpSocket::bind(args.udp)
         .await
         .with_context(|| format!("binding UDP {}", args.udp))?;
-    let tcp = TcpListener::bind(args.tcp)
-        .await
-        .with_context(|| format!("binding TCP {}", args.tcp))?;
-    info!(udp = %args.udp, tcp = %args.tcp, "edge listening");
+    let map_key = Key32::from_base64(&args.map_key).context("--map-key is not a base64 key")?;
+    info!(udp = %args.udp, "edge listening");
     tokio::select! {
-        r = zt_edge::serve(udp, tcp) => r,
+        r = zt_edge::serve_udp(udp, map_key) => r,
         _ = tokio::signal::ctrl_c() => { info!("shutting down"); Ok(()) }
     }
 }

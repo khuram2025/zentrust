@@ -6,10 +6,10 @@
 //! same one WireGuard then uses. [`classify`] tells the four apart by their
 //! first bytes; see `docs/spec/protocol.md` for the byte layouts.
 
+pub mod control;
 pub mod disco;
 pub mod key;
 pub mod relay;
-pub mod signal;
 
 pub use key::Key32;
 
@@ -73,8 +73,8 @@ mod tests {
             Datagram::Stun
         );
         assert_eq!(
-            classify(&relay::encode_register(&Key32([9; 32]))),
-            Datagram::Frame(frame_kind::RELAY_REGISTER)
+            classify(&relay::encode_forward(&Key32([9; 32]), b"")),
+            Datagram::Frame(frame_kind::RELAY_FORWARD)
         );
         assert_eq!(classify(b"ZTR"), Datagram::Unknown);
         assert_eq!(classify(&[]), Datagram::Unknown);

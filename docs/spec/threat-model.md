@@ -1,4 +1,4 @@
-# ZenTrust threat model (Phase 0)
+# ZenTrust threat model
 
 Status: draft. Revisit at every phase gate. "Status" says where each control
 stands in this repository today.
@@ -43,20 +43,31 @@ stands in this repository today.
 | T3 | Attacker replays an old pong to keep a dead path alive | Transaction ids are single use and expire in 5 s | Done |
 | T4 | Relay reads or alters traffic | Relay sees only WireGuard ciphertext | Done |
 | T5 | Relay client claims another node's identity when forwarding | Relay derives the sender from the registered source address | Done |
-| T6 | Anyone re-registers a victim's key on the relay to capture its relayed ciphertext (denial of service) | Controller-issued relay token and signed registration | **Phase 1** |
+| T6 | Anyone re-registers a victim's key on the relay to capture its relayed ciphertext (denial of service) | Registrations need a relay token signed by the controller for that WireGuard key | Done (Phase 1) |
 | T7 | Rogue peer sends packets with another peer's overlay source address | Receiver drops packets whose source is not the sender's assigned address | Done |
 | T8 | Node is tricked into sending overlay traffic to an unknown destination | Only addresses of listed peers are routed; others dropped | Done |
-| T9 | Any node can join and see every other node | Signalling has no authentication in Phase 0 | **Phase 1**: SSO or setup-key enrolment, mutually authenticated TLS, policy-filtered signed maps |
+| T9 | Any node can join and see every other node | Enrolment needs a setup key or a user's password and TOTP; the control channel is mutually authenticated TLS 1.3 with a pinned controller key; each device gets only the peers policy allows, in a map signed with a pinned key | Done (Phase 1). SSO in Phase 2 |
 | T10 | Stolen or copied device key file | Mode 0600 enforced; world-readable key files are refused. With `--tpm`, the file is sealed to the device's TPM and useless elsewhere (ADR 0003) | Linux TPM proven in Phase 0 (opt-in). Windows backend and default-on in **Phase 1** |
 | T11 | Recorded traffic decrypted later by a quantum computer | Hybrid ML-KEM into the WireGuard pre-shared key slot | **Phase 4** |
 | T12 | Denial of service with handshake floods | WireGuard cookie mechanism and per-device rate limiter (`gotatun-noise`) | Done in the library; load test in Phase 1 |
 | T13 | Malformed packets crash the parser | Rust with `unsafe_code = "forbid"` in all our crates; parsers return `None` on bad input and are unit-tested with malformed cases | Done; fuzzing in Phase 1 |
 | T14 | Malicious dependency | Licence, advisory and source checks with `cargo deny` in CI; lockfile committed; toolchain pinned | Done; SBOM and signed builds in Phase 3 |
 | T15 | Local unprivileged user controls the daemon | Phase 0 has no IPC. Phase 1 IPC must authenticate the caller (lesson from NetBird advisory GHSA-qcpp-8vwj-hhwr) | **Phase 1** |
-| T16 | Coordinator learns all device addresses | Inherent to coordination; minimise retention and log access | Phase 2 |
+| T16 | Coordinator learns all device addresses | Inherent to coordination; candidate addresses are kept in memory only | Phase 2 review |
+| T17 | Lateral movement from a compromised device | Default deny; peers only by rule; stateful filter on both ends, so a tampered client cannot open what its peer's map forbids; one-click revoke reaches peers in under 3 s (tested) | Done (Phase 1). Quarantine and isolation groups in Phase 2 |
+| T18 | Forged or replayed network map | Ed25519 signature with a pinned key and a purpose prefix; device id, serial and expiry checked before use | Done (Phase 1) |
+| T19 | Controller unreachable for a long time | Cached map keeps working until expiry, then the device drops every peer | Done (Phase 1) |
+| T20 | Admin account takeover | Argon2id passwords (12 characters minimum), mandatory TOTP for every console user, single-use codes, lockout after 5 failures, per-address rate limits, sessions in HttpOnly Secure SameSite=Strict cookies with idle and absolute timeouts, roles with least privilege, at least one owner always kept | Done (Phase 1). Passkeys and SSO in Phase 2 |
+| T21 | Cross-site request forgery and script injection in the console | Every state change needs a custom header a cross-site page cannot send; strict CSP (no inline script or style), frame-ancestors none, nosniff, no-referrer, HSTS | Done (Phase 1) |
+| T22 | Insider covers their tracks | Audit trail hash-chained in PostgreSQL and copied to the system log; `verify` finds the first altered entry | Done (Phase 1). Off-box SIEM export in Phase 2 |
+| T23 | Compromised controller admits a rogue device | Not prevented: the controller is the root of trust | **Phase 4** network lock |
+| T24 | Setup key leaks | Keys expire (at most 90 days), single use by default, revocable, stored hashed, shown once | Done (Phase 1) |
 
-## Residual risks accepted for Phase 0
+## Residual risks
 
-Phase 0 is a lab spike and must not run on production networks. T6, T9 and
-T15 are open by design until Phase 1, and T10 is only closed on Linux with
-`--tpm`.
+- T15: there is no local IPC yet; the node writes a status file readable by
+  its owner only. An authenticated IPC comes with the desktop client.
+- T10 is closed only on Linux with `--tpm`; the Windows TPM backend is open.
+- T23 is the main residual risk until network lock.
+- The controller's own keys are files with mode 0600 in its state directory;
+  sealing them to the appliance TPM comes with the appliance image (Phase 3).
