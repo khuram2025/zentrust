@@ -25,6 +25,10 @@ try {
   Expand-Archive "$work\wintun.zip" -DestinationPath "$work\wintun"
   Copy-Item "$work\wintun\wintun\bin\amd64\wintun.dll" "$work\dist\wintun.dll"
   Copy-Item $Exe "$work\dist\zt-node.exe"
+  # the tray app is built beside zt-node.exe (same package)
+  $tray = Join-Path (Split-Path -Parent $Exe) 'zt-tray.exe'
+  if (-not (Test-Path $tray)) { throw "$tray not found: build the zt-node package (both binaries)" }
+  Copy-Item $tray "$work\dist\zt-tray.exe"
   wix build -arch x64 -ext WixToolset.Firewall.wixext -d "Version=$Version" -d "BinDir=$work\dist" "$here\zentrust-node.wxs" -o $Out
   if ($LASTEXITCODE -ne 0) { throw "wix build failed" }
   Write-Host "built $Out"

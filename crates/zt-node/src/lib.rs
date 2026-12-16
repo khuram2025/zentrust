@@ -10,6 +10,7 @@
 //! - [`bypass`]: keeps the node's own traffic off the tunnel when an exit
 //!   gateway carries the device's internet traffic.
 //! - [`lockdown`]: LAN lockdown and the kill switch (Linux).
+//! - [`tray`]: what the Windows tray icon (`zt-tray`) shows.
 
 pub mod bypass;
 pub mod control;
@@ -22,6 +23,7 @@ pub mod os;
 pub mod path;
 pub mod portmap;
 pub mod posture;
+pub mod tray;
 pub mod updater;
 
 pub use node::{MeshState, NodeConfig, NodeHandle, PeerStatus, Status, Update};

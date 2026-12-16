@@ -1,7 +1,8 @@
 <!--
   ZenTrust client installer (WiX Toolset v5).
     wix build -arch x64 -d Version=0.0.5 -d BinDir=dist zentrust-node.wxs -o zentrust-node.msi
-  BinDir holds zt-node.exe and wintun.dll (unmodified, from wintun.net).
+  BinDir holds zt-node.exe, zt-tray.exe and wintun.dll (unmodified, from
+  wintun.net).
 
   Installs the ZenTrust service (LocalSystem). The service starts at once
   and waits until the device is enrolled:
@@ -58,6 +59,13 @@
           <RegistryValue Root="HKLM" Key="SOFTWARE\ZenTrust" Name="ServiceArgs" Type="string"
                          Value="[ZT_SERVICE_ARGS]" KeyPath="yes" />
         </Component>
+        <!-- Tray icon for whoever signs in (reads the status only), started
+             at every sign-in. -->
+        <Component Id="Tray" Bitness="always64">
+          <File Id="ZtTray" Source="$(var.BinDir)\zt-tray.exe" KeyPath="yes" />
+          <RegistryValue Root="HKLM" Key="SOFTWARE\Microsoft\Windows\CurrentVersion\Run"
+                         Name="ZenTrust" Type="string" Value="&quot;[INSTALLFOLDER]zt-tray.exe&quot;" />
+        </Component>
         <Component Id="Wintun" Bitness="always64">
           <File Id="WintunDll" Source="$(var.BinDir)\wintun.dll" KeyPath="yes" />
         </Component>
@@ -78,6 +86,7 @@
 
     <Feature Id="Main" Title="ZenTrust">
       <ComponentRef Id="Node" />
+      <ComponentRef Id="Tray" />
       <ComponentRef Id="Wintun" />
       <ComponentRef Id="SavedArgs" />
       <ComponentRef Id="State" />

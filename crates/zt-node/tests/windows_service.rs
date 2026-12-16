@@ -505,6 +505,44 @@ async fn installed_service_carries_traffic_through_wintun() {
         st.is_some_and(|s| s.state == zt_node::MeshState::Up) && !out.contains("control socket"),
         "a standard user's status: {out}"
     );
+    // the tray app shows that user the same state (its --print mode), and
+    // the installer starts it at every sign-in
+    let tray = exe.with_file_name("zt-tray.exe");
+    let out = as_user(
+        &password,
+        &format!(
+            "$o = 'C:\\Users\\Public\\zt-e2e-tray.txt'; \
+             $p = Start-Process -FilePath '{}' -ArgumentList '--print' -Wait -PassThru -RedirectStandardOutput $o; \
+             Get-Content $o; \"exit $($p.ExitCode)\"",
+            tray.display()
+        ),
+        "tray",
+        true,
+    );
+    assert!(
+        out.contains("ZenTrust: connected as win-e2e")
+            && out.contains("1 peer")
+            && out.contains("exit 0"),
+        "the tray as a standard user: {out}"
+    );
+    // the icon itself keeps running, and a second copy leaves at once
+    let (_, out) = powershell(&format!(
+        "$a = Start-Process -FilePath '{0}' -PassThru; Start-Sleep -Seconds 4; \
+         $b = Start-Process -FilePath '{0}' -PassThru -Wait; $alive = -not $a.HasExited; \
+         Stop-Process -Id $a.Id -ErrorAction SilentlyContinue; \"alive=$alive second=$($b.ExitCode)\"",
+        tray.display()
+    ));
+    assert!(
+        out.contains("alive=True second=0"),
+        "the tray icon app: {out}"
+    );
+    let (_, run_key) = powershell(
+        "(Get-ItemProperty 'HKLM:\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Run').ZenTrust",
+    );
+    assert!(
+        run_key.trim().ends_with("zt-tray.exe\""),
+        "tray not started at sign-in: {run_key}"
+    );
     let out = as_user(
         &password,
         "try { $p = [System.IO.Pipes.NamedPipeServerStream]::new('zentrust-node', 'InOut', -1); 'CREATED'; $p.Dispose() } catch { 'DENIED' }",
