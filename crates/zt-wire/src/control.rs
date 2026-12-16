@@ -127,6 +127,83 @@ pub enum CheckKind {
         #[serde(default)]
         sha256: Option<String>,
     },
+    /// The screen locks by itself when idle, within this many minutes if
+    /// given. Clients from 0.0.4.
+    ScreenLock {
+        /// Longest idle time before the lock, in minutes.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        max_idle_minutes: Option<u32>,
+    },
+    /// The device booted with UEFI Secure Boot on. Windows and Linux;
+    /// clients from 0.0.4.
+    SecureBoot,
+    /// A TPM 2.0 is present. Windows and Linux; clients from 0.0.4.
+    Tpm,
+    /// The device is joined to a directory: Active Directory or Entra ID on
+    /// Windows, a realm (SSSD or winbind) on Linux, Active Directory on
+    /// macOS. Clients from 0.0.4.
+    Domain {
+        /// Domain the device must be joined to, compared without case. Any
+        /// domain when absent. (Not `name`: that is the check's own name.)
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        domain: Option<String>,
+    },
+    /// A value under `HKEY_LOCAL_MACHINE` exists, optionally with this
+    /// data. Windows only; clients from 0.0.4.
+    Registry {
+        /// Key, such as `HKLM\SOFTWARE\Policies\Microsoft\Windows Defender`.
+        key: String,
+        /// Value name.
+        value: String,
+        /// Data the value must have. Numbers compare by value, so `1` and
+        /// `0x1` are the same; text compares without case.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        equals: Option<String>,
+    },
+    /// A kind this build does not know, from a newer controller. It cannot
+    /// pass. Administrators cannot create it.
+    #[serde(other)]
+    Unsupported,
+}
+
+impl CheckKind {
+    /// The first client version that can run this kind. Older clients
+    /// cannot read a map that lists it, so the controller leaves it out of
+    /// their maps and counts it as failed.
+    pub fn min_client_version(&self) -> &'static str {
+        match self {
+            CheckKind::ClientVersion { .. }
+            | CheckKind::OsVersion { .. }
+            | CheckKind::Firewall
+            | CheckKind::DiskEncryption
+            | CheckKind::Process { .. }
+            | CheckKind::File { .. } => "0.0.1",
+            CheckKind::ScreenLock { .. }
+            | CheckKind::SecureBoot
+            | CheckKind::Tpm
+            | CheckKind::Domain { .. }
+            | CheckKind::Registry { .. }
+            | CheckKind::Unsupported => "0.0.4",
+        }
+    }
+
+    /// The kind's name, as in the `kind` field.
+    pub fn name(&self) -> &'static str {
+        match self {
+            CheckKind::ClientVersion { .. } => "client_version",
+            CheckKind::OsVersion { .. } => "os_version",
+            CheckKind::Firewall => "firewall",
+            CheckKind::DiskEncryption => "disk_encryption",
+            CheckKind::Process { .. } => "process",
+            CheckKind::File { .. } => "file",
+            CheckKind::ScreenLock { .. } => "screen_lock",
+            CheckKind::SecureBoot => "secure_boot",
+            CheckKind::Tpm => "tpm",
+            CheckKind::Domain { .. } => "domain",
+            CheckKind::Registry { .. } => "registry",
+            CheckKind::Unsupported => "unsupported",
+        }
+    }
 }
 
 /// A posture check the device must run and report on.
@@ -658,5 +735,47 @@ mod tests {
         assert_eq!(serde_json::from_str::<EnrolRequest>(&s).unwrap(), b);
         let m = serde_json::to_string(&ControllerMsg::Pending).unwrap();
         assert_eq!(m, r#"{"type":"pending"}"#);
+    }
+
+    #[test]
+    fn new_check_kinds_round_trip() {
+        for kind in [
+            CheckKind::ScreenLock {
+                max_idle_minutes: Some(10),
+            },
+            CheckKind::SecureBoot,
+            CheckKind::Tpm,
+            CheckKind::Domain {
+                domain: Some("corp.example".into()),
+            },
+        ] {
+            let check = PostureCheck {
+                name: "c".into(),
+                kind: kind.clone(),
+            };
+            let text = serde_json::to_string(&check).unwrap();
+            assert_eq!(serde_json::from_str::<PostureCheck>(&text).unwrap(), check);
+            assert_eq!(kind.min_client_version(), "0.0.4");
+        }
+        let ad: PostureCheck =
+            serde_json::from_str(r#"{"name":"ad","kind":"domain","domain":"corp.example"}"#)
+                .unwrap();
+        assert_eq!(ad.name, "ad");
+        let reg = CheckKind::Registry {
+            key: r"HKLM\SOFTWARE\Policies\X".into(),
+            value: "Enabled".into(),
+            equals: Some("1".into()),
+        };
+        let spec = serde_json::to_value(&reg).unwrap();
+        assert_eq!(spec["kind"], "registry");
+        assert_eq!(serde_json::from_value::<CheckKind>(spec).unwrap(), reg);
+        assert_eq!(CheckKind::Firewall.min_client_version(), "0.0.1");
+    }
+
+    #[test]
+    fn unknown_check_kinds_do_not_break_a_map() {
+        let c: PostureCheck =
+            serde_json::from_str(r#"{"name":"x","kind":"from_the_future","depth":3}"#).unwrap();
+        assert_eq!(c.kind, CheckKind::Unsupported);
     }
 }

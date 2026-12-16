@@ -687,6 +687,55 @@ fn check_posture(c: &PostureRow) -> ApiResult<CheckKind> {
                 return Err(ApiError::bad("SHA-256 is 64 hex digits"));
             }
         }
+        CheckKind::ScreenLock { max_idle_minutes } => {
+            if max_idle_minutes.is_some_and(|m| !(1..=1440).contains(&m)) {
+                return Err(ApiError::bad("the idle limit is 1 to 1440 minutes"));
+            }
+        }
+        CheckKind::SecureBoot | CheckKind::Tpm => {
+            // macOS has neither; a check there could never pass
+            if c.platforms.is_empty() || c.platforms.iter().any(|p| p == "macos") {
+                return Err(ApiError::bad(format!(
+                    "{} checks run on Windows and Linux: set platforms to windows, linux or both",
+                    kind.name()
+                )));
+            }
+        }
+        CheckKind::Domain { domain } => {
+            if domain.as_deref().is_some_and(|d| {
+                d.trim().is_empty() || d.len() > 253 || d.chars().any(|c| c.is_control())
+            }) {
+                return Err(ApiError::bad("give a domain name such as corp.example"));
+            }
+        }
+        CheckKind::Registry { key, value, equals } => {
+            if c.platforms != ["windows"] {
+                return Err(ApiError::bad(
+                    "registry checks run on Windows only: set platforms to windows",
+                ));
+            }
+            let upper = key.to_ascii_uppercase();
+            let hive = ["HKLM\\", "HKEY_LOCAL_MACHINE\\"]
+                .iter()
+                .any(|h| upper.starts_with(h) && upper.len() > h.len());
+            // the client runs as a service, so only machine-wide values mean
+            // anything; quotes and control characters never belong in a key
+            let bad = |t: &str| t.chars().any(|c| c.is_control() || c == '"');
+            if !hive || key.len() > 255 || bad(key) || key.ends_with('\\') {
+                return Err(ApiError::bad(
+                    "registry keys start with HKLM\\ (machine-wide values only)",
+                ));
+            }
+            if value.is_empty() || value.len() > 255 || bad(value) {
+                return Err(ApiError::bad("give a registry value name"));
+            }
+            if equals.as_deref().is_some_and(|e| e.len() > 1024 || bad(e)) {
+                return Err(ApiError::bad("the expected data is too long"));
+            }
+        }
+        CheckKind::Unsupported => {
+            return Err(ApiError::bad("check spec: unknown kind"));
+        }
         _ => {}
     }
     Ok(kind)

@@ -129,7 +129,12 @@ export type CheckSpec =
   | { kind: "firewall" }
   | { kind: "disk_encryption" }
   | { kind: "process"; names: string[] }
-  | { kind: "file"; path: string; sha256?: string | null };
+  | { kind: "file"; path: string; sha256?: string | null }
+  | { kind: "screen_lock"; max_idle_minutes?: number | null }
+  | { kind: "secure_boot" }
+  | { kind: "tpm" }
+  | { kind: "domain"; domain?: string | null }
+  | { kind: "registry"; key: string; value: string; equals?: string | null };
 
 export interface PostureCheck {
   name: string;
