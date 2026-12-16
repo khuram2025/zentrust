@@ -88,6 +88,26 @@ def install_node(n, where):
     return got
 
 
+def owner_signs_in():
+    """The owner signs in as a person does, with the password and a code from
+    the authenticator set up before the upgrade; without a code the sign-in
+    is refused. A code is single use, so a code already spent waits for the
+    next time step."""
+    pw = open(A.PW_FILE).read().strip()
+    seed = open(os.path.join(A.SECRETS, "admin.totp")).read().strip()
+    s, _ = A.Api().call("POST", "/api/login", {"username": "admin", "password": pw})
+    if s != 401:
+        raise RuntimeError(f"the owner signed in without an authenticator code ({s})")
+    last = None
+    for _ in range(3):
+        s, me = A.Api().call("POST", "/api/login", {"username": "admin", "password": pw, "totp": A.totp(seed)})
+        if s == 200 and isinstance(me, dict) and me.get("mfa_ok"):
+            return "password and the same authenticator: signed in; without a code: refused"
+        last = (s, me)
+        time.sleep(31 - int(time.time()) % 30)
+    raise RuntimeError(f"the owner could not sign in with the authenticator: {last}")
+
+
 def identity():
     """What must survive an upgrade or a rollback."""
     api = ctx["api"]
@@ -95,9 +115,11 @@ def identity():
         "sudo -u zentrust env ZT_TPM=device:/dev/tpmrm0 zt-controller pin --state-dir /var/lib/zentrust --name 203.0.113.10 2>/dev/null"
     ).stdout.strip()
     devices = sorted((d["id"], d["name"], d["state"], d.get("overlay_ip")) for d in api.ok("GET", "/api/devices"))
-    users = sorted(u["username"] for u in api.ok("GET", "/api/users"))
+    users = sorted((u["username"], u.get("role")) for u in api.ok("GET", "/api/users"))
     chain = api.ok("GET", "/api/audit/verify")
-    return {"pin": pin, "devices": devices, "users": users, "audit": chain}
+    settings = api.ok("GET", "/api/settings")
+    return {"pin": pin, "devices": devices, "users": users, "audit": chain, "settings": settings,
+            "owner": owner_signs_in() if os.path.exists(os.path.join(A.SECRETS, "admin.totp")) else None}
 
 
 def same_identity(before, after):
@@ -106,12 +128,22 @@ def same_identity(before, after):
     if after["devices"] != before["devices"]:
         raise RuntimeError(f"devices changed: {before['devices']} -> {after['devices']}")
     if after["users"] != before["users"]:
-        raise RuntimeError("users changed")
+        raise RuntimeError(f"users or their roles changed: {before['users']} -> {after['users']}")
     if after["audit"].get("broken_at") is not None:
         raise RuntimeError(f"audit chain broken at {after['audit']['broken_at']}")
     if after["audit"]["entries"] < before["audit"]["entries"]:
         raise RuntimeError("audit entries were lost")
-    return {"pin": "unchanged", "devices_kept": len(after["devices"]), "users_kept": len(after["users"]),
+    # settings both versions know must be the same (a newer version may add
+    # settings with their defaults; an older one does not show those)
+    common = sorted(set(before["settings"]) & set(after["settings"]))
+    changed = [k for k in common if before["settings"][k] != after["settings"][k]]
+    if changed or not common:
+        raise RuntimeError(f"settings changed: {changed or 'none in common'}")
+    if before["owner"] and not after["owner"]:
+        raise RuntimeError("no owner sign-in check after the change")
+    return {"pin": "unchanged", "devices_kept": len(after["devices"]),
+            "users_kept": f"{len(after['users'])}, same roles",
+            "settings": f"{len(common)} unchanged", "owner": after["owner"] or "not set up yet",
             "audit_entries": f"{before['audit']['entries']} -> {after['audit']['entries']}, chain intact"}
 
 
