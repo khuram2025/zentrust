@@ -5,6 +5,23 @@ and its helpers. State lives in `/var/lib/zentrust-node` (root only);
 extra options for the service go in `ZT_NODE_ARGS` in
 `/etc/zentrust/node.env`.
 
+Two packages carry the same client:
+
+- **Debian and Ubuntu:** `zentrust-node_<version>_amd64.deb`
+  (`sudo apt install ./zentrust-node_*.deb`), built by
+  `packaging/deb/build.sh`, with an AppArmor profile.
+- **RHEL 9 and newer, AlmaLinux, Rocky, Fedora:**
+  `zentrust-node-<version>-1.x86_64.rpm` (`sudo dnf install ./zentrust-node-*.rpm`),
+  built on AlmaLinux 9 by `packaging/rpm/ci.sh` (CI job `rpm`, artifact
+  `rpm-packages`). It runs under the distribution's default SELinux policy
+  for system services; there is no AppArmor there.
+
+The RPM build reports the platform `linux-x86_64-rpm` (see
+`zt-node version`), so the appliance offers it only releases signed for
+that platform. To publish an RPM update, sign it with
+`zt-release sign --product zt-node --platform linux-x86_64-rpm --version <version> ...`
+and add it beside the Debian release; RPM clients install it with `dnf`.
+
 1. Enrol: `sudo zt-node enrol --controller https://zentrust.example.com:8443 --pin sha256/...`
    (add `--tpm device:/dev/tpmrm0` to seal the keys to the TPM).
 2. Start: `sudo systemctl enable --now zentrust-node`.

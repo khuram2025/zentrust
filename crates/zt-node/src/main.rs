@@ -126,6 +126,9 @@ enum Cmd {
     },
     /// Print the status the running node last wrote.
     Status,
+    /// Print the version and the platform this client takes updates for,
+    /// such as `0.0.5 linux-x86_64-rpm`.
+    Version,
     /// The LAN lockdown and kill switch while no client runs (root or an
     /// administrator).
     Lockdown {
@@ -678,6 +681,14 @@ async fn cli(args: Args) -> Result<()> {
         Cmd::Up { .. } => {
             let opts = up_opts(&args.cmd).expect("an up command");
             run_up(&args, opts, zt_node::os::shutdown_signal()).await
+        }
+        Cmd::Version => {
+            println!(
+                "{} {}",
+                env!("CARGO_PKG_VERSION"),
+                zt_wire::update::this_platform()
+            );
+            Ok(())
         }
         Cmd::Lockdown { action } => match action {
             LockdownCmd::Restore => {
