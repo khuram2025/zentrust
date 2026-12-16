@@ -155,6 +155,17 @@ def replica_streams(vm, primary_ip):
     return psql(vm, "SELECT status || ' ' || sender_host FROM pg_stat_wal_receiver") == f"streaming {primary_ip}"
 
 
+def diagnose():
+    """Logs what each VM's PostgreSQL is (no secrets)."""
+    for vm in VMS:
+        out = on(vm, "set +e; ip -4 -br addr show lab0; sudo pg_lsclusters; sudo ss -ltnp 'sport = :5432';"
+                     "for d in /var/lib/postgresql/*/main*; do echo \"$d: $(sudo /usr/lib/postgresql/*/bin/pg_controldata $d 2>/dev/null"
+                     " | grep -E 'identifier|cluster state')\"; sudo ls $d | tr '\\n' ' '; echo; done;"
+                     "sudo grep -h primary_ /var/lib/postgresql/*/main/postgresql.auto.conf 2>/dev/null | sed 's/password=[^ ]*/password=***/';"
+                     "sudo journalctl -u 'postgresql*' --no-pager -o short-iso | tail -15", check=False).stdout
+        A.log(f"--- {vm} ---\n{out}")
+
+
 @step("standby scripts under test")
 def scripts():
     if not STANDBY_SCRIPTS:
@@ -194,7 +205,8 @@ def pair():
                      "--password-file $S/replicator.pw --passphrase-file $S/primary.passphrase")
     took = round(time.time() - t0, 1)
     if r.returncode != 0:
-        A.log(f"setup-replica.sh output:\n{r.stdout[-6000:]}")
+        A.log(f"setup-replica.sh output:\n{r.stdout[-3000:]}")
+        diagnose()
         raise RuntimeError(f"setup-replica.sh: {r.stdout[-800:]}")
     ctl = on("standby", "systemctl is-enabled zentrust-controller; systemctl is-active zentrust-controller", check=False).stdout.split()
     recv = replica_streams("standby", P_IP)
