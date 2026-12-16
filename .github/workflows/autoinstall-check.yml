@@ -1,0 +1,69 @@
+name: autoinstall check
+
+# The unattended appliance install (lab/ci/autoinstall-check.sh): the Ubuntu
+# 26.04 ISO installs itself from appliance/autoinstall with a software TPM
+# and full-disk encryption, boots without anyone typing the disk passphrase,
+# then appliance/install.sh installs the EXACT controller package of a CI
+# run (not rebuilt), and the appliance must come back after a reboot. Run it
+# from the Actions tab with a CI run id. A pull request that changes the
+# autoinstall file or this check runs it with the pinned 0.0.12 packages
+# (CI run 192).
+
+on:
+  workflow_dispatch:
+    inputs:
+      run:
+        description: CI run id with the packages
+        required: true
+  pull_request:
+    paths:
+      - .github/workflows/autoinstall-check.yml
+      - lab/ci/autoinstall-check.sh
+      - appliance/autoinstall/**
+
+permissions:
+  contents: read
+  actions: read
+
+jobs:
+  autoinstall:
+    name: unattended appliance install (Ubuntu 26.04 ISO, UEFI, software TPM)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    env:
+      PKG_RUN: ${{ github.event_name == 'workflow_dispatch' && inputs.run || '49831122655' }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v4
+        with:
+          name: debian-packages
+          path: pkg
+          run-id: ${{ env.PKG_RUN }}
+          github-token: ${{ github.token }}
+      - name: the files under test
+        run: |
+          (cd pkg && sha256sum -- *.deb) | while read -r h f; do echo "::notice title=$f::$h"; done
+          if [ -f pkg/SHA256SUMS ]; then (cd pkg && sha256sum -c SHA256SUMS); fi
+      - name: unattended install, TPM unlock, appliance install, reboot
+        run: sudo lab/ci/autoinstall-check.sh pkg out
+      - name: summary
+        if: always()
+        run: |
+          {
+            echo "## Unattended appliance install"
+            echo "Controller package from CI run $PKG_RUN"
+            echo '```'; sudo cat out/tested-files.txt 2>/dev/null || true; echo '```'
+            sudo cat out/results.md 2>/dev/null || echo "no results"
+          } >> "$GITHUB_STEP_SUMMARY"
+          sudo chown -R "$(id -u)" out 2>/dev/null || true
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: autoinstall-check-${{ env.PKG_RUN }}
+          path: |
+            out/tested-files.txt
+            out/results.md
+            out/results.json
+            out/*.log
