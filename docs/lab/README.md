@@ -174,15 +174,18 @@ See [the runbook](vmware-pilot.md). Results are added here after the pilot.
 
 Engineering gaps against the plan (in scope, not built yet):
 
-- Posture: MDM enrolment and device certificate checks. (Screen lock,
-  Secure Boot, TPM, domain and registry checks are done in 0.0.4; router
-  port mapping with PCP, NAT-PMP and UPnP in 0.0.5; "MFA within N hours"
-  per rule after 0.0.5, see ADR 0006.)
-- Custom admin roles. (Two-person approval for rule and posture changes is
-  done; SCIM 2.0 provisioning from Entra ID or Okta and LDAP or Active
-  Directory sync are done, see docs/operations/directory-sync.md; SAML
-  sign-in is done, see docs/operations/single-sign-on.md.)
-- Exit gateways on Windows and macOS.
+- Identity: custom admin roles. (OIDC and SAML sign-in, passkeys, SCIM 2.0
+  provisioning, LDAP or Active Directory sync, recent-MFA rules and
+  two-person approval are done; see docs/operations/single-sign-on.md and
+  docs/operations/directory-sync.md.)
+- Posture: device certificate and client-side MDM enrolment checks.
+  (Screen lock, Secure Boot, TPM, domain and registry checks are done in
+  0.0.4.)
+- macOS: exit gateway, LAN lockdown and kill switch. (Router port mapping
+  is done in 0.0.5; LAN lockdown, kill switch and exit gateways on Linux and
+  Windows, also when the appliance requires them, by 0.0.11.)
+- Not yet run on disposable machines: a warm standby pair with failover, a
+  load test toward 2,000 devices, the unattended appliance install in a VM.
 
 Outside dependencies (need the owner or a third party):
 

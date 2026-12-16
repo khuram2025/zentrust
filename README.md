@@ -132,13 +132,12 @@ Added after Phase 4:
 
 Planned but not built yet; see [the lab report](docs/lab/README.md#remaining):
 
-- Router port mapping (UPnP, NAT-PMP, PCP) to get more direct paths.
-- Posture checks for screen lock, Secure Boot and TPM presence, Windows
-  registry values, domain or MDM membership, device certificates.
-- Custom admin roles (OIDC and SAML sign-in, SCIM provisioning and LDAP or
-  Active Directory sync are done).
-- LAN lockdown, the kill switch and exit gateways on macOS clients (Linux
-  and Windows have them, and the appliance can require the protections).
+- Posture checks for a device certificate from the customer's CA and for
+  MDM enrolment on the client (server-reported MDM and EDR signals are done).
+- Custom admin roles (the five fixed roles are done; OIDC and SAML sign-in,
+  SCIM provisioning and LDAP or Active Directory sync are done).
+- Exit gateways, LAN lockdown and the kill switch on macOS (done on Linux
+  and Windows, including when the appliance requires them).
 - Mobile clients (deferred by decision until after the first release).
 
 ## Layout
