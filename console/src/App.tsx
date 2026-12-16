@@ -1,5 +1,6 @@
 import { useEffect, useState } from "react";
 import { api, ApiError, can, Me } from "./api";
+import { Icon, Mark } from "./icons";
 import Login from "./pages/Login";
 import Onboarding from "./pages/Onboarding";
 import Overview from "./pages/Overview";
@@ -56,7 +57,18 @@ const PAGES: { id: PageId; label: string; admin: boolean }[] = [
   { id: "account", label: "Sign-in and passkeys", admin: false },
 ];
 
+// where a thin line splits the rail: policy, then the appliance, then one's own things
+const SPLIT: PageId[] = ["rules", "keys", "mine"];
+const WIDE = "zt-nav-wide";
+
+/** Two letters for the corner picture: "Sara Khan" is SK, "admin" is A. */
+function initials(name: string): string {
+  const w = name.split(/[\s._-]+/).filter(Boolean);
+  return ((w[0]?.[0] ?? "?") + (w.length > 1 ? w[w.length - 1][0] : "")).toUpperCase();
+}
+
 export default function App() {
+  const [wide, setWide] = useState(() => localStorage.getItem(WIDE) !== "0");
   const [me, setMe] = useState<Me | null | undefined>(undefined);
   const [page, setPage] = useState<PageId>("overview");
 
@@ -83,21 +95,39 @@ export default function App() {
     setMe(null);
   };
   const visible = PAGES.filter((p) => (p.admin ? !!me.role : true));
+  const name = me.display_name || me.username;
+  const toggle = () => {
+    localStorage.setItem(WIDE, wide ? "0" : "1");
+    setWide(!wide);
+  };
 
   return (
-    <div className="shell">
-      <nav className="side">
-        <div className="brand">ZenTrust</div>
-        {visible.map((p) => (
-          <button key={p.id} className={page === p.id ? "nav on" : "nav"} onClick={() => setPage(p.id)}>
-            {p.label}
-          </button>
-        ))}
+    <div className={wide ? "shell wide" : "shell"}>
+      <header className="top">
+        <div className="brand"><Mark />ZenTrust</div>
+        <div className="where">Controller</div>
         <div className="who">
-          <div>{me.display_name || me.username}</div>
-          <small>{me.role?.replace("_", " ") ?? "user"}</small>
+          <span className="avatar" aria-hidden="true">{initials(name)}</span>
+          <div>{name}<small>{me.role?.replace("_", " ") ?? "user"}</small></div>
           <button className="ghost" onClick={logout}>Sign out</button>
         </div>
+      </header>
+      <nav className="rail">
+        {visible.map((p) => (
+          <button
+            key={p.id}
+            className={`nav${page === p.id ? " on" : ""}${SPLIT.includes(p.id) ? " split" : ""}`}
+            aria-current={page === p.id ? "page" : undefined}
+            title={wide ? undefined : p.label}
+            onClick={() => setPage(p.id)}
+          >
+            <Icon name={p.id} />
+            <span>{p.label}</span>
+          </button>
+        ))}
+        <button className="fold" aria-label={wide ? "Show icons only" : "Show names"} title={wide ? "Show icons only" : "Show names"} onClick={toggle}>
+          <Icon name="collapse" size={16} />
+        </button>
       </nav>
       <main>
         {page === "overview" && <Overview />}

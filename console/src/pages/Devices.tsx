@@ -1,6 +1,6 @@
-import { Fragment, useState } from "react";
+import { useCallback, useState } from "react";
 import { api, Device, when } from "../api";
-import { act, Badge, Err, Page, splitList, useLoad } from "../ui";
+import { act, Badge, Err, FilterGroup, Page, Panel, Search, splitList, useLoad } from "../ui";
 
 interface Grant {
   net: string;
@@ -24,19 +24,64 @@ function grants(gs: Grant[], peerIp: string): string {
     .join("; ");
 }
 
+const STATUS: [string, string, (d: Device) => boolean][] = [
+  ["online", "Online", (d) => d.online],
+  ["offline", "Offline", (d) => !d.online],
+];
+const STATE: [string, string, (d: Device) => boolean][] = [
+  ["approved", "Approved", (d) => d.state === "approved"],
+  ["pending", "Awaiting approval", (d) => d.state === "pending"],
+  ["revoked", "Revoked", (d) => d.state === "revoked"],
+];
+const failing = (d: Device) => [...(d.posture ?? []), ...d.server_posture].some((r) => !r.ok);
+const HEALTH: [string, string, (d: Device) => boolean][] = [
+  ["quarantined", "In quarantine", (d) => !!d.quarantine],
+  ["failing", "Failing a check", failing],
+  ["routes", "Routes waiting", (d) => d.advertised_routes.some((r) => !d.approved_routes.includes(r))],
+];
+
 export default function Devices({ canEdit, canTag }: { canEdit: boolean; canTag: boolean }) {
   const { data, error, reload } = useLoad(() => api.get<Device[]>("/devices"));
   const [err, setErr] = useState<string | null>(null);
   const [filter, setFilter] = useState("");
   const [open, setOpen] = useState<string | null>(null);
+  const [picked, setPicked] = useState<Record<string, string[]>>({});
   const run = act(setErr, reload);
+  const close = useCallback(() => setOpen(null), []);
 
-  const shown = (data ?? []).filter((d) =>
-    `${d.name} ${d.user ?? ""} ${d.ip} ${d.tags.join(" ")} ${d.state}`.toLowerCase().includes(filter.toLowerCase()),
+  const groups: [string, typeof STATUS][] = [["Status", STATUS], ["State", STATE], ["Health", HEALTH]];
+  const shown = (data ?? []).filter(
+    (d) =>
+      `${d.name} ${d.user ?? ""} ${d.ip} ${d.tags.join(" ")} ${d.state}`.toLowerCase().includes(filter.toLowerCase()) &&
+      groups.every(([g, opts]) => !picked[g]?.length || opts.some(([id, , is]) => picked[g].includes(id) && is(d))),
   );
+  const selected = data?.find((d) => d.id === open);
 
   return (
-    <Page title="Devices" actions={<input placeholder="Filter" value={filter} onChange={(e) => setFilter(e.target.value)} />}>
+    <Page
+      title="Devices"
+      filters={
+        <>
+          <Search label="Search devices" value={filter} onChange={setFilter} />
+          {groups.map(([g, opts]) => (
+            <FilterGroup
+              key={g}
+              title={g}
+              options={opts.map(([id, label, is]) => ({ id, label, count: (data ?? []).filter(is).length }))}
+              picked={picked[g] ?? []}
+              onChange={(p) => setPicked({ ...picked, [g]: p })}
+            />
+          ))}
+        </>
+      }
+      panel={
+        selected && (
+          <Panel title={selected.name} sub={<span className="muted">{selected.ip}</span>} onClose={close}>
+            <DeviceDetail key={selected.id} d={selected} canEdit={canEdit} canTag={canTag} onChange={reload} />
+          </Panel>
+        )
+      }
+    >
       <Err msg={error ?? err} />
       <table>
         <thead>
@@ -44,43 +89,36 @@ export default function Devices({ canEdit, canTag }: { canEdit: boolean; canTag:
         </thead>
         <tbody>
           {shown.map((d) => (
-            <Fragment key={d.id}>
-              <tr>
-                <td>
-                  <span className={d.online ? "dot on" : "dot"} title={d.online ? "online" : "offline"} />
-                  <button className="link" onClick={() => setOpen(open === d.id ? null : d.id)}>{d.name}</button>
-                  <div className="muted small">{d.os}</div>
-                </td>
-                <td>{d.user ?? d.tags.map((t) => <Badge key={t} kind="tag">tag:{t}</Badge>)}</td>
-                <td><code>{d.ip}</code></td>
-                <td>
-                  <Badge kind={d.state}>{d.state}</Badge>{" "}
-                  {d.quarantine && <Badge kind="revoked">quarantined</Badge>}
-                  {d.advertised_routes.some((r) => !d.approved_routes.includes(r)) && <Badge kind="pending">routes waiting</Badge>}
-                </td>
-                <td>{d.online ? "now" : when(d.last_seen)}</td>
-                <td className="row-actions">
-                  {canEdit && d.state === "pending" && <button onClick={() => run(() => api.post(`/devices/${d.id}/approve`))}>Approve</button>}
-                  {canEdit && d.state !== "revoked" && (
-                    <button className="danger" onClick={() => confirm(`Revoke ${d.name}? It loses all access at once.`) && run(() => api.post(`/devices/${d.id}/revoke`))}>Revoke</button>
-                  )}
-                  {canEdit && d.state === "revoked" && (
-                    <button className="ghost" onClick={() => run(() => api.del(`/devices/${d.id}`))}>Remove</button>
-                  )}
-                </td>
-              </tr>
-              {open === d.id && (
-                <tr className="detail">
-                  <td colSpan={6}>
-                    <DeviceDetail d={d} canEdit={canEdit} canTag={canTag} onChange={reload} />
-                  </td>
-                </tr>
-              )}
-            </Fragment>
+            <tr key={d.id} className={open === d.id ? "on" : ""}>
+              <td>
+                <span className={d.online ? "dot on" : "dot"} title={d.online ? "online" : "offline"} />
+                <button className="link" onClick={() => setOpen(open === d.id ? null : d.id)}>{d.name}</button>
+                <div className="muted small">{d.os}</div>
+              </td>
+              <td>{d.user ?? d.tags.map((t) => <Badge key={t} kind="tag">tag:{t}</Badge>)}</td>
+              <td><code>{d.ip}</code></td>
+              <td>
+                <Badge kind={d.state}>{d.state}</Badge>{" "}
+                {d.quarantine && <Badge kind="revoked">quarantined</Badge>}
+                {d.advertised_routes.some((r) => !d.approved_routes.includes(r)) && <Badge kind="pending">routes waiting</Badge>}
+              </td>
+              <td>{d.online ? "now" : when(d.last_seen)}</td>
+              <td className="row-actions">
+                {canEdit && d.state === "pending" && <button onClick={() => run(() => api.post(`/devices/${d.id}/approve`))}>Approve</button>}
+                {canEdit && d.state !== "revoked" && (
+                  <button className="danger" onClick={() => confirm(`Revoke ${d.name}? It loses all access at once.`) && run(() => api.post(`/devices/${d.id}/revoke`))}>Revoke</button>
+                )}
+                {canEdit && d.state === "revoked" && (
+                  <button className="ghost" onClick={() => run(() => api.del(`/devices/${d.id}`))}>Remove</button>
+                )}
+              </td>
+            </tr>
           ))}
         </tbody>
       </table>
-      {data && shown.length === 0 && <p className="muted">No devices yet. Create a setup key or ask a user to enrol.</p>}
+      {data && shown.length === 0 && (
+        <p className="empty">{data.length ? "No devices match these filters." : "No devices yet. Create a setup key or ask a user to enrol."}</p>
+      )}
     </Page>
   );
 }

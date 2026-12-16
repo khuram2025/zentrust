@@ -1,5 +1,6 @@
 import { FormEvent, useEffect, useState } from "react";
 import { api, Me, passkeySignIn } from "../api";
+import { Mark } from "../icons";
 import { Err } from "../ui";
 
 export default function Login({ onSignedIn }: { onSignedIn: (m: Me) => void }) {
@@ -51,7 +52,7 @@ export default function Login({ onSignedIn }: { onSignedIn: (m: Me) => void }) {
   return (
     <div className="center">
       <form className="card login" onSubmit={submit}>
-        <h1>ZenTrust</h1>
+        <h1 className="brand"><Mark size={30} />ZenTrust</h1>
         <p className="muted">Sign in to the controller.</p>
         <label>
           Username
