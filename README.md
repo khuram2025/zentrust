@@ -54,7 +54,9 @@ Added in Phase 2:
   remediation rules. Administrators can quarantine by hand too. Results are
   reported by the client over its authenticated control channel: they show
   what the device says about itself, so a fully compromised device can lie
-  (see the threat model).
+  (see the threat model) Two kinds are judged by the controller
+  instead and cannot be faked by the device: the network its connection
+  comes from, and attributes an EDR or MDM server reports through the API.
 - **Isolation rules** that block all traffic between sets of devices and win
   over every allow rule.
 - **Gateways.** `zt-node up --advertise-route 10.20.0.0/16` offers a network;

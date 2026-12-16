@@ -64,7 +64,7 @@ stands in this repository today.
 | T24 | Setup key leaks | Keys expire (at most 90 days), single use by default, revocable, stored hashed, shown once | Done (Phase 1) |
 | T25 | Standing access stays open long after it is needed | Rules can have start and end times and weekly hours; just-in-time rules grant nothing until a request with a reason is approved by someone else; grants carry their end time to the device, which drops them on time even if it is cut off from the controller | Done (Phase 2) |
 | T26 | Phished console password and TOTP code | Passkeys are bound to the console's host name, need user verification and are checked for origin, challenge and signature counter; SSO lets the identity provider apply its own phishing-resistant methods | Done (Phase 2) |
-| T27 | Device lies about its health | Posture is self-reported. It catches drift on honest devices (firewall off, EDR stopped, old OS) and a stale report counts as failing, but a user with root and a modified client can report anything. Hardware-backed attestation (TPM quotes, platform MDM signals) is the stronger control | Partly. Attestation is future work |
+| T27 | Device lies about its health | Client checks are self-reported. They catch drift on honest devices (firewall off, EDR stopped, old OS) and a stale report counts as failing, but a user with root and a modified client can report anything. Two kinds the controller judges itself close part of the gap: `source_network` (the address the controller's own socket sees) and `external` (attributes an EDR or MDM server reports through the API, with an age limit). Rules that matter should require one of these beside the client checks. Hardware-backed attestation (TPM quotes) is the stronger control | Partly. Server-judged checks done; attestation is future work |
 | T28 | Forged ID token or key confusion in SSO | Signature checked with the key type the algorithm requires (no `none`, no HMAC), issuer, audience, authorised party, expiry, nonce; PKCE and hashed single-use state; JWKS only over HTTPS; an account is linked to the provider's subject on its first SSO sign-in, so a different provider account that later carries the same username claim is refused; `amr` counts as MFA only with `mfa` or two different methods | Done (Phase 2); external review needed (hand-written verifier, ADR 0005) |
 | T29 | Someone else's device is enrolled by tricking a user into entering its code | The console shows the device's name, OS and source address and asks for confirmation; codes expire in 15 minutes, are single use, rate limited, and bound to the device key that asked; the device appears under the user's name in the audit trail | Done (Phase 2) |
 | T30 | Gateway exposes a whole network | Routes do nothing until an administrator approves them per device; traffic to the network still needs a rule; the gateway only forwards packets its own policy filter accepted; quarantined gateways serve no one | Done (Phase 2) |
@@ -92,7 +92,8 @@ stands in this repository today.
 - T23: the network lock is opt-in and trusts its first state on first use;
   a compromised controller can still deny service or change policy between
   signed devices.
-- T27: posture is only as trustworthy as the device that reports it.
+- T27: client posture is only as trustworthy as the device that reports
+  it; only `source_network` and `external` checks are judged without it.
 - T28 and T26 rest on OIDC and WebAuthn verification written for ZenTrust
   rather than a widely used library (ADR 0005); it is tested against
   fixtures and a browser's virtual authenticator, but needs an external

@@ -60,9 +60,18 @@ export interface Device {
   quarantined_by_admin: boolean;
   posture: PostureResult[] | null;
   posture_at: number | null;
+  server_posture: PostureResult[];
+  signals: Signal[];
   advertised_routes: string[];
   approved_routes: string[];
   dns_name: string | null;
+}
+
+export interface Signal {
+  attribute: string;
+  value: boolean;
+  source: string;
+  at: number;
 }
 
 export interface PostureResult {
@@ -136,7 +145,9 @@ export type CheckSpec =
   | { kind: "secure_boot" }
   | { kind: "tpm" }
   | { kind: "domain"; domain?: string | null }
-  | { kind: "registry"; key: string; value: string; equals?: string | null };
+  | { kind: "registry"; key: string; value: string; equals?: string | null }
+  | { kind: "source_network"; networks: string[] }
+  | { kind: "external"; attribute: string; max_age_minutes?: number | null };
 
 export interface PostureCheck {
   name: string;

@@ -69,6 +69,20 @@ const PIN = process.env.PIN;
   await p.fill('label:has-text("Must equal") input','0');
   await p.click('button:has-text("Add check")');
   await p.waitForSelector('td:has-text("DisableAntiSpyware = 0")');
+  // judged by the controller: source network and an EDR's report
+  await p.click('button:has-text("New check")');
+  await p.fill('input[placeholder="edr-running"]','on-site');
+  await p.selectOption('label:has-text("What to check") select','source_network');
+  await p.fill('label:has-text("Networks") input','127.0.0.0/8, 10.0.0.0/8');
+  await p.click('button:has-text("Add check")');
+  await p.waitForSelector('td:has-text("connects from 127.0.0.0/8, 10.0.0.0/8")');
+  await p.click('button:has-text("New check")');
+  await p.fill('input[placeholder="edr-running"]','edr-report');
+  await p.selectOption('label:has-text("What to check") select','external');
+  await p.fill('label:has-text("Attribute") input','edr_healthy');
+  await p.fill('label:has-text("Report no older than") input','60');
+  await p.click('button:has-text("Add check")');
+  await p.waitForSelector('td:has-text("edr_healthy reported true within 60 min")');
   await p.screenshot({path:S('02-health')});
 
   // rules
@@ -175,8 +189,17 @@ const PIN = process.env.PIN;
   console.log('node said:', out.trim().split('\n').slice(-2).join(' | '));
   await p.screenshot({path:S('11-my-devices')});
 
+  const report = await p.evaluate(async () => {
+    const r = await fetch('/api/device-signals', { method: 'POST', headers: { 'content-type': 'application/json', 'x-zentrust': '1' },
+      body: JSON.stringify({ source: 'edr-server', devices: [{ device: 'lab-laptop', attributes: { edr_healthy: true } }] }) });
+    return r.json();
+  });
+  if (report.updated !== 1) throw new Error('signal report: ' + JSON.stringify(report));
   await nav('Devices');
   await p.click('button.link:has-text("lab-laptop")');
+  await p.waitForSelector('h3:has-text("Checked by the controller")');
+  await p.waitForSelector('td:has-text("edr_healthy reported by edr-server")');
+  await p.waitForSelector('h3:has-text("Reported by other systems")');
   await p.fill('input[placeholder^="reason"]','suspected malware');
   await p.click('button:has-text("Quarantine")');
   await p.waitForSelector('button:has-text("Release")');

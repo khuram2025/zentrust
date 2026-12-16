@@ -42,6 +42,9 @@ pub struct DeviceRow {
     pub approved_routes: Vec<String>,
     pub platform: String,
     pub lock_sig: Option<serde_json::Value>,
+    /// Source address of the latest control connection, as the
+    /// controller's own socket saw it.
+    pub last_addr: Option<String>,
 }
 
 impl DeviceRow {
@@ -102,7 +105,7 @@ pub async fn connect(url: &str) -> anyhow::Result<PgPool> {
 #[macro_export]
 macro_rules! device_cols {
     () => {
-        "id, name, user_id, os, wg_key, disco_key, identity_key, overlay_ip, tags, state, setup_key_id, created_at, approved_at, last_seen, quarantined, quarantine_reason, posture, posture_at, client_version, advertised_routes, approved_routes, platform, lock_sig"
+        "id, name, user_id, os, wg_key, disco_key, identity_key, overlay_ip, tags, state, setup_key_id, created_at, approved_at, last_seen, quarantined, quarantine_reason, posture, posture_at, client_version, advertised_routes, approved_routes, platform, lock_sig, last_addr"
     };
 }
 
@@ -278,6 +281,8 @@ pub struct Snapshot {
     pub grants: Vec<ActiveGrant>,
     /// When each user last completed MFA (Unix seconds).
     pub mfa_at: BTreeMap<Uuid, i64>,
+    /// What outside systems last reported about each device.
+    pub signals: crate::signals::Signals,
 }
 
 pub async fn snapshot(db: &PgPool) -> sqlx::Result<Snapshot> {
@@ -308,7 +313,20 @@ pub async fn snapshot(db: &PgPool) -> sqlx::Result<Snapshot> {
         sqlx::query_as("SELECT id, mfa_at FROM users WHERE mfa_at IS NOT NULL AND NOT disabled")
             .fetch_all(&mut *tx)
             .await?;
+    let signal_rows: Vec<(Uuid, String, bool, String, i64)> =
+        sqlx::query_as("SELECT device_id, attribute, value, source, at FROM device_signals")
+            .fetch_all(&mut *tx)
+            .await?;
     tx.commit().await?;
+    let mut signals = crate::signals::Signals::new();
+    for (d, attribute, value, source, at) in signal_rows {
+        signals.entry(d).or_default().push(crate::signals::Signal {
+            attribute,
+            value,
+            source,
+            at,
+        });
+    }
     let mut groups_of: BTreeMap<Uuid, BTreeSet<String>> = BTreeMap::new();
     for (g, u) in members {
         groups_of.entry(u).or_default().insert(g);
@@ -326,6 +344,7 @@ pub async fn snapshot(db: &PgPool) -> sqlx::Result<Snapshot> {
         posture,
         grants,
         mfa_at: mfa_at.into_iter().collect(),
+        signals,
     })
 }
 

@@ -606,6 +606,11 @@ pub(crate) struct DeviceView {
     quarantined_by_admin: bool,
     posture: serde_json::Value,
     posture_at: Option<i64>,
+    /// Checks the controller judges itself (source network, outside
+    /// systems' reports), with their results now.
+    server_posture: Vec<zt_wire::control::PostureResult>,
+    /// What outside systems last reported about the device.
+    signals: Vec<crate::signals::Signal>,
     advertised_routes: Vec<String>,
     approved_routes: Vec<String>,
     dns_name: Option<String>,
@@ -626,6 +631,8 @@ pub(crate) async fn device_views(app: &App, rows: Vec<DeviceRow>) -> ApiResult<V
     Ok(rows
         .into_iter()
         .map(|d| DeviceView {
+            server_posture: crate::policy::server_results(&snap, &d, now()),
+            signals: snap.signals.get(&d.id).cloned().unwrap_or_default(),
             ip: d.ip().to_string(),
             quarantine: inputs.quarantine.get(&d.id).cloned(),
             quarantined_by_admin: d.quarantined,

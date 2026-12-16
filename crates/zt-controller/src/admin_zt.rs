@@ -9,6 +9,7 @@ use crate::db::{self, PostureRow, RuleRow};
 use crate::error::{ApiError, ApiResult};
 use crate::policy;
 use crate::schedule::Schedule;
+use crate::signals::{ServerCheck, valid_attribute};
 use crate::util::{now, valid_display_name};
 use axum::extract::{Path, Query, State};
 use axum::http::StatusCode;
@@ -16,7 +17,7 @@ use axum::routing::{get, post, put};
 use axum::{Json, Router};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 use uuid::Uuid;
 use zt_policy::{Ipv4Net, Port, Selector};
@@ -31,6 +32,7 @@ pub fn routes() -> Router<Arc<App>> {
         .route("/devices/{id}/release", post(release))
         .route("/devices/{id}/routes", put(set_routes))
         .route("/posture-checks", get(list_checks).post(create_check))
+        .route("/device-signals", post(post_signals))
         .route(
             "/posture-checks/{name}",
             put(update_check).delete(delete_check),
@@ -636,7 +638,17 @@ async fn set_routes(
 
 // ---- posture checks --------------------------------------------------------
 
-fn check_posture(c: &PostureRow) -> ApiResult<CheckKind> {
+fn check_posture(c: &PostureRow) -> ApiResult<()> {
+    if ServerCheck::is_server_kind(&c.spec) {
+        check_common(c)?;
+        let sc: ServerCheck = serde_json::from_value(c.spec.clone())
+            .map_err(|e| ApiError::bad(format!("check spec: {e}")))?;
+        return sc.validate().map_err(ApiError::bad);
+    }
+    check_client_kind(c).map(|_| ())
+}
+
+fn check_common(c: &PostureRow) -> ApiResult<()> {
     if format!("tag:{}", c.name).parse::<Selector>().is_err() {
         return Err(ApiError::bad(
             "check names use letters, digits, '-', '_' and '.' (at most 64)",
@@ -652,6 +664,11 @@ fn check_posture(c: &PostureRow) -> ApiResult<CheckKind> {
     {
         return Err(ApiError::bad(format!("unknown platform {p:?}")));
     }
+    Ok(())
+}
+
+fn check_client_kind(c: &PostureRow) -> ApiResult<CheckKind> {
+    check_common(c)?;
     let kind: CheckKind = serde_json::from_value(c.spec.clone())
         .map_err(|e| ApiError::bad(format!("check spec: {e}")))?;
     let dotted = |s: &str| {
@@ -852,6 +869,131 @@ async fn delete_check(
     audit::record(&app.db, &s.actor(), "posture.delete", &name, json!({})).await?;
     app.hub.mark_dirty();
     Ok(StatusCode::NO_CONTENT)
+}
+
+// ---- signals from outside systems -------------------------------------------
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SignalsReq {
+    /// The reporting system, such as `crowdstrike` or `intune`.
+    source: String,
+    devices: Vec<DeviceSignals>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct DeviceSignals {
+    /// Device id, or its exact name when that is unique.
+    device: String,
+    attributes: BTreeMap<String, bool>,
+}
+
+/// Records what an EDR, MDM or other outside system says about devices.
+/// `external` posture checks judge devices by these reports, which the
+/// device itself cannot forge. Devices the controller does not know are
+/// listed back rather than failing the whole report.
+async fn post_signals(
+    State(app): State<Arc<App>>,
+    s: Session,
+    Json(req): Json<SignalsReq>,
+) -> ApiResult<Json<serde_json::Value>> {
+    s.require(Perm::Devices)?;
+    if !valid_display_name(&req.source) {
+        return Err(ApiError::bad("the source is 1 to 64 printable characters"));
+    }
+    if req.devices.len() > 5000 {
+        return Err(ApiError::bad("at most 5000 devices per report"));
+    }
+    for d in &req.devices {
+        if d.attributes.is_empty() || d.attributes.len() > 32 {
+            return Err(ApiError::bad("give 1 to 32 attributes per device"));
+        }
+        if let Some(a) = d.attributes.keys().find(|a| !valid_attribute(a)) {
+            return Err(ApiError::bad(format!(
+                "attribute {a:?}: names use letters, digits, '-', '_' and '.' (at most 64)"
+            )));
+        }
+    }
+    let devices: Vec<(Uuid, String)> =
+        sqlx::query_as("SELECT id, name FROM devices WHERE state <> 'revoked'")
+            .fetch_all(&app.db)
+            .await?;
+    let mut by_name: BTreeMap<String, Vec<Uuid>> = BTreeMap::new();
+    for (id, name) in &devices {
+        by_name.entry(name.to_lowercase()).or_default().push(*id);
+    }
+    let ids: BTreeSet<Uuid> = devices.iter().map(|(id, _)| *id).collect();
+    let mut unknown = Vec::new();
+    let mut ambiguous = Vec::new();
+    let mut changes = Vec::new();
+    let mut updated = 0usize;
+    let t = now();
+    let mut tx = app.db.begin().await?;
+    for d in &req.devices {
+        let id = match d.device.parse::<Uuid>() {
+            Ok(id) if ids.contains(&id) => id,
+            Ok(_) => {
+                unknown.push(d.device.clone());
+                continue;
+            }
+            Err(_) => match by_name.get(&d.device.to_lowercase()).map(Vec::as_slice) {
+                Some([id]) => *id,
+                Some(_) => {
+                    ambiguous.push(d.device.clone());
+                    continue;
+                }
+                None => {
+                    unknown.push(d.device.clone());
+                    continue;
+                }
+            },
+        };
+        for (attribute, value) in &d.attributes {
+            let before: Option<bool> = sqlx::query_scalar(
+                "SELECT value FROM device_signals WHERE device_id = $1 AND attribute = $2",
+            )
+            .bind(id)
+            .bind(attribute)
+            .fetch_optional(&mut *tx)
+            .await?;
+            sqlx::query(
+                "INSERT INTO device_signals (device_id, attribute, value, source, at) VALUES ($1, $2, $3, $4, $5)
+                 ON CONFLICT (device_id, attribute) DO UPDATE SET value = EXCLUDED.value, source = EXCLUDED.source, at = EXCLUDED.at",
+            )
+            .bind(id)
+            .bind(attribute)
+            .bind(value)
+            .bind(&req.source)
+            .bind(t)
+            .execute(&mut *tx)
+            .await?;
+            if before != Some(*value) {
+                changes.push(json!({ "device": id, "attribute": attribute, "value": value }));
+            }
+        }
+        updated += 1;
+    }
+    tx.commit().await?;
+    // reports usually repeat; only changes go to the audit trail
+    if !changes.is_empty() {
+        let n = changes.len();
+        changes.truncate(100);
+        audit::record(
+            &app.db,
+            &s.actor(),
+            "device.signals",
+            &req.source,
+            json!({ "changed": n, "changes": changes }),
+        )
+        .await?;
+    }
+    app.hub.mark_dirty();
+    Ok(Json(json!({
+        "updated": updated,
+        "unknown": unknown,
+        "ambiguous": ambiguous,
+    })))
 }
 
 // ---- just-in-time access ---------------------------------------------------

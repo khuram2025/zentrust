@@ -473,6 +473,7 @@ async fn enrol_poll(
 async fn connect(
     State(app): State<Arc<App>>,
     Extension(PeerIdentity(identity)): Extension<PeerIdentity>,
+    Extension(RemoteAddr(remote)): Extension<RemoteAddr>,
     ws: WebSocketUpgrade,
 ) -> ApiResult<Response> {
     let identity = identity.ok_or_else(|| ApiError::unauthorized("device certificate required"))?;
@@ -484,7 +485,7 @@ async fn connect(
     }
     Ok(ws
         .max_message_size(64 * 1024)
-        .on_upgrade(move |socket| session(app, dev.id, socket)))
+        .on_upgrade(move |socket| session(app, dev.id, remote.ip(), socket)))
 }
 
 /// The relay over this TLS listener, for devices whose network blocks UDP:
@@ -743,7 +744,24 @@ async fn record_posture(
     Ok(())
 }
 
-async fn session(app: Arc<App>, id: Uuid, socket: WebSocket) {
+/// Remembers where a device's control connection comes from, for
+/// `source_network` checks. A change of network changes policy.
+async fn record_addr(app: &App, id: Uuid, ip: std::net::IpAddr) -> sqlx::Result<()> {
+    let ip = match ip {
+        std::net::IpAddr::V6(v) => v.to_ipv4_mapped().map_or(ip, std::net::IpAddr::V4),
+        v4 => v4,
+    };
+    sqlx::query(
+        "UPDATE devices SET last_addr = $2 WHERE id = $1 AND last_addr IS DISTINCT FROM $2",
+    )
+    .bind(id)
+    .bind(ip.to_string())
+    .execute(&app.db)
+    .await?;
+    Ok(())
+}
+
+async fn session(app: Arc<App>, id: Uuid, remote: std::net::IpAddr, socket: WebSocket) {
     let (mut sink, mut stream) = socket.split();
     let hello = tokio::time::timeout(Duration::from_secs(10), stream.next()).await;
     let candidates = match hello {
@@ -757,6 +775,9 @@ async fn session(app: Arc<App>, id: Uuid, socket: WebSocket) {
                 ..
             }) if version == PROTOCOL_VERSION => {
                 debug!(device = %id, %client_version, "device connected");
+                if let Err(e) = record_addr(&app, id, remote).await {
+                    warn!(device = %id, error = %e, "could not record the device's address");
+                }
                 if let Err(e) = record_hello(&app, id, &client_version, &platform, &routes).await {
                     warn!(device = %id, error = %e, "could not record device details");
                 }
