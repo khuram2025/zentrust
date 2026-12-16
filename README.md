@@ -117,8 +117,7 @@ Planned but not built yet; see [the lab report](docs/lab/README.md#remaining):
 - Router port mapping (UPnP, NAT-PMP, PCP) to get more direct paths.
 - Posture checks for screen lock, Secure Boot and TPM presence, Windows
   registry values, domain or MDM membership, device certificates.
-- Directory sync (SCIM or LDAP), two-person approval for sensitive changes,
-  optional LAN lockdown.
+- Directory sync (SCIM or LDAP), optional LAN lockdown.
 - Exit gateways on Windows and macOS clients (Linux only today).
 - Mobile clients (deferred by decision until after the first release).
 

@@ -572,6 +572,7 @@ paths:
         content: { application/json: { schema: { $ref: "#/components/schemas/RuleBody" } } }
       responses:
         "200": { description: Created, content: { application/json: { schema: { $ref: "#/components/schemas/IdOnly" } } } }
+        "202": { $ref: "#/components/responses/Pending" }
   /api/rules/{id}:
     put:
       tags: [Access rules]
@@ -583,6 +584,7 @@ paths:
         content: { application/json: { schema: { $ref: "#/components/schemas/RuleBody" } } }
       responses:
         "204": { description: Replaced }
+        "202": { $ref: "#/components/responses/Pending" }
     delete:
       tags: [Access rules]
       summary: Delete an access rule
@@ -590,6 +592,47 @@ paths:
       parameters: [{ $ref: "#/components/parameters/Id" }]
       responses:
         "204": { description: Deleted }
+        "202": { $ref: "#/components/responses/Pending" }
+  /api/changes:
+    get:
+      tags: [Two-person approval]
+      summary: Changes waiting for, or decided by, a second administrator (latest 200, pending first)
+      x-zentrust-permission: view
+      responses:
+        "200":
+          description: Changes
+          content: { application/json: { schema: { type: array, items: { $ref: "#/components/schemas/ChangeRequest" } } } }
+  /api/changes/{id}/approve:
+    post:
+      tags: [Two-person approval]
+      summary: Approve and apply a change someone else asked for
+      description: >-
+        Console sessions only (not API tokens). Fails with 409, and marks the
+        change failed, if what it changes has changed since it was asked
+        for, if it no longer passes validation, or if the administrator who
+        asked may no longer make it.
+      x-zentrust-permission: rules
+      parameters: [{ $ref: "#/components/parameters/Id" }]
+      requestBody: { content: { application/json: { schema: { type: object, properties: { note: { type: string, maxLength: 500 } } } } } }
+      responses:
+        "200": { description: Applied, content: { application/json: { schema: { type: object } } } }
+  /api/changes/{id}/reject:
+    post:
+      tags: [Two-person approval]
+      summary: Reject a pending change
+      x-zentrust-permission: rules
+      parameters: [{ $ref: "#/components/parameters/Id" }]
+      requestBody: { content: { application/json: { schema: { type: object, properties: { note: { type: string, maxLength: 500 } } } } } }
+      responses:
+        "204": { description: Rejected }
+  /api/changes/{id}/cancel:
+    post:
+      tags: [Two-person approval]
+      summary: Withdraw a change you asked for
+      x-zentrust-permission: rules
+      parameters: [{ $ref: "#/components/parameters/Id" }]
+      responses:
+        "204": { description: Withdrawn }
   /api/device-signals:
     post:
       tags: [Posture]
@@ -646,6 +689,7 @@ paths:
         content: { application/json: { schema: { $ref: "#/components/schemas/PostureCheck" } } }
       responses:
         "201": { description: Created }
+        "202": { $ref: "#/components/responses/Pending" }
   /api/posture-checks/{name}:
     put:
       tags: [Posture]
@@ -657,6 +701,7 @@ paths:
         content: { application/json: { schema: { $ref: "#/components/schemas/PostureCheck" } } }
       responses:
         "204": { description: Replaced }
+        "202": { $ref: "#/components/responses/Pending" }
     delete:
       tags: [Posture]
       summary: Delete a device health check
@@ -664,6 +709,7 @@ paths:
       parameters: [{ $ref: "#/components/parameters/Name" }]
       responses:
         "204": { description: Deleted }
+        "202": { $ref: "#/components/responses/Pending" }
   /api/requests:
     get:
       tags: [Access requests]
@@ -883,6 +929,7 @@ paths:
         content: { application/json: { schema: { $ref: "#/components/schemas/Settings" } } }
       responses:
         "204": { description: Saved }
+        "202": { $ref: "#/components/responses/Pending" }
   /api/openapi.yaml:
     get:
       tags: [Audit and settings]
@@ -916,6 +963,13 @@ components:
             properties:
               code: { type: string }
   responses:
+    Pending:
+      description: >-
+        Two-person approval is on: the change was stored and applies once a
+        second administrator approves it at /api/changes/{id}/approve
+      content:
+        application/json:
+          schema: { type: object, properties: { pending: { type: string, format: uuid }, message: { type: string } } }
     Error:
       description: Error
       content:
@@ -1135,6 +1189,26 @@ components:
         action: { type: string }
         target: { type: string }
         detail: { type: object }
+    ChangeRequest:
+      type: object
+      properties:
+        id: { type: string, format: uuid }
+        change:
+          type: object
+          description: >-
+            op is rule_create, rule_update, rule_delete, check_create,
+            check_update, check_delete or approval_off, with the rule or
+            check it would write
+          properties: { op: { type: string } }
+        before: { type: [object, "null"], description: The rule or check as it was when the change was asked for }
+        requested_by: { type: string }
+        requested_via: { type: [string, "null"], description: API token name, if one was used }
+        created_at: { type: integer }
+        expires_at: { type: integer }
+        state: { type: string, enum: [pending, approved, rejected, cancelled, failed, expired] }
+        decided_by: { type: [string, "null"] }
+        decided_at: { type: [integer, "null"] }
+        note: { type: string }
     Settings:
       type: object
       properties:
@@ -1148,6 +1222,14 @@ components:
         dns_domain: { type: string, default: zt.internal }
         max_request_minutes: { type: integer, default: 480 }
         console_url: { type: string }
+        two_person_approval:
+          type: boolean
+          default: false
+          description: >-
+            Changes to rules and posture checks wait for a second owner or
+            policy admin (see /api/changes). Turning it on needs two such
+            administrators; turning it off answers 202 and waits for approval
+            like a policy change, while the other settings save at once.
         siem:
           type: [object, "null"]
           properties:

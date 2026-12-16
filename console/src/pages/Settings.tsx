@@ -1,6 +1,6 @@
 import { useEffect, useState } from "react";
 import { api, OidcConfig, Settings as S, SiemConfig } from "../api";
-import { act, Err, Page, useLoad } from "../ui";
+import { act, Err, isPending, Page, PendingNote, useLoad } from "../ui";
 
 const newSiem: SiemConfig = { host: "", port: 6514, tls: true, ca_pem: null };
 
@@ -25,7 +25,9 @@ export default function Settings({ canEdit }: { canEdit: boolean }) {
   const [err, setErr] = useState<string | null>(null);
   const [saved, setSaved] = useState(false);
   useEffect(() => setS(data), [data]);
-  const run = act(setErr, () => {
+  const [pending, setPending] = useState(false);
+  const run = act(setErr, (r) => {
+    setPending(isPending(r));
     setSaved(true);
     reload();
   });
@@ -45,6 +47,7 @@ export default function Settings({ canEdit }: { canEdit: boolean }) {
     <Page title="Settings">
       <Err msg={error ?? err} />
       {saved && <div className="ok">Saved.</div>}
+      <PendingNote show={pending} />
       <form className="settings" onSubmit={(e) => { e.preventDefault(); run(() => api.put("/settings", s)); }}>
         <fieldset>
           <legend>Devices</legend>
@@ -158,6 +161,17 @@ export default function Settings({ canEdit }: { canEdit: boolean }) {
               )}
             </>
           )}
+        </fieldset>
+
+        <fieldset>
+          <legend>Policy changes</legend>
+          <label className="check">
+            <input type="checkbox" disabled={off} checked={s.two_person_approval} onChange={(e) => set({ two_person_approval: e.target.checked })} />
+            Two-person approval: changes to access rules and health checks wait until a second owner or policy admin approves them
+          </label>
+          <p className="muted small">
+            Needs at least two owners or policy admins. Turning it off also needs a second administrator's approval.
+          </p>
         </fieldset>
 
         {canEdit && <button>Save settings</button>}

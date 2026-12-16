@@ -50,12 +50,12 @@ export function Badge({ kind, children }: { kind: string; children: ReactNode })
 }
 
 /** Runs an action, reporting failure to `setError` and calling `then` on success. */
-export function act(setError: (e: string | null) => void, then?: () => void) {
+export function act(setError: (e: string | null) => void, then?: (result: unknown) => void) {
   return async (f: () => Promise<unknown>) => {
     try {
       setError(null);
-      await f();
-      then?.();
+      const r = await f();
+      then?.(r);
     } catch (e) {
       setError((e as Error).message);
     }
@@ -67,4 +67,15 @@ export function splitList(s: string): string[] {
     .split(/[,\s]+/)
     .map((x) => x.trim())
     .filter(Boolean);
+}
+
+/** Whether an answer says the change waits for a second administrator. */
+export function isPending(r: unknown): r is { pending: string; message: string } {
+  return typeof r === "object" && r !== null && "pending" in r;
+}
+
+export function PendingNote({ show }: { show: boolean }) {
+  return show ? (
+    <div className="ok">Sent to a second administrator for approval. It applies once approved under Pending changes.</div>
+  ) : null;
 }

@@ -413,6 +413,8 @@ pub struct Settings {
     /// `https://zentrust.example.com:9443`. Passkeys are bound to its host
     /// name. Empty: the host each browser connects to.
     pub console_url: String,
+    /// Changes to rules and posture checks wait for a second administrator.
+    pub two_person_approval: bool,
 }
 
 impl Default for Settings {
@@ -430,6 +432,7 @@ impl Default for Settings {
             siem: None,
             oidc: None,
             console_url: String::new(),
+            two_person_approval: false,
         }
     }
 }

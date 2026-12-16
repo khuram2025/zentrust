@@ -11,6 +11,7 @@ const SOURCES: &[(&str, &str)] = &[
     ("updates", include_str!("../src/updates.rs")),
     ("lock", include_str!("../src/lock.rs")),
     ("tokens", include_str!("../src/tokens.rs")),
+    ("changes", include_str!("../src/changes.rs")),
 ];
 
 const METHODS: &[&str] = &["get", "post", "put", "patch", "delete"];
