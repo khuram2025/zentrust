@@ -136,9 +136,8 @@ Planned but not built yet; see [the lab report](docs/lab/README.md#remaining):
 - Posture checks for screen lock, Secure Boot and TPM presence, Windows
   registry values, domain or MDM membership, device certificates.
 - LDAP directory sync (SCIM provisioning is done).
-- LAN lockdown and the kill switch on Windows and macOS, and turning them on
-  from the appliance (Linux client flags only today).
-- Exit gateways on Windows and macOS clients (Linux only today).
+- LAN lockdown, the kill switch and exit gateways on macOS clients (Linux
+  and Windows have them, and the appliance can require the protections).
 - Mobile clients (deferred by decision until after the first release).
 
 ## Layout
