@@ -452,6 +452,7 @@ async fn expired_map_fails_closed() {
         dns: None,
         update: None,
         lock: vec![],
+        lockdown: None,
     };
     h.control.send(Update::Map(Box::new(map))).await.unwrap();
     wait_status(&h, "map applied", |s| {
@@ -916,7 +917,7 @@ async fn browser_enrolment_by_code() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn signed_client_update_is_offered_and_staged() {
     use sha2::Digest;
-    use zt_wire::update::{Kind, Manifest, SignedManifest, hex, kind_for, this_platform};
+    use zt_wire::update::{Kind, Manifest, SignedManifest, hex, this_platform};
     logs();
     let Some(db) = testing::fresh_database().await else {
         return;
@@ -953,19 +954,19 @@ async fn signed_client_update_is_offered_and_staged() {
     })
     .await;
 
-    let package = b"pretend this is zentrust-node_9.0.0".to_vec();
-    let kind = kind_for(&this_platform()).expect("a supported platform");
+    // the client only installs its own platform's installer kind
+    let kind = zt_wire::update::kind_for(&this_platform()).expect("a supported platform");
     let ext = match kind {
         Kind::Deb => "deb",
         Kind::Msi => "msi",
         Kind::Pkg => "pkg",
         Kind::Rpm => "rpm",
     };
+    let package = format!("pretend this is zentrust-node_9.0.0.{ext}").into_bytes();
     let manifest = |version: &str| Manifest {
         product: "zt-node".into(),
         platform: this_platform(),
         version: version.into(),
-        // the device refuses an installer kind that is not its platform's
         kind,
         file_name: format!("zentrust-node.{ext}"),
         sha256: hex(&sha2::Sha256::digest(&package)),

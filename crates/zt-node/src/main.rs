@@ -103,7 +103,7 @@ enum Cmd {
         /// Send internet traffic through this exit gateway (a device that
         /// advertises 0.0.0.0/0; a rule must allow 0.0.0.0/0 to it). While
         /// it is unreachable, internet traffic stops rather than leaking.
-        /// Linux only so far.
+        /// Linux and Windows.
         #[arg(long)]
         exit_node: Option<String>,
         /// While connected, refuse traffic to and from the local network
@@ -308,6 +308,25 @@ async fn run_up(args: &Args, o: UpOpts, stop: impl std::future::Future<Output = 
     let tun_name = tun_name.as_str();
     let dev = Arc::new(dev);
     info!(name = %tun_name, ip = %enr.overlay_ip, "TUN device up");
+    // Windows: pin the node's own sockets to the physical network before it
+    // opens them, and follow the default route as it moves (see `bypass`).
+    #[cfg(windows)]
+    let bypass_task = if exit_node.is_some() {
+        let index = dev
+            .if_index()
+            .context("reading the tunnel's interface index")?;
+        if !zt_node::bypass::start(index) {
+            warn!("no default route yet; the exit gateway is used once the network is up");
+        }
+        Some(tokio::spawn(async {
+            loop {
+                tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+                let _ = tokio::task::spawn_blocking(zt_node::bypass::refresh_default).await;
+            }
+        }))
+    } else {
+        None
+    };
 
     let cfg = NodeConfig {
         name: enr.name.clone(),
@@ -372,7 +391,7 @@ async fn run_up(args: &Args, o: UpOpts, stop: impl std::future::Future<Output = 
         os::set_exit(tun_name, false);
         anyhow::bail!(
             "could not set up routing through the exit gateway \
-             (Linux only, needs CAP_NET_ADMIN); not starting"
+             (Linux and Windows only, needs CAP_NET_ADMIN or an administrator); not starting"
         );
     }
     let gateway = !advertise_routes.is_empty();
@@ -475,6 +494,10 @@ async fn run_up(args: &Args, o: UpOpts, stop: impl std::future::Future<Output = 
         );
     } else if exit_node.is_some() {
         os::set_exit(tun_name, false);
+    }
+    #[cfg(windows)]
+    if let Some(t) = bypass_task {
+        t.abort();
     }
     #[cfg(unix)]
     let _ = std::fs::remove_file(&args.control_socket);

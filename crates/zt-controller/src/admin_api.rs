@@ -1109,7 +1109,7 @@ async fn reset_mfa(
         .bind(id)
         .execute(&app.db)
         .await?;
-    sqlx::query("UPDATE users SET totp_secret = NULL, totp_pending = NULL, totp_last_step = 0 WHERE id = $1")
+    sqlx::query("UPDATE users SET totp_secret = NULL, totp_pending = NULL, totp_last_step = 0, oidc_issuer = NULL, oidc_subject = NULL WHERE id = $1")
         .bind(id)
         .execute(&app.db)
         .await?;
@@ -1388,6 +1388,8 @@ async fn put_settings(
     if let Some(siem) = &new.siem {
         siem.validate().map_err(ApiError::bad)?;
     }
+    crate::policy::check_lockdown_selectors(&new.lockdown_lan).map_err(ApiError::bad)?;
+    crate::policy::check_lockdown_selectors(&new.lockdown_kill_switch).map_err(ApiError::bad)?;
     let mut new = new;
     if let Some(o) = &mut new.oidc {
         o.validate().map_err(ApiError::bad)?;

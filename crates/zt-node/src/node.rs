@@ -304,6 +304,8 @@ struct Runtime {
     udp_heard: Instant,
     /// Local interface candidates as last published.
     local_cands: Vec<SocketAddr>,
+    /// Last `bypass` generation applied to the socket.
+    bypass_seen: u64,
 }
 
 /// Starts a node and returns its handle.
@@ -311,11 +313,10 @@ pub async fn spawn(cfg: NodeConfig) -> Result<NodeHandle> {
     let sock = UdpSocket::bind(cfg.listen)
         .await
         .with_context(|| format!("binding UDP {}", cfg.listen))?;
-    // Linux: mark our own packets so exit-gateway policy routing sends
-    // them over the physical network, not into the tunnel. Needs
-    // CAP_NET_ADMIN; without it there is no exit routing either.
-    #[cfg(target_os = "linux")]
-    let _ = socket2::SockRef::from(&sock).set_mark(crate::os::FWMARK);
+    // Keep our own packets on the physical network when an exit gateway
+    // takes the default route (a mark on Linux, which needs CAP_NET_ADMIN;
+    // the physical interface on Windows). See `bypass`.
+    crate::bypass::exclude(socket2::SockRef::from(&sock), None);
     let sock = Arc::new(sock);
     let wg_secret = StaticSecret::from(cfg.wg_secret);
     let wg_public = Key32(PublicKey::from(&wg_secret).to_bytes());
@@ -391,6 +392,7 @@ pub async fn spawn(cfg: NodeConfig) -> Result<NodeHandle> {
         want_stream: want_stream_tx,
         udp_heard: Instant::now(),
         local_cands: first_local,
+        bypass_seen: 0,
     };
     let task = tokio::spawn(rt.run(from_os_rx, ctl_rx, stream_ev_rx));
     info!(%local_addr, key = %wg_public.short(), "node started");
@@ -511,6 +513,7 @@ impl Runtime {
                 Some(ev) = stream.recv() => self.on_stream(ev).await,
                 _ = tick.tick() => {
                     let now = Instant::now();
+                    crate::bypass::refresh(socket2::SockRef::from(&*self.sock), &mut self.bypass_seen);
                     self.check_expiry();
                     if now.duration_since(last_local) >= LOCAL_CHECK_EVERY {
                         last_local = now;
