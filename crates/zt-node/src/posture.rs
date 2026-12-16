@@ -56,6 +56,12 @@ fn run(kind: &CheckKind) -> (bool, String) {
         CheckKind::Tpm => tpm(),
         CheckKind::Domain { domain } => joined_domain(domain.as_deref()),
         CheckKind::Registry { key, value, equals } => registry(key, value, equals.as_deref()),
+        CheckKind::DeviceCertificate {
+            ca_pem,
+            path,
+            key_path,
+        } => device_certificate(ca_pem, path.as_deref(), key_path.as_deref()),
+        CheckKind::Mdm { provider } => mdm(provider.as_deref()),
         CheckKind::Unsupported => (
             false,
             format!(
@@ -88,6 +94,9 @@ pub fn version_at_least(have: &str, min: &str) -> bool {
 fn output(program: &str, args: &[&str]) -> Option<String> {
     let mut child = Command::new(program)
         .args(args)
+        // from a PowerShell 7 session, Windows PowerShell would inherit a
+        // module path it cannot load its own modules from
+        .env_remove("PSModulePath")
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::null())
@@ -719,6 +728,332 @@ fn joined_domain(want: Option<&str>) -> (bool, String) {
     }
 }
 
+/// A certificate found on the device, and whether its private key is
+/// there (`Err` says why not).
+struct Installed {
+    der: Vec<u8>,
+    key: Result<(), String>,
+}
+
+/// Signature algorithms a device certificate chain may use.
+static SIG_ALGS: &[&dyn rustls_pki_types::SignatureVerificationAlgorithm] = &[
+    webpki::ring::ECDSA_P256_SHA256,
+    webpki::ring::ECDSA_P256_SHA384,
+    webpki::ring::ECDSA_P384_SHA256,
+    webpki::ring::ECDSA_P384_SHA384,
+    webpki::ring::ED25519,
+    webpki::ring::RSA_PKCS1_2048_8192_SHA256,
+    webpki::ring::RSA_PKCS1_2048_8192_SHA384,
+    webpki::ring::RSA_PKCS1_2048_8192_SHA512,
+    webpki::ring::RSA_PSS_2048_8192_SHA256_LEGACY_KEY,
+    webpki::ring::RSA_PSS_2048_8192_SHA384_LEGACY_KEY,
+    webpki::ring::RSA_PSS_2048_8192_SHA512_LEGACY_KEY,
+];
+
+/// Certificates in PEM text (DER when it holds no PEM).
+fn pem_certs(data: &[u8]) -> Vec<Vec<u8>> {
+    use rustls_pki_types::{CertificateDer, pem::PemObject};
+    let certs: Vec<Vec<u8>> = CertificateDer::pem_slice_iter(data)
+        .filter_map(Result::ok)
+        .map(|c| c.to_vec())
+        .collect();
+    if certs.is_empty() && data.first() == Some(&0x30) {
+        return vec![data.to_vec()];
+    }
+    certs
+}
+
+/// Whether `key_pem` is the private key of the certificate `cert`: it
+/// signs a message that the certificate's public key verifies.
+fn key_matches(cert: &[u8], key_pem: &[u8]) -> Result<(), String> {
+    use ring::signature as sig;
+    use rustls_pki_types::{CertificateDer, PrivateKeyDer, pem::PemObject};
+    let key = PrivateKeyDer::from_pem_slice(key_pem).map_err(|_| "holds no private key")?;
+    let msg = b"zentrust device certificate check";
+    let rng = ring::rand::SystemRandom::new();
+    let (signature, alg): (
+        Vec<u8>,
+        &dyn rustls_pki_types::SignatureVerificationAlgorithm,
+    ) = match &key {
+        PrivateKeyDer::Pkcs8(k) => {
+            let der = k.secret_pkcs8_der();
+            if let Ok(p) =
+                sig::EcdsaKeyPair::from_pkcs8(&sig::ECDSA_P256_SHA256_ASN1_SIGNING, der, &rng)
+            {
+                let s = p.sign(&rng, msg).map_err(|_| "cannot sign")?;
+                (s.as_ref().to_vec(), webpki::ring::ECDSA_P256_SHA256)
+            } else if let Ok(p) =
+                sig::EcdsaKeyPair::from_pkcs8(&sig::ECDSA_P384_SHA384_ASN1_SIGNING, der, &rng)
+            {
+                let s = p.sign(&rng, msg).map_err(|_| "cannot sign")?;
+                (s.as_ref().to_vec(), webpki::ring::ECDSA_P384_SHA384)
+            } else if let Ok(p) = sig::Ed25519KeyPair::from_pkcs8_maybe_unchecked(der) {
+                (p.sign(msg).as_ref().to_vec(), webpki::ring::ED25519)
+            } else if let Ok(p) = sig::RsaKeyPair::from_pkcs8(der) {
+                rsa_sign(&p, msg, &rng)?
+            } else {
+                return Err("holds a key type this client cannot use".into());
+            }
+        }
+        PrivateKeyDer::Pkcs1(k) => {
+            let p = sig::RsaKeyPair::from_der(k.secret_pkcs1_der())
+                .map_err(|_| "holds an RSA key this client cannot read")?;
+            rsa_sign(&p, msg, &rng)?
+        }
+        PrivateKeyDer::Sec1(_) => {
+            return Err("holds an EC key in SEC1 form; convert it with \
+                     `openssl pkcs8 -topk8 -nocrypt`"
+                .into());
+        }
+        _ => return Err("holds a key type this client cannot use".into()),
+    };
+    let der = CertificateDer::from(cert);
+    let ee = webpki::EndEntityCert::try_from(&der).map_err(|e| format!("bad certificate: {e}"))?;
+    ee.verify_signature(alg, msg, &signature)
+        .map_err(|_| "does not belong to the certificate".into())
+}
+
+fn rsa_sign(
+    p: &ring::signature::RsaKeyPair,
+    msg: &[u8],
+    rng: &ring::rand::SystemRandom,
+) -> Result<
+    (
+        Vec<u8>,
+        &'static dyn rustls_pki_types::SignatureVerificationAlgorithm,
+    ),
+    String,
+> {
+    let mut s = vec![0; p.public().modulus_len()];
+    p.sign(&ring::signature::RSA_PKCS1_SHA256, rng, msg, &mut s)
+        .map_err(|_| "cannot sign")?;
+    Ok((s, webpki::ring::RSA_PKCS1_2048_8192_SHA256))
+}
+
+/// Judges the certificates found on the device against the CAs, at `now`.
+fn judge_certificates(
+    ca_pem: &str,
+    found: &[Installed],
+    intermediates: &[Vec<u8>],
+    now: rustls_pki_types::UnixTime,
+) -> (bool, String) {
+    use rustls_pki_types::CertificateDer;
+    let cas: Vec<CertificateDer> = pem_certs(ca_pem.as_bytes())
+        .into_iter()
+        .map(CertificateDer::from)
+        .collect();
+    let anchors: Vec<_> = cas
+        .iter()
+        .filter_map(|c| webpki::anchor_from_trusted_cert(c).ok())
+        .collect();
+    if anchors.is_empty() {
+        return (false, "the check holds no readable CA certificate".into());
+    }
+    let inter: Vec<CertificateDer> = intermediates
+        .iter()
+        .map(|c| CertificateDer::from(c.as_slice()))
+        .collect();
+    // the most telling reason a certificate from the CA does not do
+    let mut best: Option<(u8, String)> = None;
+    let mut note = |rank: u8, why: String| {
+        if best.as_ref().is_none_or(|(r, _)| rank > *r) {
+            best = Some((rank, why));
+        }
+    };
+    for c in found {
+        let der = CertificateDer::from(c.der.as_slice());
+        let Ok(ee) = webpki::EndEntityCert::try_from(&der) else {
+            continue;
+        };
+        match ee.verify_for_usage(
+            SIG_ALGS,
+            &anchors,
+            &inter,
+            now,
+            webpki::KeyUsage::client_auth(),
+            None,
+            None,
+        ) {
+            Ok(_) => match &c.key {
+                Ok(()) => return (true, "a valid certificate from the CA is installed".into()),
+                Err(e) => note(3, format!("the certificate from the CA {e}")),
+            },
+            Err(webpki::Error::CertExpired { .. }) => {
+                note(2, "the certificate from the CA has expired".into())
+            }
+            Err(webpki::Error::CertNotValidYet { .. }) => {
+                note(2, "the certificate from the CA is not valid yet".into())
+            }
+            Err(webpki::Error::UnknownIssuer) => {}
+            Err(e) => note(1, format!("a certificate is not usable: {e}")),
+        }
+    }
+    match best {
+        Some((_, why)) => (false, why),
+        None => (
+            false,
+            format!(
+                "no certificate from the CA is installed ({} checked)",
+                found.len()
+            ),
+        ),
+    }
+}
+
+/// The certificates in a Windows store location (`LocalMachine` for the
+/// service), with whether each has its private key, and the intermediate
+/// CA certificates there.
+fn windows_store(location: &str) -> Option<(Vec<Installed>, Vec<Vec<u8>>)> {
+    use base64::Engine as _;
+    let out = powershell(&format!(
+        "Get-ChildItem Cert:\\{location}\\My | ForEach-Object {{ \"$($_.HasPrivateKey)|$([Convert]::ToBase64String($_.RawData))\" }}; \
+         Get-ChildItem Cert:\\{location}\\CA | ForEach-Object {{ \"CA|$([Convert]::ToBase64String($_.RawData))\" }}"
+    ))?;
+    let mut found = Vec::new();
+    let mut inter = Vec::new();
+    for l in out.lines() {
+        let Some((tag, b64)) = l.trim().split_once('|') else {
+            continue;
+        };
+        let Ok(der) = base64::engine::general_purpose::STANDARD.decode(b64) else {
+            continue;
+        };
+        match tag {
+            "CA" => inter.push(der),
+            "True" => found.push(Installed { der, key: Ok(()) }),
+            _ => found.push(Installed {
+                der,
+                key: Err("has no private key on this device".into()),
+            }),
+        }
+    }
+    Some((found, inter))
+}
+
+fn device_certificate(ca_pem: &str, path: Option<&str>, key_path: Option<&str>) -> (bool, String) {
+    let now = rustls_pki_types::UnixTime::now();
+    if cfg!(windows) {
+        return match windows_store("LocalMachine") {
+            Some((found, inter)) => judge_certificates(ca_pem, &found, &inter, now),
+            None => (false, "cannot read the machine certificate store".into()),
+        };
+    }
+    let Some(path) = path else {
+        return (
+            false,
+            "the check gives no certificate path for this platform".into(),
+        );
+    };
+    let data = match std::fs::read(path) {
+        Ok(d) => d,
+        Err(e) => return (false, format!("cannot read {path}: {e}")),
+    };
+    let mut certs = pem_certs(&data).into_iter();
+    let Some(der) = certs.next() else {
+        return (false, format!("{path} holds no certificate"));
+    };
+    let inter: Vec<Vec<u8>> = certs.collect();
+    let key = match key_path {
+        None => Ok(()),
+        Some(k) => match std::fs::read(k) {
+            Ok(pem) => key_matches(&der, &pem).map_err(|e| format!("key {k} {e}")),
+            Err(e) => Err(format!("key cannot be read ({k}: {e})")),
+        },
+    };
+    judge_certificates(ca_pem, &[Installed { der, key }], &inter, now)
+}
+
+/// One MDM enrolment on Windows: its provider and whether it is complete.
+#[derive(Debug, PartialEq)]
+struct Enrolment {
+    provider: String,
+    state: Option<u64>,
+}
+
+/// The enrolments under `base` (normally
+/// `HKEY_LOCAL_MACHINE\SOFTWARE\Microsoft\Enrollments`): each subkey
+/// named by a GUID with a `ProviderID`.
+fn windows_enrolments(base: &str) -> Option<Vec<Enrolment>> {
+    let out = powershell(&format!(
+        "Get-ChildItem -LiteralPath 'Registry::{base}' -ErrorAction SilentlyContinue | \
+         Where-Object {{ $_.PSChildName -match '^[0-9A-Fa-f]{{8}}-([0-9A-Fa-f]{{4}}-){{3}}[0-9A-Fa-f]{{12}}$' }} | \
+         ForEach-Object {{ $p = Get-ItemProperty -LiteralPath $_.PSPath; \
+         if ($p.ProviderID) {{ \"$($p.EnrollmentState)|$($p.ProviderID)\" }} }}"
+    ))?;
+    Some(parse_enrolments(&out))
+}
+
+/// Reads `state|provider` lines.
+fn parse_enrolments(out: &str) -> Vec<Enrolment> {
+    out.lines()
+        .filter_map(|l| {
+            let (state, provider) = l.trim().split_once('|')?;
+            let provider = provider.trim();
+            (!provider.is_empty()).then(|| Enrolment {
+                provider: provider.to_string(),
+                state: state.trim().parse().ok(),
+            })
+        })
+        .collect()
+}
+
+/// Judges Windows enrolments: state 1 is enrolled.
+fn judge_enrolments(found: &[Enrolment], provider: Option<&str>) -> (bool, String) {
+    let enrolled: Vec<&Enrolment> = found.iter().filter(|e| e.state == Some(1)).collect();
+    let wanted = |e: &&Enrolment| {
+        provider.is_none_or(|p| e.provider.to_lowercase().contains(&p.trim().to_lowercase()))
+    };
+    if let Some(e) = enrolled.iter().copied().find(wanted) {
+        return (true, format!("enrolled with {}", e.provider));
+    }
+    let names = |v: Vec<&Enrolment>| {
+        v.iter()
+            .map(|e| e.provider.as_str())
+            .collect::<Vec<_>>()
+            .join(", ")
+    };
+    match (provider, enrolled.is_empty()) {
+        (Some(p), false) => (
+            false,
+            format!("enrolled with {}, need {p}", names(enrolled)),
+        ),
+        _ if !found.is_empty() => (
+            false,
+            format!(
+                "enrolment with {} not complete",
+                names(found.iter().collect())
+            ),
+        ),
+        _ => (false, "not enrolled in device management".into()),
+    }
+}
+
+fn mdm(provider: Option<&str>) -> (bool, String) {
+    if cfg!(windows) {
+        return match windows_enrolments(r"HKEY_LOCAL_MACHINE\SOFTWARE\Microsoft\Enrollments") {
+            Some(found) => judge_enrolments(&found, provider),
+            None => (false, "cannot read the enrolments".into()),
+        };
+    }
+    if cfg!(target_os = "macos") {
+        if provider.is_some() {
+            return (false, "macOS does not report the provider".into());
+        }
+        // "MDM enrollment: Yes (User Approved)"
+        let out = output("profiles", &["status", "-type", "enrollment"]).unwrap_or_default();
+        let enrolled = out.lines().any(|l| {
+            l.split_once(':')
+                .is_some_and(|(k, v)| k.trim() == "MDM enrollment" && v.trim().starts_with("Yes"))
+        });
+        return if enrolled {
+            (true, "enrolled in device management".into())
+        } else {
+            (false, "not enrolled in device management".into())
+        };
+    }
+    (false, "not supported on this platform".into())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -847,5 +1182,250 @@ mod tests {
             assert!(!ok);
             assert!(detail.contains("Windows only"));
         }
+    }
+
+    /// A CA, an intermediate it signed and a device certificate from the
+    /// intermediate, as PEM: (root, intermediate, device, device key).
+    fn chain(not_after: (i32, u8, u8)) -> (String, String, String, String) {
+        use rcgen::{
+            BasicConstraints, CertificateParams, CertifiedIssuer, DnType, ExtendedKeyUsagePurpose,
+            IsCa, KeyPair, KeyUsagePurpose,
+        };
+        let ca_params = |cn: &str| {
+            let mut p = CertificateParams::new(Vec::<String>::new()).unwrap();
+            p.distinguished_name.push(DnType::CommonName, cn);
+            p.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+            p.key_usages = vec![KeyUsagePurpose::KeyCertSign, KeyUsagePurpose::CrlSign];
+            p
+        };
+        let root =
+            CertifiedIssuer::self_signed(ca_params("Root"), KeyPair::generate().unwrap()).unwrap();
+        let inter =
+            CertifiedIssuer::signed_by(ca_params("Devices"), KeyPair::generate().unwrap(), &root)
+                .unwrap();
+        let mut p = CertificateParams::new(vec!["laptop-1".to_string()]).unwrap();
+        p.distinguished_name.push(DnType::CommonName, "laptop-1");
+        p.extended_key_usages = vec![ExtendedKeyUsagePurpose::ClientAuth];
+        p.not_before = rcgen::date_time_ymd(2000, 1, 1);
+        p.not_after = rcgen::date_time_ymd(not_after.0, not_after.1, not_after.2);
+        let key = KeyPair::generate().unwrap();
+        let device = p.signed_by(&key, &inter).unwrap();
+        (root.pem(), inter.pem(), device.pem(), key.serialize_pem())
+    }
+
+    #[cfg(not(windows))]
+    fn temp_dir(name: &str) -> std::path::PathBuf {
+        let d = std::env::temp_dir().join(format!("zt-posture-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        d
+    }
+
+    #[test]
+    fn device_certificates_are_judged_against_the_ca() {
+        let (root, inter, device, _) = chain((2090, 1, 1));
+        let now = rustls_pki_types::UnixTime::now();
+        let der = pem_certs(device.as_bytes()).remove(0);
+        let inter_der = pem_certs(inter.as_bytes());
+        let with_key = |k: Result<(), String>| {
+            [Installed {
+                der: der.clone(),
+                key: k,
+            }]
+        };
+        // the root, with the intermediate beside the device certificate
+        let (ok, d) = judge_certificates(&root, &with_key(Ok(())), &inter_der, now);
+        assert!(ok, "{d}");
+        // the intermediate alone is enough
+        assert!(judge_certificates(&inter, &with_key(Ok(())), &[], now).0);
+        // the root without the intermediate is not
+        let (ok, d) = judge_certificates(&root, &with_key(Ok(())), &[], now);
+        assert!(!ok);
+        assert!(d.contains("no certificate from the CA"), "{d}");
+        // another CA
+        let (other, ..) = chain((2090, 1, 1));
+        assert!(!judge_certificates(&other, &with_key(Ok(())), &inter_der, now).0);
+        // the right certificate without its key
+        let (ok, d) = judge_certificates(
+            &inter,
+            &with_key(Err("has no private key on this device".into())),
+            &[],
+            now,
+        );
+        assert!(!ok);
+        assert_eq!(
+            d,
+            "the certificate from the CA has no private key on this device"
+        );
+        // no CA in the check
+        assert!(!judge_certificates("", &with_key(Ok(())), &[], now).0);
+        // an expired one
+        let (root, inter, device, _) = chain((2001, 1, 1));
+        let found = [Installed {
+            der: pem_certs(device.as_bytes()).remove(0),
+            key: Ok(()),
+        }];
+        let (ok, d) = judge_certificates(&root, &found, &pem_certs(inter.as_bytes()), now);
+        assert!(!ok);
+        assert_eq!(d, "the certificate from the CA has expired");
+    }
+
+    #[test]
+    fn a_self_signed_device_certificate_can_be_its_own_ca() {
+        use rcgen::{CertificateParams, DnType, ExtendedKeyUsagePurpose, KeyPair};
+        let mut p = CertificateParams::new(vec!["laptop-2".to_string()]).unwrap();
+        p.distinguished_name.push(DnType::CommonName, "laptop-2");
+        p.extended_key_usages = vec![ExtendedKeyUsagePurpose::ClientAuth];
+        let cert = p.self_signed(&KeyPair::generate().unwrap()).unwrap();
+        let found = [Installed {
+            der: cert.der().to_vec(),
+            key: Ok(()),
+        }];
+        let (ok, d) =
+            judge_certificates(&cert.pem(), &found, &[], rustls_pki_types::UnixTime::now());
+        assert!(ok, "{d}");
+    }
+
+    #[test]
+    fn device_certificate_keys_must_match() {
+        let (_, _, device, key) = chain((2090, 1, 1));
+        let (_, _, _, other_key) = chain((2090, 1, 1));
+        let der = pem_certs(device.as_bytes()).remove(0);
+        assert_eq!(key_matches(&der, key.as_bytes()), Ok(()));
+        assert_eq!(
+            key_matches(&der, other_key.as_bytes()).unwrap_err(),
+            "does not belong to the certificate"
+        );
+        assert_eq!(
+            key_matches(&der, b"nothing").unwrap_err(),
+            "holds no private key"
+        );
+        let sec1 = "-----BEGIN EC PRIVATE KEY-----\nMAA=\n-----END EC PRIVATE KEY-----\n";
+        assert!(
+            key_matches(&der, sec1.as_bytes())
+                .unwrap_err()
+                .contains("openssl pkcs8")
+        );
+    }
+
+    #[cfg(not(windows))]
+    #[test]
+    fn device_certificate_files() {
+        let (root, inter, device, key) = chain((2090, 1, 1));
+        let dir = temp_dir("cert");
+        let cert = dir.join("device.pem");
+        let key_file = dir.join("device.key");
+        std::fs::write(&cert, format!("{device}{inter}")).unwrap();
+        std::fs::write(&key_file, &key).unwrap();
+        let (cert, key_file) = (cert.to_str().unwrap(), key_file.to_str().unwrap());
+        let (ok, d) = device_certificate(&root, Some(cert), Some(key_file));
+        assert!(ok, "{d}");
+        // without a key path only the certificate is checked
+        assert!(device_certificate(&root, Some(cert), None).0);
+        let (_, _, _, other_key) = chain((2090, 1, 1));
+        std::fs::write(key_file, other_key).unwrap();
+        let (ok, d) = device_certificate(&root, Some(cert), Some(key_file));
+        assert!(!ok);
+        assert!(d.contains("does not belong"), "{d}");
+        let (ok, d) = device_certificate(&root, None, None);
+        assert!(!ok && d.contains("no certificate path"), "{d}");
+        let (ok, d) = device_certificate(&root, Some("/nonexistent/device.pem"), None);
+        assert!(!ok && d.contains("cannot read"), "{d}");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn mdm_enrolments() {
+        let found = parse_enrolments("1|MS DM Server\r\n|\n3|Other MDM\n\n");
+        assert_eq!(
+            found,
+            [
+                Enrolment {
+                    provider: "MS DM Server".into(),
+                    state: Some(1)
+                },
+                Enrolment {
+                    provider: "Other MDM".into(),
+                    state: Some(3)
+                },
+            ]
+        );
+        assert_eq!(
+            judge_enrolments(&found, None),
+            (true, "enrolled with MS DM Server".into())
+        );
+        assert!(judge_enrolments(&found, Some("ms dm")).0);
+        assert_eq!(
+            judge_enrolments(&found, Some("Workspace ONE")),
+            (
+                false,
+                "enrolled with MS DM Server, need Workspace ONE".into()
+            )
+        );
+        assert_eq!(
+            judge_enrolments(&found[1..], None),
+            (false, "enrolment with Other MDM not complete".into())
+        );
+        assert_eq!(
+            judge_enrolments(&[], None),
+            (false, "not enrolled in device management".into())
+        );
+    }
+
+    /// The real Windows sources, pointed at the current user's registry
+    /// and certificate store so the test changes nothing machine-wide.
+    #[cfg(windows)]
+    #[test]
+    fn windows_enrolments_and_certificate_store() {
+        let base = format!(
+            r"HKEY_CURRENT_USER\Software\ZenTrustTest{}\Enrollments",
+            std::process::id()
+        );
+        let guid = "0A1B2C3D-0000-4000-8000-00000000AB01";
+        let ps = |c: &str| powershell(c).expect("powershell runs");
+        ps(&format!(
+            "$k = New-Item -Force -Path 'Registry::{base}\\{guid}'; \
+             New-ItemProperty -Path $k.PSPath -Name ProviderID -Value 'ZenTrust Test MDM' | Out-Null; \
+             New-ItemProperty -Path $k.PSPath -Name EnrollmentState -PropertyType DWord -Value 1 | Out-Null; \
+             New-Item -Force -Path 'Registry::{base}\\Context' | Out-Null"
+        ));
+        let found = windows_enrolments(&base).expect("enrolments read");
+        let parent = base.trim_end_matches(r"\Enrollments");
+        ps(&format!(
+            "Remove-Item -Recurse -Force -LiteralPath 'Registry::{parent}'"
+        ));
+        assert_eq!(
+            found,
+            [Enrolment {
+                provider: "ZenTrust Test MDM".into(),
+                state: Some(1)
+            }]
+        );
+        // a self-signed client certificate with its key is its own CA
+        let out = ps(
+            "$c = New-SelfSignedCertificate -Subject 'CN=ZenTrust posture test' \
+             -CertStoreLocation Cert:\\CurrentUser\\My -KeyAlgorithm ECDSA_nistP256 \
+             -TextExtension @('2.5.29.37={text}1.3.6.1.5.5.7.3.2'); \
+             \"$($c.Thumbprint)|$([Convert]::ToBase64String($c.RawData))\"",
+        );
+        let (thumb, b64) = out
+            .trim()
+            .split_once('|')
+            .expect("thumbprint and certificate");
+        use base64::Engine as _;
+        let der = base64::engine::general_purpose::STANDARD
+            .decode(b64)
+            .unwrap();
+        let ca = format!(
+            "-----BEGIN CERTIFICATE-----\n{}\n-----END CERTIFICATE-----\n",
+            base64::engine::general_purpose::STANDARD.encode(&der)
+        );
+        let store = windows_store("CurrentUser");
+        ps(&format!(
+            "Remove-Item -Force -LiteralPath Cert:\\CurrentUser\\My\\{thumb}"
+        ));
+        let (found, inter) = store.expect("store read");
+        let (ok, d) = judge_certificates(&ca, &found, &inter, rustls_pki_types::UnixTime::now());
+        assert!(ok, "{d}");
     }
 }

@@ -133,8 +133,6 @@ Added after Phase 4:
 
 Planned but not built yet; see [the lab report](docs/lab/README.md#remaining):
 
-- Posture checks for a device certificate from the customer's CA and for
-  MDM enrolment on the client (server-reported MDM and EDR signals are done).
 - Exit gateways, LAN lockdown and the kill switch on macOS (done on Linux
   and Windows, including when the appliance requires them).
 - Mobile clients (deferred by decision until after the first release).

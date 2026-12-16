@@ -215,6 +215,8 @@ export type CheckSpec =
   | { kind: "tpm" }
   | { kind: "domain"; domain?: string | null }
   | { kind: "registry"; key: string; value: string; equals?: string | null }
+  | { kind: "device_certificate"; ca_pem: string; path?: string | null; key_path?: string | null }
+  | { kind: "mdm"; provider?: string | null }
   | { kind: "source_network"; networks: string[] }
   | { kind: "external"; attribute: string; max_age_minutes?: number | null };
 
