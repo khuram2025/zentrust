@@ -8,9 +8,9 @@ service test: "the required LAN lockdown let a program reach
 intermittent. The likely cause is in the client code shared by Linux and
 Windows since #42: the status lists a lockdown the map requires before the
 filters are in place, and a failed install is not retried. This 0.0.10
-contains that issue and is **on hold**. The fix ships as a new version
-(0.0.11), with repeated clean Windows runs and the Linux acceptance before
-it is recorded.
+contains that issue and is **on hold**. The fix (#46, with follow-ups in
+#48) is tested as 0.0.12, with repeated clean Windows runs, the Linux
+acceptance and the upgrade checks, and recorded separately.
 
 Upgrade check with the exact CI packages, nothing rebuilt
 (`.github/workflows/upgrade-check.yml`, dispatched on main with
