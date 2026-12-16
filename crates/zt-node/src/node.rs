@@ -825,6 +825,9 @@ impl Runtime {
                 self.map = None;
                 self.clear_peers();
                 self.state = MeshState::Revoked;
+                // the process exits right after this; publish now so the
+                // status file and `zt-node status` do not show stale peers
+                self.publish_status(Instant::now());
             }
         }
     }

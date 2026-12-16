@@ -172,10 +172,13 @@ jobs:
         run: |
           sudo apt-get install -y ./dist/zentrust-controller_*.deb ./dist/zentrust-node_*.deb
           id zentrust
-          sudo test -f /etc/zentrust/controller.env
           test "$(sudo stat -c %a:%G /etc/zentrust)" = 750:zentrust
           zt-controller --version
           zt-node --version
+      # The real installer on this disposable runner: AppArmor enforce, the
+      # daily backup unit, and a restore with the same identity.
+      - name: appliance install, backup and restore
+        run: sudo lab/ci/appliance-install.sh dist
       - uses: actions/upload-artifact@v4
         with:
           name: debian-packages

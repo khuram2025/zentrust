@@ -29,7 +29,7 @@ check_unit "$here/systemd/zentrust-node.service" 3.0
 check_unit "$here/systemd/zentrust-backup.service" 2.5
 
 echo "== shell scripts"
-shellcheck -x "$here/install.sh" "$here/check.sh" "$here/backup.sh" "$here"/standby/*.sh "$root/packaging/deb/build.sh" "$root/console/e2e/run.sh"
+shellcheck -x "$here/install.sh" "$here/check.sh" "$here/backup.sh" "$here"/standby/*.sh "$root/packaging/deb/build.sh" "$root/console/e2e/run.sh" "$root/lab/ci/appliance-install.sh"
 
 echo "== autoinstall"
 python3 - "$here/autoinstall/user-data" <<'PY'

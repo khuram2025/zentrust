@@ -1,0 +1,156 @@
+# Lab report: what was verified, and where
+
+Lab candidate of 16 December 2026. This report separates four kinds of
+evidence, because they prove different things:
+
+| Kind | Meaning |
+| --- | --- |
+| **Build only** | Compiles, packages and passes unit tests in CI; never run on that platform as a whole system |
+| **Simulated** | Real packages on real kernels, but the network around them (NATs, address changes, blocked paths) is built with Linux network namespaces |
+| **Real (lab VM)** | Real packages installed by the real installer on a disposable Ubuntu VM, exercised end to end |
+| **Real (pilot)** | On the owner's VMware guest and client machines; see [the pilot runbook](vmware-pilot.md) and the pilot results below |
+
+Nothing here is a production deployment. Packages in the lab are built with a
+**lab** release key so that signed updates can be tested; they are not
+signed release artifacts.
+
+## 1. Acceptance lab (real packages, disposable VM)
+
+How it is built ([lab/acceptance](../../lab/acceptance)):
+
+- **Appliance:** Ubuntu 26.04.1 LTS cloud image (checksum checked against
+  Ubuntu's SHA256SUMS), kernel 7.0.0-48, QEMU with a software TPM 2.0
+  (swtpm). Built fresh by `appliance-vm.sh fresh`, which installs the
+  `zentrust-controller` package with the installer shipped inside it.
+- **Clients:** three Ubuntu 26.04 containers with the `zentrust-node`
+  package. Two sit behind NAT A and one behind NAT B; each NAT is a network
+  namespace with masquerading that drops unsolicited inbound traffic.
+- **Driver:** `acceptance.py` uses the admin API (as an operator would, with
+  MFA) and the clients' own status; it writes `results.md` and
+  `results.json`.
+
+Result of one uninterrupted run on a freshly installed appliance:
+**16 of 16 checks pass** ([full table](results/2026-12-16-acceptance-ubuntu-26.04.md)).
+
+| Check | Kind | Result |
+| --- | --- | --- |
+| Appliance services, AppArmor enforce, keys sealed to the TPM, systemd exposure 1.6 | real | PASS |
+| MFA: no code and wrong code refused, correct code allowed | real | PASS |
+| RBAC: auditor reads (200), every write 403, missing CSRF header 403 | real | PASS |
+| Enrolment of three clients behind NAT, about 2.4 s each to "up" | real | PASS |
+| Direct path through two NATs, post-quantum PSK in use | simulated | PASS |
+| Default deny: no rule, no traffic, no peers visible | real | PASS |
+| Isolation rule wins over an allow rule (3.2 s) | real | PASS |
+| Time limit ends 2.2 s after "valid until", with the controller unreachable | real | PASS |
+| Posture check pushed from the appliance: quarantine in 0.3 s, release 29 s after the fix (30 s check interval), manual quarantine | real | PASS |
+| Relay fallback when the direct path is blocked (6.7 s), back to direct (1.2 s) | simulated | PASS |
+| Roaming: NAT A changes its public address, traffic back in 9.4 s, direct at the new address | simulated | PASS |
+| Revocation: peers drop the device in 0.8 s; it reports "revoked" | real | PASS |
+| Re-enrolment of the revoked device | real | PASS |
+| Backup by the daily unit, database and keys destroyed, restore: same devices, same pin | real | PASS |
+| Upgrade: appliance 0.0.1 to 0.0.2 in place (devices kept); client update signed with the lab key, offered, staged in 2.2 s, installed, client runs 0.0.2 | real | PASS |
+
+Notes:
+
+- The client containers have no systemd, so the client is started with the
+  same command line as `zentrust-node.service`, and `zt-node apply-update`
+  is run by hand where `zentrust-update.path` would start it.
+- Roaming runs with one client behind NAT A. With two clients on the same
+  UDP port behind one Linux NAT, the NAT maps one of them per destination,
+  which looks like a "hard" NAT from outside; the relay is then the correct
+  outcome (that case is what the relay check covers).
+
+## 2. Continuous integration (every pull request)
+
+| Job | Kind | What it proves |
+| --- | --- | --- |
+| fmt, clippy, tests (incl. PostgreSQL tests) | build + unit | Rust code on Linux |
+| NAT traversal gate | simulated | Direct paths through NAT types, relay, exit gateway, against a real controller |
+| TPM key sealing | real (software TPM) | Seal and unseal with swtpm |
+| Appliance checks and Debian packages | real (CI runner, Ubuntu 24.04) | Firewall, AppArmor and systemd files check; packages pass lintian and install; **the real installer runs on the runner**, AppArmor enforces, the daily backup unit works, a restore into an empty database keeps the identity, and no ZenTrust AppArmor denials (`lab/ci/appliance-install.sh`) |
+| Admin console, console end to end (Chromium) | real browser | Console builds; signs in with TOTP, registers a passkey with a virtual authenticator and walks the main pages in Chromium |
+| Licences, advisories, sources | supply chain | No copyleft beyond MPL-2.0, no known advisories |
+| Build windows-latest | build only | Windows client, service and MSI build (unsigned) |
+| Build macos-latest | build only | macOS client and package build (unsigned) |
+
+## 3. Bugs the lab found, now fixed
+
+Each was invisible to unit tests and CI before the lab:
+
+1. The controller package created its settings file, so the installer never
+   wrote the TPM setting or the appliance name.
+2. The installer ran the settings file as a shell script.
+3. AppArmor refused the PostgreSQL socket inside the systemd sandbox
+   ("disconnected path"); the controller could not start.
+4. "Service active" was taken as healthy; a crash loop looked fine.
+5. The backup passphrase was printed to the terminal.
+6. AppArmor refused the backup folder and the passphrase credential: the
+   nightly backup failed.
+7. Restore with `--passphrase-file /dev/stdin` was refused by AppArmor (now
+   `--passphrase-file -`); `/dev/tty` prompts were refused too.
+8. `zt-controller add-update` could not read release files under AppArmor
+   (now from `/var/lib/zentrust-releases`).
+9. A revoked client kept reporting "up".
+10. On Ubuntu 24.04 (OpenSSH 9.6) the hardened SSH settings named an
+    ML-KEM key exchange sshd does not know, and the installer left the
+    rejected file in place: the next sshd restart would have locked
+    everyone out. Now filtered by what the local OpenSSH supports.
+11. `sshd -t` failed on machines where sshd had not run yet (`ssh.socket`).
+12. The VMware pilot installer hung on Ubuntu 26.04: with sudo-rs, a
+    background `sudo -n true` keepalive took the terminal from the
+    installer's sudo session and apt-get stopped for good. It now runs one
+    foreground sudo for the whole privileged part.
+13. The pilot installer's 10-minute access safety net could fire while a slow
+    install was still downloading packages, after which the new firewall was
+    applied with no safety net left. It is now 60 minutes during the install
+    and re-armed for 10 minutes after it.
+
+## 3a. Pilot installer on a disposable VM
+
+`lab/vmware/install-lab.sh` (the step the owner runs on the VMware guest)
+was run end to end on a fresh Ubuntu 26.04 VM made by `appliance-vm.sh
+bare`, from an interactive SSH session with the passwords typed at the
+prompts: all 15 privileged checks passed (services, AppArmor enforce,
+default-drop firewall, keys-only SSH, the backup unit, opening the backup,
+restore into a scratch database with the owner present, no AppArmor
+denials). A new SSH connection then ran `confirm-ssh.sh` and the safety net
+stood down. In the earlier run (bug 13) the safety net fired on its own and
+restored the saved firewall and SSH settings. The owner's password was in no
+results file or log the installer wrote.
+
+## 4. VMware pilot
+
+See [the runbook](vmware-pilot.md). Results are added here after the pilot.
+
+## 5. Not verified yet
+
+| Item | Status |
+| --- | --- |
+| Windows client on a real Windows machine | Build only (CI). Needs a Windows machine for the pilot; the MSI is unsigned, so Smart App Control or WDAC may block it |
+| macOS client on a real Mac | Build only (CI) |
+| TPM sealing on hardware TPMs (Linux and Windows) | Software TPM only |
+| Unattended appliance install with TPM-unlocked encrypted disk | Autoinstall file validated against the schema; not run on hardware |
+| Warm standby with streaming replication and keepalived | Scripts checked; not run as a pair |
+| Load: 2,000 devices per appliance | Not measured |
+| NAT traversal on the internet (carrier-grade NAT, real home and office routers) | Simulated only |
+
+## Remaining
+
+Engineering gaps against the plan (in scope, not built yet):
+
+- Relay over TCP/443 for networks that block UDP.
+- Router port mapping (UPnP, NAT-PMP, PCP).
+- More posture checks (screen lock, Secure Boot and TPM presence, Windows
+  registry, domain or MDM, device certificate) and "MFA within N hours".
+- Directory sync (SCIM, LDAP), two-person approval, optional LAN lockdown.
+- Exit gateways on Windows and macOS.
+
+Outside dependencies (need the owner or a third party):
+
+- Independent security review and penetration test, including the
+  cryptography (post-quantum PSK, network lock).
+- Code-signing certificates: Windows (EV or Azure Trusted Signing) and an
+  Apple Developer ID with notarization.
+- A pilot on machines with real TPMs.
+- An HSM or offline ceremony for the release signing key.
+- Mobile clients, deferred by decision until after the first release.

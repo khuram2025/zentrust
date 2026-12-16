@@ -4,13 +4,12 @@ On-premises zero trust mesh networking: a self-hosted controller appliance and
 Rust clients that build direct WireGuard tunnels between devices, with a relay
 for networks where a direct path is impossible. No vendor cloud.
 
-**Status: Phase 3 (appliance and clients).** On top of the Phase 2 zero
-trust controls: a hardened Ubuntu appliance image, controller keys sealed to
-the TPM, Debian packages, signed client updates, encrypted backups with a
-warm standby, and Windows (service, TPM-sealed keys, MSI) and macOS (launch
-daemon, pkg) clients. It has
-not been through an external security review yet; see
-[the threat model](docs/spec/threat-model.md) for what is and is not covered.
+**Status: every planned phase is built (Phases 0 to 4); this is a lab candidate.**
+Not yet production ready: it has not had an independent security review or
+penetration test, release artifacts are not code-signed, and TPM sealing has
+been tested on software TPMs only. See [the threat model](docs/spec/threat-model.md)
+for what is and is not covered, and [the lab report](docs/lab/README.md) for
+what was verified where (build only, simulated, or on real machines).
 
 ## What works today
 
@@ -50,7 +49,10 @@ Added in Phase 2:
   firewall, disk encryption, running processes (EDR) and files, defined on
   the controller and pushed to devices. Rules can require checks; failing a
   required check quarantines the device, which then reaches only
-  remediation rules. Administrators can quarantine by hand too.
+  remediation rules. Administrators can quarantine by hand too. Results are
+  reported by the client over its authenticated control channel: they show
+  what the device says about itself, so a fully compromised device can lie
+  (see the threat model).
 - **Isolation rules** that block all traffic between sets of devices and win
   over every allow rule.
 - **Gateways.** `zt-node up --advertise-route 10.20.0.0/16` offers a network;
@@ -68,7 +70,7 @@ Added in Phase 2:
 Added in Phase 3:
 
 - **Appliance.** Unattended Ubuntu install with an encrypted disk unlocked
-  by the TPM, nftables host firewall, AppArmor profiles, tight systemd
+  by the TPM (autoinstall file validated, not yet run on hardware), nftables host firewall, AppArmor profiles, tight systemd
   sandboxes, SSH and kernel hardening, auditd rules
   ([appliance/](appliance/)). Controller keys are sealed to the TPM
   (`zt-controller --tpm`).
@@ -104,6 +106,21 @@ Added in Phase 4:
   in [docs/api/openapi.yaml](docs/api/openapi.yaml), which a test keeps in
   step with the code.
 
+## Known gaps against the plan
+
+Planned but not built yet; see [the lab report](docs/lab/README.md#remaining):
+
+- Relay over TCP/443 for networks that block UDP entirely (today the relay
+  is UDP 3478 only, so such a device cannot join).
+- Router port mapping (UPnP, NAT-PMP, PCP) to get more direct paths.
+- Posture checks for screen lock, Secure Boot and TPM presence, Windows
+  registry values, domain or MDM membership, device certificates; and
+  "MFA within the last N hours" per rule.
+- Directory sync (SCIM or LDAP), two-person approval for sensitive changes,
+  optional LAN lockdown.
+- Exit gateways on Windows and macOS clients (Linux only today).
+- Mobile clients (deferred by decision until after the first release).
+
 ## Layout
 
 | Path | What it is |
@@ -124,7 +141,7 @@ Added in Phase 4:
 | `console` | Admin console (React, TypeScript, Vite) |
 | `docs/spec` | Protocol specification and threat model |
 | `docs/adr` | Architecture decision records |
-| `lab` | NAT traversal lab and TPM sealing test |
+| `lab` | NAT traversal lab, TPM sealing test, the acceptance lab (`lab/acceptance`), the CI install test (`lab/ci`) and the VMware pilot installer (`lab/vmware`) |
 
 ## Build and test
 

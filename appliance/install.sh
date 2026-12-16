@@ -53,7 +53,7 @@ export DEBIAN_FRONTEND=noninteractive
 apt-get update -q
 apt-get install -y -q --no-install-recommends \
   postgresql nftables apparmor apparmor-utils auditd chrony unattended-upgrades \
-  ca-certificates tpm2-tools
+  ca-certificates tpm2-tools curl
 if [[ -n $deb ]]; then
   apt-get install -y -q "$(realpath "$deb")"
 fi
@@ -80,8 +80,30 @@ sudo -u postgres psql -qtAc "SELECT 1 FROM pg_database WHERE datname='zentrust'"
 step "kernel and SSH hardening"
 install -m 0644 "$here/sysctl/90-zentrust.conf" /etc/sysctl.d/90-zentrust.conf
 sysctl -q --system
-install -m 0644 "$here/ssh/90-zentrust.conf" /etc/ssh/sshd_config.d/90-zentrust.conf
-sshd -t && systemctl reload ssh
+if command -v sshd >/dev/null; then
+  # Keep only the key exchanges this OpenSSH has (ML-KEM needs 9.9 or later;
+  # Ubuntu 24.04 has 9.6), and never leave a file sshd rejects: a later
+  # restart would then lock everyone out.
+  supported=$(ssh -Q kex 2>/dev/null || true)
+  kex=""
+  for k in $(sed -n 's/^KexAlgorithms //p' "$here/ssh/90-zentrust.conf" | tr ',' ' '); do
+    if grep -qxF "$k" <<<"$supported"; then kex="$kex,$k"; fi
+  done
+  [[ -n $kex ]] || { echo "this OpenSSH supports none of the key exchanges in ssh/90-zentrust.conf" >&2; exit 1; }
+  sed "s/^KexAlgorithms .*/KexAlgorithms ${kex#,}/" "$here/ssh/90-zentrust.conf" >/etc/ssh/sshd_config.d/90-zentrust.conf
+  chmod 0644 /etc/ssh/sshd_config.d/90-zentrust.conf
+  # sshd -t needs its privilege separation directory, which only exists
+  # once sshd has run (with ssh.socket, after the first connection)
+  install -d -m 0755 /run/sshd
+  if ! sshd -t; then
+    rm -f /etc/ssh/sshd_config.d/90-zentrust.conf
+    echo "sshd rejected the hardened settings; they were removed and SSH is unchanged" >&2
+    exit 1
+  fi
+  # Ubuntu starts sshd on demand (ssh.socket): reload only a running one,
+  # because reloading a stopped service fails.
+  systemctl try-reload-or-restart ssh
+fi
 
 step "host firewall"
 tmp=$(mktemp)
@@ -107,7 +129,9 @@ else
   echo "no TPM: keys are files readable only by the zentrust user"
 fi
 install -d -m 0750 -o root -g zentrust /etc/zentrust
-if [[ ! -f /etc/zentrust/controller.env ]]; then
+# Write the settings unless an administrator already configured them (an
+# untouched copy of the example still names zentrust.example.internal).
+if [[ ! -f /etc/zentrust/controller.env ]] || grep -q 'zentrust\.example\.internal' /etc/zentrust/controller.env; then
   sed -e "s#^ZT_TPM=.*#ZT_TPM=$tpm#" \
       -e "s#--name [^ ]*#--name $name#" \
       -e "s#--edge-public [^ ]*#--edge-public $public_ip:3478#" \
@@ -122,29 +146,47 @@ if [[ ! -f /etc/zentrust/backup.passphrase ]]; then
   umask 077
   head -c 24 /dev/urandom | base64 | tr -d '/+=' >/etc/zentrust/backup.passphrase
   chmod 0600 /etc/zentrust/backup.passphrase
-  echo "Backup passphrase (store it offline; backups cannot be opened without it):"
-  echo "  $(cat /etc/zentrust/backup.passphrase)"
+  # Not printed, so it never lands in terminal logs or transcripts.
+  echo "A backup passphrase was created in /etc/zentrust/backup.passphrase (root only)."
+  echo "Copy it somewhere safe offline: backups cannot be opened without it."
 fi
 systemctl enable --now zentrust-backup.timer
 
 step "start"
 systemctl daemon-reload
-systemctl enable --now zentrust-controller
-for _ in $(seq 30); do
-  systemctl is-active -q zentrust-controller && break
+systemctl enable zentrust-controller
+systemctl restart zentrust-controller
+# Healthy means the controller answers, and keeps answering: a service that
+# crashes and restarts looks "active" for a moment. (The console port is
+# used because the device port accepts post-quantum TLS only, which older
+# curl builds cannot speak.)
+healthy=0
+for _ in $(seq 60); do
+  if curl -fsk --max-time 2 https://127.0.0.1:9443/api/oidc/info >/dev/null 2>&1; then
+    healthy=$((healthy + 1))
+    [[ $healthy -ge 3 ]] && break
+  else
+    healthy=0
+  fi
   sleep 1
 done
-systemctl is-active -q zentrust-controller || { journalctl -u zentrust-controller -n 30 --no-pager; exit 1; }
-
-if [[ -n $owner ]]; then
-  set -a
-  # shellcheck source=/dev/null
-  . /etc/zentrust/controller.env
-  set +a
-  sudo -u zentrust --preserve-env=ZT_DATABASE_URL zt-controller create-user --username "$owner" --role owner
+if [[ $healthy -lt 3 ]]; then
+  echo "the controller did not come up healthy:" >&2
+  journalctl -u zentrust-controller -n 30 --no-pager >&2
+  exit 1
 fi
 
-pin=$(sudo -u zentrust --preserve-env=ZT_TPM zt-controller pin --state-dir /var/lib/zentrust --name "$name")
+# Settings the command line tools need, read without running the file as a
+# script (systemd's EnvironmentFile syntax is not shell syntax).
+env_value() { sed -n "s/^$1=//p" /etc/zentrust/controller.env | tail -1; }
+db_url=$(env_value ZT_DATABASE_URL)
+tpm_dev=$(env_value ZT_TPM)
+
+if [[ -n $owner ]]; then
+  sudo -u zentrust env ZT_DATABASE_URL="$db_url" zt-controller create-user --username "$owner" --role owner
+fi
+
+pin=$(sudo -u zentrust env ZT_TPM="$tpm_dev" zt-controller pin --state-dir /var/lib/zentrust --name "$name")
 cat <<EOF
 
 ZenTrust is running.
