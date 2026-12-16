@@ -829,7 +829,8 @@ async fn installed_service_carries_traffic_through_wintun() {
     .await;
     assert!(
         refused(local).await,
-        "the required LAN lockdown let a program reach {local}"
+        "the required LAN lockdown let a program reach {local}\nservice log (tail):\n{}",
+        service_log()
     );
     eventually("ping to the peer under the required lockdown", 30, || {
         run("ping", &["-n", "1", "-w", "2000", &target])
