@@ -217,6 +217,13 @@ or tickets.
   - Without a virtual TPM: `msiexec /i zentrust-node.msi ZT_SERVICE_ARGS="up --windows-service"`.
   - Then `zt-node enrol ... --name pilot-win`. Add `--tpm platform` before
     `enrol` when the VM has a TPM.
+  - Windows Firewall drops unsolicited inbound traffic on the mesh adapter
+    too. The mesh rule alone lets Windows reach its peers, but they cannot
+    reach it. In the lab, Linux could not ping Windows or connect to it
+    until rules like these were added, limited to mesh addresses:
+    `New-NetFirewallRule -DisplayName "ZenTrust mesh: ping" -Direction Inbound -Protocol ICMPv4 -IcmpType 8 -RemoteAddress 100.64.0.0/10 -Action Allow`,
+    plus one rule per TCP port you mean to offer, for example 3389. Remove
+    them after the pilot with `Remove-NetFirewallRule -DisplayName "ZenTrust mesh: *"`.
 - **Then:** `zt-node status --text` must say `up`. Linux users outside
   `zentrust-users` need `sudo`.
 
@@ -225,7 +232,7 @@ or tickets.
 | # | On | Do | Expected |
 | --- | --- | --- | --- |
 | M1 | each client | `zt-node peers` | The other two are listed. `PATH` is `direct <address:port>`, not `relay`. `PQ` is `yes`. |
-| M2 | each client | `ping` each peer's `ADDRESS` (100.64.x.x), 10 times | No loss. |
+| M2 | each client | `ping` each peer's `ADDRESS` (100.64.x.x), 10 times | No loss. Pings to Windows need the firewall rule above. |
 | M3 | each client | `zt-node peers` again | `SENT` and `RECEIVED` grew for both peers. |
 | M4 | one client | Restart it: `sudo systemctl restart zentrust-node` on Linux; `Restart-Service ZenTrust` on Windows | Pings resume within about 10 s; the peers show `direct` again. |
 | M5 | console | Disable the `pilot mesh` rule | Within seconds, pings fail and `zt-node peers` says no peers. Enable the rule again: traffic returns. |
