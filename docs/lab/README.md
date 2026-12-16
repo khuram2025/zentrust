@@ -130,6 +130,15 @@ run the full acceptance on the upgraded appliance. Results:
 [results/2026-12-16-upgrade-0.0.3.md](results/2026-12-16-upgrade-0.0.3.md).
 Everything passed. One step needed a test fix and a rerun.
 
+Those packages were rebuilt in the cloud lab. They come from the same source
+as CI's but are not byte-identical. The "upgrade check" workflow
+(`.github/workflows/upgrade-check.yml`) repeated the run on GitHub's
+disposable runners with the **exact** CI files: run 25 (0.0.1, the staged
+pilot build) and run 37 (0.0.3). It used an Ubuntu 26.04 appliance VM and
+also tested the two Windows MSIs. Linux passed 29 of 29 and Windows passed
+every check. Which test used which file is in
+[results/2026-12-16-ci-artifacts-0.0.3.md](results/2026-12-16-ci-artifacts-0.0.3.md).
+
 The upgrade work found these, now fixed in 0.0.3:
 
 14. A relay-over-TLS connection that a network dropped silently was never

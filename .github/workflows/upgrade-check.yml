@@ -1,0 +1,110 @@
+name: upgrade check
+
+# The upgrade, compatibility and rollback run with the EXACT packages of two
+# earlier CI runs (not rebuilt): BASE, what is installed, and NEXT, what it
+# is upgraded to. Run it from the Actions tab with the two run ids; on a
+# pull request that changes the check itself it uses the defaults below
+# (BASE run 25, commit 0259d191, 0.0.1, the staged pilot build; NEXT run 37,
+# commit 931177a, 0.0.3).
+
+on:
+  workflow_dispatch:
+    inputs:
+      base_run:
+        description: CI run id with the BASE packages
+        required: true
+      next_run:
+        description: CI run id with the NEXT packages
+        required: true
+  pull_request:
+    paths:
+      - .github/workflows/upgrade-check.yml
+      - lab/ci/upgrade-check.sh
+      - lab/ci/upgrade-check-windows.ps1
+      - lab/acceptance/**
+
+permissions:
+  contents: read
+  actions: read
+
+env:
+  BASE_RUN: ${{ inputs.base_run || '49718865266' }}
+  NEXT_RUN: ${{ inputs.next_run || '49743259789' }}
+
+jobs:
+  linux:
+    name: appliance and Linux clients (Ubuntu 26.04 VM)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 150
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v4
+        with:
+          name: debian-packages
+          path: base
+          run-id: ${{ env.BASE_RUN }}
+          github-token: ${{ github.token }}
+      - uses: actions/download-artifact@v4
+        with:
+          name: debian-packages
+          path: next
+          run-id: ${{ env.NEXT_RUN }}
+          github-token: ${{ github.token }}
+      - name: the files under test
+        run: |
+          for d in base next; do
+            (cd $d && sha256sum -- *.deb) | while read -r h f; do echo "::notice title=$d $f::$h"; done
+            if [ -f $d/SHA256SUMS ]; then (cd $d && sha256sum -c SHA256SUMS); fi
+          done
+      - name: upgrade, compatibility, rollback and acceptance
+        run: sudo lab/ci/upgrade-check.sh base next out
+      - name: summary
+        if: always()
+        run: |
+          {
+            echo "## Appliance and Linux clients: upgrade and rollback with the exact CI packages"
+            echo "BASE run $BASE_RUN, NEXT run $NEXT_RUN"
+            echo '```'; sudo cat out/tested-files.txt 2>/dev/null || true; echo '```'
+            sudo cat out/run/results.md 2>/dev/null || echo "no results"
+          } >> "$GITHUB_STEP_SUMMARY"
+          sudo chown -R "$(id -u)" out 2>/dev/null || true
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: upgrade-check-linux
+          path: |
+            out/tested-files.txt
+            out/run/results.json
+            out/run/results.md
+            out/run/run.log
+
+  windows:
+    name: Windows client installer
+    runs-on: windows-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v4
+        with:
+          name: zentrust-node-windows
+          path: base
+          run-id: ${{ env.BASE_RUN }}
+          github-token: ${{ github.token }}
+      - uses: actions/download-artifact@v4
+        with:
+          name: zentrust-node-windows
+          path: next
+          run-id: ${{ env.NEXT_RUN }}
+          github-token: ${{ github.token }}
+      - name: upgrade, downgrade refusal and rollback
+        shell: pwsh
+        run: lab\ci\upgrade-check-windows.ps1 -Base base\zentrust-node.msi -Next next\zentrust-node.msi -Out out
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: upgrade-check-windows
+          path: out

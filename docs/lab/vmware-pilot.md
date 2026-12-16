@@ -2,8 +2,9 @@
 
 A reproducible pilot of a ZenTrust lab build on a dedicated VMware
 Workstation guest, with one Windows and one Linux client. It is a **lab**
-procedure: the build is unsigned and uses a lab release key, and nothing here
-is a production deployment.
+procedure: the CI build is unsigned and has no release key built in (so
+signed client updates cannot be tried with it), and nothing here is a
+production deployment.
 
 Keep private details out of tickets, chat and commits: the guest's address,
 account names, passwords, the backup passphrase and setup keys stay on the
@@ -28,7 +29,7 @@ On the PC, in a dedicated folder (not shared with other projects):
 
 ```powershell
 # check the downloaded files against SHA256SUMS
-Get-FileHash -Algorithm SHA256 .\zentrust-*.deb, .\zentrust-node-*.msi
+Get-FileHash -Algorithm SHA256 .\zentrust-*.deb, .\zentrust-node.msi
 ssh <guest> 'mkdir -p ~/zentrust-lab'
 scp SHA256SUMS zentrust-controller_*.deb zentrust-node_*.deb lab\vmware\*.sh <guest>:zentrust-lab/
 ```
@@ -37,7 +38,32 @@ The guest checks the files again (`sha256sum -c`) before it changes anything.
 
 ## 3. Install (one interactive step, by the owner)
 
-From the PC, in PowerShell or a terminal:
+**On the pilot PC, use the launcher** (`Install-ZenTrustLab.ps1`, kept in the
+staged 0.0.1 folder on the PC, not in this repository). It is no longer
+paused. It checks the VM identity, the rollback snapshot, the checksums and
+that no install has started, then runs the install step and the SSH
+confirmation below.
+
+```powershell
+pwsh -NoProfile -ExecutionPolicy Bypass -File <staged folder>\Install-ZenTrustLab.ps1 -CheckOnly
+pwsh -NoProfile -ExecutionPolicy Bypass -File <staged folder>\Install-ZenTrustLab.ps1
+```
+
+- Its header asks for **PowerShell 7** (`pwsh`) but also mentions Windows
+  PowerShell, and it does not enforce either (no `#Requires`). On 16 December
+  2026 PowerShell 7 was not installed on the pilot PC, and `-CheckOnly` had
+  passed in Windows PowerShell 5.1 (`powershell` instead of `pwsh`). Either
+  install PowerShell 7 first, or have the launcher's author confirm 5.1. The
+  install itself has not been run from either.
+- **Privileged authentication stays local.** The owner starts the launcher
+  and types the guest's sudo password and the new console password in that
+  window only. Nobody else runs this step. No password goes into chat, a
+  file or a command line, and the guest's sudo policy is not changed (no
+  passwordless sudo).
+- Run it once. If it stops or reports a failure, leave the guest as it is:
+  the launcher refuses a second run once a results folder exists.
+
+Without the launcher, the same step from PowerShell or a terminal:
 
 ```powershell
 ssh -t <guest> 'bash ~/zentrust-lab/install-lab.sh'; ssh <guest> 'bash ~/zentrust-lab/confirm-ssh.sh'
@@ -124,7 +150,7 @@ to happen at the same moment.
 
 | # | Step | How | Expected |
 | --- | --- | --- | --- |
-| U1 | Check the files | `sha256sum -c SHA256SUMS` in the 0.0.3 directory (the file comes inside the CI artifact; the same sums are annotations on the CI run) | All OK |
+| U1 | Check the files | `sha256sum -c SHA256SUMS` in the 0.0.3 directory. The 0.0.3 files are those of CI run 37 (commit 931177a); their sums, and which tests used exactly these files, are in [the hash record](results/2026-12-16-ci-artifacts-0.0.3.md) | All OK |
 | U2 | Appliance | `sudo apt install ./zentrust-controller_0.0.3_amd64.deb` | Console back in about 1.5 minutes; `zt-controller --version` 0.0.3; same pin; same devices; audit chain intact (console, Audit, Verify); SSH session kept |
 | U3 | Port 443 | `sudo nft list table inet zentrust_devices_443` | The package added the 443 redirect to the device listener |
 | U4 | Linux client | `sudo apt install ./zentrust-node_0.0.3_amd64.deb` | Service restarted, same device, traffic back within seconds |
@@ -148,7 +174,7 @@ Rollback, if needed:
 | Remove ZenTrust, keep the guest | `sudo apt purge zentrust-controller`, then the line above; PostgreSQL and the hardening packages stay |
 | Back to exactly before the install | VMware: revert to the pre-install snapshot (`ZenTrust-before-lab-install-<date>`). This loses everything since, including pilot results on the guest: copy `~/zentrust-lab/results` off first. |
 
-Clients: Windows, uninstall "ZenTrust node" in Settings, Apps; Linux, `sudo
+Clients: Windows, uninstall "ZenTrust" in Settings, Apps; Linux, `sudo
 apt purge zentrust-node`.
 
 ## 7. Checklist
