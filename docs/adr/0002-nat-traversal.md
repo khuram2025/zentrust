@@ -39,7 +39,8 @@ unsolicited inbound packets like a home router):
 ## Not yet covered (Phase 1)
 
 - Relay over TCP/443 (WebSocket or HTTPS) for networks that block UDP.
-- UPnP, NAT-PMP and PCP port mapping.
+- ~~UPnP, NAT-PMP and PCP port mapping.~~ Done in 0.0.5 (protocol spec
+  section 4.1, NAT lab scenario `portmap` with miniupnpd).
 - IPv6 candidates.
 - Birthday-style probing for one hard NAT.
 - Clients behind the same NAT without hairpinning use local candidates, which

@@ -98,6 +98,7 @@ async fn join_opts(
         status_file: None,
         lock_file: None,
         exit_node: exit_node.map(str::to_string),
+        port_mapping: zt_node::portmap::PortMapping::Off,
     })
     .await
     .unwrap();
@@ -410,6 +411,7 @@ async fn expired_map_fails_closed() {
         status_file: None,
         lock_file: None,
         exit_node: None,
+        port_mapping: zt_node::portmap::PortMapping::Off,
     })
     .await
     .unwrap();

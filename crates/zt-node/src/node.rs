@@ -86,6 +86,8 @@ pub struct NodeConfig {
     /// Send internet traffic through this peer (an exit gateway). Without
     /// it, 0.0.0.0/0 routes in the map are ignored.
     pub exit_node: Option<String>,
+    /// Ask the local router to forward a public port to this node.
+    pub port_mapping: crate::portmap::PortMapping,
 }
 
 /// Status of one peer, as reported in the status file.
@@ -146,6 +148,10 @@ pub struct Status {
     pub local_addr: Option<SocketAddr>,
     /// Public address as STUN reported it.
     pub reflexive: Option<SocketAddr>,
+    /// Port the local router forwards to this node, such as
+    /// `"pcp 203.0.113.11:41641"`.
+    #[serde(default)]
+    pub port_mapping: Option<String>,
     /// Peers, sorted by name.
     pub peers: Vec<PeerStatus>,
     /// The network lock this device enforces, if any.
@@ -264,6 +270,11 @@ struct Runtime {
     state: MeshState,
     to_os: mpsc::Sender<Vec<u8>>,
     reflexive: Option<SocketAddr>,
+    /// The router port mapping, while there is one.
+    mapped: Option<crate::portmap::Mapping>,
+    mapped_rx: Option<watch::Receiver<Option<crate::portmap::Mapping>>>,
+    /// Keeps the mapping alive; ends with the node.
+    _portmap: Option<AbortOnDrop>,
     stun_tx: Option<[u8; 12]>,
     /// Re-run STUN at the next tick (a direct path just failed, so our
     /// public address may have changed).
@@ -313,6 +324,12 @@ pub async fn spawn(cfg: NodeConfig) -> Result<NodeHandle> {
     let local_addr = sock.local_addr()?;
 
     let (cand_tx, cand_rx) = watch::channel(local_candidates(&cfg, local_addr));
+    let (map_tx, map_rx) = watch::channel(None);
+    let portmap = if cfg.relay_only {
+        None
+    } else {
+        crate::portmap::spawn(cfg.port_mapping, local_addr.port(), map_tx)
+    };
     let (status_tx, status_rx) = watch::channel(Status {
         name: cfg.name.clone(),
         wg_key: wg_public.to_base64(),
@@ -345,6 +362,9 @@ pub async fn spawn(cfg: NodeConfig) -> Result<NodeHandle> {
         state: MeshState::WaitingForMap,
         to_os: to_os_tx,
         reflexive: None,
+        mapped: None,
+        mapped_rx: portmap.is_some().then_some(map_rx),
+        _portmap: portmap.map(AbortOnDrop),
         stun_tx: None,
         stun_soon: false,
         register_soon: false,
@@ -372,6 +392,38 @@ pub async fn spawn(cfg: NodeConfig) -> Result<NodeHandle> {
         stream: stream_ev_tx,
         task,
     })
+}
+
+/// Stops the port mapping task when the node ends. The task removes the
+/// mapping first when it sees its channel close, so it is aborted only
+/// after a grace period.
+struct AbortOnDrop(tokio::task::JoinHandle<()>);
+
+impl Drop for AbortOnDrop {
+    fn drop(&mut self) {
+        let h = self.0.abort_handle();
+        if let Ok(rt) = tokio::runtime::Handle::try_current() {
+            rt.spawn(async move {
+                tokio::time::sleep(Duration::from_secs(5)).await;
+                h.abort();
+            });
+        } else {
+            h.abort();
+        }
+    }
+}
+
+/// Waits for a new port mapping; never returns without one.
+async fn mapping_changed(
+    rx: &mut Option<watch::Receiver<Option<crate::portmap::Mapping>>>,
+) -> Option<Option<crate::portmap::Mapping>> {
+    match rx {
+        Some(r) => match r.changed().await {
+            Ok(()) => Some(r.borrow_and_update().clone()),
+            Err(_) => None,
+        },
+        None => std::future::pending().await,
+    }
 }
 
 fn local_candidates(cfg: &NodeConfig, local: SocketAddr) -> Vec<SocketAddr> {
@@ -417,8 +469,18 @@ impl Runtime {
         let mut last_stun = start - STUN_EVERY;
         let mut last_register = start - RELAY_REGISTER_EVERY;
         let mut last_status = start - STATUS_EVERY;
+        let mut mapped_rx = self.mapped_rx.take();
         loop {
             tokio::select! {
+                m = mapping_changed(&mut mapped_rx) => match m {
+                    Some(m) => {
+                        if self.mapped != m {
+                            self.mapped = m;
+                            self.refresh_candidates();
+                        }
+                    }
+                    None => mapped_rx = None,
+                },
                 r = self.sock.recv_from(&mut buf) => {
                     match r {
                         Ok((n, from)) => {
@@ -1127,6 +1189,12 @@ impl Runtime {
         {
             c.push(r);
         }
+        if let Some(m) = &self.mapped {
+            let a = crate::portmap::candidate(m);
+            if !c.contains(&a) {
+                c.push(a);
+            }
+        }
         self.cand_tx.send_replace(c);
     }
 
@@ -1158,6 +1226,10 @@ impl Runtime {
             wg_key: self.wg_public.to_base64(),
             local_addr: self.sock.local_addr().ok(),
             reflexive: self.reflexive,
+            port_mapping: self
+                .mapped
+                .as_ref()
+                .map(|m| format!("{} {}", m.protocol, m.external)),
             peers,
             lock: self.lock.clone(),
             exit_via: self

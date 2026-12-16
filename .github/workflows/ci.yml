@@ -66,7 +66,7 @@ jobs:
           persist-credentials: false
       - run: rustup show active-toolchain || rustup toolchain install
       - uses: Swatinem/rust-cache@v2
-      - run: sudo apt-get update && sudo apt-get install -y nftables iproute2 iputils-ping postgresql
+      - run: sudo apt-get update && sudo apt-get install -y nftables iproute2 iputils-ping postgresql miniupnpd-nftables
       - run: sudo systemctl start postgresql
       - run: cargo build --workspace --locked
       - run: sudo lab/nat-lab.sh all
@@ -214,6 +214,7 @@ jobs:
         shell: pwsh
         run: |
           dotnet tool install --global wix --version 5.0.2
+          wix extension add -g WixToolset.Firewall.wixext/5.0.2
           cargo build -p zt-node --release --locked
           $version = (cargo metadata --no-deps --format-version 1 | ConvertFrom-Json).packages | Where-Object name -eq 'zt-node' | Select-Object -ExpandProperty version
           packaging\windows\build-msi.ps1 -Exe target\release\zt-node.exe -Version $version -Out zentrust-node.msi
@@ -237,6 +238,12 @@ jobs:
           $acl = (Get-Acl 'C:\ProgramData\ZenTrust').Access | Where-Object { $_.IdentityReference -match 'Users' }
           if ($acl) { throw "state folder is readable by users" }
           & 'C:\Program Files\ZenTrust\zt-node.exe' --version
+          # inbound UDP for zt-node.exe only (direct paths, mapped router ports)
+          $fw = Get-NetFirewallRule -DisplayName 'ZenTrust mesh client (UDP)' -ErrorAction SilentlyContinue
+          if (-not $fw -or $fw.Direction -ne 'Inbound' -or $fw.Action -ne 'Allow') { throw "no inbound firewall rule for the client" }
+          $app = ($fw | Get-NetFirewallApplicationFilter).Program
+          $port = $fw | Get-NetFirewallPortFilter
+          if ($app -notmatch 'zt-node\.exe$' -or $port.Protocol -ne 'UDP') { throw "firewall rule too wide: $app $($port.Protocol)" }
           # stands in for an enrolment: it must survive upgrades and uninstall
           Set-Content -Path 'C:\ProgramData\ZenTrust\ci-marker' -Value 'enrolled'
           # upgrade to a higher version without arguments: the no-TPM setting stays
@@ -264,6 +271,7 @@ jobs:
           $rc = Msi @('/x','zentrust-node.msi','/qn')
           if ($rc -ne 0) { throw "uninstall failed: $rc" }
           if (Get-Service ZenTrust -ErrorAction SilentlyContinue) { throw "service left behind" }
+          if (Get-NetFirewallRule -DisplayName 'ZenTrust mesh client (UDP)' -ErrorAction SilentlyContinue) { throw "firewall rule left behind" }
       - name: Windows installer checksum
         if: runner.os == 'Windows'
         shell: pwsh

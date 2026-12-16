@@ -21,6 +21,12 @@ with the service arguments changed and enrol without `--tpm`:
 Logs: `C:\ProgramData\ZenTrust\node.log`. Mass deployment: the MSI is
 silent-install friendly (`/qn`) for Intune, SCCM or Group Policy.
 
+From 0.0.5 the MSI adds a Windows Firewall rule, "ZenTrust mesh client
+(UDP)", that lets only `zt-node.exe` receive UDP, and the client asks the
+router for a port mapping (PCP, NAT-PMP or UPnP) so peers can reach it
+directly. Where a policy forbids router port mappings, add
+`--port-mapping off` before `up` in `ZT_SERVICE_ARGS`.
+
 ## macOS
 
 1. Install `zentrust-node.pkg`. It installs `/usr/local/bin/zt-node` and the

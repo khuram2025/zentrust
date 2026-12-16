@@ -1,6 +1,6 @@
 <!--
   ZenTrust client installer (WiX Toolset v5).
-    wix build -arch x64 -d Version=0.0.4 -d BinDir=dist zentrust-node.wxs -o zentrust-node.msi
+    wix build -arch x64 -d Version=0.0.5 -d BinDir=dist zentrust-node.wxs -o zentrust-node.msi
   BinDir holds zt-node.exe and wintun.dll (unmodified, from wintun.net).
 
   Installs the ZenTrust service (LocalSystem). The service starts at once
@@ -11,8 +11,11 @@
   (docs/operations/windows-and-macos-clients.md); upgrades keep them.
   Downgrades are refused: to go back, uninstall (the state folder with the
   enrolment stays) and install the older package.
+  Adds a Windows Firewall rule letting zt-node.exe receive UDP (from 0.0.5).
+  Needs the firewall extension: wix extension add -g WixToolset.Firewall.wixext/5.0.2
 -->
-<Wix xmlns="http://wixtoolset.org/schemas/v4/wxs">
+<Wix xmlns="http://wixtoolset.org/schemas/v4/wxs"
+     xmlns:fw="http://wixtoolset.org/schemas/v4/wxs/firewall">
   <Package Name="ZenTrust" Manufacturer="ZenTrust" Version="$(var.Version)"
            UpgradeCode="8b46a078-89d5-44cb-9a77-56aa23c6ac07" Scope="perMachine" Compressed="yes">
     <MajorUpgrade DowngradeErrorMessage="A newer version of ZenTrust is already installed." />
@@ -33,7 +36,15 @@
     <StandardDirectory Id="ProgramFiles64Folder">
       <Directory Id="INSTALLFOLDER" Name="ZenTrust">
         <Component Id="Node" Bitness="always64">
-          <File Id="ZtNode" Source="$(var.BinDir)\zt-node.exe" KeyPath="yes" />
+          <File Id="ZtNode" Source="$(var.BinDir)\zt-node.exe" KeyPath="yes">
+            <!-- Peers reach the client directly over UDP, also from
+                 addresses it has not sent to yet (a port the router maps
+                 for it). Only zt-node.exe, only UDP; it answers nothing but
+                 authenticated discovery and WireGuard packets. -->
+            <fw:FirewallException Id="ZtNodeUdp" Name="ZenTrust mesh client (UDP)"
+                                  Description="Direct encrypted traffic between ZenTrust devices"
+                                  Protocol="udp" Scope="any" Profile="all" IgnoreFailure="no" />
+          </File>
           <ServiceInstall Id="Service" Name="ZenTrust" DisplayName="ZenTrust mesh client"
                           Description="Joins this computer to the ZenTrust mesh."
                           Type="ownProcess" Start="auto" Account="LocalSystem"
