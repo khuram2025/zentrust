@@ -70,6 +70,20 @@ The node accepts a response only from the edge address and only with the
 transaction id it last sent. A new reflexive address triggers a candidate
 update to the coordinator.
 
+### 4.1 Router port mapping
+
+From 0.0.5 the node also asks its default gateway to forward a public UDP
+port to its WireGuard port: PCP MAP (RFC 6887) first, then NAT-PMP
+(RFC 6886), then UPnP IGD (SSDP discovery, `WANIPConnection` or
+`WANPPPConnection`, `AddPortMapping`). The lease is two hours and is
+renewed halfway; a clean stop removes it. A granted public address is one
+more candidate, so a peer behind any NAT can reach the node directly even
+when the node's own NAT picks a new port for every destination (where
+STUN alone would leave the pair on the relay). UPnP is only followed to the
+answering router's own private address over plain HTTP. Shared address
+space (100.64.0.0/10) is never advertised. `zt-node up --port-mapping off`
+turns it off; `pcp`, `nat-pmp` or `upnp` limits it to one protocol.
+
 ## 5. Discovery messages
 
 Plaintext, before sealing:

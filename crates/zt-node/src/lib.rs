@@ -15,6 +15,7 @@ pub mod keys;
 pub mod node;
 pub mod os;
 pub mod path;
+pub mod portmap;
 pub mod posture;
 pub mod updater;
 

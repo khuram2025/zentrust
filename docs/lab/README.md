@@ -174,9 +174,9 @@ See [the runbook](vmware-pilot.md). Results are added here after the pilot.
 
 Engineering gaps against the plan (in scope, not built yet):
 
-- Router port mapping (UPnP, NAT-PMP, PCP).
-- More posture checks (screen lock, Secure Boot and TPM presence, Windows
-  registry, domain or MDM, device certificate) and "MFA within N hours".
+- Posture: MDM enrolment and device certificate checks, and "MFA within N
+  hours". (Screen lock, Secure Boot, TPM, domain and registry checks are
+  done in 0.0.4; router port mapping with PCP, NAT-PMP and UPnP in 0.0.5.)
 - Directory sync (SCIM, LDAP), two-person approval, optional LAN lockdown.
 - Exit gateways on Windows and macOS.
 

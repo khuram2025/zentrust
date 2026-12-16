@@ -11,6 +11,7 @@ use zt_node::control::{self, Enrolment, Stopped};
 use zt_node::keys::DeviceKeys;
 use zt_node::node::{self, NodeConfig, OVERLAY_MTU};
 use zt_node::os;
+use zt_node::portmap::PortMapping;
 use zt_wire::control::EnrolMethod;
 
 #[cfg(windows)]
@@ -81,6 +82,11 @@ enum Cmd {
         /// Do not advertise local interface addresses.
         #[arg(long)]
         no_local_candidates: bool,
+        /// Ask the local router to forward a public UDP port to this node
+        /// (PCP, NAT-PMP or UPnP), so peers behind other NATs can reach it
+        /// directly. `off` never asks.
+        #[arg(long, value_enum, default_value_t = PortMapping::Auto)]
+        port_mapping: PortMapping,
         /// Never use a direct path (diagnostics).
         #[arg(long)]
         relay_only: bool,
@@ -196,6 +202,7 @@ struct UpOpts {
     tun_name: String,
     status_file: Option<PathBuf>,
     no_local_candidates: bool,
+    port_mapping: PortMapping,
     relay_only: bool,
     advertise_routes: Vec<zt_policy::Ipv4Net>,
     no_dns: bool,
@@ -209,6 +216,7 @@ async fn run_up(args: &Args, o: UpOpts, stop: impl std::future::Future<Output = 
         tun_name,
         status_file,
         no_local_candidates,
+        port_mapping,
         relay_only,
         advertise_routes,
         no_dns,
@@ -243,6 +251,7 @@ async fn run_up(args: &Args, o: UpOpts, stop: impl std::future::Future<Output = 
         status_file: Some(status_file.unwrap_or_else(|| args.state_dir.join("status.json"))),
         lock_file: Some(args.state_dir.join("lock.json")),
         exit_node: exit_node.clone(),
+        port_mapping,
     };
     let mut handle = node::spawn(cfg).await?;
     let ipc_path = args.control_socket.clone();
@@ -382,6 +391,7 @@ fn up_opts(cmd: &Cmd) -> Option<UpOpts> {
             tun_name,
             status_file,
             no_local_candidates,
+            port_mapping,
             relay_only,
             advertise_routes,
             no_dns,
@@ -393,6 +403,7 @@ fn up_opts(cmd: &Cmd) -> Option<UpOpts> {
             tun_name: tun_name.clone(),
             status_file: status_file.clone(),
             no_local_candidates: *no_local_candidates,
+            port_mapping: *port_mapping,
             relay_only: *relay_only,
             advertise_routes: advertise_routes.clone(),
             no_dns: *no_dns,

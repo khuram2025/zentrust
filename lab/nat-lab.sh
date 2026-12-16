@@ -21,9 +21,14 @@
 #   exit       B is an exit gateway, A sends its internet traffic through it:
 #              A reaches an internet host its own router has no route to,
 #              while the tunnel and the controller connection stay outside
+#   portmap    random port per destination on both sides, but router A
+#              offers port mapping (miniupnpd): with each of PCP, NAT-PMP
+#              and UPnP, A maps a public port and the path goes direct
+#              where the symmetric scenario has to relay
 #
-# Needs root, iproute2, nftables, ping and a local PostgreSQL. Usage:
-#   sudo lab/nat-lab.sh [cone|symmetric|failover|roam|udpblock|exit|all]
+# Needs root, iproute2, nftables, ping and a local PostgreSQL (portmap also
+# needs miniupnpd with the nftables backend). Usage:
+#   sudo lab/nat-lab.sh [cone|symmetric|failover|roam|udpblock|exit|portmap|all]
 set -euo pipefail
 
 SCENARIO=${1:-all}
@@ -201,6 +206,82 @@ run_symmetric() {
   log "PASS symmetric"
 }
 
+# mapping_of <status.json>  -> the node's router port mapping or "none"
+mapping_of() {
+  python3 -I -c 'import json,sys; print(json.load(open(sys.argv[1])).get("port_mapping") or "none")' "$1" 2>/dev/null || echo none
+}
+
+# Router A as a home router with miniupnpd: the same NAT and inbound
+# filtering, plus the chains miniupnpd fills in for each mapping.
+router_a_with_portmap() {
+  local dir=$1
+  # miniupnpd refuses to map on a reserved WAN address (documentation
+  # ranges such as 203.0.113.0/24 included), so router A's WAN moves to
+  # 11.0.0.11 here, on the same isolated link
+  in_ns zt-nata ip addr flush dev wan
+  in_ns zt-nata ip addr add 11.0.0.11/24 dev wan
+  in_ns zt-nata ip route add 203.0.113.0/24 dev wan
+  in_ns zt-edge ip route add 11.0.0.0/24 dev eth0
+  in_ns zt-natb ip route add 11.0.0.0/24 dev wan
+  in_ns zt-nata nft flush ruleset
+  in_ns zt-nata nft -f - <<'EOF'
+table inet filter {
+  chain input { type filter hook input priority filter; policy accept; iifname "wan" ct state new drop; }
+  chain forward { type filter hook forward priority filter; policy accept; jump miniupnpd; iifname "wan" ct state new drop; }
+  chain miniupnpd { }
+  chain prerouting { type nat hook prerouting priority dstnat; policy accept; jump prerouting_miniupnpd; }
+  chain postrouting { type nat hook postrouting priority srcnat; policy accept; jump postrouting_miniupnpd; oifname "wan" masquerade fully-random; }
+  chain prerouting_miniupnpd { }
+  chain postrouting_miniupnpd { }
+}
+EOF
+  cat >"$dir/miniupnpd.conf" <<'EOF'
+ext_ifname=wan
+listening_ip=lan
+http_port=0
+enable_natpmp=yes
+enable_upnp=yes
+secure_mode=yes
+system_uptime=yes
+uuid=6c1b4d43-6f1e-4a39-9a2e-7a1a3c5e0001
+upnp_table_name=filter
+upnp_nat_table_name=filter
+upnp_forward_chain=miniupnpd
+upnp_nat_chain=prerouting_miniupnpd
+upnp_nat_postrouting_chain=postrouting_miniupnpd
+allow 1024-65535 10.0.1.0/24 1024-65535
+deny 0-65535 0.0.0.0/0 0-65535
+EOF
+  in_ns zt-nata ip route add 239.0.0.0/8 dev lan 2>/dev/null || true
+  in_ns zt-nata miniupnpd -d -f "$dir/miniupnpd.conf" -P "$dir/miniupnpd.pid" >"$dir/miniupnpd.log" 2>&1 &
+  PIDS+=($!)
+  sleep 1
+}
+
+run_portmap() {
+  local proto dir m
+  for proto in pcp nat-pmp upnp; do
+    dir="$OUT/portmap-$proto"; rm -rf "$dir"; mkdir -p "$dir"
+    log "== portmap ($proto): random-port NATs, router A maps a port, expect direct"
+    topology symmetric symmetric
+    router_a_with_portmap "$dir"
+    # multicast for SSDP leaves host A through its default route
+    in_ns zt-hosta ip route add 239.0.0.0/8 dev eth0 2>/dev/null || true
+    start_mesh "$dir" "--port-mapping $proto" "--port-mapping off"
+    m=none
+    for _ in $(seq 40); do
+      m=$(mapping_of "$dir/a.json")
+      [ "$m" != none ] && break
+      sleep 0.5
+    done
+    [[ $m == "$proto 11.0.0.11:"* ]] || die "no $proto mapping on router A: $m (logs in $dir)"
+    log "router A maps $m"
+    wait_path "$dir" direct 40 || die "no direct path with a $proto mapping (logs in $dir)"
+    overlay_ping || die "overlay ping failed on the mapped direct path"
+    log "PASS portmap ($proto)"
+  done
+}
+
 run_failover() {
   local dir="$OUT/failover"; rm -rf "$dir"
   log "== failover: direct, then block the direct path, then unblock"
@@ -376,7 +457,8 @@ case $SCENARIO in
   roam) run_roam ;;
   udpblock) run_udpblock ;;
   exit) run_exit ;;
-  all) run_cone; run_symmetric; run_failover; run_roam; run_udpblock; run_exit ;;
+  portmap) run_portmap ;;
+  all) run_cone; run_symmetric; run_failover; run_roam; run_udpblock; run_exit; run_portmap ;;
   *) die "unknown scenario $SCENARIO" ;;
 esac
 log "all requested scenarios passed"
