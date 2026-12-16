@@ -233,6 +233,8 @@ export interface Settings {
   siem: SiemConfig | null;
   oidc: OidcConfig | null;
   console_url: string;
+  lockdown_lan: string[];
+  lockdown_kill_switch: string[];
 }
 
 export interface SetupKey {

@@ -167,8 +167,15 @@ pub async fn run(app: Arc<App>) {
             }
             _ = tokio::time::sleep(wait) => {}
         }
-        match recompute(&app).await {
+        let started = std::time::Instant::now();
+        let result = recompute(&app).await;
+        let m = &app.metrics;
+        m.recompute_micros
+            .fetch_add(started.elapsed().as_micros() as u64, Ordering::Relaxed);
+        crate::metrics::Metrics::inc(&m.recomputes);
+        match result {
             Ok(next) => {
+                m.last_recompute.store(unix_now() as i64, Ordering::Relaxed);
                 let now = unix_now() as i64;
                 wait = match next {
                     Some(t) if t > now => Duration::from_secs((t - now) as u64 + 1),
@@ -178,6 +185,7 @@ pub async fn run(app: Arc<App>) {
                 .min(Duration::from_secs(60));
             }
             Err(e) => {
+                crate::metrics::Metrics::inc(&m.recompute_errors);
                 warn!(error = %e, "policy recompute failed");
                 tokio::time::sleep(Duration::from_secs(1)).await;
                 app.hub.mark_dirty();
@@ -199,11 +207,25 @@ pub async fn recompute(app: &App) -> anyhow::Result<Option<i64>> {
     let online: BTreeSet<Uuid> = app.hub.conns.lock().await.keys().copied().collect();
     let inputs = policy::build(&snap, settings.posture_interval_secs, &online, now as i64);
     let views = compile(&inputs.rules, &inputs.devices);
+    let by_admin = inputs
+        .quarantine
+        .keys()
+        .filter(|id| snap.devices.get(*id).is_some_and(|d| d.quarantined))
+        .count() as u64;
+    let m = &app.metrics;
+    m.quarantined_by_admin.store(by_admin, Ordering::Relaxed);
+    m.quarantined_by_posture
+        .store(inputs.quarantine.len() as u64 - by_admin, Ordering::Relaxed);
     let labels = policy::dns_labels(&snap.devices);
     let ttl = settings.map_ttl_secs.max(60);
     let offers = crate::updates::offered(&app.db).await?;
     let lock_chain = crate::lock::chain(&app.db).await?;
 
+    let lockdowns: HashMap<Uuid, zt_wire::control::Lockdown> = inputs
+        .devices
+        .iter()
+        .filter_map(|d| Some((d.id, policy::lockdown_for(&settings, d)?)))
+        .collect();
     let mut conns = app.hub.conns.lock().await;
     let mut gone = Vec::new();
     let candidates: HashMap<Uuid, Vec<SocketAddr>> = conns
@@ -271,6 +293,8 @@ pub async fn recompute(app: &App) -> anyhow::Result<Option<i64>> {
                 &settings.dns_domain,
             ),
         });
+        // Everything that goes into the map below must be in this hash, or a
+        // change to it waits until the current map is half expired.
         let content = {
             let mut h = Sha256::new();
             h.update(
@@ -283,6 +307,7 @@ pub async fn recompute(app: &App) -> anyhow::Result<Option<i64>> {
                     &dns,
                     &update,
                     lock_chain.len(),
+                    lockdowns.get(id),
                 ))
                 .unwrap_or_default(),
             );
@@ -309,6 +334,7 @@ pub async fn recompute(app: &App) -> anyhow::Result<Option<i64>> {
             dns,
             update,
             lock: lock_chain.clone(),
+            lockdown: lockdowns.get(id).cloned(),
         };
         let peer_ids: BTreeSet<Uuid> = map.peers.iter().map(|p| p.id).collect();
         let endpoints = ControllerMsg::Endpoints {
@@ -328,10 +354,12 @@ pub async fn recompute(app: &App) -> anyhow::Result<Option<i64>> {
             .is_err()
         {
             warn!(device = %id, "map not delivered: device is slow; it will get one on reconnect");
+            crate::metrics::Metrics::inc(&m.maps_undelivered);
             gone.push(*id);
             continue;
         }
         info!(device = %dev.name, peers = peer_ids.len(), serial = map.serial, "map sent");
+        crate::metrics::Metrics::inc(&m.maps_sent);
         conn.content = Some(content);
         conn.expires_at = expires_at;
         conn.peers = peer_ids;

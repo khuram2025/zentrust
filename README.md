@@ -87,6 +87,10 @@ Added in Phase 3:
   ChaCha20-Poly1305), daily on a timer, and a warm standby with PostgreSQL
   streaming replication and keepalived
   ([runbook](docs/operations/backup-and-standby.md)).
+- **Monitoring.** Prometheus metrics at `/metrics` on the admin listener,
+  read with an auditor API token: devices, connections, quarantines,
+  policy recomputes, sign-in failures, expiring tokens
+  ([monitoring](docs/operations/monitoring.md)).
 - **Local control socket.** `zt-node status` asks the running client over a
   socket limited to root and the `zentrust-users` group (a local-only named
   pipe on Windows).
@@ -115,6 +119,9 @@ Added after Phase 4:
   `--kill-switch` keeps mesh traffic (and, with an exit gateway, internet
   traffic) from leaving outside the tunnel even while the client is
   stopped or booting ([Linux client](docs/operations/linux-client.md)).
+- **RPM package.** `zentrust-node` for RHEL 9 and newer, its rebuilds and
+  Fedora, built on AlmaLinux 9 and install-tested on AlmaLinux and Fedora
+  in CI; it takes signed RPM updates under the platform `linux-x86_64-rpm`.
 
 ## Known gaps against the plan
 

@@ -260,21 +260,20 @@ fn parse_route_print(text: &str) -> Option<Ipv4Addr> {
     })
 }
 
-/// A UDP socket for talking to the router. On Linux it carries the node's
+/// A UDP socket for talking to the router, kept off the tunnel (`bypass`). On
+/// Linux it carries the node's
 /// firewall mark, so exit routing keeps it on the local network and the
 /// LAN lockdown lets it through.
 async fn marked_udp() -> std::io::Result<UdpSocket> {
     let s = UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0)).await?;
-    #[cfg(target_os = "linux")]
-    let _ = socket2::SockRef::from(&s).set_mark(crate::os::FWMARK);
+    crate::bypass::exclude(socket2::SockRef::from(&s), None);
     Ok(s)
 }
 
 /// A TCP connection to the router, marked like [`marked_udp`].
 async fn marked_tcp(host: SocketAddrV4) -> std::io::Result<TcpStream> {
     let s = tokio::net::TcpSocket::new_v4()?;
-    #[cfg(target_os = "linux")]
-    let _ = socket2::SockRef::from(&s).set_mark(crate::os::FWMARK);
+    crate::bypass::exclude(socket2::SockRef::from(&s), Some(IpAddr::V4(*host.ip())));
     s.connect(host.into()).await
 }
 

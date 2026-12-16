@@ -23,6 +23,7 @@ pub mod httpc;
 pub mod hub;
 pub mod keys;
 pub mod lock;
+pub mod metrics;
 pub mod oidc;
 pub mod policy;
 pub mod ratelimit;
@@ -91,6 +92,7 @@ pub struct App {
     /// The embedded edge's relay, also reachable as a WebSocket on the
     /// device listener (`/v1/relay`) for devices whose network blocks UDP.
     pub relay: Option<Arc<zt_edge::Relay>>,
+    pub metrics: metrics::Metrics,
 }
 
 /// A running controller.
@@ -114,7 +116,7 @@ impl Running {
 const CSP: &str = "default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; connect-src 'self'; font-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'; object-src 'none'";
 
 fn admin_router(app: Arc<App>) -> Router {
-    let mut r = admin_api::router(app.clone());
+    let mut r = admin_api::router(app.clone()).merge(metrics::router(app.clone()));
     if let Some(dir) = &app.cfg.console_dir {
         let index = dir.join("index.html");
         r = r.fallback_service(ServeDir::new(dir).fallback(ServeFile::new(index)));
@@ -207,6 +209,7 @@ async fn start_inner(cfg: Config, bound_edge: Option<UdpSocket>) -> Result<Runni
         enrol_limit: ratelimit::Limiter::new(20, 20),
         oidc: oidc::Cache::default(),
         relay: edge.as_ref().map(|_| zt_edge::Relay::new(map_pub)),
+        metrics: metrics::Metrics::default(),
     });
     let mut tasks = vec![
         tokio::spawn(hub::run(app.clone())),

@@ -103,7 +103,7 @@ enum Cmd {
         /// Send internet traffic through this exit gateway (a device that
         /// advertises 0.0.0.0/0; a rule must allow 0.0.0.0/0 to it). While
         /// it is unreachable, internet traffic stops rather than leaking.
-        /// Linux only so far.
+        /// Linux and Windows.
         #[arg(long)]
         exit_node: Option<String>,
         /// While connected, refuse traffic to and from the local network
@@ -126,6 +126,9 @@ enum Cmd {
     },
     /// Print the status the running node last wrote.
     Status,
+    /// Print the version and the platform this client takes updates for,
+    /// such as `0.0.5 linux-x86_64-rpm`.
+    Version,
     /// The LAN lockdown and kill switch while no client runs (root).
     Lockdown {
         #[command(subcommand)]
@@ -295,6 +298,25 @@ async fn run_up(args: &Args, o: UpOpts, stop: impl std::future::Future<Output = 
     let tun_name = tun_name.as_str();
     let dev = Arc::new(dev);
     info!(name = %tun_name, ip = %enr.overlay_ip, "TUN device up");
+    // Windows: pin the node's own sockets to the physical network before it
+    // opens them, and follow the default route as it moves (see `bypass`).
+    #[cfg(windows)]
+    let bypass_task = if exit_node.is_some() {
+        let index = dev
+            .if_index()
+            .context("reading the tunnel's interface index")?;
+        if !zt_node::bypass::start(index) {
+            warn!("no default route yet; the exit gateway is used once the network is up");
+        }
+        Some(tokio::spawn(async {
+            loop {
+                tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+                let _ = tokio::task::spawn_blocking(zt_node::bypass::refresh_default).await;
+            }
+        }))
+    } else {
+        None
+    };
 
     let cfg = NodeConfig {
         name: enr.name.clone(),
@@ -331,7 +353,7 @@ async fn run_up(args: &Args, o: UpOpts, stop: impl std::future::Future<Output = 
     let ipc_status = handle.status.clone();
     let ipc_task = tokio::spawn(async move {
         if let Err(e) = zt_node::ipc::serve(&ipc_path, ipc_status).await {
-            warn!(error = %e, "local control socket unavailable; `zt-node status` falls back to the status file");
+            warn!(error = %format!("{e:#}"), "local control socket unavailable; `zt-node status` falls back to the status file");
         }
     });
     // relay over TLS to the controller, used only while UDP to the edge is blocked
@@ -341,6 +363,8 @@ async fn run_up(args: &Args, o: UpOpts, stop: impl std::future::Future<Output = 
         handle.want_stream.clone(),
         handle.stream.clone(),
     ));
+    // copies an earlier update left for its installer (Windows)
+    zt_node::updater::tidy(&args.state_dir.join("updates"));
     let control = tokio::spawn(control::run(
         enr,
         keys.identity_secret,
@@ -359,7 +383,7 @@ async fn run_up(args: &Args, o: UpOpts, stop: impl std::future::Future<Output = 
         os::set_exit(tun_name, false);
         anyhow::bail!(
             "could not set up routing through the exit gateway \
-             (Linux only, needs CAP_NET_ADMIN); not starting"
+             (Linux and Windows only, needs CAP_NET_ADMIN or an administrator); not starting"
         );
     }
     let gateway = !advertise_routes.is_empty();
@@ -462,6 +486,10 @@ async fn run_up(args: &Args, o: UpOpts, stop: impl std::future::Future<Output = 
         );
     } else if exit_node.is_some() {
         os::set_exit(tun_name, false);
+    }
+    #[cfg(windows)]
+    if let Some(t) = bypass_task {
+        t.abort();
     }
     #[cfg(unix)]
     let _ = std::fs::remove_file(&args.control_socket);
@@ -651,6 +679,14 @@ async fn cli(args: Args) -> Result<()> {
             let opts = up_opts(&args.cmd).expect("an up command");
             run_up(&args, opts, zt_node::os::shutdown_signal()).await
         }
+        Cmd::Version => {
+            println!(
+                "{} {}",
+                env!("CARGO_PKG_VERSION"),
+                zt_wire::update::this_platform()
+            );
+            Ok(())
+        }
         Cmd::Lockdown { action } => match action {
             LockdownCmd::Restore => {
                 if lockdown::restore(&args.state_dir)? {
@@ -706,7 +742,9 @@ async fn cli(args: Args) -> Result<()> {
                     return Ok(());
                 }
                 Ok(Reply::Error(e)) => anyhow::bail!("the node refused: {e}"),
-                Err(e) => warn!(error = %e, "control socket; reading the status file instead"),
+                Err(e) => {
+                    warn!(error = %format!("{e:#}"), "control socket; reading the status file instead")
+                }
             }
             let p = args.state_dir.join("status.json");
             let s = std::fs::read_to_string(&p)

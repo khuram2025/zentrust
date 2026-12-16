@@ -50,6 +50,45 @@ sudo -u zentrust zt-controller backup --out /var/backups/zentrust/manual.ztbacku
 The audit trail keeps its hash chain across a restore (the restore adds a
 `controller.restore` entry), so `zt-controller verify-audit` still passes.
 
+## Upgrades and rollback
+
+Upgrade the controller with apt: `sudo apt install ./zentrust-controller_<version>_amd64.deb`.
+The service restarts on the new version with the same database, keys and
+devices. A new version may add database migrations (0.0.5 added the first
+since 0.0.1). The new controller applies them when it starts, and an older
+controller then refuses that database ("the database has migration N from a
+newer controller"). So a plain `apt install --allow-downgrades` of the older
+package is not a way back once migrations were added.
+
+From 0.0.6 the package keeps a dump of the database before every upgrade, in
+`/var/backups/zentrust-pre-upgrade` (root only, the newest five; an upgrade
+that cannot make the dump stops before it changes anything). To go back:
+
+```sh
+sudo /usr/share/zentrust/appliance/rollback.sh ./zentrust-controller_<older>_amd64.deb
+```
+
+It compares the database's migrations with the dump taken when the upgrade
+from `<older>` happened:
+
+- Same schema: only the package changes. Nothing is lost.
+- Newer schema: it asks, stops the controller, keeps the current database
+  under the name `zentrust_before_rollback_<time>`, restores the dump,
+  installs the older package and starts it. Whatever changed since that
+  upgrade (devices enrolled, rules, users, audit entries) is lost; devices
+  enrolled since then enrol again. Keys, certificates and `/etc/zentrust`
+  are not touched, so the pin stays the same. Drop the kept database once
+  the appliance works: `sudo -u postgres dropdb zentrust_before_rollback_<time>`.
+
+If no dump from `<older>` exists (an upgrade with a package before 0.0.6),
+restore a backup made on `<older>` as in "Restore onto a new appliance",
+or revert the VM snapshot taken before the upgrade. If someone already
+downgraded with apt and the controller refuses the database, install the
+newer package again (the database still fits it), then run `rollback.sh`.
+
+Take a VM snapshot before an upgrade anyway: it is the only way back for the
+operating system and PostgreSQL themselves.
+
 ## Warm standby
 
 A standby appliance keeps a streaming replica of the primary's PostgreSQL and

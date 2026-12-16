@@ -308,6 +308,27 @@ pub struct NetworkMap {
     /// The network lock chain from its genesis (empty: never enabled).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub lock: Vec<crate::lock::LockUpdate>,
+    /// Lockdown the administrator requires on this device. Absent when
+    /// nothing is required, so maps of other devices do not change.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lockdown: Option<Lockdown>,
+}
+
+/// Lockdown the appliance requires of a device. The client applies the
+/// stricter of this and its own local settings: an administrator can
+/// require lockdown, never relax what the device's owner turned on. When a
+/// later map no longer carries it, the client falls back to its local
+/// settings.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Lockdown {
+    /// Block the local network (other than the mesh and what the device
+    /// needs to reach the controller) while connected.
+    #[serde(default)]
+    pub lan: bool,
+    /// Block all traffic outside the mesh while the tunnel is down or the
+    /// map has expired.
+    #[serde(default)]
+    pub kill_switch: bool,
 }
 
 /// A network map and the controller's signature over it.
@@ -604,6 +625,39 @@ mod tests {
         SigningKey::from_bytes(&[n; 32])
     }
 
+    #[test]
+    fn lockdown_is_left_out_unless_required() {
+        let k = key(1);
+        let mut m = map(1, 1000, Uuid::from_u128(1), &k);
+        let json = serde_json::to_value(&m).unwrap();
+        assert!(
+            json.get("lockdown").is_none(),
+            "maps without lockdown keep their old shape"
+        );
+        m.lockdown = Some(Lockdown {
+            lan: true,
+            kill_switch: false,
+        });
+        let json = serde_json::to_value(&m).unwrap();
+        assert_eq!(
+            json["lockdown"],
+            serde_json::json!({ "lan": true, "kill_switch": false })
+        );
+        let back: NetworkMap = serde_json::from_value(json.clone()).unwrap();
+        assert_eq!(back.lockdown, m.lockdown);
+        // a partial object fills in false
+        let mut j = json;
+        j["lockdown"] = serde_json::json!({ "kill_switch": true });
+        let back: NetworkMap = serde_json::from_value(j).unwrap();
+        assert_eq!(
+            back.lockdown,
+            Some(Lockdown {
+                lan: false,
+                kill_switch: true
+            })
+        );
+    }
+
     fn map(serial: u64, expires_at: u64, device: Uuid, signer: &SigningKey) -> NetworkMap {
         NetworkMap {
             serial,
@@ -639,6 +693,7 @@ mod tests {
             dns: None,
             update: None,
             lock: vec![],
+            lockdown: None,
         }
     }
 

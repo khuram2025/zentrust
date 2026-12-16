@@ -1402,6 +1402,8 @@ async fn put_settings(
     if let Some(siem) = &new.siem {
         siem.validate().map_err(ApiError::bad)?;
     }
+    crate::policy::check_lockdown_selectors(&new.lockdown_lan).map_err(ApiError::bad)?;
+    crate::policy::check_lockdown_selectors(&new.lockdown_kill_switch).map_err(ApiError::bad)?;
     let mut new = new;
     if let Some(o) = &mut new.oidc {
         o.validate().map_err(ApiError::bad)?;
