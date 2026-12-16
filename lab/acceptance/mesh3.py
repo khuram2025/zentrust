@@ -101,28 +101,44 @@ def big_pings(src, dst):
     return PINGS, 0
 
 
-# ---- what the routers see ------------------------------------------------------
+# ---- what each client puts on the wire -----------------------------------------
 
-def router(side, *cmd, **kw):
-    return A.run(["ip", "netns", "exec", f"zt-nat{side}", *cmd], **kw)
-
-
-def count_packets():
-    """Counters on every router for what leaves its LAN: to each other
-    router (direct), to the relay over UDP, and over TLS."""
-    for side in sorted(set(ROUTER.values())):
-        router(side, "nft", "delete", "table", "inet", "meshcount", check=False)
-        rules = [f"iifname lanbr ip daddr {WAN[o]} meta l4proto udp counter name direct_{o}" for o in NAMES if o != side]
-        rules += [f"iifname lanbr ip daddr {EDGE} udp dport 3478 counter name relay_udp",
-                  f"iifname lanbr ip daddr {EDGE} tcp dport {{ 443, 8443 }} counter name tls"]
-        names = [f"direct_{o}" for o in NAMES if o != side] + ["relay_udp", "tls"]
-        text = "table inet meshcount {\n" + "".join(f" counter {n} {{ }}\n" for n in names)
-        text += " chain f { type filter hook forward priority -20; policy accept;\n" + "".join(f"  {r}\n" for r in rules) + " }\n}\n"
-        router(side, "nft", "-f", "-", input=text)
+BULK = 2 * 1024 * 1024  # the measured transfer
+SLACK = BULK // 100     # what may take the other path meanwhile (control, probes)
 
 
-def counters(side):
-    out = json.loads(router(side, "nft", "-j", "list", "counters", "table", "inet", "meshcount").stdout)
+def underlay(n):
+    """The addresses peer n can be reached at from another client."""
+    return {LAN[n], WAN[ROUTER[n]]}
+
+
+def count_packets(n):
+    """Fresh counters inside client n for UDP to and from each peer, UDP to
+    and from the relay, and TLS to and from the controller (control channel,
+    relay over TLS)."""
+    others = [o for o in NAMES if o != n]
+    names = [f"{d}_{o}" for o in others for d in ("out", "in")]
+    names += ["out_relay", "in_relay", "out_tls", "in_tls"]
+    rules = []
+    for o in others:
+        addrs = ", ".join(sorted(underlay(o)))
+        rules.append(f"oifname eth0 ip daddr {{ {addrs} }} meta l4proto udp counter name out_{o}")
+        rules.append(f"iifname eth0 ip saddr {{ {addrs} }} meta l4proto udp counter name in_{o}")
+    rules += [f"oifname eth0 ip daddr {EDGE} udp dport 3478 counter name out_relay",
+              f"iifname eth0 ip saddr {EDGE} udp sport 3478 counter name in_relay",
+              f"oifname eth0 ip daddr {EDGE} tcp dport {{ 443, 8443 }} counter name out_tls",
+              f"iifname eth0 ip saddr {EDGE} tcp sport {{ 443, 8443 }} counter name in_tls"]
+    text = "table inet meshcount {\n" + "".join(f" counter {c} {{ }}\n" for c in names)
+    text += " chain o { type filter hook output priority 0; policy accept;\n"
+    text += "".join(f"  {r}\n" for r in rules if r.startswith("oif")) + " }\n"
+    text += " chain i { type filter hook input priority 0; policy accept;\n"
+    text += "".join(f"  {r}\n" for r in rules if r.startswith("iif")) + " }\n}\n"
+    A.client(n, "nft delete table inet meshcount 2>/dev/null; true", check=False)
+    A.run(["docker", "exec", "-i", f"zt-{n}", "nft", "-f", "-"], input=text)
+
+
+def counters(n):
+    out = json.loads(A.client(n, "nft -j list counters table inet meshcount").stdout)
     return {c["counter"]["name"]: c["counter"]["bytes"] for c in out["nftables"] if "counter" in c}
 
 
@@ -154,31 +170,52 @@ def wait_direct(pairs, timeout=90):
 
 
 def prove(src, dst, expect):
-    """Sends real traffic src -> dst and back; checks where it went."""
-    side, other = ROUTER[src], ROUTER[dst]
-    same_lan = side == other
-    before, wb_s, wb_d = counters(side), peer(src, dst), peer(dst, src)
+    """Proves the path src -> dst with real traffic, measured at both ends.
+
+    Pings first (all must be answered). Then a 2 MiB TCP transfer, and only
+    around it, both clients' own counters: the expected path must carry at
+    least 2 MiB out of src and into dst, and the other path at most 1 % of
+    that, at either end and in either direction. TLS to the controller is
+    reported apart: it carries the control channel, and relay frames only
+    when a client relays over TLS, which no client may be doing here. Both
+    ends must report the expected path before and after."""
+    want = is_direct if expect == "direct" else is_relay
+    if not (want(src, dst) and want(dst, src)):
+        raise RuntimeError(f"{src}->{dst}: wanted {expect} before the traffic; {paths()}")
     sent, got = big_pings(src, dst)
     if got != sent:
         raise RuntimeError(f"{src}->{dst}: {got} of {sent} pings answered; {paths()}")
+    for n in (src, dst):
+        count_packets(n)
+    wb_s, wb_d = peer(src, dst), peer(dst, src)
+    if not tcp(src, dst, size=BULK):
+        raise RuntimeError(f"{src}->{dst}: the 2 MiB TCP transfer failed; {paths()}")
+    cs, cd = counters(src), counters(dst)
     time.sleep(1.5)  # the status file is written every second
-    after, wa_s, wa_d = counters(side), peer(src, dst), peer(dst, src)
-    grew = {"src_tx": wa_s["tx_bytes"] - wb_s["tx_bytes"], "src_rx": wa_s["rx_bytes"] - wb_s["rx_bytes"],
-            "dst_rx": wa_d["rx_bytes"] - wb_d["rx_bytes"], "dst_tx": wa_d["tx_bytes"] - wb_d["tx_bytes"]}
-    if min(grew.values()) < PAYLOAD:
-        raise RuntimeError(f"{src}->{dst}: byte counters grew by {grew}, wanted {PAYLOAD} each")
-    relayed = sum(after[k] - before[k] for k in ("relay_udp", "tls"))
-    direct = 0 if same_lan else after[f"direct_{other}"] - before[f"direct_{other}"]
-    if expect == "direct":
-        if relayed > PAYLOAD // 4 or (not same_lan and direct < PAYLOAD):
-            raise RuntimeError(f"{src}->{dst}: router saw {direct} bytes direct, {relayed} to the relay")
-        if not is_direct(src, dst) or not is_direct(dst, src):
-            raise RuntimeError(f"{src}->{dst}: path after the traffic is {paths()}")
-    elif relayed < PAYLOAD or direct > PAYLOAD // 4 or not is_relay(src, dst):
-        raise RuntimeError(f"{src}->{dst}: wanted relay; router saw {direct} direct, {relayed} relay; {paths()}")
-    if not tcp(src, dst):
-        raise RuntimeError(f"{src}->{dst}: the 2 MiB TCP transfer failed")
-    return f"{got}/{sent} pings, 2 MiB ok, router: " + ("same LAN" if same_lan else f"{direct} B direct") + f", {relayed} B relay"
+    wa_s, wa_d = peer(src, dst), peer(dst, src)
+    m = {"src_out_direct": cs[f"out_{dst}"], "dst_in_direct": cd[f"in_{src}"],
+         "src_in_direct": cs[f"in_{dst}"], "dst_out_direct": cd[f"out_{src}"],
+         "src_out_relay": cs["out_relay"], "dst_in_relay": cd["in_relay"],
+         "src_in_relay": cs["in_relay"], "dst_out_relay": cd["out_relay"],
+         "tls": sum(c[k] for c in (cs, cd) for k in ("out_tls", "in_tls"))}
+    wg = {"src_tx": wa_s["tx_bytes"] - wb_s["tx_bytes"], "dst_rx": wa_d["rx_bytes"] - wb_d["rx_bytes"]}
+    on, off = ("direct", "relay") if expect == "direct" else ("relay", "direct")
+    bad = []
+    if m[f"src_out_{on}"] < BULK or m[f"dst_in_{on}"] < BULK:
+        bad.append(f"the {on} path carried less than 2 MiB")
+    if max(m[f"{e}_{d}_{off}"] for e in ("src", "dst") for d in ("out", "in")) > SLACK:
+        bad.append(f"the {off} path carried more than {SLACK} B")
+    if min(wg.values()) < BULK:
+        bad.append(f"WireGuard counters grew by {wg}")
+    transports = {n: A.status(n).get("relay_transport") for n in (src, dst)}
+    if "tcp" in transports.values():
+        bad.append(f"a client relays over TLS: {transports}")
+    if not (want(src, dst) and want(dst, src)):
+        bad.append(f"path after the traffic: {paths()}")
+    if bad:
+        raise RuntimeError(f"{src}->{dst}: wanted {expect}: {'; '.join(bad)}; bytes {m}")
+    return (f"{got}/{sent} pings; 2 MiB: {m[f'src_out_{on}']} B out of {src} and {m[f'dst_in_{on}']} B into {dst} {on}, "
+            f"{max(m[f'{e}_{d}_{off}'] for e in ('src', 'dst') for d in ('out', 'in'))} B max {off}, {m['tls']} B TLS control")
 
 
 def prove_all(pairs=None, expect="direct"):
@@ -250,7 +287,6 @@ def enrol_three():
     for n in NAMES:
         enrol(n)
     start_servers()
-    count_packets()
     return {n: A.client(n, "zt-node --version").stdout.strip() for n in NAMES}
 
 
@@ -299,7 +335,6 @@ def watch_recovery(n, timeout=120):
 def full_mesh():
     A.topo("third-nat")
     ROUTER["c"], LAN["c"] = "c", "10.0.3.2"
-    count_packets()
     moved = watch_recovery("c")
     log = A.client("c", "grep -E 'address|control|channel|WARN' /var/log/zt-node.log | sed 's/\\x1b\\[[0-9;]*m//g' | tail -12", check=False).stdout
     A.log(f"   c's log after the move:\n{log}")

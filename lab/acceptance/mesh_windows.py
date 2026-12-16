@@ -183,35 +183,97 @@ def cut(x, y):
     return not ping(x, y) and not tcp(x, y, size=1000)
 
 
+BULK = 2 * 1024 * 1024  # the measured transfer
+SLACK = BULK // 100     # what may take the other path meanwhile (control, probes)
+
+
+def count_packets(n):
+    """Fresh counters for what end n puts on the wire and receives: UDP to
+    and from each peer, UDP to and from the relay, TLS to and from the
+    controller. A Linux client is counted in its own namespace; Windows on
+    the WSL side of the virtual switch (eth0), which all its packets to the
+    controller, the relay and the Linux clients cross."""
+    others = [o for o in NAMES if o != n]
+    if n == "win":
+        out_dev, in_dev, table = 'iifname "eth0"', 'oifname "eth0"', "meshwin"
+        hooks = {"o": ("forward", "input"), "i": ("forward", "output")}
+    else:
+        out_dev, in_dev, table = 'oifname "eth0"', 'iifname "eth0"', "meshcount"
+        hooks = {"o": ("output",), "i": ("input",)}
+    rules = {"o": [], "i": []}
+    for o in others:
+        addrs = ", ".join(addresses(o))
+        rules["o"].append(f"{out_dev} ip daddr {{ {addrs} }} meta l4proto udp counter name out_{o}")
+        rules["i"].append(f"{in_dev} ip saddr {{ {addrs} }} meta l4proto udp counter name in_{o}")
+    rules["o"] += [f"{out_dev} ip daddr {EDGE} udp dport 3478 counter name out_relay",
+                   f"{out_dev} ip daddr {EDGE} tcp dport 8443 counter name out_tls"]
+    rules["i"] += [f"{in_dev} ip saddr {EDGE} udp sport 3478 counter name in_relay",
+                   f"{in_dev} ip saddr {EDGE} tcp sport 8443 counter name in_tls"]
+    names = [f"{d}_{o}" for o in others for d in ("out", "in")] + ["out_relay", "in_relay", "out_tls", "in_tls"]
+    text = f"table inet {table} {{\n" + "".join(f" counter {c} {{ }}\n" for c in names)
+    for d, hs in hooks.items():
+        for h in hs:
+            text += f" chain {d}_{h} {{ type filter hook {h} priority 0; policy accept;\n"
+            text += "".join(f"  {r}\n" for r in rules[d]) + " }\n"
+    text += "}\n"
+    ns = "" if n == "win" else f"ip netns exec {n} "
+    wsl(f"{ns}nft delete table inet {table} 2>/dev/null; {ns}nft -f - <<'NFT'\n{text}NFT\n")
+
+
 def counters(n):
-    out = json.loads(wsl(f"ip netns exec {n} nft -j list counters table inet meshcount").stdout)
+    ns, table = ("", "meshwin") if n == "win" else (f"ip netns exec {n} ", "meshcount")
+    out = json.loads(wsl(f"{ns}nft -j list counters table inet {table}").stdout)
     return {c["counter"]["name"]: c["counter"]["bytes"] for c in out["nftables"] if "counter" in c}
 
 
 def prove(src, dst, expect="direct"):
-    """Ping and TCP src -> dst; a Linux end's packet counters must agree
-    with the path both clients report."""
-    end, far = (src, dst) if src != "win" else (dst, src)
-    before, wb_s, wb_d = counters(end), peer(src, dst), peer(dst, src)
+    """Proves the path src -> dst with real traffic, measured at both ends.
+
+    Pings first (all must be answered). Then a 2 MiB TCP transfer, and only
+    around it, both ends' counters: the expected path must carry at least
+    2 MiB out of src and into dst, and the other path at most 1 % of that, at
+    either end and in either direction. TLS to the controller is reported
+    apart: it carries the control channel, and relay frames only when a
+    client relays over TLS, which none may be doing here. Both ends must
+    report the expected path before and after."""
+    want = is_direct if expect == "direct" else is_relay
+    if not (want(src, dst) and want(dst, src)):
+        raise RuntimeError(f"{src}->{dst}: wanted {expect} before the traffic; {paths()}")
     got = ping(src, dst, COUNT, SIZE)
     if got != COUNT:
         raise RuntimeError(f"{src}->{dst}: {got} of {COUNT} pings answered; {paths()}")
-    time.sleep(1.5)
-    after, wa_s, wa_d = counters(end), peer(src, dst), peer(dst, src)
-    grew = [wa_s[k] - wb_s[k] for k in ("tx_bytes", "rx_bytes")] + [wa_d[k] - wb_d[k] for k in ("tx_bytes", "rx_bytes")]
-    if min(grew) < PAYLOAD:
-        raise RuntimeError(f"{src}->{dst}: byte counters grew by {grew}, wanted {PAYLOAD} each")
-    direct = after[f"to_{far}"] - before[f"to_{far}"]
-    relayed = after["relay_udp"] - before["relay_udp"] + after["tls"] - before["tls"]
-    if expect == "direct":
-        ok = direct >= PAYLOAD and relayed <= PAYLOAD // 4 and is_direct(src, dst) and is_direct(dst, src)
-    else:
-        ok = relayed >= PAYLOAD and direct <= PAYLOAD // 4 and is_relay(src, dst) and is_relay(dst, src)
-    if not ok:
-        raise RuntimeError(f"{src}->{dst}: wanted {expect}; {direct} B direct, {relayed} B relay; {paths()}")
-    if not tcp(src, dst):
-        raise RuntimeError(f"{src}->{dst}: the 2 MiB TCP transfer failed")
-    return f"{got}/{COUNT} pings, 2 MiB ok, {direct} B direct, {relayed} B relay"
+    for n in (src, dst):
+        count_packets(n)
+    wb_s, wb_d = peer(src, dst), peer(dst, src)
+    if not tcp(src, dst, size=BULK):
+        raise RuntimeError(f"{src}->{dst}: the 2 MiB TCP transfer failed; {paths()}")
+    cs, cd = counters(src), counters(dst)
+    time.sleep(1.5)  # the Linux status files are written every second
+    wa_s, wa_d = peer(src, dst), peer(dst, src)
+    m = {"src_out_direct": cs[f"out_{dst}"], "dst_in_direct": cd[f"in_{src}"],
+         "src_in_direct": cs[f"in_{dst}"], "dst_out_direct": cd[f"out_{src}"],
+         "src_out_relay": cs["out_relay"], "dst_in_relay": cd["in_relay"],
+         "src_in_relay": cs["in_relay"], "dst_out_relay": cd["out_relay"],
+         "tls": sum(c[k] for c in (cs, cd) for k in ("out_tls", "in_tls"))}
+    wg = {"src_tx": wa_s["tx_bytes"] - wb_s["tx_bytes"], "dst_rx": wa_d["rx_bytes"] - wb_d["rx_bytes"]}
+    on, off = ("direct", "relay") if expect == "direct" else ("relay", "direct")
+    worst_off = max(m[f"{e}_{d}_{off}"] for e in ("src", "dst") for d in ("out", "in"))
+    bad = []
+    if m[f"src_out_{on}"] < BULK or m[f"dst_in_{on}"] < BULK:
+        bad.append(f"the {on} path carried less than 2 MiB")
+    if worst_off > SLACK:
+        bad.append(f"the {off} path carried more than {SLACK} B")
+    if min(wg.values()) < BULK:
+        bad.append(f"WireGuard counters grew by {wg}")
+    transports = {n: status(n).get("relay_transport") for n in (src, dst)}
+    if "tcp" in transports.values():
+        bad.append(f"a client relays over TLS: {transports}")
+    if not (want(src, dst) and want(dst, src)):
+        bad.append(f"path after the traffic: {paths()}")
+    if bad:
+        raise RuntimeError(f"{src}->{dst}: wanted {expect}: {'; '.join(bad)}; bytes {m}")
+    return (f"{got}/{COUNT} pings; 2 MiB: {m[f'src_out_{on}']} B out of {src} and {m[f'dst_in_{on}']} B into {dst} {on}, "
+            f"{worst_off} B max {off}, {m['tls']} B TLS control")
 
 
 def prove_all(pairs=None, expect="direct"):
@@ -263,21 +325,9 @@ modprobe tun 2>/dev/null || true
 ip link add brmesh type bridge; ip addr add 10.9.0.1/24 dev brmesh; ip link set brmesh up
 """, timeout=1200)
     for n, ip in L_IP.items():
-        others = "".join(f"counter to_{o} {{ }}\n" for o in NAMES if o != n)
-        rules = "".join(f"ip daddr {{ {', '.join(addresses(o))} }} meta l4proto udp counter name to_{o}\n" for o in NAMES if o != n)
         wsl(f"""set -e
 ip netns add {n}; ip link add v{n} type veth peer name eth0 netns {n}; ip link set v{n} master brmesh up
 ip -n {n} link set lo up; ip -n {n} addr add {ip}/24 dev eth0; ip -n {n} link set eth0 up; ip -n {n} route add default via 10.9.0.1
-ip netns exec {n} nft -f - <<'NFT'
-table inet meshcount {{
-{others}counter relay_udp {{ }}
-counter tls {{ }}
-chain o {{ type filter hook output priority 0; policy accept;
-{rules}ip daddr {EDGE} udp dport 3478 counter name relay_udp
-ip daddr {EDGE} tcp dport 8443 counter name tls
-}}
-}}
-NFT
 """)
     # Windows reaches the clients' LAN through WSL
     alias = ps(f"(Get-NetIPAddress -IPAddress {WIN}).InterfaceAlias")
