@@ -105,7 +105,7 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import acceptance as A  # noqa: E402
 
 ctx, step = A.ctx, A.step
-from mesh3 import CLIENT, SERVER  # noqa: E402
+from mesh3 import BULK, CLIENT, SERVER, judge  # noqa: E402
 
 
 # ---- the three clients -----------------------------------------------------------
@@ -183,8 +183,6 @@ def cut(x, y):
     return not ping(x, y) and not tcp(x, y, size=1000)
 
 
-BULK = 2 * 1024 * 1024  # the measured transfer
-SLACK = BULK // 100     # what may take the other path meanwhile (control, probes)
 
 
 def count_packets(n):
@@ -208,8 +206,10 @@ def count_packets(n):
     rules["o"] += [f"{out_dev} ip daddr {EDGE} udp dport 3478 counter name out_relay",
                    f"{out_dev} ip daddr {EDGE} tcp dport 8443 counter name out_tls"]
     rules["i"] += [f"{in_dev} ip saddr {EDGE} udp sport 3478 counter name in_relay",
-                   f"{in_dev} ip saddr {EDGE} tcp sport 8443 counter name in_tls"]
-    names = [f"{d}_{o}" for o in others for d in ("out", "in")] + ["out_relay", "in_relay", "out_tls", "in_tls"]
+                   f"{in_dev} ip saddr {EDGE} tcp sport 8443 counter name in_tls",
+                   # answers from the edge port but another address: a client drops them
+                   f"{in_dev} ip saddr != {EDGE} udp sport 3478 counter name in_stray"]
+    names = [f"{d}_{o}" for o in others for d in ("out", "in")] + ["out_relay", "in_relay", "out_tls", "in_tls", "in_stray"]
     text = f"table inet {table} {{\n" + "".join(f" counter {c} {{ }}\n" for c in names)
     for d, hs in hooks.items():
         for h in hs:
@@ -229,19 +229,18 @@ def counters(n):
 def prove(src, dst, expect="direct"):
     """Proves the path src -> dst with real traffic, measured at both ends.
 
-    Pings first (all must be answered). Then a 2 MiB TCP transfer, and only
-    around it, both ends' counters: the expected path must carry at least
-    2 MiB out of src and into dst, and the other path at most 1 % of that, at
-    either end and in either direction. TLS to the controller is reported
-    apart: it carries the control channel, and relay frames only when a
-    client relays over TLS, which none may be doing here. Both ends must
-    report the expected path before and after."""
+    Pings first (all must be answered). Then a 2 MiB TCP transfer whose
+    receiver confirms a SHA-256 of the data, with both ends' counters reset
+    just before it and read just after; mesh3.judge() says where it went.
+    Both ends must report the expected peer path before and after, and the
+    relay transport each end reports must not change during the transfer."""
     want = is_direct if expect == "direct" else is_relay
     if not (want(src, dst) and want(dst, src)):
         raise RuntimeError(f"{src}->{dst}: wanted {expect} before the traffic; {paths()}")
     got = ping(src, dst, COUNT, SIZE)
     if got != COUNT:
         raise RuntimeError(f"{src}->{dst}: {got} of {COUNT} pings answered; {paths()}")
+    t_before = transports(src, dst)
     for n in (src, dst):
         count_packets(n)
     wb_s, wb_d = peer(src, dst), peer(dst, src)
@@ -250,30 +249,23 @@ def prove(src, dst, expect="direct"):
     cs, cd = counters(src), counters(dst)
     time.sleep(1.5)  # the Linux status files are written every second
     wa_s, wa_d = peer(src, dst), peer(dst, src)
-    m = {"src_out_direct": cs[f"out_{dst}"], "dst_in_direct": cd[f"in_{src}"],
-         "src_in_direct": cs[f"in_{dst}"], "dst_out_direct": cd[f"out_{src}"],
-         "src_out_relay": cs["out_relay"], "dst_in_relay": cd["in_relay"],
-         "src_in_relay": cs["in_relay"], "dst_out_relay": cd["out_relay"],
-         "tls": sum(c[k] for c in (cs, cd) for k in ("out_tls", "in_tls"))}
     wg = {"src_tx": wa_s["tx_bytes"] - wb_s["tx_bytes"], "dst_rx": wa_d["rx_bytes"] - wb_d["rx_bytes"]}
-    on, off = ("direct", "relay") if expect == "direct" else ("relay", "direct")
-    worst_off = max(m[f"{e}_{d}_{off}"] for e in ("src", "dst") for d in ("out", "in"))
-    bad = []
-    if m[f"src_out_{on}"] < BULK or m[f"dst_in_{on}"] < BULK:
-        bad.append(f"the {on} path carried less than 2 MiB")
-    if worst_off > SLACK:
-        bad.append(f"the {off} path carried more than {SLACK} B")
-    if min(wg.values()) < BULK:
-        bad.append(f"WireGuard counters grew by {wg}")
-    transports = {n: status(n).get("relay_transport") for n in (src, dst)}
-    if "tcp" in transports.values():
-        bad.append(f"a client relays over TLS: {transports}")
+    t_after = transports(src, dst)
+    bad, summary = judge(src, dst, expect, cs, cd, t_after, wg)
+    if t_after != t_before:
+        bad.append(f"relay transport changed during the transfer: {t_before} -> {t_after}")
     if not (want(src, dst) and want(dst, src)):
         bad.append(f"path after the traffic: {paths()}")
     if bad:
-        raise RuntimeError(f"{src}->{dst}: wanted {expect}: {'; '.join(bad)}; bytes {m}")
-    return (f"{got}/{COUNT} pings; 2 MiB: {m[f'src_out_{on}']} B out of {src} and {m[f'dst_in_{on}']} B into {dst} {on}, "
-            f"{worst_off} B max {off}, {m['tls']} B TLS control")
+        raise RuntimeError(f"{src}->{dst}: wanted {expect}: {'; '.join(bad)}")
+    return f"{got}/{COUNT} pings; {summary}"
+
+
+def transports(*names):
+    """How each client reaches the edge for relaying: "udp" (3478) or "tcp"
+    (the TLS stream it opens when UDP from the edge has been silent 25 s).
+    Not the path to a peer."""
+    return {n: status(n).get("relay_transport") for n in names}
 
 
 def prove_all(pairs=None, expect="direct"):
@@ -355,10 +347,23 @@ NFT""")
             "windows": ps("[Environment]::OSVersion.VersionString")}
 
 
-def start_controller():
+def start_controller(edge_listen=None):
+    """The edge (STUN and UDP relay) is bound to the address clients are given
+    (--edge-public). WSL has two: eth0 (EDGE, which Windows reaches) and the
+    clients' bridge. Bound to 0.0.0.0, the answers to l1 and l2 leave with the
+    bridge address as source, and clients drop answers that are not from the
+    edge they asked; after 25 s they relay over TLS instead. The finding step
+    edge_on_every_address() shows that on purpose."""
+    listen = edge_listen or EDGE
     spawn("controller", f"cd /; exec runuser -u zentrust -- env ZT_DATABASE_URL='{DB}' zt-controller serve --state-dir /var/lib/zentrust "
-          f"--name {EDGE} --device-listen 0.0.0.0:8443 --admin-listen 0.0.0.0:9443 --edge-listen 0.0.0.0:3478 --edge-public {EDGE}:3478\n")
+          f"--name {EDGE} --device-listen 0.0.0.0:8443 --admin-listen 0.0.0.0:9443 --edge-listen {listen}:3478 --edge-public {EDGE}:3478\n")
     spawned("controller", lambda: A.Api().call("GET", "/api/oidc/info")[0] == 200, 90)
+
+
+def restart_controller(edge_listen=None):
+    wsl("pkill -x zt-controller; for _ in $(seq 100); do pgrep -x zt-controller >/dev/null || exit 0; sleep 0.2; done; exit 1")
+    PROCS["controller"][0].wait(timeout=30)
+    start_controller(edge_listen)
 
 
 @step("Windows service and Linux clients enrolled in one mesh")
@@ -412,10 +417,11 @@ def port_denied():
     return {"tcp_5202": "refused, 6 of 6", "tcp_5201": "allowed, 6 of 6"}
 
 
-@step("relay fallback for win<->l1 only, the others stay direct; then direct again")
-def relay():
-    one = [("win", "l1"), ("l1", "win")]
-    rest = [p for p in PAIRS if p not in one]
+ONE = [("win", "l1"), ("l1", "win")]
+
+
+def block_win_l1():
+    """Drops UDP between Windows and l1 only, so that pair has to relay."""
     wsl(f"""nft -f - <<'NFT'
 table inet meshblock {{ chain f {{ type filter hook forward priority -10; policy accept;
 ip saddr {L_IP['l1']} ip daddr {{ {', '.join(WIN_IPS)} }} drop
@@ -423,6 +429,26 @@ ip saddr {{ {', '.join(WIN_IPS)} }} ip daddr {L_IP['l1']} drop
 }}
 }}
 NFT""")
+
+
+@step("every client reaches the edge over UDP, answered from the edge's own address")
+def edge_udp():
+    for n in NAMES:
+        count_packets(n)
+    time.sleep(35)  # past the 25 s after which a client relays over TLS; STUN goes every 10 s
+    c, t = {n: counters(n) for n in NAMES}, transports(*NAMES)
+    bad = [n for n in NAMES if t[n] != "udp" or c[n]["in_relay"] == 0 or c[n]["in_stray"] > 0]
+    seen = {n: f"{c[n]['in_relay']} B from the edge, {c[n]['in_stray']} B from another address" for n in NAMES}
+    if bad:
+        raise RuntimeError(f"{bad} do not hear the edge over UDP: relay transports {t}; STUN answers {seen}")
+    return {"relay_transports": t, "stun_answers_in_35_s": seen}
+
+
+@step("relay fallback for win<->l1 only, the others stay direct; then direct again")
+def relay():
+    one = ONE
+    rest = [p for p in PAIRS if p not in one]
+    block_win_l1()
     try:
         t = A.wait("win<->l1 on the relay", lambda: all(is_relay(x, y) for x, y in one), 90, 1)
         out = {"relay_after_seconds": t, **prove_all(one, "relay"), **prove_all(rest)}
@@ -465,6 +491,39 @@ def policy():
     return {"cut": "6 of 6", "back": "6 of 6, direct"}
 
 
+@step("finding: edge on every address (the shipped default) on a two-address host; Linux falls back to TLS, mixed relay")
+def edge_on_every_address():
+    """appliance/controller.env ships --edge-listen 0.0.0.0:3478. Here the
+    controller host has two addresses, and l1 and l2 reach EDGE through the
+    other one: the edge answers them from the bridge address, they drop it,
+    and relay over TLS. Windows reaches EDGE directly and stays on UDP. Then
+    win<->l1 is forced onto the relay: Windows sends it over UDP, l1 gets it
+    over TLS, each measured at its own end. The edge is bound to EDGE again
+    after, and every client must be back on UDP."""
+    restart_controller("0.0.0.0")
+    try:
+        for n in NAMES:
+            count_packets(n)
+        t = A.wait("l1 and l2 relay over TLS", lambda: transports("l1", "l2") == {"l1": "tcp", "l2": "tcp"}, 90, 1)
+        c, tr = {n: counters(n) for n in NAMES}, transports(*NAMES)
+        seen = {n: f"{c[n]['in_relay']} B from the edge, {c[n]['in_stray']} B from another address" for n in NAMES}
+        wrong = [n for n in ("l1", "l2") if c[n]["in_stray"] == 0 or c[n]["in_relay"] > 0]
+        if tr["win"] != "udp" or c["win"]["in_stray"] > 0 or wrong:
+            raise RuntimeError(f"expected Windows on UDP and l1, l2 answered from another address: {tr}; STUN answers {seen}")
+        block_win_l1()
+        try:
+            A.wait("win<->l1 on the relay", lambda: all(is_relay(x, y) for x, y in ONE), 90, 1)
+            out = {"tls_fallback_after_seconds": t, "relay_transports": tr, "stun_answers": seen, **prove_all(ONE, "relay")}
+        finally:
+            wsl("nft delete table inet meshblock")
+    finally:
+        restart_controller()
+    out["back_on_udp_seconds"] = A.wait("every client back on UDP", lambda: set(transports(*NAMES).values()) == {"udp"}, 90, 1)
+    wait_direct()
+    prove_all(ONE)
+    return out
+
+
 @step("revoking the Windows device cuts it from both Linux peers; they stay connected")
 def revoke():
     t0 = time.time()
@@ -482,7 +541,8 @@ def main():
     A.log_f = open(os.path.join(A.OUT, "run.log"), "w", encoding="utf-8")
     needed = [linux_side, A.mfa, A.policy_setup, enrol]
     try:
-        for s in needed + [windows_firewall, full_mesh, port_denied, relay, restarts, policy, revoke]:
+        for s in needed + [edge_udp, windows_firewall, full_mesh, port_denied, relay, restarts, policy,
+                           edge_on_every_address, revoke]:
             if s()["result"] != "PASS" and s in needed:
                 break
     finally:

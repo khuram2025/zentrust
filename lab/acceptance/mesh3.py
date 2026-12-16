@@ -114,11 +114,12 @@ def underlay(n):
 
 def count_packets(n):
     """Fresh counters inside client n for UDP to and from each peer, UDP to
-    and from the relay, and TLS to and from the controller (control channel,
-    relay over TLS)."""
+    and from the relay, TLS to and from the controller (control channel,
+    relay over TLS), and UDP from port 3478 of any address but the edge's
+    (in_stray: answers a client must drop)."""
     others = [o for o in NAMES if o != n]
     names = [f"{d}_{o}" for o in others for d in ("out", "in")]
-    names += ["out_relay", "in_relay", "out_tls", "in_tls"]
+    names += ["out_relay", "in_relay", "out_tls", "in_tls", "in_stray"]
     rules = []
     for o in others:
         addrs = ", ".join(sorted(underlay(o)))
@@ -127,7 +128,9 @@ def count_packets(n):
     rules += [f"oifname eth0 ip daddr {EDGE} udp dport 3478 counter name out_relay",
               f"iifname eth0 ip saddr {EDGE} udp sport 3478 counter name in_relay",
               f"oifname eth0 ip daddr {EDGE} tcp dport {{ 443, 8443 }} counter name out_tls",
-              f"iifname eth0 ip saddr {EDGE} tcp sport {{ 443, 8443 }} counter name in_tls"]
+              f"iifname eth0 ip saddr {EDGE} tcp sport {{ 443, 8443 }} counter name in_tls",
+              # answers from the edge port but another address: a client drops them
+              f"iifname eth0 ip saddr != {EDGE} udp sport 3478 counter name in_stray"]
     text = "table inet meshcount {\n" + "".join(f" counter {c} {{ }}\n" for c in names)
     text += " chain o { type filter hook output priority 0; policy accept;\n"
     text += "".join(f"  {r}\n" for r in rules if r.startswith("oif")) + " }\n"
@@ -172,19 +175,18 @@ def wait_direct(pairs, timeout=90):
 def prove(src, dst, expect):
     """Proves the path src -> dst with real traffic, measured at both ends.
 
-    Pings first (all must be answered). Then a 2 MiB TCP transfer, and only
-    around it, both clients' own counters: the expected path must carry at
-    least 2 MiB out of src and into dst, and the other path at most 1 % of
-    that, at either end and in either direction. TLS to the controller is
-    reported apart: it carries the control channel, and relay frames only
-    when a client relays over TLS, which no client may be doing here. Both
-    ends must report the expected path before and after."""
+    Pings first (all must be answered). Then a 2 MiB TCP transfer whose
+    receiver confirms a SHA-256 of the data, with both clients' own counters
+    reset just before it and read just after; judge() says where it went.
+    Both ends must report the expected peer path before and after, and the
+    relay transport each end reports must not change during the transfer."""
     want = is_direct if expect == "direct" else is_relay
     if not (want(src, dst) and want(dst, src)):
         raise RuntimeError(f"{src}->{dst}: wanted {expect} before the traffic; {paths()}")
     sent, got = big_pings(src, dst)
     if got != sent:
         raise RuntimeError(f"{src}->{dst}: {got} of {sent} pings answered; {paths()}")
+    t_before = {n: A.status(n).get("relay_transport") for n in (src, dst)}
     for n in (src, dst):
         count_packets(n)
     wb_s, wb_d = peer(src, dst), peer(dst, src)
@@ -193,29 +195,72 @@ def prove(src, dst, expect):
     cs, cd = counters(src), counters(dst)
     time.sleep(1.5)  # the status file is written every second
     wa_s, wa_d = peer(src, dst), peer(dst, src)
-    m = {"src_out_direct": cs[f"out_{dst}"], "dst_in_direct": cd[f"in_{src}"],
-         "src_in_direct": cs[f"in_{dst}"], "dst_out_direct": cd[f"out_{src}"],
-         "src_out_relay": cs["out_relay"], "dst_in_relay": cd["in_relay"],
-         "src_in_relay": cs["in_relay"], "dst_out_relay": cd["out_relay"],
-         "tls": sum(c[k] for c in (cs, cd) for k in ("out_tls", "in_tls"))}
     wg = {"src_tx": wa_s["tx_bytes"] - wb_s["tx_bytes"], "dst_rx": wa_d["rx_bytes"] - wb_d["rx_bytes"]}
-    on, off = ("direct", "relay") if expect == "direct" else ("relay", "direct")
-    bad = []
-    if m[f"src_out_{on}"] < BULK or m[f"dst_in_{on}"] < BULK:
-        bad.append(f"the {on} path carried less than 2 MiB")
-    if max(m[f"{e}_{d}_{off}"] for e in ("src", "dst") for d in ("out", "in")) > SLACK:
-        bad.append(f"the {off} path carried more than {SLACK} B")
-    if min(wg.values()) < BULK:
-        bad.append(f"WireGuard counters grew by {wg}")
     transports = {n: A.status(n).get("relay_transport") for n in (src, dst)}
-    if "tcp" in transports.values():
-        bad.append(f"a client relays over TLS: {transports}")
+    bad, summary = judge(src, dst, expect, cs, cd, transports, wg)
+    if transports != t_before:
+        bad.append(f"relay transport changed during the transfer: {t_before} -> {transports}")
     if not (want(src, dst) and want(dst, src)):
         bad.append(f"path after the traffic: {paths()}")
     if bad:
-        raise RuntimeError(f"{src}->{dst}: wanted {expect}: {'; '.join(bad)}; bytes {m}")
-    return (f"{got}/{sent} pings; 2 MiB: {m[f'src_out_{on}']} B out of {src} and {m[f'dst_in_{on}']} B into {dst} {on}, "
-            f"{max(m[f'{e}_{d}_{off}'] for e in ('src', 'dst') for d in ('out', 'in'))} B max {off}, {m['tls']} B TLS control")
+        raise RuntimeError(f"{src}->{dst}: wanted {expect}: {'; '.join(bad)}")
+    return f"{got}/{sent} pings; {summary}"
+
+
+def judge(src, dst, expect, cs, cd, transports, wg):
+    """Where the 2 MiB went, from both ends' own counters (cs at src, cd at
+    dst, each reset just before the transfer).
+
+    The peer path is what carries the payload: direct = UDP between the two
+    clients; relay = through the controller's edge. How a client reaches the
+    edge (its relay_transport: UDP 3478, or the TLS stream on 8443 when UDP
+    to the edge is silent) is a separate thing, and only matters on the relay
+    path: there each end's payload must be on the transport that end
+    reports.
+
+    Direct: >= 2 MiB out of src to dst and into dst from src; at most SLACK
+    at either end, either direction, on relay UDP and on TLS (TLS then only
+    carries the control channel).
+    Relay: >= 2 MiB out of src on its relay transport and into dst on its
+    relay transport; at most SLACK on direct UDP between them at either end,
+    either direction, and on the relay transport an end does not use.
+    Both: WireGuard counters grew by >= 2 MiB at src (tx) and dst (rx).
+    Returns (problems, summary)."""
+    def edge(t):
+        return "relay" if t == "udp" else "tls"
+    e = {"src": cs, "dst": cd}
+    peer_of = {"src": dst, "dst": src}
+    bad, on, off = [], {}, {}
+    if expect == "direct":
+        on = {"src out": cs[f"out_{dst}"], "dst in": cd[f"in_{src}"]}
+        for end, c in e.items():
+            for d in ("out", "in"):
+                off[f"{end} {d} relay UDP"] = c[f"{d}_relay"]
+                off[f"{end} {d} TLS"] = c[f"{d}_tls"]
+    else:
+        if None in transports.values():
+            bad.append(f"no relay transport reported: {transports}")
+        ts, td = edge(transports.get(src)), edge(transports.get(dst))
+        on = {f"src out {ts}": cs[f"out_{ts}"], f"dst in {td}": cd[f"in_{td}"]}
+        for end, c in e.items():
+            used = ts if end == "src" else td
+            other = "tls" if used == "relay" else "relay"
+            for d in ("out", "in"):
+                off[f"{end} {d} direct UDP"] = c[f"{d}_{peer_of[end]}"]
+                off[f"{end} {d} {other}"] = c[f"{d}_{other}"]
+    short = {k: v for k, v in on.items() if v < BULK}
+    if short:
+        bad.append(f"the {expect} path carried less than 2 MiB: {short}")
+    over = {k: v for k, v in off.items() if v > SLACK}
+    if over:
+        bad.append(f"more than {SLACK} B off the {expect} path: {over}")
+    if min(wg.values()) < BULK:
+        bad.append(f"WireGuard counters grew by {wg}")
+    if bad:
+        bad.append(f"on path {on}, off path {off}, relay transports {transports}")
+    summary = (f"2 MiB {expect}: " + ", ".join(f"{k} {v} B" for k, v in on.items())
+               + f"; off path max {max(off.values())} B; relay transports {transports}")
+    return bad, summary
 
 
 def prove_all(pairs=None, expect="direct"):
