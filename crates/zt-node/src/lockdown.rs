@@ -141,15 +141,23 @@ pub fn lan_on(tun: &str, udp_port: u16) -> bool {
     }
 }
 
-/// Turns the LAN lockdown off (nothing happens if it was not on).
-pub fn lan_off() {
+/// Turns the LAN lockdown off (nothing happens if it was not on). Returns
+/// false if the rules could not be removed.
+pub fn lan_off() -> bool {
     if cfg!(windows) {
-        crate::winlock::lan_off();
+        return crate::winlock::lan_off();
     }
-    if cfg!(target_os = "linux") {
-        let _ = nft(&format!(
-            "table inet {LAN_TABLE} {{}}\ndelete table inet {LAN_TABLE}\n"
-        ));
+    if !cfg!(target_os = "linux") {
+        return true;
+    }
+    match nft(&format!(
+        "table inet {LAN_TABLE} {{}}\ndelete table inet {LAN_TABLE}\n"
+    )) {
+        Ok(()) => true,
+        Err(e) => {
+            warn!(error = %e, "could not remove the LAN lockdown rules");
+            false
+        }
     }
 }
 
@@ -380,6 +388,164 @@ pub fn restore(state_dir: &Path) -> Result<bool> {
     Ok(true)
 }
 
+/// What [`Protections`] asks of the system. Each call blocks.
+pub trait System {
+    /// Puts the LAN lockdown in place; false if it could not.
+    fn lan_on(&mut self) -> bool;
+    /// Removes the LAN lockdown; false if it could not.
+    fn lan_off(&mut self) -> bool;
+    /// Puts the kill switch `new` in place over `old`; false if it could not.
+    fn kill_apply(&mut self, old: Option<&KillSwitch>, new: &KillSwitch) -> bool;
+    /// Removes the kill switch `old`.
+    fn kill_remove(&mut self, old: &KillSwitch);
+}
+
+/// The real system: nftables and routes on Linux, filters on Windows.
+pub struct Os {
+    /// The tunnel interface.
+    pub tun: String,
+    /// The node's WireGuard port (LAN lockdown lets peers on the LAN in).
+    pub udp_port: u16,
+    /// The state directory, where the kill switch is saved.
+    pub state_dir: PathBuf,
+    /// This run uses an exit gateway (`--exit-node`).
+    pub exit: bool,
+}
+
+impl System for Os {
+    fn lan_on(&mut self) -> bool {
+        lan_on(&self.tun, self.udp_port)
+    }
+    fn lan_off(&mut self) -> bool {
+        lan_off()
+    }
+    fn kill_apply(&mut self, old: Option<&KillSwitch>, new: &KillSwitch) -> bool {
+        apply(&self.state_dir, old, new)
+    }
+    fn kill_remove(&mut self, old: &KillSwitch) {
+        remove_fallbacks(&self.state_dir, old);
+        // exit rules belong to this run's --exit-node, if any
+        if cfg!(target_os = "linux") && old.exit && !self.exit {
+            crate::os::set_exit("", false);
+        }
+    }
+}
+
+/// The protections a running client keeps in step with its own flags and
+/// what the appliance requires. It knows what is actually in force: a
+/// protection that could not be put in place (or removed) is not reported
+/// as such, and [`Protections::step`] says to try again.
+#[derive(Clone, Debug)]
+pub struct Protections {
+    flag_lan: bool,
+    flag_kill: bool,
+    overlay: Ipv4Net,
+    exit: bool,
+    lan: bool,
+    kill: Option<KillSwitch>,
+    kill_ok: bool,
+}
+
+impl Protections {
+    /// The state at start. `lan` and `kill_ok` say whether `up` itself put
+    /// the LAN lockdown and the kill switch in place (from its flags). A
+    /// kill switch loaded from an earlier run is in `kill` but not yet
+    /// known to be in force, so the first step applies it again.
+    pub fn new(
+        flags: (bool, bool),
+        overlay: Ipv4Net,
+        exit: bool,
+        lan: bool,
+        kill: Option<KillSwitch>,
+        kill_ok: bool,
+    ) -> Self {
+        let (flag_lan, flag_kill) = flags;
+        let kill_ok = kill_ok && kill.is_some();
+        Protections {
+            flag_lan,
+            flag_kill,
+            overlay,
+            exit,
+            lan,
+            kill,
+            kill_ok,
+        }
+    }
+
+    /// Brings the protections in line with `routes` (the mesh networks)
+    /// and `required` (from the map; `None` before the first map). Returns
+    /// true if something wanted is not in place, to be tried again.
+    pub fn step(
+        &mut self,
+        sys: &mut impl System,
+        routes: &[Ipv4Net],
+        required: Option<&zt_wire::control::Lockdown>,
+    ) -> bool {
+        let before_first_map = required.is_none();
+        // The stricter of this device's flags and what the map requires.
+        // Until the first map, a kill switch already in place stays.
+        let want_lan = self.flag_lan || required.is_some_and(|l| l.lan);
+        let want_kill = self.flag_kill
+            || if before_first_map {
+                self.kill.is_some()
+            } else {
+                required.is_some_and(|l| l.kill_switch)
+            };
+        if want_lan && !self.lan {
+            self.lan = sys.lan_on();
+            if !self.lan {
+                warn!("LAN lockdown is required, but it could not be set up");
+            }
+        } else if !want_lan && self.lan {
+            info!("LAN lockdown no longer required");
+            self.lan = !sys.lan_off();
+        }
+        if want_kill {
+            // before the first map, keep protecting what was protected
+            let mut nets = routes.to_vec();
+            if before_first_map && let Some(k) = &self.kill {
+                nets.extend(k.nets.iter().copied());
+            }
+            let new = KillSwitch::new(self.overlay, &nets, self.exit);
+            if self.kill.as_ref() != Some(&new) || !self.kill_ok {
+                if self.kill.is_none() {
+                    info!("the administrator requires the kill switch");
+                }
+                self.kill_ok = sys.kill_apply(self.kill.as_ref(), &new);
+                if !self.kill_ok {
+                    warn!("the kill switch is wanted, but it could not be put in place");
+                }
+                self.kill = Some(new);
+            }
+        } else if let Some(old) = self.kill.take() {
+            info!("kill switch no longer required");
+            sys.kill_remove(&old);
+            self.kill_ok = false;
+        }
+        want_lan != self.lan || (want_kill && !self.kill_ok)
+    }
+
+    /// The protections in force, as the status shows them.
+    pub fn in_force(&self) -> Vec<String> {
+        in_force(self.lan, self.kill.is_some() && self.kill_ok)
+    }
+
+    /// Whether a kill switch is set (in force or being retried): it stays
+    /// when the client stops.
+    pub fn kill_set(&self) -> bool {
+        self.kill.is_some()
+    }
+}
+
+/// The protections in force, as the status shows them.
+pub fn in_force(lan: bool, kill_switch: bool) -> Vec<String> {
+    [(lan, "lan"), (kill_switch, "kill-switch")]
+        .into_iter()
+        .filter(|(on, _)| *on)
+        .map(|(_, n)| n.to_string())
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -452,5 +618,147 @@ mod tests {
         std::fs::write(KillSwitch::path(&dir), "not json").unwrap();
         assert!(KillSwitch::load(&dir).is_none());
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// A system whose calls fail a set number of times before they work.
+    #[derive(Default)]
+    struct Fake {
+        lan_failures: u32,
+        lan_off_failures: u32,
+        kill_failures: u32,
+        lan: bool,
+        kill: Option<KillSwitch>,
+        kill_applies: u32,
+    }
+
+    impl System for Fake {
+        fn lan_on(&mut self) -> bool {
+            if self.lan_failures > 0 {
+                self.lan_failures -= 1;
+                return false;
+            }
+            self.lan = true;
+            true
+        }
+        fn lan_off(&mut self) -> bool {
+            if self.lan_off_failures > 0 {
+                self.lan_off_failures -= 1;
+                return false;
+            }
+            self.lan = false;
+            true
+        }
+        fn kill_apply(&mut self, _old: Option<&KillSwitch>, new: &KillSwitch) -> bool {
+            self.kill_applies += 1;
+            if self.kill_failures > 0 {
+                self.kill_failures -= 1;
+                return false;
+            }
+            self.kill = Some(new.clone());
+            true
+        }
+        fn kill_remove(&mut self, _old: &KillSwitch) {
+            self.kill = None;
+        }
+    }
+
+    fn required(lan: bool, kill_switch: bool) -> zt_wire::control::Lockdown {
+        zt_wire::control::Lockdown { lan, kill_switch }
+    }
+
+    #[test]
+    fn a_required_protection_that_fails_is_retried_and_reported_only_when_in_place() {
+        let overlay = net("100.96.0.0/16");
+        let mut sys = Fake {
+            lan_failures: 1,
+            kill_failures: 1,
+            ..Fake::default()
+        };
+        let mut p = Protections::new((false, false), overlay, false, false, None, false);
+        // before the first map: nothing wanted, nothing to retry
+        assert!(!p.step(&mut sys, &[], None));
+        assert!(p.in_force().is_empty());
+        // the map requires both; both fail the first time
+        let req = required(true, true);
+        assert!(p.step(&mut sys, &[], Some(&req)), "a failure is retried");
+        assert!(
+            p.in_force().is_empty(),
+            "nothing reported that is not in place"
+        );
+        assert!(p.kill_set(), "a wanted kill switch stays set for the stop");
+        // the retry puts both in place
+        assert!(!p.step(&mut sys, &[], Some(&req)));
+        assert_eq!(p.in_force(), ["lan", "kill-switch"]);
+        assert!(sys.lan && sys.kill.is_some());
+        assert_eq!(sys.kill_applies, 2);
+        // nothing changes: nothing is applied again
+        assert!(!p.step(&mut sys, &[], Some(&req)));
+        assert_eq!(sys.kill_applies, 2);
+        // no longer required: both removed
+        let none = required(false, false);
+        assert!(!p.step(&mut sys, &[], Some(&none)));
+        assert!(p.in_force().is_empty());
+        assert!(!sys.lan && sys.kill.is_none() && !p.kill_set());
+    }
+
+    #[test]
+    fn a_kill_switch_from_an_earlier_run_is_applied_again_before_it_is_reported() {
+        let overlay = net("100.96.0.0/16");
+        let saved = KillSwitch::new(overlay, &[], false);
+        let mut sys = Fake {
+            kill_failures: 1,
+            ..Fake::default()
+        };
+        // no --kill-switch: the saved one was loaded, not put in place
+        let mut p = Protections::new((false, false), overlay, false, false, Some(saved), false);
+        // before the first map it is kept, and applied again; that fails
+        assert!(p.step(&mut sys, &[], None));
+        assert!(p.in_force().is_empty());
+        // the map requires the same networks: still applied, now it works
+        let req = required(false, true);
+        assert!(!p.step(&mut sys, &[], Some(&req)));
+        assert_eq!(p.in_force(), ["kill-switch"]);
+        assert_eq!(sys.kill_applies, 2);
+    }
+
+    #[test]
+    fn a_kill_switch_from_the_flag_is_not_applied_twice() {
+        let overlay = net("100.96.0.0/16");
+        let k = KillSwitch::new(overlay, &[], false);
+        let mut sys = Fake::default();
+        let mut p = Protections::new((false, true), overlay, false, false, Some(k), true);
+        assert_eq!(p.in_force(), ["kill-switch"]);
+        assert!(!p.step(&mut sys, &[], None));
+        assert_eq!(sys.kill_applies, 0);
+        // a map that does not require it leaves the device's own setting
+        assert!(!p.step(&mut sys, &[], Some(&required(false, false))));
+        assert_eq!(p.in_force(), ["kill-switch"]);
+        // a new mesh network is added to it
+        assert!(!p.step(
+            &mut sys,
+            &[net("10.1.0.0/16")],
+            Some(&required(false, false))
+        ));
+        assert_eq!(sys.kill_applies, 1);
+    }
+
+    #[test]
+    fn a_lan_lockdown_that_cannot_be_removed_is_still_reported_and_retried() {
+        let overlay = net("100.96.0.0/16");
+        let mut sys = Fake {
+            lan_off_failures: 1,
+            ..Fake::default()
+        };
+        let mut p = Protections::new((false, false), overlay, false, false, None, false);
+        assert!(!p.step(&mut sys, &[], Some(&required(true, false))));
+        assert_eq!(p.in_force(), ["lan"]);
+        let none = required(false, false);
+        assert!(
+            p.step(&mut sys, &[], Some(&none)),
+            "a failed removal is retried"
+        );
+        assert_eq!(p.in_force(), ["lan"], "still in place, so still reported");
+        assert!(!p.step(&mut sys, &[], Some(&none)));
+        assert!(p.in_force().is_empty());
     }
 }
