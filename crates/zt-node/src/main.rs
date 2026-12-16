@@ -363,6 +363,8 @@ async fn run_up(args: &Args, o: UpOpts, stop: impl std::future::Future<Output = 
         handle.want_stream.clone(),
         handle.stream.clone(),
     ));
+    // copies an earlier update left for its installer (Windows)
+    zt_node::updater::tidy(&args.state_dir.join("updates"));
     let control = tokio::spawn(control::run(
         enr,
         keys.identity_secret,

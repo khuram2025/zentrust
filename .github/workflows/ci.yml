@@ -192,6 +192,71 @@ jobs:
             dist/*.deb
             dist/SHA256SUMS
 
+  windows-self-update:
+    name: Windows client updates itself
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - run: rustup show active-toolchain || rustup toolchain install
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: |
+            . -> target
+            . -> target-upd
+      - name: PostgreSQL (preinstalled, disabled)
+        shell: pwsh
+        run: |
+          $svc = Get-Service 'postgresql*' | Select-Object -First 1
+          Set-Service -Name $svc.Name -StartupType Manual
+          Start-Service -Name $svc.Name
+          & "$env:PGBIN\pg_isready.exe" -h localhost -t 60
+          if ($LASTEXITCODE -ne 0) { throw "PostgreSQL did not start" }
+          "ZT_TEST_DATABASE_URL=postgres://postgres:root@localhost:5432/postgres" | Out-File -Append $env:GITHUB_ENV
+          "ZT_REQUIRE_DB=1" | Out-File -Append $env:GITHUB_ENV
+      # BASE (this version) and NEXT (0.0.250) trust a throwaway release key:
+      # the public half of the all-42 seed the test signs with. Real builds
+      # never trust it. Built into their own target dir so the test binary
+      # (built without the key) is not rebuilt.
+      - name: BASE and NEXT installers, trusting the test release key
+        shell: pwsh
+        run: |
+          dotnet tool install --global wix --version 5.0.2
+          wix extension add -g WixToolset.Firewall.wixext/5.0.2
+          cargo test -p zt-node --locked --test windows_update --no-run
+          $env:ZT_RELEASE_KEYS = 'GX9rI+FshTLGq8g4+s1ep4m+DHaykgM0A5v6iz02jWE='
+          $env:CARGO_TARGET_DIR = 'target-upd'
+          cargo build -p zt-node --locked
+          $version = (cargo metadata --no-deps --format-version 1 | ConvertFrom-Json).packages | Where-Object name -eq 'zt-node' | Select-Object -ExpandProperty version
+          packaging\windows\build-msi.ps1 -Exe target-upd\debug\zt-node.exe -Version $version -Out base.msi
+          # NEXT: the same code as a higher version (the lock file records
+          # workspace versions, so this build is not --locked); reverted below
+          $toml = Get-Content Cargo.toml -Raw
+          $toml = ([regex]'(?m)^version = "[^"]*"').Replace($toml, 'version = "0.0.250"', 1)
+          Set-Content Cargo.toml $toml -NoNewline
+          cargo build -p zt-node
+          packaging\windows\build-msi.ps1 -Exe target-upd\debug\zt-node.exe -Version 0.0.250 -Out next.msi
+          git checkout -- Cargo.toml Cargo.lock
+      - name: the installed service updates itself
+        shell: pwsh
+        run: |
+          $p = Start-Process msiexec -Wait -PassThru -ArgumentList @('/i','base.msi','/qn','/l*v','msi-base.log','ZT_SERVICE_ARGS="--tpm software up --windows-service"')
+          if ($p.ExitCode -ne 0) { Get-Content msi-base.log -Tail 80; throw "install failed: $($p.ExitCode)" }
+          $env:ZT_NEXT_MSI = (Resolve-Path next.msi).Path
+          $env:ZT_NEXT_VERSION = '0.0.250'
+          try {
+            cargo test -p zt-node --locked --test windows_update -- --ignored --nocapture
+            if ($LASTEXITCODE -ne 0) { throw "the self-update test failed" }
+          } finally {
+            Write-Host '--- service log ---'
+            Get-Content 'C:\ProgramData\ZenTrust\node.log' -Tail 80 -ErrorAction SilentlyContinue
+            Get-ChildItem 'C:\ProgramData\ZenTrust\updates\*.log' -ErrorAction SilentlyContinue | ForEach-Object {
+              Write-Host "--- $($_.Name) (tail) ---"
+              Get-Content $_.FullName -Tail 40
+            }
+          }
+
   rpm:
     name: RPM package (AlmaLinux 9 build; AlmaLinux and Fedora install)
     runs-on: ubuntu-24.04
