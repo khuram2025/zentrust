@@ -418,6 +418,18 @@ genesis), store it, and drop peers whose signature does not verify under
 the current keys. Admin API: `GET /api/lock`, `POST /api/lock/updates`,
 `POST /api/lock/signatures` (owner). ADR 0010.
 
+### 8.10 Lockdown required by the appliance
+
+Settings `lockdown_lan` and `lockdown_kill_switch` list device selectors
+(`*`, `group:`, `tag:`, `user:`, `device:`). A device that matches gets
+`lockdown: {lan, kill_switch}` in its map; the field is absent when nothing
+is required, so other devices' maps keep their earlier shape and older
+clients, which ignore unknown fields, are unaffected. The client applies
+the stricter of the map and its local settings (`--lan-lockdown`,
+`--kill-switch`): an administrator can require lockdown but never relax
+what the device's owner turned on. When a later map no longer carries it,
+the client returns to its local settings.
+
 ## 9. Data plane
 
 - WireGuard protocol messages produced by `gotatun-noise` (ADR 0001), with
