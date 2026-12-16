@@ -1096,7 +1096,7 @@ async fn reset_mfa(
         .bind(id)
         .execute(&app.db)
         .await?;
-    sqlx::query("UPDATE users SET totp_secret = NULL, totp_pending = NULL, totp_last_step = 0 WHERE id = $1")
+    sqlx::query("UPDATE users SET totp_secret = NULL, totp_pending = NULL, totp_last_step = 0, oidc_issuer = NULL, oidc_subject = NULL WHERE id = $1")
         .bind(id)
         .execute(&app.db)
         .await?;
