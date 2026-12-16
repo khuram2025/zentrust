@@ -166,6 +166,7 @@ async fn responder(
         lock_file: None,
         exit_node: None,
         port_mapping: zt_node::portmap::PortMapping::Off,
+        lockdown: Vec::new(),
     })
     .await
     .unwrap();
