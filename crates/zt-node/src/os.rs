@@ -202,17 +202,15 @@ pub const FWMARK: u32 = 0x5a54;
 /// Routing table with the default route into the tunnel.
 pub const EXIT_TABLE: u32 = 5274;
 
-/// The `ip` commands that send internet traffic into the tunnel (Linux):
-/// the node's own marked packets use the main table; then the main table
-/// without its default routes (the LAN, routes behind gateways); then the
-/// exit table. IPv6 internet traffic is refused rather than leaked around
-/// the exit gateway.
-pub fn exit_commands(tun: &str, on: bool) -> Vec<Vec<String>> {
+/// The `ip rule` commands for exit routing (Linux): the node's own marked
+/// packets use the main table; then the main table without its default
+/// routes (the LAN, routes behind gateways); then the exit table.
+fn exit_rule_commands(on: bool) -> Vec<Vec<String>> {
     let mark = format!("0x{FWMARK:x}");
     let table = EXIT_TABLE.to_string();
+    let verb = if on { "add" } else { "del" };
     let mut v: Vec<Vec<&str>> = Vec::new();
     for fam in ["-4", "-6"] {
-        let verb = if on { "add" } else { "del" };
         v.push(vec![
             fam, "rule", verb, "pref", "5210", "fwmark", &mark, "lookup", "main",
         ]);
@@ -229,30 +227,97 @@ pub fn exit_commands(tun: &str, on: bool) -> Vec<Vec<String>> {
         ]);
         v.push(vec![fam, "rule", verb, "pref", "5250", "lookup", &table]);
     }
-    if on {
-        v.push(vec![
-            "-4", "route", "replace", "default", "dev", tun, "table", &table,
-        ]);
-        v.push(vec![
-            "-6",
-            "route",
-            "replace",
-            "unreachable",
-            "default",
-            "table",
-            &table,
-        ]);
-    } else {
-        v.push(vec!["-4", "route", "flush", "table", &table]);
-        v.push(vec!["-6", "route", "flush", "table", &table]);
-    }
     v.into_iter()
         .map(|c| c.into_iter().map(str::to_string).collect())
         .collect()
 }
 
+/// The `ip` commands that send internet traffic into the tunnel (Linux):
+/// the rules of [`exit_rule_commands`], a default route into the tunnel in
+/// the exit table, and an unreachable IPv6 default there, so IPv6 internet
+/// traffic is refused rather than leaked around the exit gateway.
+pub fn exit_commands(tun: &str, on: bool) -> Vec<Vec<String>> {
+    let table = EXIT_TABLE.to_string();
+    let mut v = exit_rule_commands(on);
+    let routes: Vec<Vec<&str>> = if on {
+        vec![
+            vec![
+                "-4", "route", "replace", "default", "dev", tun, "table", &table,
+            ],
+            vec![
+                "-6",
+                "route",
+                "replace",
+                "unreachable",
+                "default",
+                "table",
+                &table,
+            ],
+        ]
+    } else {
+        vec![
+            vec!["-4", "route", "flush", "table", &table],
+            vec!["-6", "route", "flush", "table", &table],
+        ]
+    };
+    v.extend(
+        routes
+            .into_iter()
+            .map(|c| c.into_iter().map(str::to_string).collect()),
+    );
+    v
+}
+
+/// Whether the kernel has IPv6. Without it nothing can leak over IPv6 and
+/// the IPv6 rules cannot be added; with it, they are as required as the
+/// IPv4 ones.
+fn has_ipv6() -> bool {
+    std::path::Path::new("/proc/net/if_inet6").exists()
+}
+
+/// Runs `ip` with `args`; an `add` that finds its rule already there
+/// counts as success, so rules are never duplicated or briefly removed.
+fn ip_idempotent(args: &[&str]) -> bool {
+    match Command::new("ip")
+        .args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .output()
+    {
+        Ok(o) if o.status.success() => true,
+        Ok(o) if String::from_utf8_lossy(&o.stderr).contains("File exists") => true,
+        Ok(o) => {
+            warn!(?args, error = %String::from_utf8_lossy(&o.stderr).trim(), "system command failed");
+            false
+        }
+        Err(e) => {
+            warn!(error = %e, "could not run ip");
+            false
+        }
+    }
+}
+
+/// Adds the exit routing rules if they are missing (Linux). The kill
+/// switch keeps them while the client is stopped, pointing at an exit
+/// table that then holds only an unreachable default.
+pub fn exit_rules_on() -> bool {
+    let v6 = has_ipv6();
+    let mut ok = true;
+    for c in exit_rule_commands(true) {
+        if c[0] == "-6" && !v6 {
+            continue;
+        }
+        let args: Vec<&str> = c.iter().map(String::as_str).collect();
+        ok &= ip_idempotent(&args);
+    }
+    ok
+}
+
 /// Sends internet traffic through the tunnel (to the chosen exit gateway),
-/// or stops doing so. Linux only for now.
+/// or stops doing so. Linux only for now. Turning it on is idempotent and
+/// never removes rules first, so a kill switch already in place stays
+/// closed throughout.
 pub fn set_exit(tun: &str, on: bool) -> bool {
     if !cfg!(target_os = "linux") {
         if on {
@@ -260,19 +325,7 @@ pub fn set_exit(tun: &str, on: bool) -> bool {
         }
         return false;
     }
-    if on {
-        // start clean in case a previous run did not stop cleanly
-        for c in exit_commands(tun, false) {
-            let args: Vec<&str> = c.iter().map(String::as_str).collect();
-            let _ = Command::new("ip")
-                .args(&args)
-                .stderr(Stdio::null())
-                .status();
-        }
-    }
-    // Without IPv6 in the kernel nothing can leak over it, and the IPv6
-    // rules cannot be added; with it, they are as required as the IPv4 ones.
-    let v6 = std::path::Path::new("/proc/net/if_inet6").exists();
+    let v6 = has_ipv6();
     let mut ok = true;
     for c in exit_commands(tun, on) {
         if c[0] == "-6" && !v6 {
@@ -280,12 +333,20 @@ pub fn set_exit(tun: &str, on: bool) -> bool {
         }
         let args: Vec<&str> = c.iter().map(String::as_str).collect();
         if on {
-            ok &= run("ip", &args);
+            ok &= ip_idempotent(&args);
         } else {
-            let _ = Command::new("ip")
-                .args(&args)
-                .stderr(Stdio::null())
-                .status();
+            // delete until gone: older clients could add a rule twice
+            let tries = if args[1] == "rule" { 4 } else { 1 };
+            for _ in 0..tries {
+                let deleted = Command::new("ip")
+                    .args(&args)
+                    .stderr(Stdio::null())
+                    .status()
+                    .is_ok_and(|s| s.success());
+                if !deleted {
+                    break;
+                }
+            }
         }
     }
     if on && ok {

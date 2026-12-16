@@ -321,7 +321,7 @@ async fn login(
     Extension(RemoteAddr(remote)): Extension<RemoteAddr>,
     Json(req): Json<LoginReq>,
 ) -> ApiResult<Response> {
-    if !app.login_limit.allow(&remote.ip()) {
+    if !app.login_limit.allow_ip(remote.ip()) {
         return Err(ApiError::too_many());
     }
     let (user, mfa_ok) =
@@ -535,7 +535,7 @@ async fn totp_verify(
     s: PartialSession,
     Json(req): Json<CodeReq>,
 ) -> ApiResult<Json<MeResp>> {
-    if !app.login_limit.allow(&remote.ip()) {
+    if !app.login_limit.allow_ip(remote.ip()) {
         return Err(ApiError::too_many());
     }
     let secret = s
@@ -543,17 +543,30 @@ async fn totp_verify(
         .totp_secret
         .clone()
         .ok_or_else(|| ApiError::bad("set up an authenticator app first"))?;
-    let step = auth::verify_totp(&secret, &req.code, now(), s.user.totp_last_step)
-        .ok_or_else(|| ApiError::unauthorized("that code is not right"))?;
-    let n =
-        sqlx::query("UPDATE users SET totp_last_step = $2 WHERE id = $1 AND totp_last_step < $2")
-            .bind(s.user.id)
-            .bind(step)
-            .execute(&app.db)
-            .await?
-            .rows_affected();
-    if n == 0 {
+    // the same lockout as a sign-in with password and code: whoever holds
+    // this half-finished session (an SSO sign-in without MFA at the
+    // provider) must not get unlimited guesses at the code
+    let t = now();
+    if s.user.locked_until > t {
+        return Err(ApiError::forbidden(
+            "account locked after repeated failures; try again later",
+        ));
+    }
+    let step = match auth::verify_totp(&secret, &req.code, t, s.user.totp_last_step) {
+        Some(step) => step,
+        None => {
+            crate::device_api::count_failure(&app, &s.user).await?;
+            return Err(ApiError::unauthorized("that code is not right"));
+        }
+    };
+    if !crate::device_api::use_totp_step(&app, s.user.id, step).await? {
         return Err(ApiError::unauthorized("that code was already used"));
+    }
+    if s.user.failed_logins != 0 {
+        sqlx::query("UPDATE users SET failed_logins = 0 WHERE id = $1")
+            .bind(s.user.id)
+            .execute(&app.db)
+            .await?;
     }
     sqlx::query("UPDATE sessions SET mfa_ok = TRUE WHERE token_hash = $1")
         .bind(&s.token_hash)
@@ -1110,7 +1123,7 @@ async fn reset_mfa(
         .bind(id)
         .execute(&app.db)
         .await?;
-    sqlx::query("UPDATE users SET totp_secret = NULL, totp_pending = NULL, totp_last_step = 0 WHERE id = $1")
+    sqlx::query("UPDATE users SET totp_secret = NULL, totp_pending = NULL, totp_last_step = 0, oidc_issuer = NULL, oidc_subject = NULL WHERE id = $1")
         .bind(id)
         .execute(&app.db)
         .await?;

@@ -108,6 +108,14 @@ Added in Phase 4:
   in [docs/api/openapi.yaml](docs/api/openapi.yaml), which a test keeps in
   step with the code.
 
+Added after Phase 4:
+
+- **LAN lockdown and kill switch (Linux).** `zt-node up --lan-lockdown`
+  refuses the local network outside the mesh while connected;
+  `--kill-switch` keeps mesh traffic (and, with an exit gateway, internet
+  traffic) from leaving outside the tunnel even while the client is
+  stopped or booting ([Linux client](docs/operations/linux-client.md)).
+
 ## Known gaps against the plan
 
 Planned but not built yet; see [the lab report](docs/lab/README.md#remaining):
@@ -115,8 +123,9 @@ Planned but not built yet; see [the lab report](docs/lab/README.md#remaining):
 - Router port mapping (UPnP, NAT-PMP, PCP) to get more direct paths.
 - Posture checks for screen lock, Secure Boot and TPM presence, Windows
   registry values, domain or MDM membership, device certificates.
-- Directory sync (SCIM or LDAP), two-person approval for sensitive changes,
-  optional LAN lockdown.
+- Directory sync (SCIM or LDAP), two-person approval for sensitive changes.
+- LAN lockdown and the kill switch on Windows and macOS, and turning them on
+  from the appliance (Linux client flags only today).
 - Exit gateways on Windows and macOS clients (Linux only today).
 - Mobile clients (deferred by decision until after the first release).
 

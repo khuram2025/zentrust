@@ -80,7 +80,7 @@ struct EnrolRow {
 
 async fn open_request(app: &App, remote: std::net::SocketAddr, code: &str) -> ApiResult<EnrolRow> {
     // codes are short; limit guessing like sign-in attempts
-    if !app.login_limit.allow(&remote.ip()) {
+    if !app.login_limit.allow_ip(remote.ip()) {
         return Err(ApiError::too_many());
     }
     let row: Option<EnrolRow> = sqlx::query_as(

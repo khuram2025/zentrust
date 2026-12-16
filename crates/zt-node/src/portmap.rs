@@ -260,6 +260,24 @@ fn parse_route_print(text: &str) -> Option<Ipv4Addr> {
     })
 }
 
+/// A UDP socket for talking to the router. On Linux it carries the node's
+/// firewall mark, so exit routing keeps it on the local network and the
+/// LAN lockdown lets it through.
+async fn marked_udp() -> std::io::Result<UdpSocket> {
+    let s = UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0)).await?;
+    #[cfg(target_os = "linux")]
+    let _ = socket2::SockRef::from(&s).set_mark(crate::os::FWMARK);
+    Ok(s)
+}
+
+/// A TCP connection to the router, marked like [`marked_udp`].
+async fn marked_tcp(host: SocketAddrV4) -> std::io::Result<TcpStream> {
+    let s = tokio::net::TcpSocket::new_v4()?;
+    #[cfg(target_os = "linux")]
+    let _ = socket2::SockRef::from(&s).set_mark(crate::os::FWMARK);
+    s.connect(host.into()).await
+}
+
 // ---- PCP and NAT-PMP --------------------------------------------------------
 
 /// Sends `req` to the router and returns the first answer `ok` accepts,
@@ -271,7 +289,7 @@ async fn ask(
     tries: u32,
     ok: impl Fn(&[u8]) -> bool,
 ) -> Result<(Vec<u8>, Ipv4Addr)> {
-    let sock = UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0)).await?;
+    let sock = marked_udp().await?;
     sock.connect((gw, PCP_PORT)).await?;
     let local = match sock.local_addr()? {
         SocketAddr::V4(a) => *a.ip(),
@@ -343,7 +361,7 @@ async fn pcp_map(
 ) -> Result<Mapping> {
     // the client address must be the one the router sees, so it is filled in
     // per socket: send once to learn it, then the real request
-    let probe = UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0)).await?;
+    let probe = marked_udp().await?;
     probe.connect((gw, PCP_PORT)).await?;
     let client = match probe.local_addr()? {
         SocketAddr::V4(a) => *a.ip(),
@@ -374,7 +392,11 @@ fn natpmp_request(port: u16, want: u16, lifetime: u32) -> [u8; 12] {
 }
 
 fn natpmp_result(b: &[u8]) -> Result<()> {
-    match u16::from_be_bytes([b[2], b[3]]) {
+    // callers check the length first; this parser stays total on its own
+    let Some(&[hi, lo]) = b.get(2..4) else {
+        bail!("short NAT-PMP answer");
+    };
+    match u16::from_be_bytes([hi, lo]) {
         0 => Ok(()),
         c => bail!("NAT-PMP result code {c}"),
     }
@@ -442,7 +464,7 @@ async fn upnp_map(port: u16, want: u16, igd: &mut Option<Igd>) -> Result<Mapping
 
 /// Finds the router with SSDP and reads its description.
 async fn discover() -> Result<Igd> {
-    let sock = UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0)).await?;
+    let sock = marked_udp().await?;
     let search = "M-SEARCH * HTTP/1.1\r\nHOST: 239.255.255.250:1900\r\nMAN: \"ssdp:discover\"\r\nMX: 2\r\nST: urn:schemas-upnp-org:device:InternetGatewayDevice:1\r\n\r\n";
     sock.send_to(search.as_bytes(), SSDP).await?;
     let mut buf = [0u8; 2048];
@@ -641,7 +663,7 @@ async fn http(
     body: &[u8],
 ) -> Result<(u16, String)> {
     let exchange = async {
-        let mut s = TcpStream::connect(host).await?;
+        let mut s = marked_tcp(host).await?;
         let mut req = format!(
             "{method} {path} HTTP/1.0\r\nHost: {host}\r\nConnection: close\r\nContent-Length: {}\r\n",
             body.len()
@@ -780,5 +802,76 @@ mod tests {
         assert!(usable(Ipv4Addr::new(192, 168, 0, 2))); // double NAT: still a candidate
         assert!(!usable(Ipv4Addr::new(100, 64, 1, 1)));
         assert!(!usable(Ipv4Addr::UNSPECIFIED));
+    }
+
+    /// Router answers come from any host on the local network, so every
+    /// parser must refuse, never panic on, malformed and hostile input.
+    #[test]
+    fn router_answers_survive_malformed_input() {
+        let mut seed = 0x2545_f491_4f6c_dd1du64;
+        let mut next = move || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+        let nonce = [7u8; 12];
+        for _ in 0..20_000 {
+            let len = (next() % 80) as usize;
+            let mut b: Vec<u8> = (0..len).map(|_| next() as u8).collect();
+            if b.len() >= 2 && next() % 2 == 0 {
+                b[0] = 2;
+                b[1] = 0x81;
+            }
+            let _ = pcp_response(&b, nonce, 41641);
+            let _ = natpmp_result(&b);
+        }
+        let xml = "<root><device><serviceList><service><serviceType>urn:schemas-upnp-org:service:WANIPConnection:1</serviceType><controlURL>/ctl/IPConn</controlURL></service></serviceList></device></root>";
+        let alphabet = [
+            '<',
+            '>',
+            '/',
+            ':',
+            ' ',
+            'a',
+            '\u{e9}',
+            '\u{1F600}',
+            '"',
+            '\n',
+        ];
+        for _ in 0..5_000 {
+            let mut t: Vec<char> = xml.chars().collect();
+            for _ in 0..(next() % 6) {
+                let i = (next() as usize) % t.len();
+                match next() % 3 {
+                    0 => {
+                        t.remove(i);
+                    }
+                    1 => t.insert(i, alphabet[(next() as usize) % alphabet.len()]),
+                    _ => t.truncate(i),
+                }
+                if t.is_empty() {
+                    break;
+                }
+            }
+            let t: String = t.into_iter().collect();
+            let _ = find_service(&t);
+            let _ = tag(&t, "controlURL");
+            let _ = header(&t, "location");
+            let _ = split_url(&t);
+        }
+        for url in [
+            "http://",
+            "http://:80/x",
+            "http://10.0.0.1:99999/",
+            "http://10.0.0.1:/",
+            "http://8.8.8.8/root.xml",
+            "http://[fe80::1]/x",
+            "http://10.0.0.1\u{e9}:80/",
+        ] {
+            assert!(split_url(url).is_none(), "{url}");
+        }
+        assert!(tag("<a>", "a").is_none());
+        assert!(tag("<a", "a").is_none());
     }
 }
