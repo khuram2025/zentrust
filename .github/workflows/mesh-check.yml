@@ -31,12 +31,14 @@ concurrency:
   cancel-in-progress: true
 
 env:
-  # CI run 217: 0.0.17, the build verified for the pilot
-  RUN: ${{ inputs.run || '49858371664' }}
+  # CI run 49926445707: 0.0.19 (PR #65 build, a9fd5c1), the tested candidate.
+  # The 0.0.17 baseline was CI run 217 (49858371664).
+  RUN: ${{ inputs.run || '49926445707' }}
+  PIN_RUN: '49926445707'
   PINNED: >-
-    fa6a6cc41a76c677d20a9e32086db9f44df66f823b7e89dd3c95cfacb71b9300
-    136edd153654297f6d341b594db50687afb8c7f18751238734cb84c6f6a782b1
-    01dcd44ebdd6b3069213299befcf100ca52478f689b113945eb3f33b9d2bfd46
+    c78b59bd352f57fa363a1103ed0bd8488f125d366ae96ec99fb2616e5b6415ef
+    7c37926f9ed5a59d82528a8f0553e56f2c213074cf3343b5a10da14ea64f0cac
+    1aa346a2684d1062f8595ba8b700ecc5ad9fceceea70279f07a41cc502f06ff5
 
 jobs:
   linux:
@@ -59,7 +61,7 @@ jobs:
           find pkg -type f \( -name '*.deb' -o -name '*.msi' \) -print0 | xargs -0 sha256sum | tr -d '\\*' >sums.txt
           while read -r h f; do
             echo "::notice title=${f##*/}::$h"
-            if [[ $RUN == 49858371664 && " $PINNED " != *"$h"* ]]; then echo "::error::$f is not the pinned 0.0.17 file"; exit 1; fi
+            if [[ $RUN == "$PIN_RUN" && " $PINNED " != *"$h"* ]]; then echo "::error::$f is not the pinned 0.0.19 file"; exit 1; fi
           done <sums.txt
       - name: full mesh
         run: sudo ZT_LAB_SCRIPT=mesh3.py lab/ci/upgrade-check.sh pkg pkg out

@@ -201,6 +201,12 @@ push clients onto relay over TLS, and direct paths take about 50 to 73 s to
 return after a client changes network. See
 [results/2026-12-16-mesh-0.0.17.md](results/2026-12-16-mesh-0.0.17.md).
 
+0.0.19 (PR #65) fixes answers lost on Windows when a request body arrived
+after the headers (0.0.17 lost 24 to 27 of 300 in the lab; 0.0.19 lost none).
+Its PR build passed the mesh with five Windows copies, upgrades from 0.0.1
+and 0.0.17 with rollback, and the unattended install. See
+[results/2026-12-16-0.0.19.md](results/2026-12-16-0.0.19.md).
+
 Deferred by the owner on 2026-12-16 (not being worked on; the existing code
 stays):
 
