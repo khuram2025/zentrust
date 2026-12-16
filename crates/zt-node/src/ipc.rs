@@ -9,10 +9,14 @@
 //!   server also checks the peer's credentials and refuses anyone who is
 //!   neither root, nor the node's own user, nor in that group. The group is
 //!   deliberately not `zentrust`, the controller's service account.
-//! - Windows: a named pipe that refuses remote clients. Its default access
-//!   list gives write access only to SYSTEM, Administrators and the owner;
-//!   other users can at most open it for reading, and the server answers
-//!   nothing until it has read a request.
+//! - Windows: a named pipe that refuses remote clients. SYSTEM and
+//!   Administrators have full access; users signed in at the computer
+//!   (Interactive) may read and send requests, so an unprivileged tray app
+//!   can show the status, but may not create pipe instances of their own.
+//!   The client checks that the pipe is served by the service (SYSTEM) or
+//!   its own account before trusting an answer (`zt_winsys::pipe`).
+//! - Requests that change anything must check the caller's identity first;
+//!   on Windows any signed-in user can send a request.
 //! - Requests are one JSON line (at most 4 KiB, 5 s to arrive); answers are
 //!   one JSON line. Only read-only requests exist so far.
 
@@ -156,17 +160,17 @@ fn in_group(c: &tokio::net::unix::UCred, gid: u32) -> bool {
 pub async fn serve(path: &std::path::Path, status: watch::Receiver<Status>) -> Result<()> {
     use tokio::net::windows::named_pipe::ServerOptions;
     let name = path.as_os_str();
-    let mut server = ServerOptions::new()
-        .first_pipe_instance(true)
-        .reject_remote_clients(true)
-        .create(name)
-        .with_context(|| format!("creating pipe {}", path.display()))?;
+    let mut server = zt_winsys::pipe::create(
+        ServerOptions::new()
+            .first_pipe_instance(true)
+            .reject_remote_clients(true),
+        name,
+    )
+    .with_context(|| format!("creating pipe {}", path.display()))?;
     loop {
         server.connect().await?;
         let client = server;
-        server = ServerOptions::new()
-            .reject_remote_clients(true)
-            .create(name)?;
+        server = zt_winsys::pipe::create(ServerOptions::new().reject_remote_clients(true), name)?;
         let status = status.clone();
         tokio::spawn(async move { handle(client, &status).await });
     }
@@ -181,14 +185,12 @@ pub async fn request(path: &std::path::Path, req: &Request) -> Result<Reply> {
         .await
         .with_context(|| format!("connecting to {} (is the node running, and are you root or in group zentrust-users?)", path.display()))?;
     #[cfg(windows)]
-    let mut s = tokio::net::windows::named_pipe::ClientOptions::new()
-        .open(path.as_os_str())
-        .with_context(|| {
-            format!(
-                "opening {} (is the node running, and are you an administrator?)",
-                path.display()
-            )
-        })?;
+    let mut s = zt_winsys::pipe::open(path.as_os_str()).with_context(|| {
+        format!(
+            "opening {} (is the ZenTrust service running, and are you signed in at this computer?)",
+            path.display()
+        )
+    })?;
     s.write_all(&line).await?;
     let mut out = String::new();
     tokio::time::timeout(

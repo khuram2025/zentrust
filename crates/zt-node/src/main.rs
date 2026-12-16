@@ -593,7 +593,9 @@ async fn cli(args: Args) -> Result<()> {
                     return Ok(());
                 }
                 Ok(Reply::Error(e)) => anyhow::bail!("the node refused: {e}"),
-                Err(e) => warn!(error = %e, "control socket; reading the status file instead"),
+                Err(e) => {
+                    warn!(error = %format!("{e:#}"), "control socket; reading the status file instead")
+                }
             }
             let p = args.state_dir.join("status.json");
             let s = std::fs::read_to_string(&p)
