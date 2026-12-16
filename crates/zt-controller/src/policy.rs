@@ -17,7 +17,7 @@ use crate::db::{DeviceRow, PostureRow, Snapshot};
 use std::collections::{BTreeMap, BTreeSet};
 use uuid::Uuid;
 use zt_policy::{Device, Ipv4Net, Rule};
-use zt_wire::control::{CheckKind, DnsRecord, PostureCheck, PostureResult};
+use zt_wire::control::{CheckKind, DnsRecord, Lockdown, PostureCheck, PostureResult};
 use zt_wire::update::compare_versions;
 
 /// Policy inputs at one moment.
@@ -242,6 +242,37 @@ pub fn build(snap: &Snapshot, posture_interval: u64, online: &BTreeSet<Uuid>, no
     }
 }
 
+/// Checks lockdown selectors from the settings: device selectors only
+/// (`net:` names networks, which cannot lock anything down).
+pub fn check_lockdown_selectors(list: &[String]) -> Result<(), String> {
+    if list.len() > 64 {
+        return Err("at most 64 lockdown selectors".into());
+    }
+    for s in list {
+        if matches!(
+            s.parse::<zt_policy::Selector>()?,
+            zt_policy::Selector::Net(_)
+        ) {
+            return Err(format!("{s:?}: lockdown applies to devices, not networks"));
+        }
+    }
+    Ok(())
+}
+
+/// The lockdown the settings require of a device, if any.
+pub fn lockdown_for(settings: &crate::db::Settings, dev: &Device) -> Option<Lockdown> {
+    let hit = |list: &[String]| {
+        list.iter()
+            .filter_map(|s| s.parse::<zt_policy::Selector>().ok())
+            .any(|s| s.matches(dev))
+    };
+    let l = Lockdown {
+        lan: hit(&settings.lockdown_lan),
+        kill_switch: hit(&settings.lockdown_kill_switch),
+    };
+    (l != Lockdown::default()).then_some(l)
+}
+
 fn label(name: &str) -> String {
     let mut out = String::new();
     for c in name.chars() {
@@ -302,6 +333,41 @@ pub fn dns_records(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn lockdown_by_selector() {
+        let settings = crate::db::Settings {
+            lockdown_lan: vec!["group:contractors".into(), "tag:kiosk".into()],
+            lockdown_kill_switch: vec!["*".into()],
+            ..Default::default()
+        };
+        let contractor = Device {
+            groups: ["contractors".to_string()].into(),
+            ..Default::default()
+        };
+        assert_eq!(
+            lockdown_for(&settings, &contractor),
+            Some(Lockdown {
+                lan: true,
+                kill_switch: true
+            })
+        );
+        let other = Device::default();
+        assert_eq!(
+            lockdown_for(&settings, &other),
+            Some(Lockdown {
+                lan: false,
+                kill_switch: true
+            })
+        );
+        assert_eq!(
+            lockdown_for(&crate::db::Settings::default(), &contractor),
+            None
+        );
+        assert!(check_lockdown_selectors(&["net:10.0.0.0/8".into()]).is_err());
+        assert!(check_lockdown_selectors(&["group:".into()]).is_err());
+        assert!(check_lockdown_selectors(&["*".into(), "tag:kiosk".into()]).is_ok());
+    }
 
     #[test]
     fn labels() {

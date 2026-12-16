@@ -452,6 +452,7 @@ async fn expired_map_fails_closed() {
         dns: None,
         update: None,
         lock: vec![],
+        lockdown: None,
     };
     h.control.send(Update::Map(Box::new(map))).await.unwrap();
     wait_status(&h, "map applied", |s| {
