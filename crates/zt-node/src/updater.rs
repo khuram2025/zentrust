@@ -252,7 +252,7 @@ mod tests {
                 product: PRODUCT.into(),
                 platform: this_platform(),
                 version: version.into(),
-                kind: Kind::Deb,
+                kind: zt_wire::update::kind_for(&this_platform()).expect("a supported platform"),
                 file_name: "../../etc/evil".into(),
                 sha256: zt_wire::update::hex(&sha2::Sha256::digest(data)),
                 size: data.len() as u64,
