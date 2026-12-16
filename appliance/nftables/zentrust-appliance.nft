@@ -46,6 +46,10 @@ table inet zentrust_host {
   }
 }
 
+# Local additions, such as the warm standby pair's rules that
+# appliance/standby/allow-peer.sh writes. Nothing there by default.
+include "/etc/zentrust/nftables.d/*.nft"
+
 # Devices on networks that allow only HTTPS reach the device listener
 # (8443) on 443 too: enrolment, the control channel and the relay over TLS.
 table inet zentrust_devices_443 {

@@ -135,7 +135,11 @@ NFT
   fi
   if [ -d /run/systemd/system ]; then
     systemctl daemon-reload
-    systemctl enable zentrust-controller.service >/dev/null
+    # enabled on the first install only: an upgrade keeps the choice, so a
+    # warm standby's controller stays disabled (appliance/standby)
+    if [ -z "$2" ]; then
+      systemctl enable zentrust-controller.service >/dev/null
+    fi
     # restart on upgrade; a fresh install starts once configured (install.sh)
     if systemctl is-active -q zentrust-controller.service; then
       systemctl restart zentrust-controller.service
