@@ -4,8 +4,13 @@
 CI run (165, at the docs-only merge 4a92099) failed the installed Windows
 service test: "the required LAN lockdown let a program reach
 192.168.77.1:9" (`crates/zt-node/tests/windows_service.rs:830`, job
-153456704663). The same code passed in run 163. 0.0.10 stays on hold until
-that is resolved and repeated Windows runs are clean.
+153456704663). The same code passed in runs 161, 163 and 164, so it is
+intermittent. The likely cause is in the client code shared by Linux and
+Windows since #42: the status lists a lockdown the map requires before the
+filters are in place, and a failed install is not retried. This 0.0.10
+contains that issue and is **on hold**. The fix ships as a new version
+(0.0.11), with repeated clean Windows runs and the Linux acceptance before
+it is recorded.
 
 Upgrade check with the exact CI packages, nothing rebuilt
 (`.github/workflows/upgrade-check.yml`, dispatched on main with
