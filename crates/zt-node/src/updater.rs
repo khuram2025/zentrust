@@ -68,6 +68,7 @@ fn file_path(dir: &Path, m: &Manifest) -> PathBuf {
         Kind::Deb => "deb",
         Kind::Msi => "msi",
         Kind::Pkg => "pkg",
+        Kind::Rpm => "rpm",
     };
     dir.join(format!("zentrust-{}.{ext}", m.sha256))
 }
@@ -297,6 +298,17 @@ fn install(m: &Manifest, file: &Path) -> Result<()> {
                 "install".into(),
                 "-y".into(),
                 "--no-install-recommends".into(),
+                path,
+            ],
+        ),
+        // dnf checks the package's dependencies; the file itself was
+        // verified above
+        Kind::Rpm => (
+            "dnf",
+            vec![
+                "install".into(),
+                "-y".into(),
+                "--setopt=install_weak_deps=False".into(),
                 path,
             ],
         ),
