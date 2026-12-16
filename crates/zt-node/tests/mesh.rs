@@ -960,6 +960,7 @@ async fn signed_client_update_is_offered_and_staged() {
         Kind::Deb => "deb",
         Kind::Msi => "msi",
         Kind::Pkg => "pkg",
+        Kind::Rpm => "rpm",
     };
     let package = format!("pretend this is zentrust-node_9.0.0.{ext}").into_bytes();
     let manifest = |version: &str| Manifest {
