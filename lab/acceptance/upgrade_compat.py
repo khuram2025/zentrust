@@ -162,6 +162,8 @@ def baseline():
 def upgrade_appliance():
     before = ctx["before_upgrade"]
     old = ctl_version()
+    # 0.0.1 has no 443 redirect; from 0.0.3 the installer or package has it
+    had_443 = A.appliance("sudo nft list table inet zentrust_devices_443", check=False).returncode == 0
     new, secs = install_controller("next")
     kept = same_identity(before, identity())
     states = A.appliance("systemctl is-active zentrust-controller postgresql nftables apparmor auditd zentrust-backup.timer", check=False).stdout.split()
@@ -173,10 +175,11 @@ def upgrade_appliance():
     if profile != "enforce":
         raise RuntimeError(f"zt-controller AppArmor profile is {profile} after the upgrade")
     if A.appliance("sudo nft list table inet zentrust_devices_443", check=False).returncode != 0:
-        raise RuntimeError("the upgrade did not add the 443 redirect to the appliance firewall")
+        raise RuntimeError("no 443 redirect on the appliance firewall after the upgrade")
     t = A.wait("old clients a and b talk", lambda: A.pings("a", "b", 1), 90, 2)
     return {"appliance": f"{old} -> {new}", "back_after_seconds": secs, **kept,
-            "firewall": "443 redirect added by the package, SSH session kept", "old_clients_talk_after_seconds": t}
+            "firewall": ("443 redirect kept" if had_443 else "443 redirect added by the package") + ", SSH session kept",
+            "old_clients_talk_after_seconds": t}
 
 
 @step("compatibility: BASE clients on the NEXT controller, direct and UDP relay", kind="simulated")
@@ -252,7 +255,13 @@ def tls_relay_no_udp():
         A.wait("relay path a->b", lambda: A.path_to("a", "b").startswith("relay"), 30)
         both_ways("a", "b")
         c_state = A.status("c")
-        c_note = f"BASE client c (same network) has no relay over TLS: state {c_state.get('state')}, relay transport {c_state.get('relay_transport') or 'n/a'}"
+        # 0.0.1 has no relay over TLS (and reports no transport); 0.0.3 has
+        if c_state.get("relay_transport"):
+            c_note = (f"BASE client c ({node_version('c')}, same network) also relays over TLS: "
+                      f"state {c_state.get('state')}, relay transport {c_state.get('relay_transport')}")
+        else:
+            c_note = (f"BASE client c ({node_version('c')}, same network) has no relay over TLS: "
+                      f"state {c_state.get('state')}, relay transport n/a")
     finally:
         unrestrict("udp")
     t2 = A.wait("a back on UDP", lambda: transport("a") == "udp", 90)
