@@ -623,8 +623,10 @@ async fn installed_service_carries_traffic_through_wintun() {
     println!("{out}");
     // the impostor gives the name up when it ends
     eventually("the impostor's pipe gone", 30, || {
-        let (ok, out) = powershell("Test-Path '\\\\.\\pipe\\zentrust-node'");
-        (ok && out.trim() == "False", out)
+        let (ok, out) = powershell(
+            "@([System.IO.Directory]::GetFiles('\\\\.\\pipe\\') | Where-Object { $_ -like '*\\zentrust-node' }).Count",
+        );
+        (ok && out.trim() == "0", out)
     })
     .await;
     let _ = powershell(&format!(

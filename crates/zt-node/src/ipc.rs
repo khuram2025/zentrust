@@ -26,9 +26,7 @@ use serde::{Deserialize, Serialize};
 use std::time::Duration;
 use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader};
 use tokio::sync::watch;
-use tracing::debug;
-#[cfg(unix)]
-use tracing::warn;
+use tracing::{debug, warn};
 
 /// Local users in this group may query the node.
 #[cfg(unix)]
@@ -161,7 +159,8 @@ pub async fn serve(path: &std::path::Path, status: watch::Receiver<Status>) -> R
     use tokio::net::windows::named_pipe::ServerOptions;
     let name = path.as_os_str();
     // Someone else may hold the name (a program that created it while the
-    // service was stopped): keep trying, so the pipe comes back once it goes.
+    // service was stopped; Windows answers access denied or pipe busy): keep
+    // trying, so the pipe comes back once it goes.
     let mut warned = false;
     let mut server = loop {
         match zt_winsys::pipe::create(
@@ -171,15 +170,12 @@ pub async fn serve(path: &std::path::Path, status: watch::Receiver<Status>) -> R
             name,
         ) {
             Ok(s) => break s,
-            Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => {
+            Err(e) => {
                 if !warned {
-                    tracing::warn!(pipe = %path.display(), "another program holds the control pipe; retrying until it is free");
+                    warn!(pipe = %path.display(), error = %e, "cannot create the control pipe (another program may hold it); retrying");
                     warned = true;
                 }
                 tokio::time::sleep(Duration::from_secs(2)).await;
-            }
-            Err(e) => {
-                return Err(e).with_context(|| format!("creating pipe {}", path.display()));
             }
         }
     };
