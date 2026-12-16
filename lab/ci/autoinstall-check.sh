@@ -76,9 +76,10 @@ adminpass=$(openssl rand -hex 16)
 printf '%s' "$adminpass" >"$secrets/admin.pw"
 hash=$(openssl passwd -6 -stdin <"$secrets/admin.pw")
 mkdir -p "$work/seed"
-sed -e "s#DISK_PASSPHRASE#$diskpass#g" -e "s#ADMIN_SSH_KEY#$(cat "$secrets/key.pub")#" -e "s#\"ADMIN_HASH\"#'$hash'#" \
+# only the values, not the comments that name the placeholders
+sed -e "/^ *#/!s#DISK_PASSPHRASE#$diskpass#g" -e "/^ *#/!s#ADMIN_SSH_KEY#$(cat "$secrets/key.pub")#" -e "/^ *#/!s#\"ADMIN_HASH\"#'$hash'#" \
   "$root/appliance/autoinstall/user-data" >"$secrets/user-data"
-if grep -qE 'DISK_PASSPHRASE|ADMIN_SSH_KEY|ADMIN_HASH' "$secrets/user-data"; then echo "a placeholder was not replaced" >&2; exit 1; fi
+if grep -v '^ *#' "$secrets/user-data" | grep -qE 'DISK_PASSPHRASE|ADMIN_SSH_KEY|ADMIN_HASH'; then echo "a placeholder was not replaced" >&2; exit 1; fi
 cp "$root/appliance/autoinstall/meta-data" "$secrets/meta-data"
 cloud-localds "$secrets/seed.iso" "$secrets/user-data" "$secrets/meta-data"
 
