@@ -1453,3 +1453,110 @@ async fn two_person_approval_for_policy_changes() {
     );
     ctl.abort();
 }
+
+/// A raw TLS connection to the admin listener.
+async fn raw_tls(
+    ctl: &zt_controller::Running,
+) -> tokio_rustls::client::TlsStream<tokio::net::TcpStream> {
+    let pin = zt_tls::pin_of(&ctl.app.keys.admin_chain[0]).unwrap();
+    let cfg = rustls::ClientConfig::builder_with_provider(zt_tls::provider())
+        .with_protocol_versions(&[&rustls::version::TLS13])
+        .unwrap()
+        .dangerous()
+        .with_custom_certificate_verifier(zt_tls::PinnedServer::new(pin))
+        .with_no_client_auth();
+    let tcp = tokio::net::TcpStream::connect(ctl.admin_addr)
+        .await
+        .unwrap();
+    tokio_rustls::TlsConnector::from(Arc::new(cfg))
+        .connect("localhost".try_into().unwrap(), tcp)
+        .await
+        .unwrap()
+}
+
+/// A handler that takes no body must not answer before the body is in: if it
+/// did, the connection would close with the body unread and the kernel would
+/// reset it, and a client could lose the answer (lab, Windows: headers and
+/// body in separate TLS records, POST /api/me/totp/begin with "{}").
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_body_is_read_before_the_answer() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let Some(db) = testing::fresh_database().await else {
+        return;
+    };
+    let ctl = testing::controller(db).await;
+    let mut tls = raw_tls(&ctl).await;
+    // logout takes no body; without a session it answers 401
+    tls.write_all(
+        b"POST /api/logout HTTP/1.1\r\nhost: localhost\r\ncontent-type: application/json\r\n\
+          x-zentrust: 1\r\ncontent-length: 2\r\nconnection: close\r\n\r\n",
+    )
+    .await
+    .unwrap();
+    tls.flush().await.unwrap();
+    let mut buf = [0u8; 64];
+    let early =
+        tokio::time::timeout(std::time::Duration::from_millis(500), tls.read(&mut buf)).await;
+    assert!(
+        early.is_err(),
+        "answered before the body arrived: {early:?}"
+    );
+    tls.write_all(b"{}").await.unwrap();
+    tls.flush().await.unwrap();
+    let mut answer = Vec::new();
+    tokio::time::timeout(
+        std::time::Duration::from_secs(10),
+        tls.read_to_end(&mut answer),
+    )
+    .await
+    .expect("an answer")
+    .expect("read");
+    let text = String::from_utf8_lossy(&answer);
+    assert!(text.starts_with("HTTP/1.1 401"), "{text}");
+
+    // a body over the limit is refused, not handed on. The client writes and
+    // reads at the same time: the answer can come before the last byte goes.
+    let tls = raw_tls(&ctl).await;
+    let (mut rx, mut tx) = tokio::io::split(tls);
+    let big = zt_controller::server::MAX_BODY + 1;
+    let writer = tokio::spawn(async move {
+        let head = format!(
+            "POST /api/logout HTTP/1.1\r\nhost: localhost\r\ncontent-type: application/json\r\n\
+             x-zentrust: 1\r\ncontent-length: {big}\r\nconnection: close\r\n\r\n"
+        );
+        let _ = tx.write_all(head.as_bytes()).await;
+        let _ = tx.write_all(&vec![b' '; big]).await;
+        let _ = tx.flush().await;
+        tx
+    });
+    let mut answer = Vec::new();
+    let _ = tokio::time::timeout(
+        std::time::Duration::from_secs(30),
+        rx.read_to_end(&mut answer),
+    )
+    .await;
+    let _ = writer.await;
+    let text = String::from_utf8_lossy(&answer);
+    assert!(text.starts_with("HTTP/1.1 413"), "{text}");
+
+    // a body that never comes: 408 once BODY_TIMEOUT has passed, before any
+    // handler runs
+    let mut tls = raw_tls(&ctl).await;
+    tls.write_all(
+        b"POST /api/logout HTTP/1.1\r\nhost: localhost\r\ncontent-type: application/json\r\n\
+          x-zentrust: 1\r\ncontent-length: 2\r\nconnection: close\r\n\r\n",
+    )
+    .await
+    .unwrap();
+    tls.flush().await.unwrap();
+    let t0 = std::time::Instant::now();
+    let mut answer = Vec::new();
+    let wait = zt_controller::server::BODY_TIMEOUT + std::time::Duration::from_secs(10);
+    let _ = tokio::time::timeout(wait, tls.read_to_end(&mut answer)).await;
+    let text = String::from_utf8_lossy(&answer);
+    assert!(text.starts_with("HTTP/1.1 408"), "{text}");
+    assert!(
+        t0.elapsed() >= zt_controller::server::BODY_TIMEOUT - std::time::Duration::from_secs(1)
+    );
+    ctl.abort();
+}
