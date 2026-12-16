@@ -1,0 +1,353 @@
+//! The Windows client end to end, as installed: the MSI's `ZenTrust`
+//! service enrols with a real controller and carries traffic through
+//! Wintun. The test drives Windows' own tools (`ping`, the system resolver,
+//! the route table) against a peer that lives in this process, so every
+//! packet crosses the Windows network stack, the Wintun adapter, the node's
+//! filter and WireGuard.
+//!
+//! Destructive for the machine it runs on and needs an administrator, so it
+//! is ignored by default. CI runs it on a disposable runner right after
+//! installing the MSI with `ZT_SERVICE_ARGS="--tpm software up
+//! --windows-service"`:
+//!
+//! ```text
+//! cargo test -p zt-node --test windows_service -- --ignored --nocapture
+//! ```
+//!
+//! Needs `ZT_TEST_DATABASE_URL` (see `zt_controller::testing`) and an
+//! installed service that is not enrolled yet. `ZT_NODE_EXE` overrides the
+//! installed `zt-node.exe`.
+#![cfg(windows)]
+
+use std::net::{IpAddr, Ipv4Addr};
+use std::path::PathBuf;
+use std::process::Command;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+use tokio::time::sleep;
+use zt_controller::testing;
+use zt_node::control::{self, Enrolment};
+use zt_node::keys::DeviceKeys;
+use zt_node::node::{self, NodeConfig};
+use zt_wire::control::EnrolMethod;
+
+const STATE: &str = r"C:\ProgramData\ZenTrust";
+
+fn exe() -> PathBuf {
+    std::env::var_os("ZT_NODE_EXE")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(r"C:\Program Files\ZenTrust\zt-node.exe"))
+}
+
+fn logs() {
+    let _ = tracing_subscriber::fmt()
+        .with_env_filter(tracing_subscriber::EnvFilter::from_default_env())
+        .with_test_writer()
+        .try_init();
+}
+
+/// Runs a command and returns whether it succeeded, with its output.
+fn run(program: &str, args: &[&str]) -> (bool, String) {
+    match Command::new(program).args(args).output() {
+        Ok(o) => (
+            o.status.success(),
+            format!(
+                "{}{}",
+                String::from_utf8_lossy(&o.stdout),
+                String::from_utf8_lossy(&o.stderr)
+            ),
+        ),
+        Err(e) => (false, format!("could not run {program}: {e}")),
+    }
+}
+
+fn powershell(script: &str) -> (bool, String) {
+    run(
+        "powershell",
+        &["-NoProfile", "-NonInteractive", "-Command", script],
+    )
+}
+
+/// Retries `f` for up to `secs` seconds; panics with `what` and the last
+/// output (and the service log) if it never succeeds.
+async fn eventually(what: &str, secs: u64, mut f: impl FnMut() -> (bool, String)) -> String {
+    let deadline = Instant::now() + Duration::from_secs(secs);
+    let mut last = String::new();
+    while Instant::now() < deadline {
+        let (ok, out) = f();
+        if ok {
+            return out;
+        }
+        last = out;
+        sleep(Duration::from_millis(500)).await;
+    }
+    panic!(
+        "never saw: {what}\nlast output:\n{last}\nservice log (tail):\n{}",
+        service_log()
+    );
+}
+
+fn service_log() -> String {
+    let log = std::fs::read_to_string(PathBuf::from(STATE).join("node.log")).unwrap_or_default();
+    let lines: Vec<&str> = log.lines().collect();
+    lines[lines.len().saturating_sub(60)..].join("\n")
+}
+
+fn checksum(data: &[u8]) -> u16 {
+    let mut sum = 0u32;
+    for c in data.chunks(2) {
+        let w = if c.len() == 2 {
+            u16::from_be_bytes([c[0], c[1]])
+        } else {
+            u16::from_be_bytes([c[0], 0])
+        };
+        sum += u32::from(w);
+    }
+    while sum > 0xffff {
+        sum = (sum & 0xffff) + (sum >> 16);
+    }
+    !(sum as u16)
+}
+
+/// The echo reply to an IPv4 ICMP echo request, with valid checksums (the
+/// Windows stack checks them).
+fn echo_reply(req: &[u8]) -> Option<Vec<u8>> {
+    if req.len() < 28 || req[0] >> 4 != 4 || req[9] != 1 {
+        return None;
+    }
+    let ihl = usize::from(req[0] & 0x0f) * 4;
+    if req.len() < ihl + 8 || req[ihl] != 8 {
+        return None;
+    }
+    let mut p = req.to_vec();
+    p.copy_within(12..16, 16);
+    p[12..16].copy_from_slice(&req[16..20]);
+    p[8] = 64;
+    p[10..12].copy_from_slice(&[0, 0]);
+    let c = checksum(&p[..ihl]);
+    p[10..12].copy_from_slice(&c.to_be_bytes());
+    p[ihl] = 0;
+    p[ihl + 2..ihl + 4].copy_from_slice(&[0, 0]);
+    let c = checksum(&p[ihl..]);
+    p[ihl + 2..ihl + 4].copy_from_slice(&c.to_be_bytes());
+    Some(p)
+}
+
+/// Joins an in-process peer that answers every ping it is sent, and
+/// records the destinations it saw.
+async fn responder(
+    ctl: &zt_controller::Running,
+    name: &str,
+    key: &str,
+    routes: Vec<zt_policy::Ipv4Net>,
+) -> (Enrolment, Arc<Mutex<Vec<Ipv4Addr>>>) {
+    let keys = DeviceKeys::generate();
+    let url = format!("https://localhost:{}", ctl.device_addr.port());
+    let enr = control::enrol(
+        &url,
+        &ctl.app.keys.pin,
+        &keys,
+        name,
+        "test",
+        EnrolMethod::SetupKey { key: key.into() },
+        |_| {},
+    )
+    .await
+    .expect("enrolment");
+    let mut h = node::spawn(NodeConfig {
+        name: name.into(),
+        listen: "0.0.0.0:0".parse().unwrap(),
+        wg_secret: keys.wg_secret,
+        disco_secret: keys.disco_secret,
+        advertise_local: true,
+        relay_only: false,
+        edge_udp_blocked: false,
+        status_file: None,
+        lock_file: None,
+        exit_node: None,
+        port_mapping: zt_node::portmap::PortMapping::Off,
+        lockdown: Vec::new(),
+    })
+    .await
+    .unwrap();
+    tokio::spawn(control::relay_stream(
+        enr.clone(),
+        keys.identity_secret,
+        h.want_stream.clone(),
+        h.stream.clone(),
+    ));
+    tokio::spawn(control::run(
+        enr.clone(),
+        keys.identity_secret,
+        h.candidates.clone(),
+        h.control.clone(),
+        None,
+        routes,
+        None,
+    ));
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let seen2 = seen.clone();
+    let from_os = h.from_os.clone();
+    tokio::spawn(async move {
+        while let Some(pkt) = h.to_os.recv().await {
+            if pkt.len() >= 20 {
+                let dst = Ipv4Addr::new(pkt[16], pkt[17], pkt[18], pkt[19]);
+                seen2.lock().unwrap().push(dst);
+            }
+            if let Some(reply) = echo_reply(&pkt) {
+                let _ = from_os.send(reply).await;
+            }
+        }
+    });
+    (enr, seen)
+}
+
+async fn sql(ctl: &zt_controller::Running, q: &str) {
+    sqlx::query(sqlx::AssertSqlSafe(q.to_string()))
+        .execute(&ctl.app.db)
+        .await
+        .unwrap_or_else(|e| panic!("{q}: {e}"));
+    ctl.app.hub.mark_dirty();
+}
+
+fn node_status() -> (bool, String, Option<zt_node::Status>) {
+    match Command::new(exe()).arg("status").output() {
+        Ok(o) => {
+            let out = String::from_utf8_lossy(&o.stdout).into_owned();
+            let st = serde_json::from_str(&out).ok();
+            let all = format!("{out}{}", String::from_utf8_lossy(&o.stderr));
+            (o.status.success(), all, st)
+        }
+        Err(e) => (false, e.to_string(), None),
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "changes the machine: needs the installed MSI and an administrator (CI only)"]
+async fn installed_service_carries_traffic_through_wintun() {
+    logs();
+    assert!(
+        !PathBuf::from(STATE).join("enrolment.json").exists(),
+        "the installed service is already enrolled; this test needs a fresh install"
+    );
+    let db = testing::fresh_database()
+        .await
+        .expect("ZT_TEST_DATABASE_URL must be set");
+    let ctl = testing::controller(db).await;
+    let wk = testing::setup_key(&ctl.app, &["win"], true).await;
+    let gk = testing::setup_key(&ctl.app, &["gw"], true).await;
+    let lan: zt_policy::Ipv4Net = "10.77.0.0/24".parse().unwrap();
+    testing::add_rule(&ctl.app, &["tag:win"], &["tag:gw"], &["icmp"]).await;
+    testing::add_rule(&ctl.app, &["tag:win"], &["net:10.77.0.0/24"], &["icmp"]).await;
+    let (gw, seen) = responder(&ctl, "gw", &gk, vec![lan]).await;
+    sql(
+        &ctl,
+        &format!(
+            "UPDATE devices SET approved_routes = '{{10.77.0.0/24}}' WHERE id = '{}'",
+            gw.device_id
+        ),
+    )
+    .await;
+
+    // 1. enrol the installed service's device with the CLI, as an admin would
+    let url = format!("https://localhost:{}", ctl.device_addr.port());
+    let exe = exe();
+    let (ok, out) = run(
+        exe.to_str().unwrap(),
+        &[
+            "--tpm",
+            "software",
+            "enrol",
+            "--controller",
+            &url,
+            "--pin",
+            &ctl.app.keys.pin,
+            "--setup-key",
+            &wk,
+            "--name",
+            "win-e2e",
+        ],
+    );
+    assert!(ok, "enrol failed: {out}");
+    let enr = Enrolment::load(&PathBuf::from(STATE)).expect("enrolment saved");
+    println!("enrolled as {} ({})", enr.overlay_ip, enr.device_id);
+
+    // 2. the service notices the enrolment and joins; `zt-node status`
+    // answers over the named pipe
+    let gw_ip = gw.overlay_ip;
+    eventually("the service up, with gw as a post-quantum peer", 90, || {
+        let (ok, out, st) = node_status();
+        // over the pipe, not the fallback to status.json
+        let good = ok
+            && !out.contains("control socket")
+            && st.as_ref().is_some_and(|s| {
+                s.state == zt_node::MeshState::Up
+                    && s.overlay_ip == Some(enr.overlay_ip)
+                    && s.peers
+                        .iter()
+                        .any(|p| p.name == "gw" && p.overlay_ip == gw_ip && p.post_quantum)
+            });
+        (good, out)
+    })
+    .await;
+
+    // 3. Windows' own ping reaches the peer through Wintun and gets its
+    // reply back
+    let target = gw_ip.to_string();
+    eventually("ping to the peer's mesh address", 30, || {
+        run("ping", &["-n", "1", "-w", "2000", &target])
+    })
+    .await;
+    assert!(seen.lock().unwrap().contains(&gw_ip));
+
+    // 4. the network behind the gateway is routed into the tunnel
+    eventually("a route for 10.77.0.0/24 on the tunnel", 30, || {
+        let (ok, out) = powershell(
+            "(Find-NetRoute -RemoteIPAddress 10.77.0.9 | Select-Object -First 1).InterfaceAlias",
+        );
+        (ok && out.trim() == "zt0", out)
+    })
+    .await;
+    eventually("ping to a host behind the gateway", 30, || {
+        run("ping", &["-n", "1", "-w", "2000", "10.77.0.9"])
+    })
+    .await;
+    assert!(
+        seen.lock()
+            .unwrap()
+            .contains(&"10.77.0.9".parse::<Ipv4Addr>().unwrap())
+    );
+
+    // 5. split DNS: the mesh domain resolves through the node (NRPT)
+    let name = "gw.zt.internal";
+    let out = eventually("the peer's name resolving through the mesh", 30, || {
+        powershell(&format!(
+            "[System.Net.Dns]::GetHostAddresses('{name}') | ForEach-Object {{ $_.IPAddressToString }}"
+        ))
+    })
+    .await;
+    let got: Vec<IpAddr> = out.lines().filter_map(|l| l.trim().parse().ok()).collect();
+    assert_eq!(got, vec![IpAddr::V4(gw_ip)], "{name} resolved to {out}");
+    let (_, nrpt) = powershell(
+        "Get-DnsClientNrptRule | Where-Object Comment -eq 'ZenTrust' | ForEach-Object { $_.Namespace }",
+    );
+    assert!(nrpt.contains(".zt.internal"), "NRPT rule: {nrpt}");
+
+    // 6. stopping the service takes the routes and the NRPT rule away
+    let (ok, out) = powershell("Stop-Service ZenTrust");
+    assert!(ok, "{out}");
+    eventually("the NRPT rule removed", 30, || {
+        let (ok, out) =
+            powershell("@(Get-DnsClientNrptRule | Where-Object Comment -eq 'ZenTrust').Count");
+        (ok && out.trim() == "0", out)
+    })
+    .await;
+    eventually("the tunnel gone from the route table", 30, || {
+        let (ok, out) = powershell(
+            "(Find-NetRoute -RemoteIPAddress 10.77.0.9 | Select-Object -First 1).InterfaceAlias",
+        );
+        (ok && out.trim() != "zt0", out)
+    })
+    .await;
+    ctl.abort();
+}

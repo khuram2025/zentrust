@@ -99,6 +99,7 @@ async fn join_opts(
         lock_file: None,
         exit_node: exit_node.map(str::to_string),
         port_mapping: zt_node::portmap::PortMapping::Off,
+        lockdown: Vec::new(),
     })
     .await
     .unwrap();
@@ -412,6 +413,7 @@ async fn expired_map_fails_closed() {
         lock_file: None,
         exit_node: None,
         port_mapping: zt_node::portmap::PortMapping::Off,
+        lockdown: Vec::new(),
     })
     .await
     .unwrap();
@@ -513,7 +515,9 @@ async fn time_limited_grant_ends_even_without_the_controller() {
     let ctl = testing::controller(db).await;
     let k = testing::setup_key(&ctl.app, &["lab"], true).await;
     let rule = testing::add_rule(&ctl.app, &["tag:lab"], &["tag:lab"], &["icmp"]).await;
-    let until = unix_now() + 6;
+    // long enough for the path to come up on a slow runner (Windows debug
+    // builds take several seconds)
+    let until = unix_now() + 15;
     sql(
         &ctl,
         &format!("UPDATE rules SET valid_until = {until} WHERE id = '{rule}'"),
@@ -598,9 +602,11 @@ async fn posture_gates_access_and_failing_required_checks_quarantine() {
     let ctl = testing::controller(db).await;
     let marker = testing::temp_dir("posture").join("compliant");
     std::fs::write(&marker, b"yes").unwrap();
+    // JSON-encoded: a Windows path has backslashes
+    let spec = serde_json::json!({ "kind": "file", "path": marker }).to_string();
     sql(&ctl, &format!(
-        "INSERT INTO posture_checks (name, spec, required, created_at) VALUES ('marker', '{{\"kind\":\"file\",\"path\":\"{}\"}}', FALSE, 0)",
-        marker.display()
+        "INSERT INTO posture_checks (name, spec, required, created_at) VALUES ('marker', '{}', FALSE, 0)",
+        spec.replace('\'', "''")
     ))
     .await;
     let ck = testing::setup_key(&ctl.app, &["client"], true).await;
@@ -948,13 +954,20 @@ async fn signed_client_update_is_offered_and_staged() {
     })
     .await;
 
-    let package = b"pretend this is zentrust-node_9.0.0.deb".to_vec();
+    // the client only installs its own platform's installer kind
+    let kind = zt_wire::update::kind_for(&this_platform()).expect("a supported platform");
+    let ext = match kind {
+        Kind::Deb => "deb",
+        Kind::Msi => "msi",
+        Kind::Pkg => "pkg",
+    };
+    let package = format!("pretend this is zentrust-node_9.0.0.{ext}").into_bytes();
     let manifest = |version: &str| Manifest {
         product: "zt-node".into(),
         platform: this_platform(),
         version: version.into(),
-        kind: Kind::Deb,
-        file_name: "zentrust-node.deb".into(),
+        kind,
+        file_name: format!("zentrust-node.{ext}"),
         sha256: hex(&sha2::Sha256::digest(&package)),
         size: package.len() as u64,
         released_at: 0,
@@ -996,7 +1009,7 @@ async fn signed_client_update_is_offered_and_staged() {
         staging.join("pending").exists()
     })
     .await;
-    let staged = staging.join(format!("zentrust-{}.deb", m.sha256));
+    let staged = staging.join(format!("zentrust-{}.{ext}", m.sha256));
     assert_eq!(std::fs::read(&staged).unwrap(), package);
 
     // a file altered on the controller is refused by the device

@@ -35,6 +35,17 @@ pub fn this_platform() -> String {
     format!("{}-{}", std::env::consts::OS, std::env::consts::ARCH)
 }
 
+/// The installer kind a platform uses: Debian packages on Linux, Windows
+/// Installer on Windows, installer packages on macOS.
+pub fn kind_for(platform: &str) -> Option<Kind> {
+    match platform.split_once('-')?.0 {
+        "linux" => Some(Kind::Deb),
+        "windows" => Some(Kind::Msi),
+        "macos" => Some(Kind::Pkg),
+        _ => None,
+    }
+}
+
 /// What kind of installer the file is.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -137,7 +148,8 @@ impl SignedManifest {
     }
 
     /// Like [`SignedManifest::verify`], and also checks that the release is
-    /// `product` for `platform` and newer than `current`.
+    /// `product` for `platform`, in that platform's installer kind, and
+    /// newer than `current`.
     pub fn verify_for(
         &self,
         trusted: &[Key32],
@@ -146,7 +158,7 @@ impl SignedManifest {
         current: &str,
     ) -> Result<Manifest, UpdateError> {
         let m = self.verify(trusted)?;
-        if m.product != product || m.platform != platform {
+        if m.product != product || m.platform != platform || kind_for(platform) != Some(m.kind) {
             return Err(UpdateError::WrongTarget(format!(
                 "{} on {}",
                 m.product, m.platform
@@ -254,6 +266,25 @@ mod tests {
             s.verify_for(&trusted, "zt-controller", "linux-x86_64", "0.1.0"),
             Err(UpdateError::WrongTarget(_))
         ));
+        // a release in another platform's installer kind is refused, even
+        // when signed for this platform
+        for kind in [Kind::Msi, Kind::Pkg] {
+            let odd = SignedManifest::sign(&Manifest { kind, ..m.clone() }, &release);
+            assert!(matches!(
+                odd.verify_for(&trusted, "zt-node", "linux-x86_64", "0.1.9"),
+                Err(UpdateError::WrongTarget(_))
+            ));
+        }
+    }
+
+    #[test]
+    fn installer_kind_per_platform() {
+        assert_eq!(kind_for("linux-x86_64"), Some(Kind::Deb));
+        assert_eq!(kind_for("linux-aarch64"), Some(Kind::Deb));
+        assert_eq!(kind_for("windows-x86_64"), Some(Kind::Msi));
+        assert_eq!(kind_for("macos-aarch64"), Some(Kind::Pkg));
+        assert_eq!(kind_for("freebsd-x86_64"), None);
+        assert_eq!(kind_for("linux"), None);
     }
 
     #[test]

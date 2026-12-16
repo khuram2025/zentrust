@@ -558,7 +558,7 @@ async fn login_begin(
     uri: Uri,
     headers: HeaderMap,
 ) -> ApiResult<Json<Value>> {
-    if !app.login_limit.allow(&remote.ip()) {
+    if !app.login_limit.allow_ip(remote.ip()) {
         return Err(ApiError::too_many());
     }
     let (_, rp_id) = relying_party(&app, &headers, &uri).await?;
@@ -589,7 +589,7 @@ async fn login_finish(
     headers: HeaderMap,
     Json(r): Json<LoginFinish>,
 ) -> ApiResult<Response> {
-    if !app.login_limit.allow(&remote.ip()) {
+    if !app.login_limit.allow_ip(remote.ip()) {
         return Err(ApiError::too_many());
     }
     let no = || ApiError::unauthorized("that passkey is not known here");

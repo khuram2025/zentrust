@@ -335,6 +335,122 @@ async fn repeated_failures_lock_the_account() {
     ctl.abort();
 }
 
+/// A code that is not valid now, one step before or one step after.
+fn wrong_code(secret_b32: &str) -> String {
+    let valid: Vec<String> = (-1..=1).map(|o| code(secret_b32, o)).collect();
+    (0..1_000_000)
+        .map(|n| format!("{n:06}"))
+        .find(|c| !valid.contains(c))
+        .unwrap()
+}
+
+/// A session that signed in without MFA (as an SSO sign-in does when the
+/// provider did not do MFA), for a user who has TOTP.
+async fn half_signed_in(ctl: &zt_controller::Running, user: &str) -> Client {
+    use base64::Engine as _;
+    let id: uuid::Uuid = sqlx::query_scalar("SELECT id FROM users WHERE username = $1")
+        .bind(user)
+        .fetch_one(&ctl.app.db)
+        .await
+        .unwrap();
+    let raw = zt_controller::util::random::<32>();
+    let t = zt_controller::util::now();
+    sqlx::query(
+        "INSERT INTO sessions (token_hash, user_id, mfa_ok, created_at, last_seen, expires_at) VALUES ($1, $2, FALSE, $3, $3, $4)",
+    )
+    .bind(auth::sha256(&raw))
+    .bind(id)
+    .bind(t)
+    .bind(t + 3600)
+    .execute(&ctl.app.db)
+    .await
+    .unwrap();
+    let mut c = Client::new(ctl);
+    c.cookie = Some(format!(
+        "zt_session={}",
+        base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(raw)
+    ));
+    c
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn wrong_codes_lock_a_half_finished_sign_in() {
+    let Some(db) = testing::fresh_database().await else {
+        return;
+    };
+    let ctl = testing::controller(db.clone()).await;
+    zt_controller::create_user(&db, "carol", "battery staple 99", None)
+        .await
+        .unwrap();
+    let (_, secret) = sign_in_with_new_totp(&ctl, "carol", "battery staple 99").await;
+    let mut c = half_signed_in(&ctl, "carol").await;
+    assert_eq!(c.get("/api/me").await.1["mfa_ok"], false);
+    for _ in 0..5 {
+        let (s, e) = c
+            .post(
+                "/api/me/totp/verify",
+                json!({ "code": wrong_code(&secret) }),
+            )
+            .await;
+        assert_eq!(s, 401, "{e}");
+    }
+    // locked now: even the right code does not finish the sign-in, and the
+    // password does not open a new one
+    let (s, e) = c
+        .post("/api/me/totp/verify", json!({ "code": code(&secret, 0) }))
+        .await;
+    assert_eq!(s, 403, "{e}");
+    assert_eq!(c.get("/api/devices").await.0, 403);
+    let (s, e) = Client::new(&ctl)
+        .post(
+            "/api/login",
+            json!({ "username": "carol", "password": "battery staple 99", "totp": code(&secret, 0) }),
+        )
+        .await;
+    assert_eq!(s, 403, "{e}");
+    let locks: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM audit_log WHERE action = 'user.locked' AND target = 'carol'",
+    )
+    .fetch_one(&ctl.app.db)
+    .await
+    .unwrap();
+    assert_eq!(locks, 1);
+    ctl.abort();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn parallel_guesses_all_count_towards_the_lockout() {
+    let Some(db) = testing::fresh_database().await else {
+        return;
+    };
+    let ctl = testing::controller(db.clone()).await;
+    zt_controller::create_user(&db, "dan", "battery staple 99", None)
+        .await
+        .unwrap();
+    let guesses = (0..8).map(|i| {
+        let mut c = Client::new(&ctl);
+        async move {
+            c.post(
+                "/api/login",
+                json!({ "username": "dan", "password": format!("wrong guess {i}") }),
+            )
+            .await
+            .0
+        }
+    });
+    for s in futures_util::future::join_all(guesses).await {
+        assert!(s == 401 || s == 403, "{s}");
+    }
+    let (s, e) = Client::new(&ctl)
+        .post(
+            "/api/login",
+            json!({ "username": "dan", "password": "battery staple 99" }),
+        )
+        .await;
+    assert_eq!(s, 403, "eight guesses at once must lock the account: {e}");
+    ctl.abort();
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn zero_trust_controls_over_the_api() {
     let Some(db) = testing::fresh_database().await else {
