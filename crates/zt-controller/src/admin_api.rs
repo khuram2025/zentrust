@@ -46,6 +46,10 @@ pub enum Role {
     Helpdesk,
     /// Read everything, change nothing.
     Auditor,
+    /// A role an owner defined (`crate::roles`): viewing plus the
+    /// permissions in this bit set ([`Perm::bit`]). Never `Admins`.
+    #[serde(skip)]
+    Custom(u8),
 }
 
 /// What a role may do.
@@ -60,9 +64,52 @@ pub enum Perm {
     Admins,
 }
 
+impl Perm {
+    pub const ALL: [Perm; 7] = [
+        Perm::View,
+        Perm::Devices,
+        Perm::SetupKeys,
+        Perm::Users,
+        Perm::Groups,
+        Perm::Rules,
+        Perm::Admins,
+    ];
+
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Perm::View => "view",
+            Perm::Devices => "devices",
+            Perm::SetupKeys => "setup_keys",
+            Perm::Users => "users",
+            Perm::Groups => "groups",
+            Perm::Rules => "rules",
+            Perm::Admins => "admins",
+        }
+    }
+
+    pub fn parse(s: &str) -> Option<Perm> {
+        Perm::ALL.into_iter().find(|p| p.as_str() == s)
+    }
+
+    pub fn bit(&self) -> u8 {
+        1 << (*self as u8)
+    }
+}
+
 impl Role {
+    /// A built-in role by name. Custom roles are looked up with
+    /// [`crate::roles::resolve`].
     pub fn parse(s: &str) -> Option<Role> {
         serde_json::from_value(json!(s)).ok()
+    }
+
+    /// Everything this role may do, by name.
+    pub fn permissions(&self) -> Vec<&'static str> {
+        Perm::ALL
+            .into_iter()
+            .filter(|p| self.can(*p))
+            .map(|p| p.as_str())
+            .collect()
     }
 
     pub fn as_str(&self) -> &'static str {
@@ -72,6 +119,7 @@ impl Role {
             Role::PolicyAdmin => "policy_admin",
             Role::Helpdesk => "helpdesk",
             Role::Auditor => "auditor",
+            Role::Custom(_) => "custom",
         }
     }
 
@@ -83,6 +131,7 @@ impl Role {
             Role::PolicyAdmin => matches!(p, View | Rules | Groups),
             Role::Helpdesk => matches!(p, View | Devices),
             Role::Auditor => matches!(p, View),
+            Role::Custom(bits) => p == View || (p != Admins && bits & p.bit() != 0),
         }
     }
 }
@@ -203,7 +252,7 @@ impl FromRequestParts<Arc<App>> for Session {
         if p.user.password_reset {
             return Err(ApiError::forbidden("change your password first"));
         }
-        let role = p.user.admin_role.as_deref().and_then(Role::parse);
+        let role = crate::roles::resolve(&app.db, p.user.admin_role.as_deref()).await?;
         Ok(Session {
             user: p.user,
             role,
@@ -271,6 +320,7 @@ pub fn router(app: Arc<App>) -> Router {
         .merge(crate::tokens::routes())
         .merge(crate::changes::routes())
         .merge(crate::ldap::routes())
+        .merge(crate::roles::routes())
         .layer(middleware::from_fn(guard))
         .with_state(app);
     Router::new().nest("/api", api)
@@ -304,10 +354,14 @@ struct MeResp {
     password_reset: bool,
     /// When the user last completed MFA (Unix seconds).
     mfa_at: Option<i64>,
+    /// What the role allows: view, devices, setup_keys, users, groups,
+    /// rules, admins.
+    permissions: Vec<&'static str>,
 }
 
-fn me_of(u: &UserRow, mfa_ok: bool) -> MeResp {
-    MeResp {
+async fn me_of(app: &App, u: &UserRow, mfa_ok: bool) -> ApiResult<MeResp> {
+    let role = crate::roles::resolve(&app.db, u.admin_role.as_deref()).await?;
+    Ok(MeResp {
         id: u.id,
         username: u.username.clone(),
         display_name: u.display_name.clone(),
@@ -316,7 +370,8 @@ fn me_of(u: &UserRow, mfa_ok: bool) -> MeResp {
         totp_enabled: u.totp_secret.is_some(),
         password_reset: u.password_reset,
         mfa_at: u.mfa_at,
-    }
+        permissions: role.map(|r| r.permissions()).unwrap_or_default(),
+    })
 }
 
 async fn login(
@@ -330,7 +385,7 @@ async fn login(
     let (user, mfa_ok) =
         check_password(&app, &req.username, &req.password, req.totp.as_deref()).await?;
     let cookie = start_session(&app, &user, mfa_ok, &remote.ip().to_string(), "password").await?;
-    let mut res = Json(me_of(&user, mfa_ok)).into_response();
+    let mut res = Json(me_of(&app, &user, mfa_ok).await?).into_response();
     res.headers_mut().insert(
         header::SET_COOKIE,
         HeaderValue::from_str(&cookie).map_err(|_| ApiError::bad("cookie"))?,
@@ -393,8 +448,8 @@ async fn logout(State(app): State<Arc<App>>, s: PartialSession) -> ApiResult<Res
     Ok(res)
 }
 
-async fn me(s: PartialSession) -> Json<MeResp> {
-    Json(me_of(&s.user, s.mfa_ok))
+async fn me(State(app): State<Arc<App>>, s: PartialSession) -> ApiResult<Json<MeResp>> {
+    Ok(Json(me_of(&app, &s.user, s.mfa_ok).await?))
 }
 
 #[derive(Deserialize)]
@@ -527,7 +582,7 @@ async fn totp_confirm(
     let user = db::user(&app.db, s.user.id)
         .await?
         .ok_or_else(ApiError::not_found)?;
-    Ok(Json(me_of(&user, true)))
+    Ok(Json(me_of(&app, &user, true).await?))
 }
 
 /// Completes a sign-in that did not include MFA (SSO without MFA at the
@@ -585,7 +640,7 @@ async fn totp_verify(
         json!({ "from": remote.ip().to_string() }),
     )
     .await?;
-    Ok(Json(me_of(&s.user, true)))
+    Ok(Json(me_of(&app, &s.user, true).await?))
 }
 
 // ---- devices ---------------------------------------------------------------
@@ -944,13 +999,19 @@ async fn set_groups(app: &App, user: Uuid, groups: &[String]) -> ApiResult<()> {
     Ok(())
 }
 
-fn role_change_allowed(s: &Session, role: Option<&str>) -> ApiResult<Option<String>> {
+async fn role_change_allowed(
+    app: &App,
+    s: &Session,
+    role: Option<&str>,
+) -> ApiResult<Option<String>> {
     match role {
         None => Ok(None),
         Some(r) => {
-            let r = Role::parse(r).ok_or_else(|| ApiError::bad("unknown role"))?;
             s.require(Perm::Admins)?;
-            Ok(Some(r.as_str().to_string()))
+            crate::roles::resolve(&app.db, Some(r))
+                .await?
+                .ok_or_else(|| ApiError::bad("unknown role"))?;
+            Ok(Some(r.to_string()))
         }
     }
 }
@@ -966,7 +1027,7 @@ async fn create_user(
             "usernames use letters, digits, '.', '_', '-' and '@'",
         ));
     }
-    let role = role_change_allowed(&s, u.role.as_deref())?;
+    let role = role_change_allowed(&app, &s, u.role.as_deref()).await?;
     let pw = temp_password();
     let id = Uuid::new_v4();
     sqlx::query(
@@ -1030,7 +1091,7 @@ async fn update_user(
             s.require(Perm::Admins)?;
             Some(None)
         }
-        Some(r) => Some(role_change_allowed(&s, Some(r))?),
+        Some(r) => Some(role_change_allowed(&app, &s, Some(r)).await?),
     };
     let demotes_owner = target.admin_role.as_deref() == Some("owner")
         && (new_role

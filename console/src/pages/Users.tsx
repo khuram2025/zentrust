@@ -1,8 +1,7 @@
 import { useState } from "react";
 import { api, can, Group, Me, Role, User } from "../api";
 import { act, Badge, Err, Page, Secret, splitList, useLoad } from "../ui";
-
-const ROLES: (Role | "")[] = ["", "owner", "network_admin", "policy_admin", "helpdesk", "auditor"];
+import { AdminRoles, roleLabel, useRoleNames } from "./Roles";
 
 export default function Users({ me }: { me: Me }) {
   const users = useLoad(() => api.get<User[]>("/users"));
@@ -17,6 +16,8 @@ export default function Users({ me }: { me: Me }) {
   };
   const run = act(setErr, reload);
   const admins = can(me, "admins");
+  const [rolesVersion, setRolesVersion] = useState(0);
+  const ROLES: (Role | "")[] = ["", ...useRoleNames(rolesVersion)];
 
   return (
     <Page title="Users and groups">
@@ -44,7 +45,7 @@ export default function Users({ me }: { me: Me }) {
           <input placeholder="groups (comma separated)" value={nu.groups} onChange={(e) => setNu({ ...nu, groups: e.target.value })} />
           {admins && (
             <select value={nu.role} onChange={(e) => setNu({ ...nu, role: e.target.value as Role | "" })}>
-              {ROLES.map((r) => <option key={r} value={r}>{r ? r.replace("_", " ") : "no admin role"}</option>)}
+              {ROLES.map((r) => <option key={r} value={r}>{r ? roleLabel(r) : "no admin role"}</option>)}
             </select>
           )}
           <button disabled={!nu.username}>Add user</button>
@@ -54,7 +55,7 @@ export default function Users({ me }: { me: Me }) {
         <thead><tr><th>User</th><th>Role</th><th>Groups</th><th>Sign-in</th><th /></tr></thead>
         <tbody>
           {(users.data ?? []).map((u) => (
-            <UserRow key={u.id} u={u} me={me} onChange={reload} setErr={setErr} setSecret={setSecret} />
+            <UserRow key={u.id} u={u} me={me} roles={ROLES} onChange={reload} setErr={setErr} setSecret={setSecret} />
           ))}
         </tbody>
       </table>
@@ -80,12 +81,14 @@ export default function Users({ me }: { me: Me }) {
           </li>
         ))}
       </ul>
+
+      <AdminRoles canEdit={admins} refresh={users.data} onChange={() => { setRolesVersion((v) => v + 1); users.reload(); }} />
     </Page>
   );
 }
 
-function UserRow({ u, me, onChange, setErr, setSecret }: {
-  u: User; me: Me; onChange: () => void; setErr: (e: string | null) => void; setSecret: (s: { who: string; pw: string }) => void;
+function UserRow({ u, me, roles, onChange, setErr, setSecret }: {
+  u: User; me: Me; roles: string[]; onChange: () => void; setErr: (e: string | null) => void; setSecret: (s: { who: string; pw: string }) => void;
 }) {
   const [groups, setGroups] = useState(u.groups.join(", "));
   const run = act(setErr, onChange);
@@ -102,9 +105,9 @@ function UserRow({ u, me, onChange, setErr, setSecret }: {
       <td>
         {can(me, "admins") ? (
           <select value={u.role ?? ""} onChange={(e) => run(() => api.patch(`/users/${u.id}`, { role: e.target.value }))}>
-            {ROLES.map((r) => <option key={r} value={r}>{r ? r.replace("_", " ") : "—"}</option>)}
+            {roles.map((r) => <option key={r} value={r}>{r ? roleLabel(r) : "—"}</option>)}
           </select>
-        ) : (u.role?.replace("_", " ") ?? "—")}
+        ) : (u.role ? roleLabel(u.role) : "—")}
       </td>
       <td>
         {can(me, "groups") ? (

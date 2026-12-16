@@ -17,7 +17,7 @@
 //! - Turning the setting off is itself a change a second owner approves.
 
 use crate::App;
-use crate::admin_api::{Perm, Role, Session};
+use crate::admin_api::{Perm, Session};
 use crate::admin_zt::{self, RuleBody};
 use crate::audit::{self, Actor};
 use crate::db::{self, PostureRow};
@@ -317,13 +317,12 @@ async fn approve(
     }
     // the person who asked must still be allowed to make the change
     let requester = db::user(&app.db, r.requested_by).await?;
-    let still_allowed = requester.as_ref().is_some_and(|u| {
-        !u.disabled
-            && u.admin_role
-                .as_deref()
-                .and_then(Role::parse)
-                .is_some_and(|role| role.can(change.perm()))
-    });
+    let requester_role = match &requester {
+        Some(u) => crate::roles::resolve(&app.db, u.admin_role.as_deref()).await?,
+        None => None,
+    };
+    let still_allowed = requester.as_ref().is_some_and(|u| !u.disabled)
+        && requester_role.is_some_and(|role| role.can(change.perm()));
     let why = if !still_allowed {
         Some("the administrator who asked for it may no longer make it".to_string())
     } else if current(&app, &change).await? != r.before {
@@ -423,11 +422,12 @@ async fn cancel(
     Ok(StatusCode::NO_CONTENT)
 }
 
-/// Administrators who could approve policy changes (enabled owners and
-/// policy admins).
+/// Administrators who could approve policy changes (enabled owners,
+/// policy admins and holders of custom roles with the rules permission).
 pub async fn approvers(app: &App) -> ApiResult<i64> {
     Ok(sqlx::query_scalar(
-        "SELECT count(*) FROM users WHERE NOT disabled AND admin_role IN ('owner', 'policy_admin')",
+        "SELECT count(*) FROM users WHERE NOT disabled AND (admin_role IN ('owner', 'policy_admin')
+         OR admin_role IN (SELECT name FROM admin_roles WHERE 'rules' = ANY(permissions)))",
     )
     .fetch_one(&app.db)
     .await?)

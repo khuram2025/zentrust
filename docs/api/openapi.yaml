@@ -70,6 +70,8 @@ tags:
   - name: Setup keys
   - name: Updates
   - name: Network lock
+  - name: Administrator roles
+    description: Built-in and custom roles for the console and API (ADR 0013)
   - name: API tokens
   - name: Audit and settings
   - name: Two-person approval
@@ -936,6 +938,44 @@ paths:
                       sig: { type: string, description: "Ed25519 signature, base64" }
       responses:
         "200": { description: Stored, content: { application/json: { schema: { type: object, properties: { stored: { type: integer } } } } } }
+  /api/roles:
+    get:
+      tags: [Administrator roles]
+      summary: Built-in and custom administrator roles, with what they allow and who has them
+      x-zentrust-permission: view
+      responses:
+        "200": { description: Roles, content: { application/json: { schema: { type: array, items: { $ref: "#/components/schemas/AdminRole" } } } } }
+    post:
+      tags: [Administrator roles]
+      summary: Define a custom role
+      x-zentrust-permission: admins
+      requestBody:
+        required: true
+        content: { application/json: { schema: { $ref: "#/components/schemas/AdminRoleRequest" } } }
+      responses:
+        "201": { description: Created }
+        "400": { description: Bad name or permission }
+        "409": { description: The name exists }
+  /api/roles/{name}:
+    put:
+      tags: [Administrator roles]
+      summary: Change a custom role's description and permissions; holders get them at once
+      x-zentrust-permission: admins
+      parameters: [{ name: name, in: path, required: true, schema: { type: string } }]
+      requestBody:
+        required: true
+        content: { application/json: { schema: { $ref: "#/components/schemas/AdminRoleRequest" } } }
+      responses:
+        "204": { description: Changed }
+        "404": { description: No such custom role }
+    delete:
+      tags: [Administrator roles]
+      summary: Delete a custom role nobody has
+      x-zentrust-permission: admins
+      parameters: [{ name: name, in: path, required: true, schema: { type: string } }]
+      responses:
+        "204": { description: Deleted }
+        "409": { description: Users or live API tokens still have it }
   /api/tokens:
     get:
       tags: [API tokens]
@@ -1076,7 +1116,30 @@ components:
   schemas:
     Role:
       type: string
-      enum: [owner, network_admin, policy_admin, helpdesk, auditor]
+      description: A built-in role (owner, network_admin, policy_admin, helpdesk, auditor) or the name of a custom role
+      examples: [owner, network_admin, policy_admin, helpdesk, auditor, vpn-helpdesk]
+    Permission:
+      type: string
+      enum: [view, devices, setup_keys, users, groups, rules, admins]
+    AdminRole:
+      type: object
+      properties:
+        name: { type: string }
+        description: { type: string }
+        permissions: { type: array, items: { $ref: "#/components/schemas/Permission" } }
+        built_in: { type: boolean }
+        users: { type: integer, description: Users with this role }
+        tokens: { type: integer, description: Live API tokens with this role }
+    AdminRoleRequest:
+      type: object
+      required: [permissions]
+      properties:
+        name: { type: string, pattern: "^[a-z][a-z0-9_-]{0,31}$", description: "Create only; not a built-in role's name" }
+        description: { type: string, maxLength: 200 }
+        permissions:
+          type: array
+          description: Any of devices, setup_keys, users, groups, rules. Every role can view; admins is never grantable.
+          items: { $ref: "#/components/schemas/Permission" }
     Me:
       type: object
       properties:
@@ -1088,6 +1151,7 @@ components:
         totp_enabled: { type: boolean }
         password_reset: { type: boolean }
         mfa_at: { type: [integer, "null"], description: When you last completed MFA (Unix seconds) }
+        permissions: { type: array, items: { $ref: "#/components/schemas/Permission" }, description: What your role allows }
     IdOnly:
       type: object
       properties:
