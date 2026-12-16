@@ -753,6 +753,69 @@ async fn installed_service_carries_traffic_through_wintun() {
         "the kill switch outlived `lockdown off`"
     );
     assert!(lockdown("status").contains("kill switch: off"));
+
+    // 11. the administrator requires both protections of this device (the
+    // appliance's settings); the service, started without the flags, puts
+    // them in place from its map and takes them away when no longer required
+    let require = |on: bool| {
+        let list = if on {
+            format!("[\"device:{}\"]", enr.device_id)
+        } else {
+            "[]".to_string()
+        };
+        format!(
+            "INSERT INTO settings (key, value) VALUES ('general', \
+             jsonb_build_object('lockdown_lan', '{list}'::jsonb, 'lockdown_kill_switch', '{list}'::jsonb)) \
+             ON CONFLICT (key) DO UPDATE SET value = settings.value || EXCLUDED.value"
+        )
+    };
+    sql(&ctl, &require(true)).await;
+    let (ok, out) = powershell(&format!(
+        "Set-ItemProperty 'HKLM:\\SYSTEM\\CurrentControlSet\\Services\\ZenTrust' ImagePath '\"{}\" --tpm software up --windows-service'; Start-Service ZenTrust",
+        exe.display()
+    ));
+    assert!(ok, "starting without the protection flags: {out}");
+    let protections = |want: &'static [&'static str]| {
+        move || {
+            let (good, out) = up_with_gw(false)();
+            let (_, _, st) = node_status();
+            let now = st.map(|s| s.lockdown).unwrap_or_default();
+            (good && now == want, format!("lockdown {now:?}\n{out}"))
+        }
+    };
+    eventually(
+        "the protections the administrator requires in force",
+        90,
+        protections(&["lan", "kill-switch"]),
+    )
+    .await;
+    assert!(
+        refused(local).await,
+        "the required LAN lockdown let a program reach {local}"
+    );
+    eventually("ping to the peer under the required lockdown", 30, || {
+        run("ping", &["-n", "1", "-w", "2000", &target])
+    })
+    .await;
+    assert!(lockdown("status").contains("kill switch: on"));
+    sql(&ctl, &require(false)).await;
+    eventually(
+        "the protections lifted with the requirement",
+        60,
+        protections(&[]),
+    )
+    .await;
+    assert!(
+        !refused(local).await,
+        "the LAN lockdown stayed after the requirement was lifted"
+    );
+    let out = lockdown("status");
+    assert!(
+        out.contains("kill switch: off") && out.contains("LAN lockdown: off"),
+        "{out}"
+    );
+    let (ok, out) = powershell("Stop-Service ZenTrust");
+    assert!(ok, "{out}");
     std::fs::write(
         PathBuf::from(STATE).join(zt_node::lockdown::KILL_SWITCH_FILE),
         saved,
