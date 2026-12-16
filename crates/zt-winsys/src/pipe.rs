@@ -10,9 +10,10 @@
 //! - **Client.** Opens the pipe asking only for what the access list grants
 //!   users (read, and write data), with identification-level security, so a
 //!   server can learn who the client is but cannot act as them. Before it
-//!   trusts an answer it checks who serves the pipe: the service (SYSTEM),
-//!   or the client's own account (a node started by hand). An ordinary user
-//!   who creates the pipe first, while the service is stopped, is refused.
+//!   trusts an answer it checks who owns the pipe (its creator): SYSTEM or
+//!   Administrators (the service), or the client's own account (a node
+//!   started by hand). An ordinary user who creates the pipe first, while
+//!   the service is stopped, is refused.
 
 use std::ffi::{OsStr, c_void};
 use std::io;
@@ -24,20 +25,20 @@ use windows_sys::Win32::Foundation::{
     CloseHandle, GENERIC_READ, HANDLE, INVALID_HANDLE_VALUE, LocalFree,
 };
 use windows_sys::Win32::Security::Authorization::{
-    ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1,
+    ConvertStringSecurityDescriptorToSecurityDescriptorW, GetSecurityInfo, SDDL_REVISION_1,
+    SE_KERNEL_OBJECT,
 };
 use windows_sys::Win32::Security::{
-    EqualSid, GetTokenInformation, IsWellKnownSid, PSECURITY_DESCRIPTOR, SECURITY_ATTRIBUTES,
-    TOKEN_QUERY, TOKEN_USER, TokenUser, WinLocalSystemSid,
+    EqualSid, GetTokenInformation, IsWellKnownSid, OWNER_SECURITY_INFORMATION,
+    PSECURITY_DESCRIPTOR, PSID, SECURITY_ATTRIBUTES, TOKEN_QUERY, TOKEN_USER, TokenUser,
+    WinBuiltinAdministratorsSid, WinLocalSystemSid,
 };
 use windows_sys::Win32::Storage::FileSystem::{
     CreateFileW, FILE_FLAG_OVERLAPPED, FILE_WRITE_DATA, OPEN_EXISTING, SECURITY_IDENTIFICATION,
     SECURITY_SQOS_PRESENT,
 };
 use windows_sys::Win32::System::Pipes::GetNamedPipeServerProcessId;
-use windows_sys::Win32::System::Threading::{
-    GetCurrentProcess, OpenProcess, OpenProcessToken, PROCESS_QUERY_LIMITED_INFORMATION,
-};
+use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
 
 /// The pipe's access list. `0x12008b` is `FILE_GENERIC_READ` plus
 /// `FILE_WRITE_DATA`: exactly what [`open`] asks for, and without
@@ -48,7 +49,7 @@ fn wide(s: &OsStr) -> Vec<u16> {
     s.encode_wide().chain(std::iter::once(0)).collect()
 }
 
-/// A security descriptor from SDDL, freed on drop.
+/// A security descriptor allocated by the system, freed on drop.
 struct Descriptor(PSECURITY_DESCRIPTOR);
 
 impl Descriptor {
@@ -74,8 +75,8 @@ impl Descriptor {
 
 impl Drop for Descriptor {
     fn drop(&mut self) {
-        // SAFETY: the descriptor was allocated by the conversion call with
-        // LocalAlloc and is freed once, here.
+        // SAFETY: the descriptor was allocated with LocalAlloc (by the SDDL
+        // conversion or GetSecurityInfo) and is freed once, here.
         unsafe { LocalFree(self.0) };
     }
 }
@@ -143,34 +144,52 @@ fn token_user(process: HANDLE) -> io::Result<TokenUserBuf> {
     Ok(TokenUserBuf(buf))
 }
 
-/// Who serves the pipe `client` is connected to: SYSTEM (the service) or
-/// this process's own account. Errors otherwise.
+/// The owner of the pipe `client` is connected to, which only its creator
+/// sets: SYSTEM or Administrators (the service, or a node an administrator
+/// started) or this process's own account (a node started by hand). An
+/// ordinary user's pipe is owned by that user. Errors otherwise. (The
+/// server process itself cannot be asked: an ordinary user may not open
+/// the service's process.)
 fn check_server(client: &NamedPipeClient) -> io::Result<()> {
-    let mut pid = 0u32;
-    // SAFETY: the handle is the open pipe; pid is an out pointer.
-    if unsafe { GetNamedPipeServerProcessId(client.as_raw_handle(), &mut pid) } == 0 {
-        return Err(io::Error::last_os_error());
+    let mut owner: PSID = ptr::null_mut();
+    let mut sd: PSECURITY_DESCRIPTOR = ptr::null_mut();
+    // SAFETY: the handle is the open pipe, opened with READ_CONTROL (part of
+    // GENERIC_READ); owner and sd are out pointers; the other parts are not
+    // asked for.
+    let rc = unsafe {
+        GetSecurityInfo(
+            client.as_raw_handle(),
+            SE_KERNEL_OBJECT,
+            OWNER_SECURITY_INFORMATION,
+            &mut owner,
+            ptr::null_mut(),
+            ptr::null_mut(),
+            ptr::null_mut(),
+            &mut sd,
+        )
+    };
+    if rc != 0 {
+        return Err(io::Error::from_raw_os_error(rc as i32));
     }
-    // SAFETY: OpenProcess has no memory preconditions; a null result is an
-    // error.
-    let process = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
-    if process.is_null() {
-        return Err(io::Error::last_os_error());
-    }
-    let process = Handle(process);
-    let server = token_user(process.0)?;
-    let server_sid = server.sid();
-    // SAFETY: server_sid points into `server`, which outlives the call.
-    if unsafe { IsWellKnownSid(server_sid, WinLocalSystemSid) } != 0 {
+    // owner points into sd, freed when this goes
+    let sd = Descriptor(sd);
+    // SAFETY: owner points into the descriptor, which outlives the call.
+    let trusted = unsafe { IsWellKnownSid(owner, WinLocalSystemSid) } != 0
+        // SAFETY: as above.
+        || unsafe { IsWellKnownSid(owner, WinBuiltinAdministratorsSid) } != 0;
+    if trusted {
         return Ok(());
     }
     // SAFETY: GetCurrentProcess returns a pseudo-handle; no preconditions.
     let me = token_user(unsafe { GetCurrentProcess() })?;
-    let my_sid = me.sid();
     // SAFETY: both SIDs point into buffers that outlive the call.
-    if unsafe { EqualSid(server_sid, my_sid) } != 0 {
+    if unsafe { EqualSid(owner, me.sid()) } != 0 {
         return Ok(());
     }
+    drop(sd);
+    let mut pid = 0u32;
+    // SAFETY: the handle is the open pipe; pid is an out pointer.
+    unsafe { GetNamedPipeServerProcessId(client.as_raw_handle(), &mut pid) };
     Err(io::Error::new(
         io::ErrorKind::PermissionDenied,
         format!(
