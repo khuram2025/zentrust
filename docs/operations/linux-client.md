@@ -110,6 +110,20 @@ starts. It stays after a clean stop as well. To turn it off:
 Starting the client without `--kill-switch` also removes it, and so does
 removing the package.
 
-Both protections are Linux only so far and need `nft` and `ip`; if either
-cannot be installed the client refuses to start rather than run without
-it.
+### Required by the appliance
+
+An administrator can require either protection for chosen devices
+(settings `lockdown_lan` and `lockdown_kill_switch`, with the same
+selectors as rules). The device's map then carries the requirement and
+the client applies the stricter of the map and its own flags: the
+appliance can turn a protection on, never off. When the requirement is
+lifted, the client goes back to its own flags within seconds of the new
+map. `zt-node status --text` shows what is in force under `lockdown`.
+A kill switch the appliance required stays in place across restarts until
+a map says it is no longer required, so a restart opens no gap.
+
+On Linux both protections need `nft` and `ip`; if either cannot be
+installed the client refuses to start rather than run without it.
+Windows clients apply them, and an appliance requirement, through the
+filtering platform instead (see
+[windows-and-macos-clients.md](windows-and-macos-clients.md)).

@@ -299,8 +299,10 @@ async fn run_up(args: &Args, o: UpOpts, stop: impl std::future::Future<Output = 
         info!(nets = ?k.nets, exit = k.exit, "kill switch on");
         Some(k)
     } else {
-        lockdown::kill_switch_off(&state_dir);
-        None
+        // One left by an earlier run, or required by the administrator:
+        // it stays until the first map (cached or fresh) says whether the
+        // administrator requires it, so a restart opens no gap.
+        lockdown::KillSwitch::load(&state_dir)
     };
     let mut builder = tun_rs::DeviceBuilder::new();
     if !tun_name.is_empty() {
@@ -354,9 +356,9 @@ async fn run_up(args: &Args, o: UpOpts, stop: impl std::future::Future<Output = 
             .collect(),
     };
     let mut handle = node::spawn(cfg).await?;
+    let udp_port = handle.status.borrow().local_addr.map_or(port, |a| a.port());
     if lan_lockdown {
-        let port = handle.status.borrow().local_addr.map_or(port, |a| a.port());
-        if !lockdown::lan_on(tun_name, port) {
+        if !lockdown::lan_on(tun_name, udp_port) {
             handle.abort();
             anyhow::bail!("could not set up the LAN lockdown ({NEEDS}); not starting");
         }
@@ -408,24 +410,72 @@ async fn run_up(args: &Args, o: UpOpts, stop: impl std::future::Future<Output = 
     // keep operating system routes and split DNS in step with the map
     let mut routes_rx = handle.routes.clone();
     let mut dns_rx = handle.dns_domain.clone();
+    let mut lockdown_rx = handle.map_lockdown.clone();
     let tun_os = tun_name.to_string();
     let exit = exit_node.is_some();
+    // whether the kill switch is in force, for what a stop leaves behind
+    let kill_on = Arc::new(std::sync::atomic::AtomicBool::new(kill.is_some()));
+    let kill_on_task = kill_on.clone();
     let os_task = tokio::spawn(async move {
         let mut current: Vec<zt_policy::Ipv4Net> = Vec::new();
         let mut domain: Option<String> = None;
         let mut kill = kill;
+        let mut lan_on = lan_lockdown;
         loop {
             let want = routes_rx.borrow_and_update().clone();
-            if let Some(old) = &kill {
-                let new = lockdown::KillSwitch::new(overlay_net, &want, exit);
-                if new != *old {
-                    let (dir, o, n) = (state_dir.clone(), old.clone(), new.clone());
+            // The stricter of this device's flags and what the map requires.
+            // Until the first map, a kill switch already in place stays.
+            let required = lockdown_rx.borrow_and_update().clone();
+            let want_lan = lan_lockdown || required.as_ref().is_some_and(|l| l.lan);
+            let want_kill =
+                kill_switch || required.as_ref().map_or(kill.is_some(), |l| l.kill_switch);
+            if want_lan != lan_on {
+                let t = tun_os.clone();
+                let _ = tokio::task::spawn_blocking(move || {
+                    if want_lan {
+                        if !lockdown::lan_on(&t, udp_port) {
+                            warn!("the administrator requires LAN lockdown, but it could not be set up");
+                        }
+                    } else {
+                        info!("LAN lockdown no longer required");
+                        lockdown::lan_off();
+                    }
+                })
+                .await;
+                lan_on = want_lan;
+            }
+            if want_kill {
+                // before the first map, keep protecting what was protected
+                let mut nets = want.clone();
+                if required.is_none()
+                    && let Some(k) = &kill
+                {
+                    nets.extend(k.nets.iter().copied());
+                }
+                let new = lockdown::KillSwitch::new(overlay_net, &nets, exit);
+                if kill.as_ref() != Some(&new) {
+                    if kill.is_none() {
+                        info!("the administrator requires the kill switch");
+                    }
+                    let (dir, o, n) = (state_dir.clone(), kill.clone(), new.clone());
                     let _ =
-                        tokio::task::spawn_blocking(move || lockdown::apply(&dir, Some(&o), &n))
+                        tokio::task::spawn_blocking(move || lockdown::apply(&dir, o.as_ref(), &n))
                             .await;
                     kill = Some(new);
                 }
+            } else if let Some(old) = kill.take() {
+                info!("kill switch no longer required");
+                let dir = state_dir.clone();
+                let _ = tokio::task::spawn_blocking(move || {
+                    lockdown::remove_fallbacks(&dir, &old);
+                    // exit rules belong to this run's --exit-node, if any
+                    if cfg!(target_os = "linux") && old.exit && !exit {
+                        os::set_exit("", false);
+                    }
+                })
+                .await;
             }
+            kill_on_task.store(kill.is_some(), std::sync::atomic::Ordering::Relaxed);
             if want != current {
                 let (t, old, new) = (tun_os.clone(), current.clone(), want.clone());
                 let _ = tokio::task::spawn_blocking(move || os::sync_routes(&t, &old, &new)).await;
@@ -444,6 +494,7 @@ async fn run_up(args: &Args, o: UpOpts, stop: impl std::future::Future<Output = 
             tokio::select! {
                 r = routes_rx.changed() => if r.is_err() { break },
                 r = dns_rx.changed() => if r.is_err() { break },
+                r = lockdown_rx.changed() => if r.is_err() { break },
             }
         }
     });
@@ -490,10 +541,9 @@ async fn run_up(args: &Args, o: UpOpts, stop: impl std::future::Future<Output = 
     };
     os_task.abort();
     ipc_task.abort();
-    if lan_lockdown {
-        lockdown::lan_off();
-    }
-    if kill_switch {
+    // the LAN lockdown is for while the client runs, whoever asked for it
+    lockdown::lan_off();
+    if kill_on.load(std::sync::atomic::Ordering::Relaxed) {
         // The exit rules stay, pointing at an exit table that is left with
         // only the kill switch's unreachable default once the tunnel goes.
         info!(

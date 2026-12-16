@@ -333,6 +333,20 @@ pub fn apply(state_dir: &Path, old: Option<&KillSwitch>, new: &KillSwitch) -> bo
     ok
 }
 
+/// Removes the fallback routes of `k` and the saved file, leaving exit
+/// routing alone (a running client may still use its exit gateway).
+pub fn remove_fallbacks(state_dir: &Path, k: &KillSwitch) {
+    if cfg!(windows) {
+        // the filters are one set; exit routing is separate there too
+        crate::winlock::kill_switch_off();
+    } else {
+        for c in k.route_commands(false) {
+            ip(&c, true);
+        }
+    }
+    let _ = std::fs::remove_file(KillSwitch::path(state_dir));
+}
+
 /// Removes the kill switch saved in `state_dir`, if any: its fallback
 /// routes, the exit routing rules it kept, and the saved file.
 pub fn kill_switch_off(state_dir: &Path) {
@@ -345,9 +359,7 @@ pub fn kill_switch_off(state_dir: &Path) {
         return;
     }
     if let Some(k) = KillSwitch::load(state_dir) {
-        for c in k.route_commands(false) {
-            ip(&c, true);
-        }
+        remove_fallbacks(state_dir, &k);
         if k.exit {
             crate::os::set_exit("", false);
         }
