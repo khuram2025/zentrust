@@ -68,11 +68,25 @@ fn run(program: &str, args: &[&str]) -> (bool, String) {
     }
 }
 
+/// Runs a Windows PowerShell script. CI starts the test from PowerShell 7,
+/// whose module path would make Windows PowerShell load PowerShell 7's
+/// copies of its own modules (and fail), so the child gets the default.
 fn powershell(script: &str) -> (bool, String) {
-    run(
-        "powershell",
-        &["-NoProfile", "-NonInteractive", "-Command", script],
-    )
+    match Command::new("powershell")
+        .args(["-NoProfile", "-NonInteractive", "-Command", script])
+        .env_remove("PSModulePath")
+        .output()
+    {
+        Ok(o) => (
+            o.status.success(),
+            format!(
+                "{}{}",
+                String::from_utf8_lossy(&o.stdout),
+                String::from_utf8_lossy(&o.stderr)
+            ),
+        ),
+        Err(e) => (false, format!("could not run powershell: {e}")),
+    }
 }
 
 /// Retries `f` for up to `secs` seconds; panics with `what` and the last
@@ -275,6 +289,55 @@ fn route_alias(ip: &str) -> (bool, String) {
     ))
 }
 
+const TEST_USER: &str = "zt-e2e-user";
+
+/// Creates a standard local user for this test and returns its password.
+fn standard_user() -> String {
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let password = format!("Zt-{nanos:x}-Aa9!");
+    let (ok, out) = powershell(&format!(
+        "$pw = ConvertTo-SecureString '{password}' -AsPlainText -Force; \
+         Remove-LocalUser -Name '{TEST_USER}' -ErrorAction SilentlyContinue; \
+         New-LocalUser -Name '{TEST_USER}' -Password $pw -AccountNeverExpires | Out-Null; \
+         Add-LocalGroupMember -Group Users -Member '{TEST_USER}'"
+    ));
+    assert!(ok, "creating a standard user: {out}");
+    password
+}
+
+/// Starts a PowerShell script as the standard user (signed in
+/// interactively, so with the Interactive group, as a tray app would be).
+/// With `wait`, waits and returns what it printed.
+fn as_user(password: &str, script: &str, tag: &str, wait: bool) -> String {
+    let dir = PathBuf::from(r"C:\Users\Public");
+    let file = dir.join(format!("zt-e2e-{tag}.ps1"));
+    let out = dir.join(format!("zt-e2e-{tag}.out"));
+    std::fs::write(&file, script).unwrap();
+    let _ = std::fs::remove_file(&out);
+    let (ok, o) = powershell(&format!(
+        "$pw = ConvertTo-SecureString '{password}' -AsPlainText -Force; \
+         $cred = New-Object System.Management.Automation.PSCredential('{TEST_USER}', $pw); \
+         Start-Process -FilePath powershell -Credential $cred -WorkingDirectory '{}' \
+           -ArgumentList '-NoProfile','-NonInteractive','-ExecutionPolicy','Bypass','-File','{}' \
+           -RedirectStandardOutput '{}' -RedirectStandardError '{}.err' {}",
+        dir.display(),
+        file.display(),
+        out.display(),
+        out.display(),
+        if wait { "-Wait" } else { "" }
+    ));
+    assert!(ok, "running as {TEST_USER}: {o}");
+    if !wait {
+        return String::new();
+    }
+    let mut text = std::fs::read_to_string(&out).unwrap_or_default();
+    text.push_str(&std::fs::read_to_string(format!("{}.err", out.display())).unwrap_or_default());
+    text
+}
+
 async fn sql(ctl: &zt_controller::Running, q: &str) {
     sqlx::query(sqlx::AssertSqlSafe(q.to_string()))
         .execute(&ctl.app.db)
@@ -423,6 +486,36 @@ async fn installed_service_carries_traffic_through_wintun() {
     );
     assert!(nrpt.contains(".zt.internal"), "NRPT rule: {nrpt}");
 
+    // 5b. a standard user signed in at the computer (a tray app) reads the
+    // status over the pipe, but cannot add a pipe instance of their own
+    let password = standard_user();
+    let out = as_user(
+        &password,
+        &format!("& '{}' status", exe.display()),
+        "status",
+        true,
+    );
+    let st: Option<zt_node::Status> = out.find('{').and_then(|i| {
+        serde_json::Deserializer::from_str(&out[i..])
+            .into_iter()
+            .next()
+            .and_then(Result::ok)
+    });
+    assert!(
+        st.is_some_and(|s| s.state == zt_node::MeshState::Up) && !out.contains("control socket"),
+        "a standard user's status: {out}"
+    );
+    let out = as_user(
+        &password,
+        "try { $p = [System.IO.Pipes.NamedPipeServerStream]::new('zentrust-node', 'InOut', -1); 'CREATED'; $p.Dispose() } catch { 'DENIED' }",
+        "squat",
+        true,
+    );
+    assert!(
+        out.contains("DENIED"),
+        "a standard user added a pipe instance: {out}"
+    );
+
     // 6. gw offers the internet, but this device did not choose it: the
     // internet stays off the mesh
     let (_, alias) = route_alias("1.1.1.1");
@@ -512,6 +605,33 @@ async fn installed_service_carries_traffic_through_wintun() {
     // 9. stopping the service takes the routes and the NRPT rule away
     let (ok, out) = powershell("Stop-Service ZenTrust");
     assert!(ok, "{out}");
+    // a standard user who creates the pipe while the service is stopped is
+    // not believed: `zt-node status` refuses the pipe (and falls back to the
+    // status file)
+    as_user(
+        &password,
+        "$p = [System.IO.Pipes.NamedPipeServerStream]::new('zentrust-node', 'InOut', 1); \
+         $p.WaitForConnection(); Start-Sleep -Seconds 5",
+        "impostor",
+        false,
+    );
+    let out = eventually("zt-node status refusing an impostor's pipe", 30, || {
+        let (_, out, _) = node_status();
+        (out.contains("neither the ZenTrust service nor yours"), out)
+    })
+    .await;
+    println!("{out}");
+    // the impostor gives the name up when it ends
+    eventually("the impostor's pipe gone", 30, || {
+        let (ok, out) = powershell(
+            "@([System.IO.Directory]::GetFiles('\\\\.\\pipe\\') | Where-Object { $_ -like '*\\zentrust-node' }).Count",
+        );
+        (ok && out.trim() == "0", out)
+    })
+    .await;
+    let _ = powershell(&format!(
+        "Remove-LocalUser -Name '{TEST_USER}' -ErrorAction SilentlyContinue"
+    ));
     eventually("the NRPT rule removed", 30, || {
         let (ok, out) =
             powershell("@(Get-DnsClientNrptRule | Where-Object Comment -eq 'ZenTrust').Count");

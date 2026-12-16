@@ -87,6 +87,10 @@ Added in Phase 3:
   ChaCha20-Poly1305), daily on a timer, and a warm standby with PostgreSQL
   streaming replication and keepalived
   ([runbook](docs/operations/backup-and-standby.md)).
+- **Monitoring.** Prometheus metrics at `/metrics` on the admin listener,
+  read with an auditor API token: devices, connections, quarantines,
+  policy recomputes, sign-in failures, expiring tokens
+  ([monitoring](docs/operations/monitoring.md)).
 - **Local control socket.** `zt-node status` asks the running client over a
   socket limited to root and the `zentrust-users` group (a local-only named
   pipe on Windows).

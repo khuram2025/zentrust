@@ -363,7 +363,7 @@ async fn run_up(args: &Args, o: UpOpts, stop: impl std::future::Future<Output = 
     let ipc_status = handle.status.clone();
     let ipc_task = tokio::spawn(async move {
         if let Err(e) = zt_node::ipc::serve(&ipc_path, ipc_status).await {
-            warn!(error = %e, "local control socket unavailable; `zt-node status` falls back to the status file");
+            warn!(error = %format!("{e:#}"), "local control socket unavailable; `zt-node status` falls back to the status file");
         }
     });
     // relay over TLS to the controller, used only while UDP to the edge is blocked
@@ -794,7 +794,9 @@ async fn read_status(args: &Args) -> Result<(zt_node::Status, String)> {
             return Ok((*s, raw));
         }
         Ok(Reply::Error(e)) => anyhow::bail!("the node refused: {e}"),
-        Err(e) => warn!(error = %e, "control socket; reading the status file instead"),
+        Err(e) => {
+            warn!(error = %format!("{e:#}"), "control socket; reading the status file instead")
+        }
     }
     let p = args.state_dir.join("status.json");
     let raw = std::fs::read_to_string(&p)

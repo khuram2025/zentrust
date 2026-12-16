@@ -9,10 +9,14 @@
 //!   server also checks the peer's credentials and refuses anyone who is
 //!   neither root, nor the node's own user, nor in that group. The group is
 //!   deliberately not `zentrust`, the controller's service account.
-//! - Windows: a named pipe that refuses remote clients. Its default access
-//!   list gives write access only to SYSTEM, Administrators and the owner;
-//!   other users can at most open it for reading, and the server answers
-//!   nothing until it has read a request.
+//! - Windows: a named pipe that refuses remote clients. SYSTEM and
+//!   Administrators have full access; users signed in at the computer
+//!   (Interactive) may read and send requests, so an unprivileged tray app
+//!   can show the status, but may not create pipe instances of their own.
+//!   The client checks that the pipe is served by the service (SYSTEM) or
+//!   its own account before trusting an answer (`zt_winsys::pipe`).
+//! - Requests that change anything must check the caller's identity first;
+//!   on Windows any signed-in user can send a request.
 //! - Requests are one JSON line (at most 4 KiB, 5 s to arrive); answers are
 //!   one JSON line. Only read-only requests exist so far.
 
@@ -22,9 +26,7 @@ use serde::{Deserialize, Serialize};
 use std::time::Duration;
 use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader};
 use tokio::sync::watch;
-use tracing::debug;
-#[cfg(unix)]
-use tracing::warn;
+use tracing::{debug, warn};
 
 /// Local users in this group may query the node.
 #[cfg(unix)]
@@ -156,17 +158,34 @@ fn in_group(c: &tokio::net::unix::UCred, gid: u32) -> bool {
 pub async fn serve(path: &std::path::Path, status: watch::Receiver<Status>) -> Result<()> {
     use tokio::net::windows::named_pipe::ServerOptions;
     let name = path.as_os_str();
-    let mut server = ServerOptions::new()
-        .first_pipe_instance(true)
-        .reject_remote_clients(true)
-        .create(name)
-        .with_context(|| format!("creating pipe {}", path.display()))?;
+    // Someone else may hold the name (a program that created it while the
+    // service was stopped; Windows answers access denied or pipe busy): keep
+    // trying, so the pipe comes back once it goes.
+    let mut warned = false;
+    let mut server = loop {
+        match zt_winsys::pipe::create(
+            ServerOptions::new()
+                .first_pipe_instance(true)
+                .reject_remote_clients(true),
+            name,
+        ) {
+            Ok(s) => break s,
+            Err(e) => {
+                if !warned {
+                    warn!(pipe = %path.display(), error = %e, "cannot create the control pipe (another program may hold it); retrying");
+                    warned = true;
+                }
+                tokio::time::sleep(Duration::from_secs(2)).await;
+            }
+        }
+    };
+    if warned {
+        tracing::info!(pipe = %path.display(), "control pipe available again");
+    }
     loop {
         server.connect().await?;
         let client = server;
-        server = ServerOptions::new()
-            .reject_remote_clients(true)
-            .create(name)?;
+        server = zt_winsys::pipe::create(ServerOptions::new().reject_remote_clients(true), name)?;
         let status = status.clone();
         tokio::spawn(async move { handle(client, &status).await });
     }
@@ -181,14 +200,12 @@ pub async fn request(path: &std::path::Path, req: &Request) -> Result<Reply> {
         .await
         .with_context(|| format!("connecting to {} (is the node running, and are you root or in group zentrust-users?)", path.display()))?;
     #[cfg(windows)]
-    let mut s = tokio::net::windows::named_pipe::ClientOptions::new()
-        .open(path.as_os_str())
-        .with_context(|| {
-            format!(
-                "opening {} (is the node running, and are you an administrator?)",
-                path.display()
-            )
-        })?;
+    let mut s = zt_winsys::pipe::open(path.as_os_str()).with_context(|| {
+        format!(
+            "opening {} (is the ZenTrust service running, and are you signed in at this computer?)",
+            path.display()
+        )
+    })?;
     s.write_all(&line).await?;
     let mut out = String::new();
     tokio::time::timeout(

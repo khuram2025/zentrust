@@ -141,6 +141,30 @@ pub async fn session_cookie(app: &crate::App, user: uuid::Uuid) -> String {
     )
 }
 
+/// An API token for `role`, made by `creator` (an owner). Returns the
+/// `Authorization` header value.
+pub async fn api_token(app: &crate::App, creator: uuid::Uuid, role: &str) -> String {
+    use base64::Engine as _;
+    let raw = crate::util::random::<32>();
+    sqlx::query(
+        "INSERT INTO api_tokens (id, name, token_hash, role, created_by, created_at, expires_at)
+         VALUES ($1, $2, $3, $4, $5, 0, $6)",
+    )
+    .bind(uuid::Uuid::new_v4())
+    .bind(format!("test-{role}"))
+    .bind(crate::auth::sha256(&raw))
+    .bind(role)
+    .bind(creator)
+    .bind(crate::util::now() + 3600)
+    .execute(&app.db)
+    .await
+    .expect("insert token");
+    format!(
+        "Bearer ztk_{}",
+        base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(raw)
+    )
+}
+
 /// Calls the admin API over its pinned TLS. Returns status and JSON body.
 pub async fn admin_call(
     ctl: &Running,
@@ -149,6 +173,24 @@ pub async fn admin_call(
     cookie: Option<&str>,
     body: Option<serde_json::Value>,
 ) -> (u16, serde_json::Value) {
+    let headers: Vec<(&str, &str)> = cookie.map(|c| ("cookie", c)).into_iter().collect();
+    let body = body.map(|b| b.to_string()).unwrap_or_default();
+    let (status, bytes) = admin_raw(ctl, method, path, &headers, body).await;
+    (
+        status,
+        serde_json::from_slice(&bytes).unwrap_or(serde_json::Value::Null),
+    )
+}
+
+/// Calls the admin listener over its pinned TLS with extra headers.
+/// Returns status and the raw body.
+pub async fn admin_raw(
+    ctl: &Running,
+    method: &str,
+    path: &str,
+    headers: &[(&str, &str)],
+    body: String,
+) -> (u16, Vec<u8>) {
     use http_body_util::{BodyExt, Full};
     use hyper::body::Bytes;
     let pin = zt_tls::pin_of(&ctl.app.keys.admin_chain[0]).expect("pin");
@@ -175,18 +217,14 @@ pub async fn admin_call(
         .header("host", "localhost")
         .header("content-type", "application/json")
         .header("x-zentrust", "1");
-    if let Some(c) = cookie {
-        req = req.header("cookie", c);
+    for (k, v) in headers {
+        req = req.header(*k, *v);
     }
-    let body = body.map(|b| b.to_string()).unwrap_or_default();
     let res = tx
         .send_request(req.body(Full::new(Bytes::from(body))).expect("request"))
         .await
         .expect("send");
     let status = res.status().as_u16();
     let bytes = res.into_body().collect().await.expect("body").to_bytes();
-    (
-        status,
-        serde_json::from_slice(&bytes).unwrap_or(serde_json::Value::Null),
-    )
+    (status, bytes.to_vec())
 }
