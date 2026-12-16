@@ -79,6 +79,8 @@ pub struct UserRow {
     pub created_at: i64,
     /// When the user last completed MFA.
     pub mfa_at: Option<i64>,
+    /// Created or managed by the directory over SCIM.
+    pub scim: bool,
 }
 
 pub async fn connect(url: &str) -> anyhow::Result<PgPool> {
@@ -113,7 +115,7 @@ macro_rules! device_cols {
 #[macro_export]
 macro_rules! user_cols {
     () => {
-        "id, username, display_name, password_hash, password_reset, totp_secret, totp_pending, totp_last_step, admin_role, disabled, failed_logins, locked_until, created_at, mfa_at"
+        "id, username, display_name, password_hash, password_reset, totp_secret, totp_pending, totp_last_step, admin_role, disabled, failed_logins, locked_until, created_at, mfa_at, scim"
     };
 }
 
