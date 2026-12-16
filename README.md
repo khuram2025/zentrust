@@ -54,7 +54,9 @@ Added in Phase 2:
   remediation rules. Administrators can quarantine by hand too. Results are
   reported by the client over its authenticated control channel: they show
   what the device says about itself, so a fully compromised device can lie
-  (see the threat model).
+  (see the threat model) Two kinds are judged by the controller
+  instead and cannot be faked by the device: the network its connection
+  comes from, and attributes an EDR or MDM server reports through the API.
 - **Isolation rules** that block all traffic between sets of devices and win
   over every allow rule.
 - **Gateways.** `zt-node up --advertise-route 10.20.0.0/16` offers a network;
@@ -119,6 +121,9 @@ Added after Phase 4:
   `--kill-switch` keeps mesh traffic (and, with an exit gateway, internet
   traffic) from leaving outside the tunnel even while the client is
   stopped or booting ([Linux client](docs/operations/linux-client.md)).
+- **Client tools.** `zt-node status --text`, `zt-node peers` and
+  `zt-node netcheck` (controller, UDP and NAT behaviour, router port
+  mapping); the client follows local address changes within seconds.
 - **RPM package.** `zentrust-node` for RHEL 9 and newer, its rebuilds and
   Fedora, built on AlmaLinux 9 and install-tested on AlmaLinux and Fedora
   in CI; it takes signed RPM updates under the platform `linux-x86_64-rpm`.
@@ -129,8 +134,7 @@ Planned but not built yet; see [the lab report](docs/lab/README.md#remaining):
 
 - Router port mapping (UPnP, NAT-PMP, PCP) to get more direct paths.
 - Posture checks for screen lock, Secure Boot and TPM presence, Windows
-  registry values, domain or MDM membership, device certificates; and
-  "MFA within the last N hours" per rule.
+  registry values, domain or MDM membership, device certificates.
 - Directory sync (SCIM or LDAP), two-person approval for sensitive changes.
 - LAN lockdown and the kill switch on Windows and macOS, and turning them on
   from the appliance (Linux client flags only today).

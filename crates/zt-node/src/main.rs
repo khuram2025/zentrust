@@ -124,8 +124,18 @@ enum Cmd {
         #[arg(long, hide = true)]
         windows_service: bool,
     },
-    /// Print the status the running node last wrote.
-    Status,
+    /// Print the running node's status (JSON, the stable format for
+    /// scripts; --text for people).
+    Status {
+        /// Readable text instead of JSON.
+        #[arg(long)]
+        text: bool,
+    },
+    /// List the peers this device may reach and how it reaches them.
+    Peers,
+    /// Check the controller, UDP to the edge, the NAT and router port
+    /// mapping, and explain how this device will connect. Changes nothing.
+    Netcheck,
     /// Print the version and the platform this client takes updates for,
     /// such as `0.0.5 linux-x86_64-rpm`.
     Version,
@@ -739,23 +749,65 @@ async fn cli(args: Args) -> Result<()> {
             println!("installed {} {}", m.product, m.version);
             Ok(())
         }
-        Cmd::Status => {
-            use zt_node::ipc::{Reply, Request};
-            match zt_node::ipc::request(&args.control_socket, &Request::Status).await {
-                Ok(Reply::Status(s)) => {
-                    println!("{}", serde_json::to_string_pretty(&s)?);
-                    return Ok(());
-                }
-                Ok(Reply::Error(e)) => anyhow::bail!("the node refused: {e}"),
-                Err(e) => {
-                    warn!(error = %format!("{e:#}"), "control socket; reading the status file instead")
-                }
+        Cmd::Status { text } => {
+            let (status, raw) = read_status(&args).await?;
+            if *text {
+                print!("{}", zt_node::report::status(&status, unix_now()));
+            } else {
+                println!("{raw}");
             }
-            let p = args.state_dir.join("status.json");
-            let s = std::fs::read_to_string(&p)
-                .with_context(|| format!("reading {} (is the node running?)", p.display()))?;
-            println!("{s}");
+            Ok(())
+        }
+        Cmd::Netcheck => {
+            // only a live answer counts; the status file may be stale
+            let status =
+                match zt_node::ipc::request(&args.control_socket, &zt_node::ipc::Request::Status)
+                    .await
+                {
+                    Ok(zt_node::ipc::Reply::Status(s)) => Some(*s),
+                    _ => None,
+                };
+            let findings = zt_node::netcheck::run(&args.state_dir, status).await;
+            print!("{}", zt_node::netcheck::render(&findings));
+            if findings
+                .iter()
+                .any(|f| f.outcome == zt_node::netcheck::Outcome::Fail)
+            {
+                std::process::exit(1);
+            }
+            Ok(())
+        }
+        Cmd::Peers => {
+            let (status, _) = read_status(&args).await?;
+            print!("{}", zt_node::report::peers(&status.peers));
             Ok(())
         }
     }
+}
+
+fn unix_now() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs())
+}
+
+/// The running node's status, from the control socket or else from the
+/// status file it writes every second, with its JSON text.
+async fn read_status(args: &Args) -> Result<(zt_node::Status, String)> {
+    use zt_node::ipc::{Reply, Request};
+    match zt_node::ipc::request(&args.control_socket, &Request::Status).await {
+        Ok(Reply::Status(s)) => {
+            let raw = serde_json::to_string_pretty(&s)?;
+            return Ok((*s, raw));
+        }
+        Ok(Reply::Error(e)) => anyhow::bail!("the node refused: {e}"),
+        Err(e) => {
+            warn!(error = %format!("{e:#}"), "control socket; reading the status file instead")
+        }
+    }
+    let p = args.state_dir.join("status.json");
+    let raw = std::fs::read_to_string(&p)
+        .with_context(|| format!("reading {} (is the node running?)", p.display()))?;
+    let s = serde_json::from_str(&raw).with_context(|| format!("reading {}", p.display()))?;
+    Ok((s, raw.trim_end().to_string()))
 }

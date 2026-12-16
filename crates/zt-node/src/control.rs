@@ -127,7 +127,11 @@ async fn connect_marked(host: &str, port: u16) -> std::io::Result<TcpStream> {
     Err(last)
 }
 
-async fn tls_connect(url: &str, pin: &str, identity: &[u8; 32]) -> Result<TlsStream<TcpStream>> {
+pub(crate) async fn tls_connect(
+    url: &str,
+    pin: &str,
+    identity: &[u8; 32],
+) -> Result<TlsStream<TcpStream>> {
     let (host, port) = parse_url(url)?;
     let cfg = zt_tls::device_client_config(pin, identity).map_err(|e| anyhow!("{e}"))?;
     let tcp = tokio::time::timeout(Duration::from_secs(10), connect_marked(&host, port))

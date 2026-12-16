@@ -30,6 +30,7 @@ pub mod ratelimit;
 pub mod schedule;
 pub mod server;
 pub mod siem;
+pub mod signals;
 pub mod testing;
 pub mod tokens;
 pub mod updates;
@@ -145,20 +146,28 @@ fn admin_router(app: Arc<App>) -> Router {
 /// Starts the controller, then, if no edge addresses were configured, uses
 /// the embedded edge's bound address. For tests that bind port 0.
 pub async fn start_with_edge_fixup(mut cfg: Config) -> Result<Running> {
+    let mut bound_edge = None;
     if cfg.edges.is_empty()
         && let Some(a) = cfg.edge_listen
     {
+        // keep the socket: binding, closing and binding the same port again
+        // races with other tests that bind port 0 at the same time
         let udp = std::net::UdpSocket::bind(a)?;
         let bound = udp.local_addr()?;
-        drop(udp);
+        udp.set_nonblocking(true)?;
         cfg.edge_listen = Some(bound);
         cfg.edges = vec![bound];
+        bound_edge = Some(UdpSocket::from_std(udp)?);
     }
-    start(cfg).await
+    start_inner(cfg, bound_edge).await
 }
 
 /// Starts the controller.
 pub async fn start(cfg: Config) -> Result<Running> {
+    start_inner(cfg, None).await
+}
+
+async fn start_inner(cfg: Config, bound_edge: Option<UdpSocket>) -> Result<Running> {
     let db = db::connect(&cfg.database_url)
         .await
         .context("connecting to PostgreSQL")?;
@@ -177,13 +186,14 @@ pub async fn start(cfg: Config) -> Result<Running> {
     let admin_l = TcpListener::bind(cfg.admin_listen)
         .await
         .with_context(|| format!("binding {}", cfg.admin_listen))?;
-    let edge = match cfg.edge_listen {
-        Some(a) => Some(
+    let edge = match (bound_edge, cfg.edge_listen) {
+        (Some(udp), _) => Some(udp),
+        (None, Some(a)) => Some(
             UdpSocket::bind(a)
                 .await
                 .with_context(|| format!("binding UDP {a}"))?,
         ),
-        None => None,
+        (None, None) => None,
     };
     let device_addr = device_l.local_addr()?;
     let admin_addr = admin_l.local_addr()?;
