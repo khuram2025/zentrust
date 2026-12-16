@@ -45,7 +45,7 @@ async fn join_with(
     relay_only: bool,
     routes: Vec<zt_policy::Ipv4Net>,
 ) -> TestNode {
-    join_full(ctl, name, key, relay_only, routes, None).await
+    join_full(ctl, name, key, relay_only, routes, None, None).await
 }
 
 async fn join_full(
@@ -55,6 +55,7 @@ async fn join_full(
     relay_only: bool,
     routes: Vec<zt_policy::Ipv4Net>,
     updater: Option<zt_node::updater::UpdaterConfig>,
+    exit_node: Option<&str>,
 ) -> TestNode {
     let keys = DeviceKeys::generate();
     let url = format!("https://localhost:{}", ctl.device_addr.port());
@@ -77,6 +78,8 @@ async fn join_full(
         advertise_local: true,
         relay_only,
         status_file: None,
+        lock_file: None,
+        exit_node: exit_node.map(str::to_string),
     })
     .await
     .unwrap();
@@ -138,11 +141,13 @@ async fn wait_status(h: &NodeHandle, what: &str, f: impl Fn(&zt_node::Status) ->
     .unwrap_or_else(|_| panic!("never saw {what}: {:?}", h.status.borrow()));
 }
 
+/// Waits until the path to `peer` is `prefix` and a post-quantum key is
+/// agreed with it (no tunnel carries traffic before that).
 async fn wait_path(n: &TestNode, peer: &str, prefix: &str) {
-    wait_status(&n.h, &format!("{peer} via {prefix}"), |s| {
+    wait_status(&n.h, &format!("{peer} via {prefix}, post-quantum"), |s| {
         s.peers
             .iter()
-            .any(|p| p.name == peer && p.path.starts_with(prefix))
+            .any(|p| p.name == peer && p.path.starts_with(prefix) && p.post_quantum)
     })
     .await;
 }
@@ -329,6 +334,8 @@ async fn expired_map_fails_closed() {
         advertise_local: false,
         relay_only: true,
         status_file: None,
+        lock_file: None,
+        exit_node: None,
     })
     .await
     .unwrap();
@@ -346,6 +353,7 @@ async fn expired_map_fails_closed() {
         allowed_ips: vec!["100.64.0.2/32".parse().unwrap()],
         outbound: vec![],
         inbound: vec![],
+        lock_sig: None,
     };
     let map = zt_wire::control::NetworkMap {
         serial: 1,
@@ -365,6 +373,7 @@ async fn expired_map_fails_closed() {
         posture_interval_secs: 300,
         dns: None,
         update: None,
+        lock: vec![],
     };
     h.control.send(Update::Map(Box::new(map))).await.unwrap();
     wait_status(&h, "map applied", |s| {
@@ -605,6 +614,61 @@ async fn gateway_reaches_networks_behind_it() {
     ctl.abort();
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn exit_gateway_carries_internet_traffic_only_for_who_chose_it() {
+    logs();
+    let Some(db) = testing::fresh_database().await else {
+        return;
+    };
+    let ctl = testing::controller(db).await;
+    let ck = testing::setup_key(&ctl.app, &["client"], true).await;
+    let xk = testing::setup_key(&ctl.app, &["exit"], true).await;
+    testing::add_rule(&ctl.app, &["tag:client"], &["net:0.0.0.0/0"], &["icmp"]).await;
+    let any: zt_policy::Ipv4Net = "0.0.0.0/0".parse().unwrap();
+    let mut a = join_full(&ctl, "a", &ck, false, vec![], None, Some("x")).await;
+    let b = join(&ctl, "b", &ck, false).await;
+    let mut x = join_with(&ctl, "x", &xk, false, vec![any]).await;
+    wait_status(&x.h, "x up", |s| s.state == MeshState::Up).await;
+    let x_id = x.enr.device_id;
+    sql(
+        &ctl,
+        &format!("UPDATE devices SET approved_routes = '{{0.0.0.0/0}}' WHERE id = '{x_id}'"),
+    )
+    .await;
+    wait_path(&a, "x", "direct").await;
+    wait_path(&b, "x", "direct").await;
+    wait_status(&a.h, "a uses x as exit", |s| {
+        s.exit_via.as_deref() == Some("x")
+    })
+    .await;
+    // the default route is not handed to the OS as an ordinary route:
+    // exit routing is set up separately, so the tunnel's own traffic
+    // keeps using the physical network
+    assert!(!a.h.routes.borrow().contains(&any));
+    let internet: Ipv4Addr = "8.8.8.8".parse().unwrap();
+    eventually("ping through the exit", async || {
+        reaches(&a, &mut x, internet).await
+    })
+    .await;
+    let reply = ping(internet, a.ip(), b"probe");
+    x.h.from_os.send(reply.clone()).await.unwrap();
+    delivered(&mut a, &reply).await;
+    // b did not choose an exit: its internet traffic stays off the mesh
+    assert_eq!(b.h.status.borrow().exit_via, None);
+    assert!(!reaches(&b, &mut x, internet).await);
+    // the internet grant opens neither the gateway's own address nor the
+    // private networks around it
+    assert!(!reaches_node(&a, &mut x).await);
+    assert!(!reaches(&a, &mut x, "192.168.1.10".parse().unwrap()).await);
+    // and the gateway cannot pass off private sources as internet replies
+    x.h.from_os
+        .send(ping("10.0.0.9".parse().unwrap(), a.ip(), b"spoof"))
+        .await
+        .unwrap();
+    not_delivered(&mut a).await;
+    ctl.abort();
+}
+
 fn dns_query(src: Ipv4Addr, name: &str) -> Vec<u8> {
     let mut q = vec![0xab, 0xcd, 0x01, 0x00, 0, 1, 0, 0, 0, 0, 0, 0];
     for l in name.split('.') {
@@ -792,6 +856,7 @@ async fn signed_client_update_is_offered_and_staged() {
             current: env!("CARGO_PKG_VERSION").into(),
             install_now: false,
         }),
+        None,
     )
     .await;
     // wait until the controller knows the device's platform
@@ -878,4 +943,143 @@ async fn signed_client_update_is_offered_and_staged() {
     }
     sleep(Duration::from_secs(2)).await;
     assert!(!staging.join("pending").exists(), "tampered file staged");
+}
+
+// ---- network lock -------------------------------------------------------------
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn network_lock_keeps_out_devices_no_lock_key_signed() {
+    use zt_wire::lock::{LockState, LockUpdate, sign_device};
+    logs();
+    let Some(db) = testing::fresh_database().await else {
+        return;
+    };
+    let ctl = testing::controller(db.clone()).await;
+    let owner = zt_controller::create_user(&db, "owner", "correct horse 123", Some("owner"))
+        .await
+        .unwrap();
+    let cookie = testing::session_cookie(&ctl.app, owner).await;
+    let k = testing::setup_key(&ctl.app, &["lab"], true).await;
+    testing::add_rule(&ctl.app, &["tag:lab"], &["tag:lab"], &["any"]).await;
+    let mut a = join(&ctl, "a", &k, false).await;
+    let mut b = join(&ctl, "b", &k, false).await;
+    wait_path(&a, "b", "direct").await;
+
+    // an administrator turns the lock on with a key the controller never sees
+    let lock_key = ed25519_dalek::SigningKey::from_bytes(&[42; 32]);
+    let lock_pub = zt_wire::control::public_key(&lock_key);
+    let genesis = LockUpdate::sign(
+        LockState {
+            version: 1,
+            keys: vec![lock_pub],
+        },
+        &lock_key,
+    );
+    let call = |m: &'static str, p: &'static str, body: Option<serde_json::Value>| {
+        let (ctl, cookie) = (&ctl, cookie.clone());
+        async move { testing::admin_call(ctl, m, p, Some(&cookie), body).await }
+    };
+    let (s, _) = call(
+        "POST",
+        "/api/lock/updates",
+        Some(serde_json::to_value(&genesis).unwrap()),
+    )
+    .await;
+    assert_eq!(s, 204);
+    // nobody is signed yet, so the devices drop each other
+    wait_status(&a.h, "a enforces the lock", |s| {
+        s.lock.as_ref().is_some_and(|l| l.enabled()) && s.peers.is_empty()
+    })
+    .await;
+
+    // the administrator signs both devices from the lock file
+    let (s, lock) = call("GET", "/api/lock", None).await;
+    assert_eq!(s, 200);
+    assert_eq!(lock["devices"].as_array().unwrap().len(), 2);
+    let sigs: Vec<serde_json::Value> = lock["devices"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|d| {
+            let wg = zt_wire::Key32::from_base64(d["wg_key"].as_str().unwrap()).unwrap();
+            let disco = zt_wire::Key32::from_base64(d["disco_key"].as_str().unwrap()).unwrap();
+            serde_json::json!({ "device_id": d["id"], "signature": sign_device(&lock_key, &wg, &disco) })
+        })
+        .collect();
+    let (s, _) = call(
+        "POST",
+        "/api/lock/signatures",
+        Some(serde_json::json!(sigs)),
+    )
+    .await;
+    assert_eq!(s, 200);
+    wait_path(&a, "b", "direct").await;
+    assert!(reaches_node(&a, &mut b).await, "signed devices talk");
+
+    // a device the controller admits on its own stays invisible
+    let c = join(&ctl, "c", &k, false).await;
+    wait_status(&c.h, "c took the lock state", |s| s.lock.is_some()).await;
+    sleep(Duration::from_secs(2)).await;
+    assert!(a.h.status.borrow().peers.iter().all(|p| p.name != "c"));
+    // c may list a and b (they are signed), but neither accepts c
+
+    // a signature made with a key the lock does not trust is refused
+    let rogue = ed25519_dalek::SigningKey::from_bytes(&[7; 32]);
+    let (_, lock) = call("GET", "/api/lock", None).await;
+    let cdev = lock["devices"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|d| d["name"] == "c")
+        .unwrap()
+        .clone();
+    let wg = zt_wire::Key32::from_base64(cdev["wg_key"].as_str().unwrap()).unwrap();
+    let disco = zt_wire::Key32::from_base64(cdev["disco_key"].as_str().unwrap()).unwrap();
+    let (s, _) = call(
+        "POST",
+        "/api/lock/signatures",
+        Some(serde_json::json!([{ "device_id": cdev["id"], "signature": sign_device(&rogue, &wg, &disco) }])),
+    )
+    .await;
+    assert_eq!(s, 400);
+    // and a compromised controller writing one into its database gains
+    // nothing: devices check signatures themselves
+    sql(
+        &ctl,
+        &format!(
+            "UPDATE devices SET lock_sig = '{}' WHERE name = 'c'",
+            serde_json::to_string(&sign_device(&rogue, &wg, &disco)).unwrap()
+        ),
+    )
+    .await;
+    // nor does replacing the lock with its own genesis
+    sql(&ctl, "DELETE FROM lock_updates").await;
+    let evil = LockUpdate::sign(
+        LockState {
+            version: 1,
+            keys: vec![zt_wire::control::public_key(&rogue)],
+        },
+        &rogue,
+    );
+    sql(
+        &ctl,
+        &format!(
+            "INSERT INTO lock_updates (version, body, created_at) VALUES (1, '{}', 0)",
+            serde_json::to_string(&evil).unwrap()
+        ),
+    )
+    .await;
+    ctl.app.hub.mark_dirty();
+    sleep(Duration::from_secs(2)).await;
+    assert!(
+        a.h.status.borrow().peers.iter().all(|p| p.name != "c"),
+        "c still kept out"
+    );
+    assert_eq!(
+        a.h.status.borrow().lock.as_ref().unwrap().keys,
+        vec![lock_pub]
+    );
+    c.h.from_os.send(ping(c.ip(), a.ip(), b"x")).await.unwrap();
+    not_delivered(&mut a).await;
+    ctl.abort();
 }

@@ -13,6 +13,7 @@ struct Client {
     addr: std::net::SocketAddr,
     pin: String,
     cookie: Option<String>,
+    bearer: Option<String>,
 }
 
 impl Client {
@@ -21,6 +22,14 @@ impl Client {
             addr: ctl.admin_addr,
             pin: zt_tls::pin_of(&ctl.app.keys.admin_chain[0]).unwrap(),
             cookie: None,
+            bearer: None,
+        }
+    }
+
+    fn with_token(ctl: &zt_controller::Running, token: &str) -> Self {
+        Self {
+            bearer: Some(token.to_string()),
+            ..Self::new(ctl)
         }
     }
 
@@ -56,6 +65,9 @@ impl Client {
         }
         if let Some(c) = &self.cookie {
             req = req.header("cookie", c);
+        }
+        if let Some(t) = &self.bearer {
+            req = req.header("authorization", format!("Bearer {t}"));
         }
         let body = body.map(|b| b.to_string()).unwrap_or_default();
         let res = tx
@@ -589,5 +601,150 @@ async fn audit_log_reaches_the_siem() {
     let len: usize = len.parse().unwrap();
     assert!(rest[..len].starts_with("<110>1 "), "{text}");
     assert!(text.contains("action=\"user.create\""), "{text}");
+    ctl.abort();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn api_tokens_for_automation() {
+    let Some(db) = testing::fresh_database().await else {
+        return;
+    };
+    let ctl = testing::controller(db.clone()).await;
+    for u in ["owner", "owner2"] {
+        zt_controller::create_user(&db, u, "correct horse 123", Some("owner"))
+            .await
+            .unwrap();
+    }
+    let (mut owner, _) = sign_in_with_new_totp(&ctl, "owner", "correct horse 123").await;
+    let (mut owner2, _) = sign_in_with_new_totp(&ctl, "owner2", "correct horse 123").await;
+
+    // tokens must expire within a year and need a known role
+    for (days, role) in [(0, "policy_admin"), (366, "policy_admin"), (30, "root")] {
+        let (s, _) = owner
+            .post(
+                "/api/tokens",
+                json!({ "name": "ci", "role": role, "expires_in_days": days }),
+            )
+            .await;
+        assert_eq!(s, 400, "{days} {role}");
+    }
+    let (s, t) = owner
+        .post(
+            "/api/tokens",
+            json!({ "name": "ci", "role": "policy_admin", "expires_in_days": 30 }),
+        )
+        .await;
+    assert_eq!(s, 200, "{t}");
+    let token = t["token"].as_str().unwrap().to_string();
+    assert!(token.starts_with("ztk_"));
+    let id = t["id"].as_str().unwrap().to_string();
+    // only a hash is stored
+    let stored: Vec<u8> = sqlx::query_scalar("SELECT token_hash FROM api_tokens")
+        .fetch_one(&ctl.app.db)
+        .await
+        .unwrap();
+    assert!(
+        !stored
+            .windows(8)
+            .any(|w| token.as_bytes().windows(8).any(|x| x == w))
+    );
+
+    // the token works within its role, and still needs the CSRF header
+    let mut bot = Client::with_token(&ctl, &token);
+    assert_eq!(bot.get("/api/rules").await.0, 200);
+    assert_eq!(bot.get("/api/openapi.yaml").await.0, 200);
+    assert_eq!(
+        bot.call("POST", "/api/groups", Some(json!({ "name": "ops" })), false)
+            .await
+            .0,
+        403
+    );
+    assert_eq!(
+        bot.post("/api/groups", json!({ "name": "ops" })).await.0,
+        201
+    );
+    assert_eq!(
+        bot.post("/api/users", json!({ "username": "x" })).await.0,
+        403,
+        "policy_admin cannot manage users"
+    );
+    // no personal endpoints, no minting more tokens
+    assert_eq!(bot.get("/api/me").await.0, 401, "no console session");
+    assert_eq!(bot.get("/api/me/devices").await.0, 403);
+    assert_eq!(
+        bot.post(
+            "/api/tokens",
+            json!({ "name": "more", "role": "owner", "expires_in_days": 1 })
+        )
+        .await
+        .0,
+        403
+    );
+    // a made-up or mangled token gets nothing
+    assert_eq!(
+        Client::with_token(&ctl, "ztk_nope")
+            .get("/api/rules")
+            .await
+            .0,
+        401
+    );
+    let mut mangled = token.clone();
+    mangled.pop();
+    mangled.push(if token.ends_with('A') { 'B' } else { 'A' });
+    assert_eq!(
+        Client::with_token(&ctl, &mangled).get("/api/rules").await.0,
+        401
+    );
+
+    // the audit log names the token
+    let (_, log) = owner.get("/api/audit?limit=50").await;
+    let e = log
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|e| e["action"] == "group.create" && e["target"] == "ops")
+        .expect("group.create audited");
+    assert_eq!(e["actor"], "user:owner (token ci)", "{e}");
+    let (_, list) = owner.get("/api/tokens").await;
+    assert_eq!(list[0]["name"], "ci");
+    assert!(list[0]["last_used_at"].is_i64());
+    assert!(list[0].get("token").is_none() && list[0].get("token_hash").is_none());
+
+    // revoking ends it at once
+    let (s, _) = owner
+        .call("DELETE", &format!("/api/tokens/{id}"), None, true)
+        .await;
+    assert_eq!(s, 204);
+    assert_eq!(bot.get("/api/rules").await.0, 401);
+
+    // a token stops working when its creator is no longer an owner
+    let (_, t2) = owner2
+        .post(
+            "/api/tokens",
+            json!({ "name": "tf", "role": "auditor", "expires_in_days": 1 }),
+        )
+        .await;
+    let mut tf = Client::with_token(&ctl, t2["token"].as_str().unwrap());
+    assert_eq!(tf.get("/api/devices").await.0, 200);
+    let o2: uuid::Uuid = sqlx::query_scalar("SELECT id FROM users WHERE username = 'owner2'")
+        .fetch_one(&ctl.app.db)
+        .await
+        .unwrap();
+    let (s, v) = owner
+        .call(
+            "PATCH",
+            &format!("/api/users/{o2}"),
+            Some(json!({ "role": "auditor" })),
+            true,
+        )
+        .await;
+    assert_eq!(s, 204, "{v}");
+    assert_eq!(tf.get("/api/devices").await.0, 403);
+    // and an expired token is refused
+    sqlx::query("UPDATE api_tokens SET expires_at = 0")
+        .execute(&ctl.app.db)
+        .await
+        .unwrap();
+    assert_eq!(tf.get("/api/devices").await.0, 401);
     ctl.abort();
 }

@@ -90,8 +90,11 @@ impl Role {
 /// A signed-in user. Extracting this requires a complete sign-in (MFA done,
 /// password current); [`PartialSession`] accepts an incomplete one.
 pub struct Session {
+    /// The signed-in user, or for an API token the owner who created it.
     pub user: UserRow,
     pub role: Option<Role>,
+    /// The API token's name when the request used one (`crate::tokens`).
+    pub token: Option<String>,
 }
 
 /// A session that may still need TOTP set up or the password changed.
@@ -111,7 +114,10 @@ impl Session {
     }
 
     pub(crate) fn actor(&self) -> Actor {
-        Actor::User(self.user.username.clone())
+        match &self.token {
+            Some(t) => Actor::User(format!("{} (token {t})", self.user.username)),
+            None => Actor::User(self.user.username.clone()),
+        }
     }
 }
 
@@ -177,6 +183,19 @@ impl FromRequestParts<Arc<App>> for Session {
         parts: &mut axum::http::request::Parts,
         app: &Arc<App>,
     ) -> Result<Self, Self::Rejection> {
+        if let Some(token) = crate::tokens::bearer(&parts.headers) {
+            let path = parts
+                .extensions
+                .get::<axum::extract::OriginalUri>()
+                .map_or(parts.uri.path(), |u| u.path());
+            let rest = path.strip_prefix("/api").unwrap_or(path);
+            if rest == "/me" || rest.starts_with("/me/") {
+                return Err(ApiError::forbidden(
+                    "personal endpoints need a console session, not an API token",
+                ));
+            }
+            return crate::tokens::session(app, token).await;
+        }
         let p = PartialSession::from_request_parts(parts, app).await?;
         if !p.mfa_ok {
             return Err(ApiError::forbidden("set up your authenticator app first"));
@@ -185,7 +204,11 @@ impl FromRequestParts<Arc<App>> for Session {
             return Err(ApiError::forbidden("change your password first"));
         }
         let role = p.user.admin_role.as_deref().and_then(Role::parse);
-        Ok(Session { user: p.user, role })
+        Ok(Session {
+            user: p.user,
+            role,
+            token: None,
+        })
     }
 }
 
@@ -238,13 +261,24 @@ pub fn router(app: Arc<App>) -> Router {
         .route("/audit", get(list_audit))
         .route("/audit/verify", get(verify_audit))
         .route("/settings", get(get_settings).put(put_settings))
+        .route("/openapi.yaml", get(openapi))
         .merge(crate::admin_zt::routes())
         .merge(crate::oidc::routes())
         .merge(crate::webauthn::routes())
         .merge(crate::updates::admin_routes())
+        .merge(crate::lock::admin_routes())
+        .merge(crate::tokens::routes())
         .layer(middleware::from_fn(guard))
         .with_state(app);
     Router::new().nest("/api", api)
+}
+
+/// The OpenAPI description of this API (docs/api/openapi.yaml).
+pub const OPENAPI: &str = include_str!("../../../docs/api/openapi.yaml");
+
+async fn openapi(s: Session) -> ApiResult<Response> {
+    s.require(Perm::View)?;
+    Ok(([(header::CONTENT_TYPE, "application/yaml")], OPENAPI).into_response())
 }
 
 // ---- sign-in ---------------------------------------------------------------

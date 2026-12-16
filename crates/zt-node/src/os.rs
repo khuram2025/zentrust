@@ -197,25 +197,140 @@ pub fn set_resolver(dir: &Path, domain: Option<&str>) {
 
 const NFT_TABLE: &str = "zentrust_gw";
 
+/// Firewall mark on the node's own sockets ("ZT").
+pub const FWMARK: u32 = 0x5a54;
+/// Routing table with the default route into the tunnel.
+pub const EXIT_TABLE: u32 = 5274;
+
+/// The `ip` commands that send internet traffic into the tunnel (Linux):
+/// the node's own marked packets use the main table; then the main table
+/// without its default routes (the LAN, routes behind gateways); then the
+/// exit table. IPv6 internet traffic is refused rather than leaked around
+/// the exit gateway.
+pub fn exit_commands(tun: &str, on: bool) -> Vec<Vec<String>> {
+    let mark = format!("0x{FWMARK:x}");
+    let table = EXIT_TABLE.to_string();
+    let mut v: Vec<Vec<&str>> = Vec::new();
+    for fam in ["-4", "-6"] {
+        let verb = if on { "add" } else { "del" };
+        v.push(vec![
+            fam, "rule", verb, "pref", "5210", "fwmark", &mark, "lookup", "main",
+        ]);
+        v.push(vec![
+            fam,
+            "rule",
+            verb,
+            "pref",
+            "5230",
+            "lookup",
+            "main",
+            "suppress_prefixlength",
+            "0",
+        ]);
+        v.push(vec![fam, "rule", verb, "pref", "5250", "lookup", &table]);
+    }
+    if on {
+        v.push(vec![
+            "-4", "route", "replace", "default", "dev", tun, "table", &table,
+        ]);
+        v.push(vec![
+            "-6",
+            "route",
+            "replace",
+            "unreachable",
+            "default",
+            "table",
+            &table,
+        ]);
+    } else {
+        v.push(vec!["-4", "route", "flush", "table", &table]);
+        v.push(vec!["-6", "route", "flush", "table", &table]);
+    }
+    v.into_iter()
+        .map(|c| c.into_iter().map(str::to_string).collect())
+        .collect()
+}
+
+/// Sends internet traffic through the tunnel (to the chosen exit gateway),
+/// or stops doing so. Linux only for now.
+pub fn set_exit(tun: &str, on: bool) -> bool {
+    if !cfg!(target_os = "linux") {
+        if on {
+            warn!("using an exit gateway is only supported on Linux so far");
+        }
+        return false;
+    }
+    if on {
+        // start clean in case a previous run did not stop cleanly
+        for c in exit_commands(tun, false) {
+            let args: Vec<&str> = c.iter().map(String::as_str).collect();
+            let _ = Command::new("ip")
+                .args(&args)
+                .stderr(Stdio::null())
+                .status();
+        }
+    }
+    // Without IPv6 in the kernel nothing can leak over it, and the IPv6
+    // rules cannot be added; with it, they are as required as the IPv4 ones.
+    let v6 = std::path::Path::new("/proc/net/if_inet6").exists();
+    let mut ok = true;
+    for c in exit_commands(tun, on) {
+        if c[0] == "-6" && !v6 {
+            continue;
+        }
+        let args: Vec<&str> = c.iter().map(String::as_str).collect();
+        if on {
+            ok &= run("ip", &args);
+        } else {
+            let _ = Command::new("ip")
+                .args(&args)
+                .stderr(Stdio::null())
+                .status();
+        }
+    }
+    if on && ok {
+        info!("internet traffic goes through the exit gateway");
+    }
+    ok
+}
+
 /// The nftables rules a Linux gateway needs: forward mesh traffic to the
 /// advertised networks and back, and masquerade it so hosts there reply
 /// through the gateway without routes of their own.
 pub fn gateway_ruleset(tun: &str, overlay: Ipv4Net, routes: &[Ipv4Net]) -> String {
-    let set = routes
-        .iter()
-        .map(|r| r.to_string())
-        .collect::<Vec<_>>()
-        .join(", ");
+    let list = |nets: &[&Ipv4Net]| {
+        nets.iter()
+            .map(|r| r.to_string())
+            .collect::<Vec<_>>()
+            .join(", ")
+    };
+    let all = list(&routes.iter().collect::<Vec<_>>());
+    let networks: Vec<&Ipv4Net> = routes.iter().filter(|r| r.prefix_len() != 0).collect();
+    let mut forward = String::new();
+    if !networks.is_empty() {
+        forward += &format!(
+            "    iifname \"{tun}\" ip saddr {overlay} ip daddr {{ {} }} accept\n",
+            list(&networks)
+        );
+    }
+    if routes.iter().any(|r| r.prefix_len() == 0) {
+        // An exit gateway carries traffic to the public internet only. The
+        // node's filter already enforces this; the kernel enforces it again.
+        forward += &format!(
+            "    iifname \"{tun}\" ip daddr {{ 0.0.0.0/8, 10.0.0.0/8, 100.64.0.0/10, \
+127.0.0.0/8, 169.254.0.0/16, 172.16.0.0/12, 192.168.0.0/16, 224.0.0.0/3 }} drop\n    \
+iifname \"{tun}\" ip saddr {overlay} accept\n"
+        );
+    }
     format!(
         "table ip {NFT_TABLE} {{
   chain forward {{
     type filter hook forward priority filter; policy accept;
-    iifname \"{tun}\" ip saddr {overlay} ip daddr {{ {set} }} accept
-    oifname \"{tun}\" ct state established,related accept
+{forward}    oifname \"{tun}\" ct state established,related accept
   }}
   chain postrouting {{
     type nat hook postrouting priority srcnat; policy accept;
-    ip saddr {overlay} ip daddr {{ {set} }} oifname != \"{tun}\" masquerade
+    ip saddr {overlay} ip daddr {{ {all} }} oifname != \"{tun}\" masquerade
   }}
 }}
 "
@@ -283,6 +398,24 @@ mod tests {
     use super::*;
 
     #[test]
+    fn exit_routing_rules() {
+        let on = exit_commands("zt0", true);
+        let flat: Vec<String> = on.iter().map(|c| c.join(" ")).collect();
+        assert!(flat.contains(&"-4 rule add pref 5210 fwmark 0x5a54 lookup main".to_string()));
+        assert!(
+            flat.contains(&"-4 rule add pref 5230 lookup main suppress_prefixlength 0".to_string())
+        );
+        assert!(flat.contains(&"-4 route replace default dev zt0 table 5274".to_string()));
+        assert!(flat.contains(&"-6 route replace unreachable default table 5274".to_string()));
+        let off: Vec<String> = exit_commands("zt0", false)
+            .iter()
+            .map(|c| c.join(" "))
+            .collect();
+        assert!(off.iter().all(|c| !c.contains(" add ")));
+        assert!(off.contains(&"-4 rule del pref 5250 lookup 5274".to_string()));
+    }
+
+    #[test]
     fn resolver_files() {
         let dir = std::env::temp_dir().join(format!("zt-resolver-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
@@ -321,5 +454,21 @@ mod tests {
             r.contains("ip daddr { 10.1.0.0/16, 192.168.5.0/24 } oifname != \"zt0\" masquerade")
         );
         assert!(r.contains("iifname \"zt0\" ip saddr 100.64.0.0/10"));
+        assert!(!r.contains("drop"));
+        // an exit gateway that also serves a LAN: the LAN is accepted
+        // first, other private ranges are dropped, the internet is accepted
+        let r = gateway_ruleset(
+            "zt0",
+            "100.64.0.0/10".parse().unwrap(),
+            &["0.0.0.0/0".parse().unwrap(), "10.1.0.0/16".parse().unwrap()],
+        );
+        let lan = r.find("ip daddr { 10.1.0.0/16 } accept").unwrap();
+        let guard = r.find("192.168.0.0/16, 224.0.0.0/3 } drop").expect(&r);
+        let internet = r.find("ip saddr 100.64.0.0/10 accept").unwrap();
+        assert!(lan < guard && guard < internet, "{r}");
+        assert!(r.contains("ip daddr { 0.0.0.0/0, 10.1.0.0/16 } oifname != \"zt0\" masquerade"));
+        if std::env::var_os("ZT_PRINT_RULESET").is_some() {
+            println!("{r}");
+        }
     }
 }

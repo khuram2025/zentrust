@@ -48,7 +48,7 @@ stands in this repository today.
 | T8 | Node is tricked into sending overlay traffic to an unknown destination | Only addresses of listed peers are routed; others dropped | Done |
 | T9 | Any node can join and see every other node | Enrolment needs a setup key or a user's password and TOTP; the control channel is mutually authenticated TLS 1.3 with a pinned controller key; each device gets only the peers policy allows, in a map signed with a pinned key | Done (Phase 1). Phase 2 adds SSO and browser enrolment by a short code that a signed-in user must confirm |
 | T10 | Stolen or copied device key file | Mode 0600 enforced; world-readable key files are refused. With `--tpm`, the file is sealed to the device's TPM and useless elsewhere: TSS on Linux (ADR 0003), a TPM-resident CNG key on Windows, where the installer turns it on by default and the state folder is SYSTEM and Administrators only (ADR 0008) | Done on Linux and Windows (Phase 3); macOS Secure Enclave in Phase 4 |
-| T11 | Recorded traffic decrypted later by a quantum computer | Hybrid ML-KEM into the WireGuard pre-shared key slot | **Phase 4** |
+| T11 | Recorded traffic decrypted later by a quantum computer | Every WireGuard handshake mixes in a pre-shared key agreed through ML-KEM-768 and renewed every 5 minutes; no tunnel runs without one. The control channel uses hybrid X25519MLKEM768 TLS only (ADR 0009) | Done (Phase 4) |
 | T12 | Denial of service with handshake floods | WireGuard cookie mechanism and per-device rate limiter (`gotatun-noise`) | Done in the library; load test in Phase 1 |
 | T13 | Malformed packets crash the parser | Rust with `unsafe_code = "forbid"` in all our crates; parsers return `None` on bad input and are unit-tested with malformed cases | Done; fuzzing in Phase 1 |
 | T14 | Malicious dependency | Licence, advisory and source checks with `cargo deny` in CI; lockfile committed; toolchain pinned | Done. Phase 3: release manifests signed with an offline key that clients have built in (ADR 0007); OS code signing needs certificates from outside parties |
@@ -60,7 +60,7 @@ stands in this repository today.
 | T20 | Admin account takeover | Argon2id passwords (12 characters minimum), mandatory TOTP for every console user, single-use codes, lockout after 5 failures, per-address rate limits, sessions in HttpOnly Secure SameSite=Strict cookies with idle and absolute timeouts, roles with least privilege, at least one owner always kept | Done (Phase 1). Phase 2 adds passkeys (phishing resistant) and OIDC SSO |
 | T21 | Cross-site request forgery and script injection in the console | Every state change needs a custom header a cross-site page cannot send; strict CSP (no inline script or style), frame-ancestors none, nosniff, no-referrer, HSTS | Done (Phase 1) |
 | T22 | Insider covers their tracks | Audit trail hash-chained in PostgreSQL and copied to the system log; `verify` finds the first altered entry | Done (Phase 1). Phase 2 forwards every entry to a SIEM over TLS, in order, so an attacker who later takes the controller cannot erase what was already sent |
-| T23 | Compromised controller admits a rogue device | Not prevented: the controller is the root of trust | **Phase 4** network lock |
+| T23 | Compromised controller admits a rogue device | Network lock: with it on, devices accept only peers signed by administrators' lock keys, which never touch the controller; lock changes must be signed by a trusted key (ADR 0010) | Done (Phase 4), opt-in |
 | T24 | Setup key leaks | Keys expire (at most 90 days), single use by default, revocable, stored hashed, shown once | Done (Phase 1) |
 | T25 | Standing access stays open long after it is needed | Rules can have start and end times and weekly hours; just-in-time rules grant nothing until a request with a reason is approved by someone else; grants carry their end time to the device, which drops them on time even if it is cut off from the controller | Done (Phase 2) |
 | T26 | Phished console password and TOTP code | Passkeys are bound to the console's host name, need user verification and are checked for origin, challenge and signature counter; SSO lets the identity provider apply its own phishing-resistant methods | Done (Phase 2) |
@@ -71,15 +71,25 @@ stands in this repository today.
 | T32 | Malicious update pushed to every device | Devices accept only releases signed by release keys compiled into them, for their own product and platform, newer than what runs, with matching hash and size; the controller only stores and offers; installing happens in a separate root unit that checks everything again (ADR 0007) | Done (Phase 3) |
 | T33 | Stolen appliance disk or copied backup reveals the controller's keys | Disk encrypted with LUKS, unlocked by the TPM only while the boot chain is unchanged; controller keys sealed to the TPM, so a copied state directory is useless elsewhere | Done (Phase 3) |
 | T31 | Private DNS leaks the device inventory | Each device only gets the names of peers it may reach; other names answer NXDOMAIN | Done (Phase 2) |
+| T34 | Leaked automation credential | API tokens are made only by an owner in an MFA console session (never by another token), carry their own least-privilege role, expire within a year, are stored hashed and shown once, carry a `ztk_` prefix for secret scanners, cannot use personal endpoints, stop working when their creator is disabled or no longer an owner, and every change made with one is audited under its name | Done (Phase 4). IP allow-lists for tokens are future work |
+| T35 | Exit gateway used to reach private networks, or to spoof replies | `0.0.0.0/0` grants and routes cover public addresses only (never RFC 1918, the overlay, loopback, link-local, multicast or reserved), in the policy filter on both ends and again in the gateway's nftables rules; clients fail closed if the exit goes away | Done (Phase 4) |
 
 ## Residual risks
+
+- T11: the ML-KEM exchange between peers is authenticated by the classical
+  discovery seal (X25519), so a quantum attacker who is active during the
+  exchange, not just recording, could still intercept it. Recorded traffic
+  is protected. Signatures (map key, release key, device identities) are
+  Ed25519; moving them to ML-DSA waits for library and hardware support.
 
 - T15: the control socket only answers read-only requests today. Any
   future request that changes state (a tray app's "disconnect") must be
   limited to root or Administrators, not the zentrust-users group.
 - T10: on macOS the key file is protected by file permissions only until the
   signed macOS release can use the Secure Enclave.
-- T23 is the main residual risk until network lock.
+- T23: the network lock is opt-in and trusts its first state on first use;
+  a compromised controller can still deny service or change policy between
+  signed devices.
 - T27: posture is only as trustworthy as the device that reports it.
 - T28 and T26 rest on OIDC and WebAuthn verification written for ZenTrust
   rather than a widely used library (ADR 0005); it is tested against

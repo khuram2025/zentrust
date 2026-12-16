@@ -145,6 +145,13 @@ HTTPS and WebSocket over TLS 1.3 only, rustls on ring. The device verifies
 the controller by its pin and nothing else. The device always presents its
 identity certificate; the TLS 1.3 handshake proves it holds the key.
 
+Key exchange on the device listener is the hybrid **X25519MLKEM768** group
+(code point 0x11EC) and nothing else: a client that offers only classical
+groups is refused. ML-KEM-768 comes from RustCrypto's `ml-kem`, X25519 from
+ring (ADR 0009). The admin listener prefers the same group and also accepts
+X25519 for older browsers; current Chrome, Edge, Firefox and Safari choose
+the hybrid group.
+
 ### 8.2 Enrolment
 
 `POST /v1/enrol` with JSON `{name, os, wg_key, disco_key, method, ...}` where
@@ -299,10 +306,64 @@ hosts behind the gateway need no route back. Only packets that passed the
 gateway node's own policy filter reach its tunnel interface, so the
 forwarding rule never widens what the policy allows.
 
+**Exit gateways.** A device that advertises `0.0.0.0/0` and has it approved
+is an exit gateway: it carries internet traffic for devices that choose it.
+The policy treats it apart from ordinary gateways:
+
+- A rule reaches an exit gateway only when it names exactly
+  `net:0.0.0.0/0`. Rules for narrower networks never fall back to an exit.
+- `0.0.0.0/0` in a grant, a peer's allowed addresses or a node's routes
+  means the public internet only. It never covers private (RFC 1918),
+  shared (100.64.0.0/10, where the overlay lives), loopback, link-local,
+  multicast or reserved addresses. So an internet grant opens neither the
+  exit gateway itself, nor other devices, nor the networks around the
+  gateway; and an exit cannot pass off a private source address as an
+  internet reply.
+- A client uses an exit only when started with `--exit-node NAME`, and only
+  while that device is in its map; `exit_via` in the status shows it. Other
+  devices that see the exit in their map ignore its default route.
+
+On Linux the client then marks its own UDP and control sockets with fwmark
+`0x5a54` and adds policy routing rules: marked packets use the main table
+(the tunnel and the controller stay on the physical network), routes more
+specific than the default stay in the main table (the local LAN stays
+local), and everything else goes to table 5274, whose default route is the
+tunnel. IPv6 gets an unreachable default in the same table, so IPv6 cannot
+leak around the exit (on kernels without IPv6 these rules are skipped). If
+the rules cannot be added, the client refuses to start. If the exit goes away, internet traffic stops rather
+than leaving unprotected (fail closed); restarting without `--exit-node`
+removes the rules. Exit gateways themselves forward and masquerade like
+other gateways, with an extra nftables rule that drops forwarding to
+private and reserved ranges. Exit clients on Windows and macOS are future
+work; the gateway side is Linux only, as for other gateways.
+
+### 8.9 Network lock
+
+The map carries the lock chain (`lock`, oldest first) and each peer's
+`lock_sig` (signer and Ed25519 signature over `"zentrust network lock device
+v1\0" | WireGuard key | discovery key`). A lock update signs `"zentrust
+network lock update v1\0" | version (u64 BE) | key count (u16 BE) | keys`.
+Devices apply the chain to the state they hold (trust on first use for the
+genesis), store it, and drop peers whose signature does not verify under
+the current keys. Admin API: `GET /api/lock`, `POST /api/lock/updates`,
+`POST /api/lock/signatures` (owner). ADR 0010.
+
 ## 9. Data plane
 
 - WireGuard protocol messages produced by `gotatun-noise` (ADR 0001), with
   persistent keepalive 25 s.
+- **Post-quantum pre-shared key** in every WireGuard handshake (ADR 0009).
+  For each pair, the peer with the lower WireGuard key (the leader) sends
+  `PqInit {id (8), ML-KEM-768 encapsulation key (1184)}` as a sealed
+  discovery message, over the direct path or through the relay; the other
+  answers `PqReply {id, ciphertext (1088)}`. Both set
+  `BLAKE2s("zentrust pq psk v1" | id | ML-KEM secret | lower WG key | higher
+  WG key)` as the pre-shared key for the next handshake. The leader resends
+  every second until answered and renews every 5 minutes with fresh keys; a
+  follower without a key (after a restart) sends an init, which prompts the
+  leader to run a fresh exchange. A new peer's tunnel starts with a random
+  key that the other side does not know, so no session is set up before the
+  exchange completes; the leader then starts a handshake at once.
 - Overlay MTU 1280: 60 bytes of WireGuard and UDP/IP overhead plus 37 bytes of
   relay header fit inside a 1500-byte underlay.
 - Decrypted packets are trimmed to the IPv4 total length to remove WireGuard

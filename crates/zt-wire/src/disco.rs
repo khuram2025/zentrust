@@ -22,7 +22,7 @@ const DOMAIN: &[u8] = b"zentrust disco v1";
 const HDR: usize = FRAME_MAGIC.len() + 1 + 32 + 24;
 
 /// A discovery message.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum DiscoMsg {
     /// "Are you reachable here?" with a fresh random transaction id.
     Ping {
@@ -35,6 +35,21 @@ pub enum DiscoMsg {
         tx: [u8; 12],
         /// The address the ping arrived from, as the responder saw it.
         observed: SocketAddr,
+    },
+    /// Post-quantum pre-shared key exchange, first half: a fresh ML-KEM-768
+    /// encapsulation key (see [`crate::pq`]).
+    PqInit {
+        /// Exchange id the reply must echo.
+        id: [u8; 8],
+        /// Encapsulation key.
+        ek: Box<[u8; crate::pq::EK_LEN]>,
+    },
+    /// Second half: the ML-KEM ciphertext for that key.
+    PqReply {
+        /// The exchange id from the init.
+        id: [u8; 8],
+        /// Ciphertext.
+        ct: Box<[u8; crate::pq::CT_LEN]>,
     },
 }
 
@@ -62,11 +77,37 @@ impl DiscoMsg {
                 v.extend_from_slice(&observed.port().to_be_bytes());
                 v
             }
+            DiscoMsg::PqInit { id, ek } => {
+                let mut v = vec![3u8];
+                v.extend_from_slice(id);
+                v.extend_from_slice(&ek[..]);
+                v
+            }
+            DiscoMsg::PqReply { id, ct } => {
+                let mut v = vec![4u8];
+                v.extend_from_slice(id);
+                v.extend_from_slice(&ct[..]);
+                v
+            }
         }
     }
 
     fn decode(b: &[u8]) -> Option<Self> {
         let (&kind, rest) = b.split_first()?;
+        if kind == 3 || kind == 4 {
+            let id: [u8; 8] = rest.get(..8)?.try_into().ok()?;
+            let body = &rest[8..];
+            return match kind {
+                3 => Some(DiscoMsg::PqInit {
+                    id,
+                    ek: Box::new(body.try_into().ok()?),
+                }),
+                _ => Some(DiscoMsg::PqReply {
+                    id,
+                    ct: Box::new(body.try_into().ok()?),
+                }),
+            };
+        }
         let tx: [u8; 12] = rest.get(..12)?.try_into().ok()?;
         let rest = &rest[12..];
         match kind {
@@ -192,6 +233,14 @@ mod tests {
         let a = DiscoKey::generate();
         let b = DiscoKey::generate();
         for msg in [
+            DiscoMsg::PqInit {
+                id: [1; 8],
+                ek: Box::new([9; crate::pq::EK_LEN]),
+            },
+            DiscoMsg::PqReply {
+                id: [2; 8],
+                ct: Box::new([8; crate::pq::CT_LEN]),
+            },
             DiscoMsg::Ping { tx: [5; 12] },
             DiscoMsg::Pong {
                 tx: [6; 12],
@@ -203,6 +252,7 @@ mod tests {
             },
         ] {
             let sealed = a.seal(&b.public(), &msg).unwrap();
+            assert!(sealed.len() < 1400);
             assert_eq!(
                 crate::classify(&sealed),
                 crate::Datagram::Frame(frame_kind::DISCO)

@@ -1,6 +1,7 @@
 //! Edge service: STUN responder and relay.
 //!
-//! The relay forwards opaque WireGuard ciphertext between registered nodes. It
+//! The relay forwards opaque WireGuard ciphertext (and sealed discovery
+//! frames) between registered nodes. It
 //! holds no keys and no policy, and cannot read or alter traffic without
 //! WireGuard noticing. A node may register only with a relay token that the
 //! controller signed for its WireGuard key, so the relay serves enrolled
@@ -100,7 +101,13 @@ pub async fn serve_udp(udp: UdpSocket, map_key: Key32) -> Result<()> {
                     debug!(%from, "forward from unregistered address dropped");
                     continue;
                 };
-                if classify(payload) != Datagram::WireGuard {
+                // WireGuard, or sealed discovery frames, which carry the
+                // post-quantum key exchange when there is no direct path.
+                // Both are opaque to the relay.
+                if !matches!(
+                    classify(payload),
+                    Datagram::WireGuard | Datagram::Frame(frame_kind::DISCO)
+                ) {
                     continue;
                 }
                 match table.lookup(&dst, now) {

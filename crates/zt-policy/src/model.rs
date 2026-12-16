@@ -367,6 +367,11 @@ pub fn compile(rules: &[Rule], devices: &[Device]) -> BTreeMap<Uuid, View> {
                 if !route.overlaps(want) {
                     continue;
                 }
+                // An exit gateway (0.0.0.0/0) serves only rules that name
+                // 0.0.0.0/0, never narrower networks that real gateways own.
+                if route.prefix_len() == 0 && want.prefix_len() != 0 {
+                    continue;
+                }
                 let Some(g) = by_id.get(gw).copied().filter(|g| usable(g)) else {
                     continue;
                 };
@@ -628,6 +633,25 @@ mod tests {
                 .values()
                 .all(|v| v.peers.is_empty())
         );
+    }
+
+    #[test]
+    fn exit_gateway_serves_only_rules_for_the_internet() {
+        let a = dev(1, &["eng"], &[]);
+        let mut exit = dev(2, &[], &["exit"]);
+        exit.routes = vec!["0.0.0.0/0".parse().unwrap()];
+        let mut gw = dev(3, &[], &["gw"]);
+        gw.routes = vec!["10.1.0.0/16".parse().unwrap()];
+        let devices = [a.clone(), exit.clone(), gw.clone()];
+        // a rule for a private network uses the real gateway only
+        let views = compile(&[rule("group:eng", "net:10.1.0.0/16", "any")], &devices);
+        assert!(!views[&a.id].peers.contains_key(&exit.id));
+        assert!(views[&a.id].peers.contains_key(&gw.id));
+        // a rule for the internet uses the exit gateway
+        let views = compile(&[rule("group:eng", "net:0.0.0.0/0", "tcp:443")], &devices);
+        let any: Ipv4Net = "0.0.0.0/0".parse().unwrap();
+        assert_eq!(views[&a.id].peers[&exit.id].routed_nets(exit.ip), vec![any]);
+        assert_eq!(views[&exit.id].peers[&a.id].inbound[0].net, any);
     }
 
     #[test]

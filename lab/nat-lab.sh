@@ -15,9 +15,12 @@
 #   failover   start direct, block the direct path -> relay; unblock -> direct
 #   roam       start direct, then NAT A's public IP changes (dynamic IP)
 #              -> the mesh finds A at its new address and goes direct again
+#   exit       B is an exit gateway, A sends its internet traffic through it:
+#              A reaches an internet host its own router has no route to,
+#              while the tunnel and the controller connection stay outside
 #
 # Needs root, iproute2, nftables, ping and a local PostgreSQL. Usage:
-#   sudo lab/nat-lab.sh [cone|symmetric|failover|roam|all]
+#   sudo lab/nat-lab.sh [cone|symmetric|failover|roam|exit|all]
 set -euo pipefail
 
 SCENARIO=${1:-all}
@@ -99,14 +102,16 @@ fresh_db() {
 }
 DB_URL="postgres:///zt_lab?host=/var/run/postgresql&user=root"
 
+# start_mesh <dir> [node flags for a] [node flags for b]
 start_mesh() {
-  local dir=$1 extra=${2:-}
+  local dir=$1 extra_a=${2:-} extra_b=${3:-${2:-}}
   mkdir -p "$dir"
   fresh_db
   local pin key
   pin=$("$BIN/zt-controller" pin --state-dir "$dir/ctl" --name 203.0.113.10)
   key=$("$BIN/zt-controller" --database-url "$DB_URL" create-setup-key --name lab --tag lab --reusable 2>/dev/null)
   "$BIN/zt-controller" --database-url "$DB_URL" add-rule --name lab --src tag:lab --dst tag:lab --ports any >/dev/null 2>&1
+  [ -n "${LAB_RULE:-}" ] && "$BIN/zt-controller" --database-url "$DB_URL" add-rule $LAB_RULE >/dev/null 2>&1
   in_ns zt-edge "$BIN/zt-controller" --database-url "$DB_URL" serve --state-dir "$dir/ctl" \
     --device-listen 203.0.113.10:8443 --admin-listen 127.0.0.1:9443 \
     --edge-listen 203.0.113.10:3478 --name 203.0.113.10 --console-dir /nonexistent \
@@ -119,6 +124,9 @@ start_mesh() {
     in_ns "zt-host$side" "$BIN/zt-node" --state-dir "$dir/$side" enrol \
       --controller https://203.0.113.10:8443 --pin "$pin" --setup-key "$key" --name "$side" \
       >"$dir/$side-enrol.log" 2>&1 || die "enrolment of $side failed (see $dir/$side-enrol.log)"
+    local extra=$extra_a
+    [ "$side" = b ] && extra=$extra_b
+    [ -n "${LAB_AFTER_ENROL:-}" ] && "$LAB_AFTER_ENROL" "$side"
     # shellcheck disable=SC2086
     in_ns "zt-host$side" "$BIN/zt-node" --state-dir "$dir/$side" up \
       --status-file "$dir/$side.json" $extra \
@@ -238,6 +246,45 @@ run_roam() {
   log "PASS roam"
 }
 
+approve_exit() {
+  [ "$1" = b ] || return 0
+  runuser -u postgres -- psql -q -d zt_lab \
+    -c "UPDATE devices SET approved_routes = '{0.0.0.0/0}' WHERE name = 'b'" >/dev/null
+}
+
+run_exit() {
+  local dir="$OUT/exit"; rm -rf "$dir"
+  log "== exit: B is an exit gateway, A sends internet traffic through it"
+  topology cone cone
+  # an "internet" host that only B's side can route to
+  in_ns zt-edge ip addr add 9.9.9.9/32 dev lo
+  in_ns zt-natb ip route add 9.9.9.9/32 via 203.0.113.10
+  in_ns zt-hosta ping -n -q -c 1 -W 1 9.9.9.9 >/dev/null 2>&1 \
+    && die "A reaches 9.9.9.9 without the exit; the test would prove nothing"
+  LAB_RULE="--name internet --src tag:lab --dst net:0.0.0.0/0 --ports any" \
+    LAB_AFTER_ENROL=approve_exit \
+    start_mesh "$dir" "--exit-node b" "--advertise-route 0.0.0.0/0"
+  wait_path "$dir" direct || die "no direct path (logs in $dir)"
+  local via=""
+  for _ in $(seq 40); do
+    via=$(python3 -I -c 'import json,sys; print(json.load(open(sys.argv[1])).get("exit_via") or "")' \
+      "$dir/a.json" 2>/dev/null || true)
+    [ "$via" = b ] && break
+    sleep 0.5
+  done
+  [ "$via" = b ] || die "a does not use b as its exit (logs in $dir)"
+  in_ns zt-hosta ip rule show | grep -q "lookup 5274" || die "exit routing rules missing on a"
+  in_ns zt-hosta ping -n -q -c 5 -i 0.2 -W 2 9.9.9.9 | tail -2 \
+    || die "internet host not reachable through the exit (logs in $dir)"
+  # the tunnel itself and the controller connection still use the LAN
+  wait_path "$dir" direct 5 || die "direct path lost once exit routing was on"
+  overlay_ping || die "overlay ping failed with exit routing on"
+  # private networks behind the exit stay closed
+  in_ns zt-hosta ping -n -q -c 1 -W 1 10.0.2.1 >/dev/null 2>&1 \
+    && die "a reached B's LAN router through the exit"
+  log "PASS exit"
+}
+
 [ "$(id -u)" = 0 ] || die "run as root (network namespaces)"
 [ -x "$BIN/zt-node" ] && [ -x "$BIN/zt-controller" ] || die "build first: cargo build (looked in $BIN)"
 command -v psql >/dev/null || die "needs PostgreSQL running locally (apt install postgresql)"
@@ -247,7 +294,8 @@ case $SCENARIO in
   symmetric) run_symmetric ;;
   failover) run_failover ;;
   roam) run_roam ;;
-  all) run_cone; run_symmetric; run_failover; run_roam ;;
+  exit) run_exit ;;
+  all) run_cone; run_symmetric; run_failover; run_roam; run_exit ;;
   *) die "unknown scenario $SCENARIO" ;;
 esac
 log "all requested scenarios passed"

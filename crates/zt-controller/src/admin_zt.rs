@@ -582,12 +582,14 @@ async fn set_routes(
     let mut nets = Vec::new();
     for x in &r.approved {
         let n: Ipv4Net = x.parse().map_err(ApiError::bad)?;
-        if n.prefix_len() < 8 {
+        // 0.0.0.0/0 makes the device an exit gateway for internet traffic
+        let exit = n.prefix_len() == 0;
+        if !exit && n.prefix_len() < 8 {
             return Err(ApiError::bad(format!(
-                "{n} is too wide; routes are /8 or longer"
+                "{n} is too wide; routes are /8 or longer, or 0.0.0.0/0 for an exit gateway"
             )));
         }
-        if n.overlaps(&app.cfg.overlay_net) {
+        if !exit && n.overlaps(&app.cfg.overlay_net) {
             return Err(ApiError::bad(format!("{n} overlaps the overlay network")));
         }
         nets.push(n.to_string());

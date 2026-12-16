@@ -7,7 +7,10 @@
 //!   key ([`device_identity`]). The TLS 1.3 handshake proves the device holds
 //!   the key; the controller then looks the key up ([`ed25519_key_of`]).
 //!
-//! Only TLS 1.3 is offered, with rustls on ring.
+//! Only TLS 1.3 is offered, with rustls on ring. The device channel uses
+//! only the hybrid post-quantum X25519MLKEM768 key exchange ([`pq`]).
+
+pub mod pq;
 
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
@@ -24,13 +27,28 @@ pub use rustls;
 
 /// The crypto provider every ZenTrust TLS endpoint uses.
 ///
-/// rustls marks its ring provider deprecated because ring has no
-/// post-quantum key exchange. Phase 4 moves the control channel to a hybrid
-/// X25519 + ML-KEM-768 exchange; until then ring keeps the build free of C
-/// toolchain requirements beyond what WireGuard already needs.
+/// ring for everything except key exchange, which prefers the hybrid
+/// post-quantum X25519MLKEM768 group ([`pq`]) and falls back to X25519 for
+/// peers without it (identity providers, SIEM collectors). Between
+/// ZenTrust's own components the hybrid group is always chosen.
+///
+/// rustls marks the ring provider deprecated only because ring lacks
+/// ML-KEM, which [`pq`] supplies.
 #[allow(deprecated)]
 pub fn provider() -> Arc<CryptoProvider> {
-    Arc::new(rustls::crypto::ring::default_provider())
+    let mut p = rustls::crypto::ring::default_provider();
+    p.kx_groups = vec![pq::X25519MLKEM768, rustls::crypto::ring::kx_group::X25519];
+    Arc::new(p)
+}
+
+/// Like [`provider`], but only the hybrid group: for connections between
+/// ZenTrust components, where a downgrade to classical key exchange must
+/// not be possible.
+#[allow(deprecated)]
+pub fn pq_only_provider() -> Arc<CryptoProvider> {
+    let mut p = rustls::crypto::ring::default_provider();
+    p.kx_groups = vec![pq::X25519MLKEM768];
+    Arc::new(p)
 }
 
 fn algs() -> WebPkiSupportedAlgorithms {
@@ -233,7 +251,7 @@ pub fn device_client_config(
     identity_seed: &[u8; 32],
 ) -> Result<rustls::ClientConfig, Box<dyn std::error::Error + Send + Sync>> {
     let (cert, key) = device_identity(identity_seed)?;
-    let cfg = rustls::ClientConfig::builder_with_provider(provider())
+    let cfg = rustls::ClientConfig::builder_with_provider(pq_only_provider())
         .with_protocol_versions(&[&rustls::version::TLS13])?
         .dangerous()
         .with_custom_certificate_verifier(PinnedServer::new(pin))
@@ -241,12 +259,13 @@ pub fn device_client_config(
     Ok(cfg)
 }
 
-/// Server configuration for the device listener.
+/// Server configuration for the device listener. Hybrid post-quantum key
+/// exchange only: a device that cannot do it is refused.
 pub fn device_server_config(
     cert_chain: Vec<CertificateDer<'static>>,
     key: PrivateKeyDer<'static>,
 ) -> Result<rustls::ServerConfig, rustls::Error> {
-    let mut cfg = rustls::ServerConfig::builder_with_provider(provider())
+    let mut cfg = rustls::ServerConfig::builder_with_provider(pq_only_provider())
         .with_protocol_versions(&[&rustls::version::TLS13])?
         .with_client_cert_verifier(AnyDeviceCert::new())
         .with_single_cert(cert_chain, key)?;
@@ -299,5 +318,100 @@ mod tests {
         assert_eq!(pin_of(&cert), Some(pin));
         assert_eq!(ed25519_key_of(&cert), None);
         assert!(PrivateKeyDer::from_pem_slice(key_pem.as_bytes()).is_ok());
+    }
+
+    fn handshake(
+        client: rustls::ClientConfig,
+        server: rustls::ServerConfig,
+    ) -> Result<(rustls::ClientConnection, rustls::ServerConnection), rustls::Error> {
+        let mut c =
+            rustls::ClientConnection::new(Arc::new(client), "ctrl.example".try_into().unwrap())?;
+        let mut s = rustls::ServerConnection::new(Arc::new(server))?;
+        for _ in 0..10 {
+            let mut buf = Vec::new();
+            while c.wants_write() {
+                c.write_tls(&mut buf).unwrap();
+            }
+            let mut rd = &buf[..];
+            while !rd.is_empty() {
+                s.read_tls(&mut rd).unwrap();
+            }
+            s.process_new_packets()?;
+            let mut buf = Vec::new();
+            while s.wants_write() {
+                s.write_tls(&mut buf).unwrap();
+            }
+            let mut rd = &buf[..];
+            while !rd.is_empty() {
+                c.read_tls(&mut rd).unwrap();
+            }
+            c.process_new_packets()?;
+            if !c.is_handshaking() && !s.is_handshaking() {
+                return Ok((c, s));
+            }
+        }
+        panic!("handshake did not finish");
+    }
+
+    fn controller() -> (Vec<CertificateDer<'static>>, PrivateKeyDer<'static>, String) {
+        let (pem, key_pem) = controller_identity(vec!["ctrl.example".into()]).unwrap();
+        let cert = CertificateDer::from_pem_slice(pem.as_bytes()).unwrap();
+        let pin = pin_of(&cert).unwrap();
+        let key = PrivateKeyDer::from_pem_slice(key_pem.as_bytes()).unwrap();
+        (vec![cert], key, pin)
+    }
+
+    #[test]
+    fn device_channel_uses_hybrid_post_quantum_key_exchange() {
+        let (chain, key, pin) = controller();
+        let client = device_client_config(&pin, &[3u8; 32]).unwrap();
+        let server = device_server_config(chain, key).unwrap();
+        let (c, s) = handshake(client, server).unwrap();
+        for g in [
+            c.negotiated_key_exchange_group(),
+            s.negotiated_key_exchange_group(),
+        ] {
+            assert_eq!(g.unwrap().name(), rustls::NamedGroup::X25519MLKEM768);
+        }
+        assert!(s.peer_certificates().is_some());
+    }
+
+    #[test]
+    #[allow(deprecated)]
+    fn device_channel_refuses_classical_only_clients() {
+        let (chain, key, pin) = controller();
+        let mut p = rustls::crypto::ring::default_provider();
+        p.kx_groups = vec![rustls::crypto::ring::kx_group::X25519];
+        // rebuild the client with a classical-only provider
+        let (cert, k) = device_identity(&[3u8; 32]).unwrap();
+        let client = rustls::ClientConfig::builder_with_provider(Arc::new(p))
+            .with_protocol_versions(&[&rustls::version::TLS13])
+            .unwrap()
+            .dangerous()
+            .with_custom_certificate_verifier(PinnedServer::new(&pin))
+            .with_client_auth_cert(vec![cert], k)
+            .unwrap();
+        let server = device_server_config(chain, key).unwrap();
+        assert!(handshake(client, server).is_err());
+    }
+
+    #[test]
+    #[allow(deprecated)]
+    fn admin_listener_still_serves_classical_browsers() {
+        let (chain, key, _) = controller();
+        let mut p = rustls::crypto::ring::default_provider();
+        p.kx_groups = vec![rustls::crypto::ring::kx_group::X25519];
+        let client = rustls::ClientConfig::builder_with_provider(Arc::new(p))
+            .with_protocol_versions(&[&rustls::version::TLS13])
+            .unwrap()
+            .dangerous()
+            .with_custom_certificate_verifier(PinnedServer::new(pin_of(&chain[0]).unwrap()))
+            .with_no_client_auth();
+        let server = admin_server_config(chain, key).unwrap();
+        let (c, _) = handshake(client, server).unwrap();
+        assert_eq!(
+            c.negotiated_key_exchange_group().unwrap().name(),
+            rustls::NamedGroup::X25519
+        );
     }
 }
