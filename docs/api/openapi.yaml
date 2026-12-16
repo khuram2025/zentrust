@@ -19,6 +19,9 @@ info:
     must send `X-ZenTrust: 1`, with cookies and tokens alike. Browsers
     cannot add this header across sites, which is the CSRF defence.
 
+    **Metrics.** Prometheus metrics are served apart from this API at
+    `GET /metrics` (any role); see docs/operations/monitoring.md.
+
     **Roles.** Each operation lists the permission it needs in
     `x-zentrust-permission`:
 
