@@ -512,7 +512,9 @@ async fn time_limited_grant_ends_even_without_the_controller() {
     let ctl = testing::controller(db).await;
     let k = testing::setup_key(&ctl.app, &["lab"], true).await;
     let rule = testing::add_rule(&ctl.app, &["tag:lab"], &["tag:lab"], &["icmp"]).await;
-    let until = unix_now() + 6;
+    // long enough for the path to come up on a slow runner (Windows debug
+    // builds take several seconds)
+    let until = unix_now() + 15;
     sql(
         &ctl,
         &format!("UPDATE rules SET valid_until = {until} WHERE id = '{rule}'"),
@@ -597,9 +599,11 @@ async fn posture_gates_access_and_failing_required_checks_quarantine() {
     let ctl = testing::controller(db).await;
     let marker = testing::temp_dir("posture").join("compliant");
     std::fs::write(&marker, b"yes").unwrap();
+    // JSON-encoded: a Windows path has backslashes
+    let spec = serde_json::json!({ "kind": "file", "path": marker }).to_string();
     sql(&ctl, &format!(
-        "INSERT INTO posture_checks (name, spec, required, created_at) VALUES ('marker', '{{\"kind\":\"file\",\"path\":\"{}\"}}', FALSE, 0)",
-        marker.display()
+        "INSERT INTO posture_checks (name, spec, required, created_at) VALUES ('marker', '{}', FALSE, 0)",
+        spec.replace('\'', "''")
     ))
     .await;
     let ck = testing::setup_key(&ctl.app, &["client"], true).await;
