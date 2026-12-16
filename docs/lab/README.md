@@ -178,9 +178,6 @@ Engineering gaps against the plan (in scope, not built yet):
   provisioning, LDAP or Active Directory sync, recent-MFA rules and
   two-person approval are done; see docs/operations/single-sign-on.md and
   docs/operations/directory-sync.md.)
-- Posture: device certificate and client-side MDM enrolment checks.
-  (Screen lock, Secure Boot, TPM, domain and registry checks are done in
-  0.0.4.)
 - macOS: exit gateway, LAN lockdown and kill switch. (Router port mapping
   is done in 0.0.5; LAN lockdown, kill switch and exit gateways on Linux and
   Windows, also when the appliance requires them, by 0.0.11.)

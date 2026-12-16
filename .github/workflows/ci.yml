@@ -8,8 +8,11 @@ on:
 permissions:
   contents: read
 
+# Pull requests: a new push cancels the older run. main: every merge keeps
+# its own run to the end, because its packages are what gets tested and
+# released.
 concurrency:
-  group: ci-${{ github.ref }}
+  group: ci-${{ github.ref == 'refs/heads/main' && github.sha || github.ref }}
   cancel-in-progress: true
 
 env:

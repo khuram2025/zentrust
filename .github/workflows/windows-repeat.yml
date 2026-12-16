@@ -1,0 +1,88 @@
+# Repeats the installed Windows service test (crates/zt-node/tests/windows_service.rs)
+# on fresh runners, to show that a fix for an intermittent failure holds.
+# One build, then ten runs of the same test binary and MSI, each on its own
+# disposable runner. Started by hand:
+#
+#   gh api -X POST repos/<owner>/<repo>/actions/workflows/windows-repeat.yml/dispatches -f ref=main
+name: windows repeat
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: build the MSI and the test once
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - run: rustup show active-toolchain || rustup toolchain install
+      - uses: Swatinem/rust-cache@v2
+      - name: MSI and test binary
+        shell: pwsh
+        run: |
+          dotnet tool install --global wix --version 5.0.2
+          wix extension add -g WixToolset.Firewall.wixext/5.0.2
+          cargo build -p zt-node --release --locked
+          $version = (cargo metadata --no-deps --format-version 1 | ConvertFrom-Json).packages | Where-Object name -eq 'zt-node' | Select-Object -ExpandProperty version
+          packaging\windows\build-msi.ps1 -Exe target\release\zt-node.exe -Version $version -Out zentrust-node.msi
+          $exe = cargo test -p zt-node --test windows_service --no-run --locked --message-format=json |
+            ForEach-Object { $_ | ConvertFrom-Json } |
+            Where-Object { $_.reason -eq 'compiler-artifact' -and $_.target.name -eq 'windows_service' -and $_.executable } |
+            Select-Object -ExpandProperty executable -Last 1
+          if (-not $exe) { throw "no windows_service test binary" }
+          Copy-Item $exe windows_service.exe
+          $h = (Get-FileHash zentrust-node.msi -Algorithm SHA256).Hash.ToLower()
+          Write-Output "::notice title=sha256 zentrust-node.msi::$h"
+          Write-Output "::notice title=commit::$env:GITHUB_SHA, version $version"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: windows-repeat
+          path: |
+            zentrust-node.msi
+            windows_service.exe
+          retention-days: 7
+
+  run:
+    name: installed service test, run ${{ matrix.run }}
+    needs: build
+    runs-on: windows-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        run: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10]
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: windows-repeat
+      - name: PostgreSQL for the controller in the test
+        shell: pwsh
+        run: |
+          $svc = Get-Service 'postgresql*' | Select-Object -First 1
+          Set-Service -Name $svc.Name -StartupType Manual
+          Start-Service -Name $svc.Name
+          & "$env:PGBIN\pg_isready.exe" -h localhost -t 60
+          if ($LASTEXITCODE -ne 0) { throw "PostgreSQL did not start" }
+          "ZT_TEST_DATABASE_URL=postgres://postgres:root@localhost:5432/postgres" | Out-File -Append $env:GITHUB_ENV
+          "ZT_REQUIRE_DB=1" | Out-File -Append $env:GITHUB_ENV
+      - name: install, run the test, uninstall
+        shell: pwsh
+        run: |
+          $p = Start-Process msiexec -Wait -PassThru -ArgumentList @('/i','zentrust-node.msi','/qn','/l*v','msi-e2e.log','ZT_SERVICE_ARGS="--tpm software up --windows-service"')
+          if ($p.ExitCode -ne 0) { Get-Content msi-e2e.log -Tail 80; throw "install failed: $($p.ExitCode)" }
+          try {
+            .\windows_service.exe --ignored --nocapture
+            if ($LASTEXITCODE -ne 0) { throw "the Windows end-to-end test failed" }
+          } finally {
+            Write-Host '--- service log ---'
+            Get-Content 'C:\ProgramData\ZenTrust\node.log' -Tail 120 -ErrorAction SilentlyContinue
+            Start-Process msiexec -Wait -ArgumentList @('/x','zentrust-node.msi','/qn')
+          }
+          netsh wfp show filters file=wfp-after-uninstall.xml | Out-Null
+          if (Select-String -Path wfp-after-uninstall.xml -Pattern 'ZenTrust (kill switch|LAN lockdown)' -Quiet) {
+            throw 'uninstalling left kill switch or LAN lockdown filters behind'
+          }

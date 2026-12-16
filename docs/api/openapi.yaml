@@ -1250,6 +1250,20 @@ components:
                 value: { type: string }
                 equals: { type: [string, "null"], description: Numbers compare by value; text without case }
             - type: object
+              required: [kind, ca_pem]
+              description: "Clients from 0.0.13. A certificate from the CA, valid now, for client authentication, with its private key. path is required unless platforms is [windows]"
+              properties:
+                kind: { const: device_certificate }
+                ca_pem: { type: string, description: 1 to 16 PEM certificates; the device certificate must chain to one (an intermediate is enough) }
+                path: { type: [string, "null"], description: "Linux and macOS: absolute path of the device certificate, PEM (intermediates may follow)" }
+                key_path: { type: [string, "null"], description: "Linux and macOS: absolute path of its private key (PKCS #8, or PKCS #1 for RSA); checked to match when given" }
+            - type: object
+              required: [kind]
+              description: "Clients from 0.0.13; platforms must be windows and/or macos, and [windows] when provider is set"
+              properties:
+                kind: { const: mdm }
+                provider: { type: [string, "null"], description: "Text the Windows enrolment's ProviderID must contain, such as MS DM Server (Intune)" }
+            - type: object
               required: [kind, networks]
               description: Judged by the controller from the source address of the device's control connection; never sent to devices
               properties:
