@@ -1,4 +1,5 @@
-//! LAN lockdown and the kill switch (Linux).
+//! LAN lockdown and the kill switch (Linux; on Windows the same functions
+//! hand over to [`crate::winlock`], which uses the filtering platform).
 //!
 //! Two optional protections, both off unless `zt-node up` asks for them:
 //!
@@ -121,8 +122,11 @@ fn nft(input: &str) -> std::result::Result<(), String> {
 /// Turns the LAN lockdown on. Returns false if the rules could not be
 /// installed (not Linux, no nftables, no CAP_NET_ADMIN).
 pub fn lan_on(tun: &str, udp_port: u16) -> bool {
+    if cfg!(windows) {
+        return crate::winlock::lan_on(tun);
+    }
     if !cfg!(target_os = "linux") {
-        warn!("LAN lockdown is only supported on Linux so far");
+        warn!("LAN lockdown is only supported on Linux and Windows");
         return false;
     }
     match nft(&lan_ruleset(tun, udp_port)) {
@@ -139,6 +143,9 @@ pub fn lan_on(tun: &str, udp_port: u16) -> bool {
 
 /// Turns the LAN lockdown off (nothing happens if it was not on).
 pub fn lan_off() {
+    if cfg!(windows) {
+        crate::winlock::lan_off();
+    }
     if cfg!(target_os = "linux") {
         let _ = nft(&format!(
             "table inet {LAN_TABLE} {{}}\ndelete table inet {LAN_TABLE}\n"
@@ -148,6 +155,9 @@ pub fn lan_off() {
 
 /// Whether the LAN lockdown table is installed.
 pub fn lan_active() -> bool {
+    if cfg!(windows) {
+        return crate::winlock::lan_active();
+    }
     cfg!(target_os = "linux")
         && Command::new("nft")
             .args(["list", "table", "inet", LAN_TABLE])
@@ -283,8 +293,16 @@ fn ip(args: &[String], quiet: bool) -> bool {
 /// `old` that `new` no longer has, and saves it. Returns false if a
 /// fallback could not be installed.
 pub fn apply(state_dir: &Path, old: Option<&KillSwitch>, new: &KillSwitch) -> bool {
+    if cfg!(windows) {
+        // one transaction replaces the whole filter set, `old` included
+        let ok = crate::winlock::kill_switch_on(state_dir, &new.nets, new.exit);
+        if ok && let Err(e) = new.save(state_dir) {
+            warn!(error = %e, "could not save the kill switch");
+        }
+        return ok;
+    }
     if !cfg!(target_os = "linux") {
-        warn!("the kill switch is only supported on Linux so far");
+        warn!("the kill switch is only supported on Linux and Windows");
         return false;
     }
     let mut ok = true;
@@ -318,6 +336,14 @@ pub fn apply(state_dir: &Path, old: Option<&KillSwitch>, new: &KillSwitch) -> bo
 /// Removes the kill switch saved in `state_dir`, if any: its fallback
 /// routes, the exit routing rules it kept, and the saved file.
 pub fn kill_switch_off(state_dir: &Path) {
+    if cfg!(windows) {
+        if KillSwitch::load(state_dir).is_some() || crate::winlock::kill_switch_active() {
+            crate::winlock::kill_switch_off();
+            info!("kill switch off");
+        }
+        let _ = std::fs::remove_file(KillSwitch::path(state_dir));
+        return;
+    }
     if let Some(k) = KillSwitch::load(state_dir) {
         for c in k.route_commands(false) {
             ip(&c, true);
