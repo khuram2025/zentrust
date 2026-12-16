@@ -355,7 +355,7 @@ async fn run_up(args: &Args, o: UpOpts, stop: impl std::future::Future<Output = 
     let ipc_status = handle.status.clone();
     let ipc_task = tokio::spawn(async move {
         if let Err(e) = zt_node::ipc::serve(&ipc_path, ipc_status).await {
-            warn!(error = %e, "local control socket unavailable; `zt-node status` falls back to the status file");
+            warn!(error = %format!("{e:#}"), "local control socket unavailable; `zt-node status` falls back to the status file");
         }
     });
     // relay over TLS to the controller, used only while UDP to the edge is blocked
