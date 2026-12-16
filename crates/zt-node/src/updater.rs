@@ -12,6 +12,12 @@
 //! everything again rather than trusting what the service staged. On
 //! Windows and macOS the service, which already runs as the system, calls it
 //! directly.
+//!
+//! The staging directory is writable by the node service, so on Linux the
+//! root unit never installs the staged file itself: it reads it once,
+//! checks that copy, and hands the package manager a private copy that the
+//! node service cannot reach. Otherwise the service could swap the file
+//! between the check and the install and have root install anything.
 
 use anyhow::{Context, Result, bail};
 use std::path::{Path, PathBuf};
@@ -114,15 +120,26 @@ where
 /// marker whether or not the install works, so a bad package is not retried
 /// in a loop; the next offer stages it again.
 pub fn apply(dir: &Path, keys: &[Key32], current: &str) -> Result<Manifest> {
+    apply_with(dir, keys, current, install)
+}
+
+/// [`apply`] with the installer passed in, for tests.
+fn apply_with(
+    dir: &Path,
+    keys: &[Key32],
+    current: &str,
+    install: impl FnOnce(&Manifest, &Path) -> Result<()>,
+) -> Result<Manifest> {
     if !pending(dir).exists() {
         bail!("no update is staged");
     }
     let result = (|| {
         let signed: SignedManifest = serde_json::from_slice(&std::fs::read(manifest_path(dir))?)?;
         let m = signed.verify_for(keys, PRODUCT, &this_platform(), current)?;
-        let file = file_path(dir, &m);
-        m.check_file(&std::fs::read(&file)?)?;
-        install(&m, &file)?;
+        let data = std::fs::read(file_path(dir, &m))?;
+        m.check_file(&data)?;
+        let copy = PrivateCopy::new(dir, &m, &data)?;
+        install(&m, &copy.file)?;
         Ok(m)
     })();
     let _ = std::fs::remove_file(pending(dir));
@@ -131,6 +148,64 @@ pub fn apply(dir: &Path, keys: &[Key32], current: &str) -> Result<Manifest> {
         Err(e) => warn!(error = %e, "update not installed"),
     }
     result
+}
+
+/// The checked release, written where only this process's user can reach
+/// it. On Linux that is a new 0700 directory in the temporary directory
+/// (private to the update unit, which has `PrivateTmp=yes`); elsewhere the
+/// service that staged the file is the one installing it, and the state
+/// folder is already restricted to the system, so a fresh file next to the
+/// staged one is enough. Removed when dropped.
+struct PrivateCopy {
+    dir: Option<PathBuf>,
+    file: PathBuf,
+}
+
+impl PrivateCopy {
+    fn new(staging: &Path, m: &Manifest, data: &[u8]) -> Result<Self> {
+        use std::io::Write as _;
+        let tag = uuid::Uuid::new_v4().simple().to_string();
+        let staged = file_path(Path::new(""), m);
+        let ext = staged.extension().unwrap_or_default().to_string_lossy();
+        let name = format!("zentrust-{}-{tag}.{ext}", m.sha256);
+        #[cfg(target_os = "linux")]
+        let (dir, file) = {
+            use std::os::unix::fs::DirBuilderExt as _;
+            let dir = std::env::temp_dir().join(format!("zentrust-update-{tag}"));
+            std::fs::DirBuilder::new()
+                .mode(0o700)
+                .create(&dir)
+                .with_context(|| format!("creating {}", dir.display()))?;
+            let file = dir.join(&name);
+            let _ = staging;
+            (Some(dir), file)
+        };
+        #[cfg(not(target_os = "linux"))]
+        let (dir, file) = (None, staging.join(&name));
+        let copy = Self { dir, file };
+        let mut f = std::fs::OpenOptions::new();
+        f.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt as _;
+            f.mode(0o600);
+        }
+        let mut out = f
+            .open(&copy.file)
+            .with_context(|| format!("creating {}", copy.file.display()))?;
+        out.write_all(data)?;
+        out.sync_all()?;
+        Ok(copy)
+    }
+}
+
+impl Drop for PrivateCopy {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.file);
+        if let Some(d) = &self.dir {
+            let _ = std::fs::remove_dir(d);
+        }
+    }
 }
 
 fn install(m: &Manifest, file: &Path) -> Result<()> {
@@ -262,6 +337,47 @@ mod tests {
         std::fs::write(&staged, b"swapped").unwrap();
         assert!(apply(&dir, &c.keys, "0.1.0").is_err());
         assert!(!dir.join("pending").exists(), "marker cleared");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// The installer gets a private copy of the checked file, so whoever
+    /// can write the staging directory (the node service) cannot swap the
+    /// package between the check and the install.
+    #[tokio::test]
+    async fn installs_a_private_copy_not_the_staged_file() {
+        let dir = std::env::temp_dir().join(format!("zt-upd-{}", uuid::Uuid::new_v4()));
+        let key = SigningKey::from_bytes(&[7; 32]);
+        let c = cfg(&dir, &key);
+        let data = b"the signed package".to_vec();
+        let d = data.clone();
+        let m = fetch(
+            &c,
+            &release("0.2.0", &data, &key),
+            |_, _| async move { Ok(d) },
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        let staged = file_path(&dir, &m);
+        let mut given = None;
+        let got = apply_with(&dir, &c.keys, "0.1.0", |_, file| {
+            // the node service swaps the staged file mid-install
+            std::fs::write(&staged, b"evil package").unwrap();
+            assert_eq!(std::fs::read(file).unwrap(), data, "installer saw the swap");
+            #[cfg(target_os = "linux")]
+            {
+                use std::os::unix::fs::PermissionsExt as _;
+                assert!(!file.starts_with(&dir), "copy is outside the staging dir");
+                let mode = |p: &Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
+                assert_eq!(mode(file), 0o600);
+                assert_eq!(mode(file.parent().unwrap()), 0o700);
+            }
+            given = Some(file.to_path_buf());
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(got.version, "0.2.0");
+        assert!(!given.unwrap().exists(), "private copy removed afterwards");
         std::fs::remove_dir_all(&dir).unwrap();
     }
 }
