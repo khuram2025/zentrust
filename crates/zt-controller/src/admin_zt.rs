@@ -4,7 +4,8 @@
 
 use crate::App;
 use crate::admin_api::{Perm, Session};
-use crate::audit;
+use crate::audit::{self, Actor};
+use crate::changes::{self, Change};
 use crate::db::{self, PostureRow, RuleRow};
 use crate::error::{ApiError, ApiResult};
 use crate::policy;
@@ -13,6 +14,7 @@ use crate::signals::{ServerCheck, valid_attribute};
 use crate::util::{now, valid_display_name};
 use axum::extract::{Path, Query, State};
 use axum::http::StatusCode;
+use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post, put};
 use axum::{Json, Router};
 use serde::{Deserialize, Serialize};
@@ -197,7 +199,7 @@ fn sixty() -> i32 {
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
-pub(crate) struct RuleBody {
+pub struct RuleBody {
     name: String,
     #[serde(default = "yes")]
     enabled: bool,
@@ -229,7 +231,7 @@ pub(crate) struct RuleBody {
     mfa_max_age_minutes: Option<i32>,
 }
 
-async fn check_rule(app: &App, r: &mut RuleBody) -> ApiResult<()> {
+pub(crate) async fn check_rule(app: &App, r: &mut RuleBody) -> ApiResult<()> {
     if !valid_display_name(&r.name) {
         return Err(ApiError::bad("rule names are 1 to 64 printable characters"));
     }
@@ -420,21 +422,14 @@ async fn create_rule(
     State(app): State<Arc<App>>,
     s: Session,
     Json(mut r): Json<RuleBody>,
-) -> ApiResult<Json<serde_json::Value>> {
+) -> ApiResult<Response> {
     s.require(Perm::Rules)?;
     check_rule(&app, &mut r).await?;
     let id = Uuid::new_v4();
-    write_rule(&app, id, &r, true).await?;
-    audit::record(
-        &app.db,
-        &s.actor(),
-        "rule.create",
-        &id.to_string(),
-        serde_json::to_value(&r).unwrap_or_default(),
-    )
-    .await?;
-    app.hub.mark_dirty();
-    Ok(Json(json!({ "id": id })))
+    changes::submit(&app, &s, Change::RuleCreate { id, rule: r }, || {
+        Json(json!({ "id": id })).into_response()
+    })
+    .await
 }
 
 async fn update_rule(
@@ -442,48 +437,163 @@ async fn update_rule(
     s: Session,
     Path(id): Path<Uuid>,
     Json(mut r): Json<RuleBody>,
-) -> ApiResult<StatusCode> {
+) -> ApiResult<Response> {
     s.require(Perm::Rules)?;
     check_rule(&app, &mut r).await?;
-    if !write_rule(&app, id, &r, false).await? {
+    if rule_body(&app, id).await?.is_none() {
         return Err(ApiError::not_found());
     }
-    audit::record(
-        &app.db,
-        &s.actor(),
-        "rule.update",
-        &id.to_string(),
-        serde_json::to_value(&r).unwrap_or_default(),
-    )
-    .await?;
-    app.hub.mark_dirty();
-    Ok(StatusCode::NO_CONTENT)
+    changes::submit(&app, &s, Change::RuleUpdate { id, rule: r }, || {
+        StatusCode::NO_CONTENT.into_response()
+    })
+    .await
 }
 
 async fn delete_rule(
     State(app): State<Arc<App>>,
     s: Session,
     Path(id): Path<Uuid>,
-) -> ApiResult<StatusCode> {
+) -> ApiResult<Response> {
     s.require(Perm::Rules)?;
-    let n = sqlx::query("DELETE FROM rules WHERE id = $1")
-        .bind(id)
-        .execute(&app.db)
-        .await?
-        .rows_affected();
-    if n == 0 {
+    if rule_body(&app, id).await?.is_none() {
         return Err(ApiError::not_found());
     }
-    audit::record(
-        &app.db,
-        &s.actor(),
-        "rule.delete",
-        &id.to_string(),
-        json!({}),
-    )
+    changes::submit(&app, &s, Change::RuleDelete { id }, || {
+        StatusCode::NO_CONTENT.into_response()
+    })
+    .await
+}
+
+/// A rule as the API shows it, if it exists.
+pub(crate) async fn rule_body(app: &App, id: Uuid) -> ApiResult<Option<RuleBody>> {
+    let row: Option<RuleRow> = sqlx::query_as(concat!(
+        "SELECT ",
+        crate::rule_cols!(),
+        " FROM rules WHERE id = $1"
+    ))
+    .bind(id)
+    .fetch_optional(&app.db)
     .await?;
+    Ok(row.map(|r| rule_view(r, now()).body))
+}
+
+/// A posture check as stored, if it exists.
+pub(crate) async fn check_row(app: &App, name: &str) -> ApiResult<Option<PostureRow>> {
+    Ok(sqlx::query_as(
+        "SELECT name, description, platforms, spec, required FROM posture_checks WHERE name = $1",
+    )
+    .bind(name)
+    .fetch_optional(&app.db)
+    .await?)
+}
+
+/// Checks a change again just before it is applied (things it depends on,
+/// such as posture checks a rule needs, may have changed meanwhile).
+pub(crate) async fn recheck(app: &App, c: &mut Change) -> ApiResult<()> {
+    match c {
+        Change::RuleCreate { rule, .. } | Change::RuleUpdate { rule, .. } => {
+            check_rule(app, rule).await
+        }
+        Change::CheckCreate { check } | Change::CheckUpdate { check } => check_posture(check),
+        Change::CheckDelete { name } => check_unused(app, name).await,
+        Change::RuleDelete { .. } | Change::ApprovalOff => Ok(()),
+    }
+}
+
+/// Applies a rule or posture check change and records it.
+pub(crate) async fn apply_policy_change(app: &App, actor: &Actor, c: &Change) -> ApiResult<()> {
+    match c {
+        Change::RuleCreate { id, rule } => {
+            write_rule(app, *id, rule, true).await?;
+            audit::record(
+                &app.db,
+                actor,
+                "rule.create",
+                &id.to_string(),
+                serde_json::to_value(rule).unwrap_or_default(),
+            )
+            .await?;
+        }
+        Change::RuleUpdate { id, rule } => {
+            if !write_rule(app, *id, rule, false).await? {
+                return Err(ApiError::not_found());
+            }
+            audit::record(
+                &app.db,
+                actor,
+                "rule.update",
+                &id.to_string(),
+                serde_json::to_value(rule).unwrap_or_default(),
+            )
+            .await?;
+        }
+        Change::RuleDelete { id } => {
+            let n = sqlx::query("DELETE FROM rules WHERE id = $1")
+                .bind(id)
+                .execute(&app.db)
+                .await?
+                .rows_affected();
+            if n == 0 {
+                return Err(ApiError::not_found());
+            }
+            audit::record(&app.db, actor, "rule.delete", &id.to_string(), json!({})).await?;
+        }
+        Change::CheckCreate { check: c } => {
+            sqlx::query("INSERT INTO posture_checks (name, description, platforms, spec, required, created_at) VALUES ($1, $2, $3, $4, $5, $6)")
+                .bind(&c.name)
+                .bind(&c.description)
+                .bind(&c.platforms)
+                .bind(&c.spec)
+                .bind(c.required)
+                .bind(now())
+                .execute(&app.db)
+                .await?;
+            audit::record(
+                &app.db,
+                actor,
+                "posture.create",
+                &c.name,
+                serde_json::to_value(c).unwrap_or_default(),
+            )
+            .await?;
+        }
+        Change::CheckUpdate { check: c } => {
+            let n = sqlx::query("UPDATE posture_checks SET description = $2, platforms = $3, spec = $4, required = $5 WHERE name = $1")
+                .bind(&c.name)
+                .bind(&c.description)
+                .bind(&c.platforms)
+                .bind(&c.spec)
+                .bind(c.required)
+                .execute(&app.db)
+                .await?
+                .rows_affected();
+            if n == 0 {
+                return Err(ApiError::not_found());
+            }
+            audit::record(
+                &app.db,
+                actor,
+                "posture.update",
+                &c.name,
+                serde_json::to_value(c).unwrap_or_default(),
+            )
+            .await?;
+        }
+        Change::CheckDelete { name } => {
+            let n = sqlx::query("DELETE FROM posture_checks WHERE name = $1")
+                .bind(name)
+                .execute(&app.db)
+                .await?
+                .rows_affected();
+            if n == 0 {
+                return Err(ApiError::not_found());
+            }
+            audit::record(&app.db, actor, "posture.delete", name, json!({})).await?;
+        }
+        Change::ApprovalOff => return Err(ApiError::bad("not a policy change")),
+    }
     app.hub.mark_dirty();
-    Ok(StatusCode::NO_CONTENT)
+    Ok(())
 }
 
 // ---- devices ---------------------------------------------------------------
@@ -638,7 +748,7 @@ async fn set_routes(
 
 // ---- posture checks --------------------------------------------------------
 
-fn check_posture(c: &PostureRow) -> ApiResult<()> {
+pub(crate) fn check_posture(c: &PostureRow) -> ApiResult<()> {
     if ServerCheck::is_server_kind(&c.spec) {
         check_common(c)?;
         let sc: ServerCheck = serde_json::from_value(c.spec.clone())
@@ -784,28 +894,16 @@ async fn create_check(
     State(app): State<Arc<App>>,
     s: Session,
     Json(c): Json<PostureRow>,
-) -> ApiResult<StatusCode> {
+) -> ApiResult<Response> {
     s.require(Perm::Rules)?;
     check_posture(&c)?;
-    sqlx::query("INSERT INTO posture_checks (name, description, platforms, spec, required, created_at) VALUES ($1, $2, $3, $4, $5, $6)")
-        .bind(&c.name)
-        .bind(&c.description)
-        .bind(&c.platforms)
-        .bind(&c.spec)
-        .bind(c.required)
-        .bind(now())
-        .execute(&app.db)
-        .await?;
-    audit::record(
-        &app.db,
-        &s.actor(),
-        "posture.create",
-        &c.name,
-        serde_json::to_value(&c).unwrap_or_default(),
-    )
-    .await?;
-    app.hub.mark_dirty();
-    Ok(StatusCode::CREATED)
+    if check_row(&app, &c.name).await?.is_some() {
+        return Err(ApiError::conflict("a check with this name exists"));
+    }
+    changes::submit(&app, &s, Change::CheckCreate { check: c }, || {
+        StatusCode::CREATED.into_response()
+    })
+    .await
 }
 
 async fn update_check(
@@ -813,43 +911,23 @@ async fn update_check(
     s: Session,
     Path(name): Path<String>,
     Json(mut c): Json<PostureRow>,
-) -> ApiResult<StatusCode> {
+) -> ApiResult<Response> {
     s.require(Perm::Rules)?;
     c.name = name;
     check_posture(&c)?;
-    let n = sqlx::query("UPDATE posture_checks SET description = $2, platforms = $3, spec = $4, required = $5 WHERE name = $1")
-        .bind(&c.name)
-        .bind(&c.description)
-        .bind(&c.platforms)
-        .bind(&c.spec)
-        .bind(c.required)
-        .execute(&app.db)
-        .await?
-        .rows_affected();
-    if n == 0 {
+    if check_row(&app, &c.name).await?.is_none() {
         return Err(ApiError::not_found());
     }
-    audit::record(
-        &app.db,
-        &s.actor(),
-        "posture.update",
-        &c.name,
-        serde_json::to_value(&c).unwrap_or_default(),
-    )
-    .await?;
-    app.hub.mark_dirty();
-    Ok(StatusCode::NO_CONTENT)
+    changes::submit(&app, &s, Change::CheckUpdate { check: c }, || {
+        StatusCode::NO_CONTENT.into_response()
+    })
+    .await
 }
 
-async fn delete_check(
-    State(app): State<Arc<App>>,
-    s: Session,
-    Path(name): Path<String>,
-) -> ApiResult<StatusCode> {
-    s.require(Perm::Rules)?;
+async fn check_unused(app: &App, name: &str) -> ApiResult<()> {
     let used: Vec<String> =
         sqlx::query_scalar("SELECT name FROM rules WHERE $1 = ANY(require_posture)")
-            .bind(&name)
+            .bind(name)
             .fetch_all(&app.db)
             .await?;
     if !used.is_empty() {
@@ -858,17 +936,23 @@ async fn delete_check(
             used.join(", ")
         )));
     }
-    let n = sqlx::query("DELETE FROM posture_checks WHERE name = $1")
-        .bind(&name)
-        .execute(&app.db)
-        .await?
-        .rows_affected();
-    if n == 0 {
+    Ok(())
+}
+
+async fn delete_check(
+    State(app): State<Arc<App>>,
+    s: Session,
+    Path(name): Path<String>,
+) -> ApiResult<Response> {
+    s.require(Perm::Rules)?;
+    check_unused(&app, &name).await?;
+    if check_row(&app, &name).await?.is_none() {
         return Err(ApiError::not_found());
     }
-    audit::record(&app.db, &s.actor(), "posture.delete", &name, json!({})).await?;
-    app.hub.mark_dirty();
-    Ok(StatusCode::NO_CONTENT)
+    changes::submit(&app, &s, Change::CheckDelete { name }, || {
+        StatusCode::NO_CONTENT.into_response()
+    })
+    .await
 }
 
 // ---- signals from outside systems -------------------------------------------

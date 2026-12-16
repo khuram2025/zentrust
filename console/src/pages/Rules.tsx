@@ -1,6 +1,6 @@
 import { useState } from "react";
 import { api, Day, DAYS, minutesText, PostureCheck, Rule, RuleBody, Window, when } from "../api";
-import { act, Badge, Err, Page, splitList, useLoad } from "../ui";
+import { act, Badge, Err, isPending, Page, PendingNote, splitList, useLoad } from "../ui";
 
 type Draft = {
   name: string;
@@ -123,7 +123,9 @@ export default function Rules({ canEdit }: { canEdit: boolean }) {
   const [err, setErr] = useState<string | null>(null);
   const [draft, setDraft] = useState<Draft | null>(null);
   const [editing, setEditing] = useState<string | null>(null);
-  const run = act(setErr, () => {
+  const [pending, setPending] = useState(false);
+  const run = act(setErr, (r) => {
+    setPending(isPending(r));
     setDraft(null);
     setEditing(null);
     reload();
@@ -139,6 +141,7 @@ export default function Rules({ canEdit }: { canEdit: boolean }) {
         <code>udp:53</code>. Isolation rules win over every allow rule. Changes reach devices within seconds.
       </p>
       <Err msg={error ?? err} />
+      <PendingNote show={pending} />
       {canEdit && draft && (
         <RuleForm
           draft={draft}

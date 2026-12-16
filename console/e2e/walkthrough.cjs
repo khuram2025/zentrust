@@ -1,5 +1,5 @@
 // End-to-end walkthrough of the admin console in Chromium: sign-in and TOTP,
-// health checks, every kind of rule, recent MFA, just-in-time requests, settings, passkeys
+// health checks, every kind of rule, recent MFA, two-person approval, just-in-time requests, settings, passkeys
 // (virtual authenticator), enrolling a device by code, quarantine.
 // Run through run.sh, which starts a controller against a scratch database.
 const { chromium } = require('playwright');
@@ -223,6 +223,52 @@ const PIN = process.env.PIN;
   await p.click('button:has-text("Done")');
   await p.waitForSelector('td:has-text("policy_admin")');
   await p.screenshot({path:S('16-api-tokens')});
+
+  // two-person approval: a second administrator, in a browser of their own
+  const post = (page, path, body) => page.evaluate(async ([path, body]) => {
+    const r = await fetch('/api' + path, { method: 'POST', headers: { 'content-type': 'application/json', 'x-zentrust': '1' }, body: JSON.stringify(body) });
+    return { status: r.status, body: await r.json().catch(() => ({})) };
+  }, [path, body]);
+  const made = await post(p, '/users', { username: 'bob', role: 'policy_admin' });
+  if (made.status !== 200) throw new Error('create bob: ' + JSON.stringify(made));
+  const ctx2 = await b.newContext({ ignoreHTTPSErrors: true, viewport:{width:1360,height:900}, deviceScaleFactor: 1 });
+  const q = await ctx2.newPage();
+  await q.goto('https://localhost:9443/');
+  await q.waitForSelector('text=Sign in to the controller');
+  const bobPw = 'second admin phrase 4471';
+  await post(q, '/login', { username: 'bob', password: made.body.temporary_password });
+  await post(q, '/me/password', { current: made.body.temporary_password, new: bobPw });
+  await post(q, '/login', { username: 'bob', password: bobPw });
+  const t = await post(q, '/me/totp/begin', {});
+  const ok = await post(q, '/me/totp/confirm', { code: totp(t.body.secret) });
+  if (ok.status !== 200) throw new Error('bob TOTP: ' + JSON.stringify(ok));
+  await q.reload();
+  await q.waitForSelector('button.nav:has-text("Pending changes")');
+
+  await nav('Settings');
+  await p.check('label:has-text("Two-person approval") input');
+  await p.click('button:has-text("Save settings")');
+  await p.waitForSelector('text=Saved.');
+  await nav('Access rules');
+  await p.click('button:has-text("New rule")');
+  await p.fill('input[placeholder="Engineers to databases"]','Printers for everyone');
+  await p.fill('input[placeholder="group:eng"]','*');
+  await p.fill('input[placeholder^="tag:db"]','tag:printer');
+  await p.fill('input[placeholder^="tcp:5432"]','tcp:631');
+  await p.click('button:has-text("Add rule")');
+  await p.waitForSelector('text=Sent to a second administrator for approval');
+  if (await p.$('td:has-text("Printers for everyone")')) throw new Error('rule applied without approval');
+  await nav('Pending changes');
+  await p.waitForSelector('tr:has-text("New access rule") button:has-text("Withdraw")');
+  await q.click('button.nav:has-text("Pending changes")');
+  await q.click('button.link:has-text("New access rule")');
+  await q.waitForSelector('text=(nothing: this is new)');
+  await q.screenshot({path:S('17-pending-change'), fullPage: true});
+  await q.click('tr:has-text("New access rule") button:has-text("Approve")');
+  await q.waitForSelector('tr:has-text("New access rule") .badge:has-text("approved")');
+  await nav('Access rules');
+  await p.waitForSelector('td:has-text("Printers for everyone")');
+  await ctx2.close();
 
   // the only expected error is the 401 from /api/me before signing in
   const unexpected = errs.filter((e) => !e.includes('status of 401'));

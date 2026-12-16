@@ -244,8 +244,23 @@ export interface Settings {
   siem: SiemConfig | null;
   oidc: OidcConfig | null;
   console_url: string;
+  two_person_approval: boolean;
   lockdown_lan: string[];
   lockdown_kill_switch: string[];
+}
+
+export interface ChangeRequest {
+  id: string;
+  change: { op: string; [k: string]: unknown };
+  before: Record<string, unknown> | null;
+  requested_by: string;
+  requested_via: string | null;
+  created_at: number;
+  state: "pending" | "approved" | "rejected" | "cancelled" | "failed" | "expired";
+  decided_by: string | null;
+  decided_at: number | null;
+  note: string;
+  expires_at: number;
 }
 
 export interface SetupKey {
