@@ -225,6 +225,21 @@ def wait_direct(timeout=120):
         raise RuntimeError(f"not all direct: {paths()}") from e
 
 
+def settled(need=10, timeout=60):
+    """Waits until all paths stayed direct for `need` samples in a row, and
+    reports every time one did not."""
+    good, dips, t0 = 0, [], time.time()
+    while good < need:
+        bad = {f"{x}->{y}": peer(x, y).get("path") or "none" for x, y in PAIRS if not is_direct(x, y)}
+        good = 0 if bad else good + 1
+        if bad:
+            dips.append(f"{round(time.time() - t0, 1)}s {bad}")
+        if time.time() - t0 > timeout:
+            raise RuntimeError(f"paths do not settle: {dips[-4:]}")
+        time.sleep(0.5)
+    return f"left direct {len(dips)} times while settling {dips[:4]}" if dips else "stayed direct"
+
+
 # ---- steps -----------------------------------------------------------------------
 
 @step("controller and two Linux clients from the .debs, in WSL 2")
@@ -267,6 +282,17 @@ NFT
     # Windows reaches the clients' LAN through WSL
     alias = ps(f"(Get-NetIPAddress -IPAddress {WIN}).InterfaceAlias")
     ps(f"New-NetRoute -DestinationPrefix 10.9.0.0/24 -InterfaceAlias '{alias}' -NextHop {EDGE} -PolicyStore ActiveStore | Out-Null")
+    # The clients' LAN reaches Windows on the WSL switch only. The machine's
+    # other addresses go through Windows' NAT for WSL, which gives the same
+    # client a second, translated address: an artefact of this host.
+    other = [ip for ip in WIN_IPS if ip != WIN]
+    if other:
+        wsl(f"""nft -f - <<'NFT'
+table inet meshlan {{ chain f {{ type filter hook forward priority -20; policy accept;
+ip saddr 10.9.0.0/24 ip daddr {{ {', '.join(other)} }} drop
+}}
+}}
+NFT""")
     start_controller()
     pw = secrets.token_hex(16)
     with open(A.PW_FILE, "w") as f:
@@ -344,7 +370,8 @@ def relay():
 table inet meshblock {{ chain f {{ type filter hook forward priority -10; policy accept;
 ip saddr {L_IP['l1']} ip daddr {{ {', '.join(WIN_IPS)} }} drop
 ip saddr {{ {', '.join(WIN_IPS)} }} ip daddr {L_IP['l1']} drop
-}} }}
+}}
+}}
 NFT""")
     try:
         t = A.wait("win<->l1 on the relay", lambda: all(is_relay(x, y) for x, y in one), 90, 1)
@@ -369,7 +396,8 @@ def restarts():
         A.wait(f"{n} talks to everyone", lambda: all(ping(x, y) for x, y in mine), 120)
         t1 = round(time.time() - t0, 1)
         wait_direct()
-        out[n] = f"traffic after {t1} s, all direct after {round(time.time() - t0, 1)} s"
+        t2 = round(time.time() - t0, 1)
+        out[n] = f"traffic after {t1} s, all direct after {t2} s, {settled()}"
     prove_all()
     return out
 

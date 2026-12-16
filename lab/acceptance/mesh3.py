@@ -277,16 +277,37 @@ def shared_lan():
     return out
 
 
+def watch_recovery(n, timeout=120):
+    """After client n's network changed: when traffic is back, and every
+    change of path until all pairs are direct."""
+    t0, last, seen, traffic = time.time(), {}, [], None
+    mine = [p for p in PAIRS if n in p]
+    while time.time() - t0 < timeout:
+        now = paths()
+        t = round(time.time() - t0, 1)
+        seen += [f"{t}s {k} {v}" for k, v in now.items() if last.get(k) != v and n in k]
+        last = now
+        if traffic is None and all(A.pings(x, y, 1) for x, y in mine):
+            traffic = round(time.time() - t0, 1)
+        if all(is_direct(x, y) for x, y in PAIRS):
+            return {"traffic_back_after_seconds": traffic, "all_direct_after_seconds": t, "path_changes": seen}
+        time.sleep(0.5)
+    raise RuntimeError(f"not all direct after {timeout} s: {seen}")
+
+
 @step("three networks: every pair direct in both directions, proven on the wire", kind="simulated")
 def full_mesh():
     A.topo("third-nat")
     ROUTER["c"], LAN["c"] = "c", "10.0.3.2"
     count_packets()
-    t = wait_direct(PAIRS)
+    moved = watch_recovery("c")
+    log = A.client("c", "grep -E 'address|control|channel|WARN' /var/log/zt-node.log | sed 's/\\x1b\\[[0-9;]*m//g' | tail -12", check=False).stdout
+    A.log(f"   c's log after the move:\n{log}")
+    moved["c_log"] = [l[11:130] for l in log.splitlines()[-6:]]
     out = prove_all()
     if not all(peer(x, y).get("post_quantum") for x, y in PAIRS):
         raise RuntimeError("a pair has no post-quantum key")
-    return {"all_direct_after_seconds": t, "post_quantum": "all pairs", **out}
+    return {"post_quantum": "all pairs", **out, "move": moved}
 
 
 @step("a port no rule allows is refused between every pair")
@@ -355,7 +376,10 @@ def policy_denial():
     api = ctx["api"]
     for r in api.ok("GET", "/api/rules"):
         api.ok("DELETE", f"/api/rules/{r['id']}")
-    t1 = A.wait("all six directions cut", lambda: all(cut(x, y) for x, y in PAIRS), 60, 1)
+    t1 = A.wait("no client has a peer", lambda: not any(peer(x, y) for x, y in PAIRS), 60, 0.2)
+    still = [f"{x}->{y}" for x, y in PAIRS if not cut(x, y)]
+    if still:
+        raise RuntimeError(f"no rule, but traffic {still}")
     a, b = f"device:{A.DEV_ID['a']}", f"device:{A.DEV_ID['b']}"
     one_way = api.ok("POST", "/api/rules", {"name": "a to b", "src": [a], "dst": [b], "ports": ["icmp", f"tcp:{OPEN_PORT}"]})["id"]
     t2 = A.wait("a reaches b", lambda: A.pings("a", "b", 1) and tcp("a", "b"), 60, 1)
@@ -368,7 +392,7 @@ def policy_denial():
     t3 = A.wait("the whole mesh is back", lambda: all(A.pings(x, y, 1) for x, y in PAIRS), 60, 1)
     wait_direct(PAIRS)
     prove_all()
-    return {"all_cut_after_seconds": t1, "one_pair_open_after_seconds": t2, "other_five_directions": "refused", "mesh_back_after_seconds": t3}
+    return {"all_peers_gone_after_seconds": t1, "then_refused": "6 of 6", "one_pair_open_after_seconds": t2, "other_five_directions": "refused", "mesh_back_after_seconds": t3}
 
 
 @step("revoking c cuts it from both peers; a<->b unaffected; c enrolled again rejoins direct")

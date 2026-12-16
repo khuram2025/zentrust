@@ -1,7 +1,8 @@
 # A disposable Ubuntu 26.04 client with the zentrust-node package installed.
 # Used only by lab/acceptance; no systemd, so the lab starts `zt-node up`
 # with the same arguments as zentrust-node.service.
-FROM ubuntu:26.04
+# the Docker official image, from a registry without Docker Hub's pull limit
+FROM public.ecr.aws/docker/library/ubuntu:26.04
 ENV DEBIAN_FRONTEND=noninteractive
 # APT_MIRROR (optional): another Ubuntu mirror, e.g. the CI runner's.
 ARG APT_MIRROR=
