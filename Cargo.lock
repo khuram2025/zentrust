@@ -3676,6 +3676,8 @@ version = "0.0.1"
 dependencies = [
  "anyhow",
  "clap",
+ "ed25519-dalek",
+ "rand 0.8.8",
  "tokio",
  "tracing",
  "tracing-subscriber",

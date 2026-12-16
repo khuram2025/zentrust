@@ -15,12 +15,15 @@
 #   failover   start direct, block the direct path -> relay; unblock -> direct
 #   roam       start direct, then NAT A's public IP changes (dynamic IP)
 #              -> the mesh finds A at its new address and goes direct again
+#   udpblock   NAT A's network drops all UDP (a strict firewall): A relays
+#              over TLS to the controller's device port, B over UDP, and
+#              they talk; when UDP comes back, A returns to the UDP relay
 #   exit       B is an exit gateway, A sends its internet traffic through it:
 #              A reaches an internet host its own router has no route to,
 #              while the tunnel and the controller connection stay outside
 #
 # Needs root, iproute2, nftables, ping and a local PostgreSQL. Usage:
-#   sudo lab/nat-lab.sh [cone|symmetric|failover|roam|exit|all]
+#   sudo lab/nat-lab.sh [cone|symmetric|failover|roam|udpblock|exit|all]
 set -euo pipefail
 
 SCENARIO=${1:-all}
@@ -246,6 +249,52 @@ run_roam() {
   log "PASS roam"
 }
 
+# relay_transport_of <status.json> -> "udp", "tcp" or "none"
+relay_transport_of() {
+  python3 -I - "$1" <<'EOF' 2>/dev/null || echo none
+import json, sys
+try:
+    print(json.load(open(sys.argv[1])).get("relay_transport") or "none")
+except Exception:
+    print("none")
+EOF
+}
+
+run_udpblock() {
+  local dir="$OUT/udpblock"; rm -rf "$dir"
+  log "== udpblock: A's network drops all UDP; A must relay over TLS (TCP)"
+  topology cone cone
+  in_ns zt-nata nft -f - <<'EOF'
+table inet udpblock {
+  chain blocked { type filter hook forward priority -10; meta l4proto udp drop; }
+}
+EOF
+  start_mesh "$dir"
+  local t0=$SECONDS ta=""
+  for _ in $(seq 120); do
+    ta=$(relay_transport_of "$dir/a.json")
+    [ "$ta" = tcp ] && break
+    sleep 0.5
+  done
+  [ "$ta" = tcp ] || die "a did not switch to the relay over TLS, transport [$ta] (logs in $dir)"
+  log "a relays over TLS after about $((SECONDS - t0))s; b uses [$(relay_transport_of "$dir/b.json")]"
+  wait_path "$dir" relay 20 || die "no relay path with UDP blocked (logs in $dir)"
+  overlay_ping || die "overlay ping failed over the relay with UDP blocked"
+  log "UDP allowed again"
+  in_ns zt-nata nft delete table inet udpblock
+  t0=$SECONDS
+  for _ in $(seq 120); do
+    ta=$(relay_transport_of "$dir/a.json")
+    [ "$ta" = udp ] && break
+    sleep 0.5
+  done
+  [ "$ta" = udp ] || die "a did not return to UDP, transport [$ta] (logs in $dir)"
+  log "a back on UDP after about $((SECONDS - t0))s"
+  wait_path "$dir" direct 40 || die "no direct path once UDP came back (logs in $dir)"
+  overlay_ping || die "overlay ping failed after UDP came back"
+  log "PASS udpblock"
+}
+
 approve_exit() {
   [ "$1" = b ] || return 0
   runuser -u postgres -- psql -q -d zt_lab \
@@ -294,8 +343,9 @@ case $SCENARIO in
   symmetric) run_symmetric ;;
   failover) run_failover ;;
   roam) run_roam ;;
+  udpblock) run_udpblock ;;
   exit) run_exit ;;
-  all) run_cone; run_symmetric; run_failover; run_roam; run_exit ;;
+  all) run_cone; run_symmetric; run_failover; run_roam; run_udpblock; run_exit ;;
   *) die "unknown scenario $SCENARIO" ;;
 esac
 log "all requested scenarios passed"

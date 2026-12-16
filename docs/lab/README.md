@@ -65,7 +65,7 @@ Notes:
 | Job | Kind | What it proves |
 | --- | --- | --- |
 | fmt, clippy, tests (incl. PostgreSQL tests) | build + unit | Rust code on Linux |
-| NAT traversal gate | simulated | Direct paths through NAT types, relay, exit gateway, against a real controller |
+| NAT traversal gate | simulated | Direct paths through NAT types, relay, roaming, a network that drops all UDP (relay over TLS), exit gateway, against a real controller |
 | TPM key sealing | real (software TPM) | Seal and unseal with swtpm |
 | Appliance checks and Debian packages | real (CI runner, Ubuntu 24.04) | Firewall, AppArmor and systemd files check; packages pass lintian and install; **the real installer runs on the runner**, AppArmor enforces, the daily backup unit works, a restore into an empty database keeps the identity, and no ZenTrust AppArmor denials (`lab/ci/appliance-install.sh`) |
 | Admin console, console end to end (Chromium) | real browser | Console builds; signs in with TOTP, registers a passkey with a virtual authenticator and walks the main pages in Chromium |
@@ -138,7 +138,6 @@ See [the runbook](vmware-pilot.md). Results are added here after the pilot.
 
 Engineering gaps against the plan (in scope, not built yet):
 
-- Relay over TCP/443 for networks that block UDP.
 - Router port mapping (UPnP, NAT-PMP, PCP).
 - More posture checks (screen lock, Secure Boot and TPM presence, Windows
   registry, domain or MDM, device certificate) and "MFA within N hours".

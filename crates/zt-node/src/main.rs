@@ -239,6 +239,7 @@ async fn run_up(args: &Args, o: UpOpts, stop: impl std::future::Future<Output = 
         disco_secret: keys.disco_secret,
         advertise_local: !no_local_candidates,
         relay_only,
+        edge_udp_blocked: false,
         status_file: Some(status_file.unwrap_or_else(|| args.state_dir.join("status.json"))),
         lock_file: Some(args.state_dir.join("lock.json")),
         exit_node: exit_node.clone(),
@@ -251,6 +252,13 @@ async fn run_up(args: &Args, o: UpOpts, stop: impl std::future::Future<Output = 
             warn!(error = %e, "local control socket unavailable; `zt-node status` falls back to the status file");
         }
     });
+    // relay over TLS to the controller, used only while UDP to the edge is blocked
+    tokio::spawn(control::relay_stream(
+        enr.clone(),
+        keys.identity_secret,
+        handle.want_stream.clone(),
+        handle.stream.clone(),
+    ));
     let control = tokio::spawn(control::run(
         enr,
         keys.identity_secret,

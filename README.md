@@ -29,7 +29,9 @@ what was verified where (build only, simulated, or on real machines).
   and TOTP, keeps the control channel up with backoff, caches the last signed
   map, and fails closed when the map expires or the device is revoked. Finds a
   direct path through NATs with STUN and sealed discovery pings; falls back to
-  the relay and returns to direct automatically.
+  the relay and returns to direct automatically. Where a network blocks UDP,
+  it relays over TLS to the controller's device port instead
+  ([protocol 7.1](docs/spec/protocol.md#71-relay-over-tls-for-networks-that-block-udp)).
 - `zt-edge`: STUN responder and a relay that only sees ciphertext and only
   serves devices holding a controller-signed relay token. The controller can
   run it in process (`--edge-listen`).
@@ -110,8 +112,6 @@ Added in Phase 4:
 
 Planned but not built yet; see [the lab report](docs/lab/README.md#remaining):
 
-- Relay over TCP/443 for networks that block UDP entirely (today the relay
-  is UDP 3478 only, so such a device cannot join).
 - Router port mapping (UPnP, NAT-PMP, PCP) to get more direct paths.
 - Posture checks for screen lock, Secure Boot and TPM presence, Windows
   registry values, domain or MDM membership, device certificates; and

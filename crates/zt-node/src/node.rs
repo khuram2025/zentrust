@@ -48,6 +48,9 @@ const TICK: Duration = Duration::from_millis(200);
 const STUN_EVERY: Duration = Duration::from_secs(10);
 const RELAY_REGISTER_EVERY: Duration = Duration::from_secs(10);
 const STATUS_EVERY: Duration = Duration::from_secs(1);
+/// No STUN answer from the edge for this long means UDP to it is blocked:
+/// relay over the controller's TLS listener instead (see [`StreamEvent`]).
+const UDP_SILENT: Duration = Duration::from_secs(25);
 const KEEPALIVE_SECS: u16 = 25;
 /// A new post-quantum pre-shared key with each peer this often.
 const PQ_REKEY: Duration = Duration::from_secs(300);
@@ -72,6 +75,9 @@ pub struct NodeConfig {
     pub advertise_local: bool,
     /// Never attempt a direct path. Diagnostic and test knob.
     pub relay_only: bool,
+    /// Drop all UDP to and from the edge, as a firewall that blocks UDP
+    /// would. Test knob for the relay over TLS.
+    pub edge_udp_blocked: bool,
     /// Write status JSON here every second.
     pub status_file: Option<PathBuf>,
     /// Where the trusted network lock state is kept. Without it the lock
@@ -149,6 +155,10 @@ pub struct Status {
     /// map and policy allows it.
     #[serde(default)]
     pub exit_via: Option<String>,
+    /// How relayed traffic travels: `"udp"`, or `"tcp"` (TLS to the
+    /// controller) when UDP to the edge is blocked.
+    #[serde(default)]
+    pub relay_transport: Option<String>,
 }
 
 /// A running node.
@@ -168,6 +178,11 @@ pub struct NodeHandle {
     pub routes: watch::Receiver<Vec<Ipv4Net>>,
     /// Mesh DNS domain while the map has one.
     pub dns_domain: watch::Receiver<Option<String>>,
+    /// True while UDP to the edge is blocked and the relay should be
+    /// reached over a stream (TLS to the controller) instead.
+    pub want_stream: watch::Receiver<bool>,
+    /// The stream relay connection reports to the runtime here.
+    pub stream: mpsc::Sender<StreamEvent>,
     /// Runtime task.
     pub task: JoinHandle<Result<()>>,
 }
@@ -177,6 +192,18 @@ impl NodeHandle {
     pub fn abort(&self) {
         self.task.abort();
     }
+}
+
+/// The relay over a stream (a WebSocket on the controller's TLS listener),
+/// for networks that block UDP. Frames are the same as on the UDP relay.
+#[derive(Debug)]
+pub enum StreamEvent {
+    /// Connected: frames for the relay go into this sender.
+    Up(mpsc::Sender<Vec<u8>>),
+    /// A frame from the relay.
+    Frame(Vec<u8>),
+    /// Disconnected.
+    Down,
 }
 
 /// What the control client passes to the runtime. Maps have been verified.
@@ -250,6 +277,11 @@ struct Runtime {
     next_grant_end: Option<u64>,
     /// The network lock state this device trusts.
     lock: Option<LockState>,
+    /// The stream relay, while connected.
+    stream_tx: Option<mpsc::Sender<Vec<u8>>>,
+    want_stream: watch::Sender<bool>,
+    /// When the edge last answered STUN (or the node started).
+    udp_heard: Instant,
 }
 
 /// Starts a node and returns its handle.
@@ -292,6 +324,8 @@ pub async fn spawn(cfg: NodeConfig) -> Result<NodeHandle> {
     let (ctl_tx, ctl_rx) = mpsc::channel(16);
     let (routes_tx, routes_rx) = watch::channel(Vec::new());
     let (dns_tx, dns_rx) = watch::channel(None);
+    let (want_stream_tx, want_stream_rx) = watch::channel(false);
+    let (stream_ev_tx, stream_ev_rx) = mpsc::channel(1024);
 
     let rt = Runtime {
         rate_limiter: Arc::new(RateLimiter::new(&PublicKey::from(wg_public.0), 100)),
@@ -320,8 +354,11 @@ pub async fn spawn(cfg: NodeConfig) -> Result<NodeHandle> {
         dns_tx,
         next_grant_end: None,
         lock,
+        stream_tx: None,
+        want_stream: want_stream_tx,
+        udp_heard: Instant::now(),
     };
-    let task = tokio::spawn(rt.run(from_os_rx, ctl_rx));
+    let task = tokio::spawn(rt.run(from_os_rx, ctl_rx, stream_ev_rx));
     info!(%local_addr, key = %wg_public.short(), "node started");
     Ok(NodeHandle {
         from_os: from_os_tx,
@@ -331,6 +368,8 @@ pub async fn spawn(cfg: NodeConfig) -> Result<NodeHandle> {
         control: ctl_tx,
         routes: routes_rx,
         dns_domain: dns_rx,
+        want_stream: want_stream_rx,
+        stream: stream_ev_tx,
         task,
     })
 }
@@ -369,6 +408,7 @@ impl Runtime {
         mut self,
         mut from_os: mpsc::Receiver<Vec<u8>>,
         mut ctl: mpsc::Receiver<Update>,
+        mut stream: mpsc::Receiver<StreamEvent>,
     ) -> Result<()> {
         let mut buf = vec![0u8; 65536];
         let mut tick = tokio::time::interval(TICK);
@@ -391,6 +431,7 @@ impl Runtime {
                 }
                 Some(pkt) = from_os.recv() => self.on_os_packet(pkt).await,
                 Some(u) = ctl.recv() => self.on_update(u),
+                Some(ev) = stream.recv() => self.on_stream(ev).await,
                 _ = tick.tick() => {
                     let now = Instant::now();
                     self.check_expiry();
@@ -405,8 +446,14 @@ impl Runtime {
                             last_register = now;
                             if let Some(m) = &self.map {
                                 let frame = relay::encode_register(&self.wg_public, &m.relay_token);
-                                self.send_raw(&frame, edge).await;
+                                self.send_relay(&frame, edge).await;
                             }
+                        }
+                        // UDP to the edge silent: ask for the stream relay
+                        let silent = now.duration_since(self.udp_heard) >= UDP_SILENT;
+                        if *self.want_stream.borrow() != silent {
+                            info!(udp_blocked = silent, "relay transport {}", if silent { "tcp" } else { "udp" });
+                            self.want_stream.send_replace(silent);
                         }
                     }
                     self.on_tick(now).await;
@@ -419,7 +466,45 @@ impl Runtime {
         }
     }
 
+    /// Sends a relay frame: over the stream relay when it is up, else over
+    /// UDP to the edge.
+    async fn send_relay(&mut self, frame: &[u8], edge: SocketAddr) {
+        if let Some(tx) = &self.stream_tx {
+            if tx.try_send(frame.to_vec()).is_ok() {
+                return;
+            }
+            debug!("stream relay busy; frame dropped");
+            return;
+        }
+        self.send_raw(frame, edge).await;
+    }
+
+    async fn on_stream(&mut self, ev: StreamEvent) {
+        match ev {
+            StreamEvent::Up(tx) => {
+                info!("relay over TLS to the controller is up");
+                self.stream_tx = Some(tx);
+                self.register_soon = true;
+            }
+            StreamEvent::Down => {
+                if self.stream_tx.take().is_some() {
+                    info!("relay over TLS to the controller is down");
+                    // back on UDP: register there again right away
+                    self.register_soon = true;
+                }
+            }
+            StreamEvent::Frame(f) => {
+                if let Some(edge) = self.edge() {
+                    self.on_relay_deliver(&f, edge, Instant::now()).await;
+                }
+            }
+        }
+    }
+
     async fn send_raw(&self, bytes: &[u8], to: SocketAddr) {
+        if self.cfg.edge_udp_blocked && Some(to) == self.edge() {
+            return;
+        }
         if let Err(e) = self.sock.send_to(bytes, to).await {
             debug!(%to, error = %e, "udp send failed");
         }
@@ -450,13 +535,16 @@ impl Runtime {
             Path::Relay => {
                 if let Some(edge) = self.edge() {
                     let frame = relay::encode_forward(key, pkt.as_ref());
-                    self.send_raw(&frame, edge).await
+                    self.send_relay(&frame, edge).await
                 }
             }
         }
     }
 
     async fn on_datagram(&mut self, dgram: &[u8], from: SocketAddr) {
+        if self.cfg.edge_udp_blocked && Some(from) == self.edge() {
+            return;
+        }
         let now = Instant::now();
         match classify(dgram) {
             Datagram::Stun => {
@@ -467,6 +555,7 @@ impl Runtime {
                     && Some(tx) == self.stun_tx
                 {
                     self.stun_tx = None;
+                    self.udp_heard = now;
                     if self.reflexive != Some(mapped) {
                         info!(%mapped, "reflexive address");
                         self.reflexive = Some(mapped);
@@ -479,18 +568,7 @@ impl Runtime {
                 if Some(from) != self.edge() {
                     return;
                 }
-                if let Some((src, payload)) = relay::decode_deliver(dgram)
-                    && self.peers.contains_key(&src)
-                {
-                    let payload = payload.to_vec();
-                    match classify(&payload) {
-                        Datagram::WireGuard => self.on_wireguard(src, &payload, from, now).await,
-                        Datagram::Frame(frame_kind::DISCO) => {
-                            self.on_disco(&payload, from, now, Some(src)).await
-                        }
-                        _ => {}
-                    }
-                }
+                self.on_relay_deliver(dgram, from, now).await;
             }
             Datagram::WireGuard => {
                 if let Some(key) = self.by_addr.get(&from).copied() {
@@ -500,6 +578,23 @@ impl Runtime {
                 }
             }
             _ => debug!(%from, "unknown datagram dropped"),
+        }
+    }
+
+    /// A frame the relay delivered (over UDP from the edge, or over the
+    /// stream relay); `edge` stands in for the sender's address.
+    async fn on_relay_deliver(&mut self, dgram: &[u8], edge: SocketAddr, now: Instant) {
+        if let Some((src, payload)) = relay::decode_deliver(dgram)
+            && self.peers.contains_key(&src)
+        {
+            let payload = payload.to_vec();
+            match classify(&payload) {
+                Datagram::WireGuard => self.on_wireguard(src, &payload, edge, now).await,
+                Datagram::Frame(frame_kind::DISCO) => {
+                    self.on_disco(&payload, edge, now, Some(src)).await
+                }
+                _ => {}
+            }
         }
     }
 
@@ -566,7 +661,7 @@ impl Runtime {
             Path::Direct(addr) => self.send_raw(&sealed, addr).await,
             Path::Relay => {
                 if let Some(edge) = self.edge() {
-                    self.send_raw(&relay::encode_forward(key, &sealed), edge)
+                    self.send_relay(&relay::encode_forward(key, &sealed), edge)
                         .await;
                 }
             }
@@ -1071,6 +1166,14 @@ impl Runtime {
                 .find(|(n, _)| n.prefix_len() == 0)
                 .and_then(|(_, k)| self.peers.get(k))
                 .map(|p| p.info.name.clone()),
+            relay_transport: self.edge().map(|_| {
+                if self.stream_tx.is_some() {
+                    "tcp"
+                } else {
+                    "udp"
+                }
+                .to_string()
+            }),
         };
         if let Some(path) = &self.cfg.status_file {
             write_status_file(path, &status);
