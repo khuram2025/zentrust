@@ -68,11 +68,25 @@ fn run(program: &str, args: &[&str]) -> (bool, String) {
     }
 }
 
+/// Runs a Windows PowerShell script. CI starts the test from PowerShell 7,
+/// whose module path would make Windows PowerShell load PowerShell 7's
+/// copies of its own modules (and fail), so the child gets the default.
 fn powershell(script: &str) -> (bool, String) {
-    run(
-        "powershell",
-        &["-NoProfile", "-NonInteractive", "-Command", script],
-    )
+    match Command::new("powershell")
+        .args(["-NoProfile", "-NonInteractive", "-Command", script])
+        .env_remove("PSModulePath")
+        .output()
+    {
+        Ok(o) => (
+            o.status.success(),
+            format!(
+                "{}{}",
+                String::from_utf8_lossy(&o.stdout),
+                String::from_utf8_lossy(&o.stderr)
+            ),
+        ),
+        Err(e) => (false, format!("could not run powershell: {e}")),
+    }
 }
 
 /// Retries `f` for up to `secs` seconds; panics with `what` and the last
