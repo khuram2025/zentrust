@@ -91,6 +91,7 @@ export interface User {
   locked: boolean;
   created_at: number;
   scim: boolean;
+  ldap: boolean;
 }
 
 export interface Group {
@@ -98,6 +99,54 @@ export interface Group {
   description: string;
   display_name: string | null;
   scim: boolean;
+  ldap: boolean;
+}
+
+export interface LdapConfig {
+  enabled: boolean;
+  url: string;
+  starttls: boolean;
+  bind_dn: string;
+  bind_password: string;
+  ca_pem: string | null;
+  user_base: string;
+  user_filter: string;
+  username_attr: string;
+  display_name_attr: string;
+  id_attr: string;
+  group_base: string;
+  group_filter: string;
+  group_name_attr: string;
+  member_attr: string;
+  interval_minutes: number;
+}
+
+export interface LdapReport {
+  at: number;
+  ok: boolean;
+  applied: boolean;
+  dry_run: boolean;
+  error: string | null;
+  stopped: string | null;
+  users_seen: number;
+  groups_seen: number;
+  created: number;
+  updated: number;
+  disabled: number;
+  enabled: number;
+  groups_created: number;
+  memberships_added: number;
+  memberships_removed: number;
+  skipped: number;
+  skipped_list: string[];
+}
+
+export interface LdapStatus {
+  configured: boolean;
+  enabled: boolean;
+  users: number;
+  groups: number;
+  last: LdapReport | null;
 }
 
 export type Day = "mon" | "tue" | "wed" | "thu" | "fri" | "sat" | "sun";
@@ -248,6 +297,7 @@ export interface Settings {
   max_request_minutes: number;
   siem: SiemConfig | null;
   oidc: OidcConfig | null;
+  ldap: LdapConfig | null;
   console_url: string;
   two_person_approval: boolean;
   lockdown_lan: string[];

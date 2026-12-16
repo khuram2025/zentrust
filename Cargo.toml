@@ -3,7 +3,7 @@ resolver = "3"
 members = ["crates/*"]
 
 [workspace.package]
-version = "0.0.13"
+version = "0.0.14"
 edition = "2024"
 rust-version = "1.95"
 license = "LicenseRef-ZenTrust-Proprietary"
@@ -29,6 +29,8 @@ zt-lock = { path = "crates/zt-lock" }
 
 anyhow = "1"
 jiff = "1"
+url = "2"
+ldap3 = { version = "0.12", default-features = false, features = ["tls-rustls-ring"] }
 ring = "0.17"
 ml-kem = { version = "0.3", default-features = false, features = ["hazmat", "zeroize"] }
 argon2 = "0.6"

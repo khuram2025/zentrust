@@ -132,10 +132,8 @@ Added after Phase 4:
 
 Planned but not built yet; see [the lab report](docs/lab/README.md#remaining):
 
-- LDAP or Active Directory sync and SAML sign-in (OIDC sign-in and SCIM
-  provisioning are done).
-- Posture checks for a device certificate from the customer's CA and for
-  MDM enrolment on the client (server-reported MDM and EDR signals are done).
+- SAML sign-in (OIDC sign-in, SCIM provisioning and LDAP or Active
+  Directory sync are done).
 - Custom admin roles (the five fixed roles are done).
 - Exit gateways, LAN lockdown and the kill switch on macOS (done on Linux
   and Windows, including when the appliance requires them).

@@ -62,7 +62,8 @@ export default function Users({ me }: { me: Me }) {
       <h2>Groups</h2>
       <p className="muted">
         Rules grant access to groups. A user's devices carry the user's groups. Users and groups marked "directory" come from your
-        directory over SCIM; changes there reach this list, and the mesh, within seconds.
+        identity provider over SCIM, and changes there reach this list, and the mesh, within seconds. Those marked "LDAP" come from
+        LDAP or Active Directory at each sync. Membership of either kind of group comes from the directory.
       </p>
       {can(me, "groups") && (
         <form className="inline-form" onSubmit={(e) => { e.preventDefault(); run(async () => { await api.post("/groups", { name: ng }); setNg(""); }); }}>
@@ -74,7 +75,7 @@ export default function Users({ me }: { me: Me }) {
         {(groups.data ?? []).map((g) => (
           <li key={g.name}>
             <Badge kind="group">group:{g.name}</Badge>
-            {g.scim && g.display_name && <span className="muted small"> {g.display_name} (directory)</span>}
+            {(g.scim || g.ldap) && g.display_name && <span className="muted small"> {g.display_name} ({g.ldap ? "LDAP" : "directory"})</span>}
             {can(me, "groups") && <button className="x" title="Delete group" onClick={() => confirm(`Delete group ${g.name}?`) && run(() => api.del(`/groups/${encodeURIComponent(g.name)}`))}>×</button>}
           </li>
         ))}
@@ -94,6 +95,7 @@ function UserRow({ u, me, onChange, setErr, setSecret }: {
       <td>
         <b>{u.username}</b> <span className="muted">{u.display_name}</span>
         {u.scim && <Badge kind="sel">directory</Badge>}
+        {u.ldap && <Badge kind="sel">LDAP</Badge>}
         {u.disabled && <Badge kind="revoked">disabled</Badge>}
         {u.locked && <Badge kind="pending">locked</Badge>}
       </td>

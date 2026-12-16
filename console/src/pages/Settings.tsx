@@ -1,5 +1,6 @@
 import { useEffect, useState } from "react";
-import { api, OidcConfig, Settings as S, SiemConfig } from "../api";
+import { api, LdapConfig, OidcConfig, Settings as S, SiemConfig } from "../api";
+import { LdapFields, LdapSync, newLdap } from "./Ldap";
 import { act, Err, isPending, Page, PendingNote, splitList, useLoad } from "../ui";
 
 const newSiem: SiemConfig = { host: "", port: 6514, tls: true, ca_pem: null };
@@ -41,6 +42,8 @@ export default function Settings({ canEdit }: { canEdit: boolean }) {
   const oidc = s.oidc;
   const setSiem = (p: Partial<SiemConfig>) => siem && set({ siem: { ...siem, ...p } });
   const setOidc = (p: Partial<OidcConfig>) => oidc && set({ oidc: { ...oidc, ...p } });
+  const ldap = s.ldap;
+  const setLdap = (p: Partial<LdapConfig>) => ldap && set({ ldap: { ...ldap, ...p } });
   const off = !canEdit;
 
   return (
@@ -139,6 +142,15 @@ export default function Settings({ canEdit }: { canEdit: boolean }) {
         </fieldset>
 
         <fieldset>
+          <legend>Directory sync (LDAP or Active Directory)</legend>
+          <label className="check">
+            <input type="checkbox" disabled={off} checked={!!ldap} onChange={(e) => set({ ldap: e.target.checked ? newLdap() : null })} />
+            Take users and groups from LDAP or Active Directory
+          </label>
+          {ldap && <LdapFields l={ldap} set={setLdap} off={off} />}
+        </fieldset>
+
+        <fieldset>
           <legend>SIEM forwarding</legend>
           <label className="check">
             <input type="checkbox" disabled={off} checked={!!siem} onChange={(e) => set({ siem: e.target.checked ? newSiem : null })} />
@@ -193,6 +205,7 @@ export default function Settings({ canEdit }: { canEdit: boolean }) {
         {canEdit && <button>Save settings</button>}
         {!canEdit && <p className="muted">Only owners change settings.</p>}
       </form>
+      <LdapSync canRun={canEdit} settings={data} />
     </Page>
   );
 }

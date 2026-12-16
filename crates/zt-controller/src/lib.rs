@@ -23,6 +23,7 @@ pub mod error;
 pub mod httpc;
 pub mod hub;
 pub mod keys;
+pub mod ldap;
 pub mod lock;
 pub mod metrics;
 pub mod oidc;
@@ -96,6 +97,7 @@ pub struct App {
     /// device listener (`/v1/relay`) for devices whose network blocks UDP.
     pub relay: Option<Arc<zt_edge::Relay>>,
     pub metrics: metrics::Metrics,
+    pub ldap: ldap::SyncState,
 }
 
 /// A running controller.
@@ -215,10 +217,12 @@ async fn start_inner(cfg: Config, bound_edge: Option<UdpSocket>) -> Result<Runni
         oidc: oidc::Cache::default(),
         relay: edge.as_ref().map(|_| zt_edge::Relay::new(map_pub)),
         metrics: metrics::Metrics::default(),
+        ldap: ldap::SyncState::default(),
     });
     let mut tasks = vec![
         tokio::spawn(hub::run(app.clone())),
         tokio::spawn(siem::run(app.clone())),
+        tokio::spawn(ldap::run_loop(app.clone())),
         tokio::spawn(server::serve(
             device_l,
             device_tls,

@@ -270,6 +270,30 @@ const PIN = process.env.PIN;
   await p.waitForSelector('td:has-text("Printers for everyone")');
   await ctx2.close();
 
+  // directory sync, when a test LDAP server runs (lab/ldap/test-server.sh)
+  if (process.env.ZT_TEST_LDAP_URL) {
+    // two-person approval is on now; settings other than it save at once
+    await nav('Settings');
+    await p.check('label:has-text("Take users and groups from LDAP") input');
+    await p.click('button.link:has-text("OpenLDAP")');
+    await p.fill('label:has-text("Server URL") input', process.env.ZT_TEST_LDAP_URL);
+    await p.fill('label:has-text("Bind DN") input', 'cn=zentrust-sync,ou=service,dc=corp,dc=example');
+    await p.fill('label:has-text("Bind password") input', 'sync-secret');
+    await p.fill('label:has-text("Users: base DN") input', 'ou=people,dc=corp,dc=example');
+    await p.fill('label:has-text("Groups: base DN") input', 'ou=groups,dc=corp,dc=example');
+    await p.fill('label:has-text("CA certificate of the directory") textarea', require('fs').readFileSync(process.env.ZT_TEST_LDAP_CA, 'utf8'));
+    await p.click('button:has-text("Save settings")');
+    await p.waitForSelector('text=Saved.');
+    await p.click('button:has-text("Preview")');
+    await p.waitForSelector('text=Preview at');
+    await p.screenshot({path:S('18-ldap-preview'), fullPage: true});
+    await p.click('button:has-text("Sync now")');
+    await p.waitForSelector('text=Applied at');
+    await nav('Users');
+    await p.waitForSelector('.badge:has-text("LDAP")');
+    await p.screenshot({path:S('19-ldap-users'), fullPage: true});
+  }
+
   // the only expected error is the 401 from /api/me before signing in
   const unexpected = errs.filter((e) => !e.includes('status of 401'));
   if (unexpected.length) throw new Error('console errors: ' + JSON.stringify(unexpected));

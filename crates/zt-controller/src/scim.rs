@@ -290,7 +290,7 @@ async fn load_user(app: &App, id: Uuid) -> ScimResult<UserRec> {
     sqlx::query_as(concat!(
         "SELECT ",
         user_cols!(),
-        " FROM users WHERE id = $1"
+        " FROM users WHERE id = $1 AND ldap_id IS NULL"
     ))
     .bind(id)
     .fetch_optional(&app.db)
@@ -310,7 +310,7 @@ async fn list_users(
             sqlx::query_as(concat!(
                 "SELECT ",
                 user_cols!(),
-                " FROM users ORDER BY created_at, id"
+                " FROM users WHERE ldap_id IS NULL ORDER BY created_at, id"
             ))
             .fetch_all(&app.db)
             .await?
@@ -321,17 +321,17 @@ async fn list_users(
                 "username" => concat!(
                     "SELECT ",
                     user_cols!(),
-                    " FROM users WHERE lower(username) = lower($1) ORDER BY created_at, id"
+                    " FROM users WHERE lower(username) = lower($1) AND ldap_id IS NULL ORDER BY created_at, id"
                 ),
                 "externalid" => concat!(
                     "SELECT ",
                     user_cols!(),
-                    " FROM users WHERE external_id = $1 ORDER BY created_at, id"
+                    " FROM users WHERE external_id = $1 AND ldap_id IS NULL ORDER BY created_at, id"
                 ),
                 "id" => concat!(
                     "SELECT ",
                     user_cols!(),
-                    " FROM users WHERE id::text = $1 ORDER BY created_at, id"
+                    " FROM users WHERE id::text = $1 AND ldap_id IS NULL ORDER BY created_at, id"
                 ),
                 _ => {
                     return Err(ScimError::bad(
@@ -731,7 +731,7 @@ async fn load_group(app: &App, id: Uuid) -> ScimResult<GroupRec> {
     sqlx::query_as(concat!(
         "SELECT ",
         group_cols!(),
-        " FROM groups WHERE id = $1"
+        " FROM groups WHERE id = $1 AND ldap_id IS NULL"
     ))
     .bind(id)
     .fetch_optional(&app.db)
@@ -774,7 +774,10 @@ async fn group_json(app: &App, g: &GroupRec, members: bool) -> ScimResult<Value>
 /// The name rules use for a directory group: its display name in lower
 /// case with anything but letters, digits, '.', '_' and '-' turned into
 /// dashes, made unique.
-async fn rule_name_for(app: &App, display: &str) -> ScimResult<String> {
+pub(crate) async fn rule_name_for<'e, E: sqlx::PgExecutor<'e>>(
+    db: E,
+    display: &str,
+) -> sqlx::Result<String> {
     let mut base = String::new();
     for c in display.trim().chars() {
         let c = c.to_ascii_lowercase();
@@ -790,7 +793,7 @@ async fn rule_name_for(app: &App, display: &str) -> ScimResult<String> {
         base = "group".into();
     }
     let taken: Vec<String> = sqlx::query_scalar("SELECT name FROM groups")
-        .fetch_all(&app.db)
+        .fetch_all(db)
         .await?;
     let mut name = base.clone();
     let mut n = 2;
@@ -813,7 +816,7 @@ async fn list_groups(
             sqlx::query_as(concat!(
                 "SELECT ",
                 group_cols!(),
-                " FROM groups ORDER BY created_at, name"
+                " FROM groups WHERE ldap_id IS NULL ORDER BY created_at, name"
             ))
             .fetch_all(&app.db)
             .await?
@@ -824,17 +827,17 @@ async fn list_groups(
                 "displayname" => concat!(
                     "SELECT ",
                     group_cols!(),
-                    " FROM groups WHERE (display_name = $1 OR (display_name IS NULL AND lower(name) = lower($1))) ORDER BY created_at, name"
+                    " FROM groups WHERE (display_name = $1 OR (display_name IS NULL AND lower(name) = lower($1))) AND ldap_id IS NULL ORDER BY created_at, name"
                 ),
                 "externalid" => concat!(
                     "SELECT ",
                     group_cols!(),
-                    " FROM groups WHERE external_id = $1 ORDER BY created_at, name"
+                    " FROM groups WHERE external_id = $1 AND ldap_id IS NULL ORDER BY created_at, name"
                 ),
                 "id" => concat!(
                     "SELECT ",
                     group_cols!(),
-                    " FROM groups WHERE id::text = $1 ORDER BY created_at, name"
+                    " FROM groups WHERE id::text = $1 AND ldap_id IS NULL ORDER BY created_at, name"
                 ),
                 _ => {
                     return Err(ScimError::bad(
@@ -895,11 +898,12 @@ async fn change_members(
 ) -> ScimResult<()> {
     let wanted: Vec<Uuid> = replace.unwrap_or(&[]).iter().chain(add).copied().collect();
     if !wanted.is_empty() {
-        let known: i64 =
-            sqlx::query_scalar("SELECT count(DISTINCT id) FROM users WHERE id = ANY($1)")
-                .bind(&wanted)
-                .fetch_one(&app.db)
-                .await?;
+        let known: i64 = sqlx::query_scalar(
+            "SELECT count(DISTINCT id) FROM users WHERE id = ANY($1) AND ldap_id IS NULL",
+        )
+        .bind(&wanted)
+        .fetch_one(&app.db)
+        .await?;
         let distinct: std::collections::BTreeSet<&Uuid> = wanted.iter().collect();
         if known != distinct.len() as i64 {
             return Err(ScimError::bad(
@@ -959,7 +963,7 @@ async fn create_group(
             .ok_or_else(|| ScimError::bad("invalidValue", "displayName is required"))?,
     )?;
     let exists: Option<Uuid> = sqlx::query_scalar(
-        "SELECT id FROM groups WHERE display_name = $1 OR (display_name IS NULL AND lower(name) = lower($1))",
+        "SELECT id FROM groups WHERE (display_name = $1 OR (display_name IS NULL AND lower(name) = lower($1))) AND ldap_id IS NULL",
     )
     .bind(&display)
     .fetch_optional(&app.db)
@@ -968,7 +972,7 @@ async fn create_group(
         return Err(ScimError::conflict(format!("a group {display:?} exists")));
     }
     let members = member_ids(v.get("members").unwrap_or(&Value::Null))?;
-    let name = rule_name_for(&app, &display).await?;
+    let name = rule_name_for(&app.db, &display).await?;
     let id = Uuid::new_v4();
     sqlx::query(
         "INSERT INTO groups (name, description, created_at, id, display_name, external_id, scim)

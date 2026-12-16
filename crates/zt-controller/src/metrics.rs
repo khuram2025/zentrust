@@ -258,6 +258,13 @@ async fn render(app: &App) -> String {
         get(&m.lockouts),
     );
 
+    o.one(
+        "zentrust_ldap_last_sync_timestamp_seconds",
+        "gauge",
+        "When LDAP sync last applied successfully (Unix time, 0 if never since start)",
+        app.ldap.last_ok_at(),
+    );
+
     // inventory from the database
     let db = db_counts(app).await;
     o.one(

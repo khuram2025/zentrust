@@ -72,6 +72,8 @@ tags:
   - name: Network lock
   - name: API tokens
   - name: Audit and settings
+  - name: Two-person approval
+  - name: Directory sync
 paths:
   /api/login:
     post:
@@ -640,6 +642,44 @@ paths:
       parameters: [{ $ref: "#/components/parameters/Id" }]
       responses:
         "204": { description: Withdrawn }
+  /api/ldap/status:
+    get:
+      tags: [Directory sync]
+      summary: LDAP sync settings state, synced counts and the last run
+      x-zentrust-permission: view
+      responses:
+        "200":
+          description: Status
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  configured: { type: boolean }
+                  enabled: { type: boolean }
+                  users: { type: integer }
+                  groups: { type: integer }
+                  last: { oneOf: [{ $ref: "#/components/schemas/LdapReport" }, { type: "null" }] }
+  /api/ldap/sync:
+    post:
+      tags: [Directory sync]
+      summary: Run LDAP sync now, or preview it
+      description: >-
+        Reads the directory with the saved settings. With dry_run, reports
+        what would change without changing anything. A run that finds no
+        users, or would disable more than 20% (and more than 10) of synced
+        users, stops unchanged with `stopped` set; force applies it.
+      x-zentrust-permission: users
+      requestBody:
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                dry_run: { type: boolean, default: false }
+                force: { type: boolean, default: false }
+      responses:
+        "200": { description: The run's report, content: { application/json: { schema: { $ref: "#/components/schemas/LdapReport" } } } }
   /api/device-signals:
     post:
       tags: [Posture]
@@ -1046,6 +1086,7 @@ components:
         locked: { type: boolean, description: Locked after repeated failed sign-ins }
         mfa_at: { type: [integer, "null"], description: When the user last completed MFA (Unix seconds) }
         scim: { type: boolean, readOnly: true, description: Provisioned by the identity provider over SCIM }
+        ldap: { type: boolean, readOnly: true, description: Synced from LDAP or Active Directory }
         created_at: { type: integer }
     Group:
       type: object
@@ -1055,6 +1096,27 @@ components:
         description: { type: string }
         display_name: { type: [string, "null"], readOnly: true, description: Name in the identity provider (directory groups only) }
         scim: { type: boolean, readOnly: true, description: Provisioned by the identity provider over SCIM }
+        ldap: { type: boolean, readOnly: true, description: Synced from LDAP or Active Directory; members come from the directory }
+    LdapReport:
+      type: object
+      properties:
+        at: { type: integer }
+        ok: { type: boolean }
+        applied: { type: boolean }
+        dry_run: { type: boolean }
+        error: { type: [string, "null"] }
+        stopped: { type: [string, "null"], description: Why the run was not applied }
+        users_seen: { type: integer }
+        groups_seen: { type: integer }
+        created: { type: integer }
+        updated: { type: integer }
+        disabled: { type: integer }
+        enabled: { type: integer }
+        groups_created: { type: integer }
+        memberships_added: { type: integer }
+        memberships_removed: { type: integer }
+        skipped: { type: integer }
+        skipped_list: { type: array, items: { type: string } }
     Selector:
       type: string
       description: "`*`, `user:NAME`, `group:NAME`, `tag:NAME`, `device:NAME` or `net:CIDR` (`net:0.0.0.0/0` is the internet through an exit gateway)"
@@ -1282,3 +1344,24 @@ components:
             trust_idp_mfa: { type: boolean }
             ca_pem: { type: [string, "null"] }
             label: { type: string }
+        ldap:
+          type: [object, "null"]
+          description: One-way sync from LDAP or Active Directory (ADR 0011)
+          required: [url, bind_dn, user_base, group_base]
+          properties:
+            enabled: { type: boolean, default: false }
+            url: { type: string, description: "ldaps://host[:port], or ldap://host[:port] with starttls" }
+            starttls: { type: boolean, description: Required with ldap:// URLs }
+            bind_dn: { type: string }
+            bind_password: { type: string, writeOnly: true, description: Empty on save keeps the stored one }
+            ca_pem: { type: [string, "null"] }
+            user_base: { type: string }
+            user_filter: { type: string, default: "(&(objectClass=user)(objectCategory=person))" }
+            username_attr: { type: string, default: sAMAccountName }
+            display_name_attr: { type: string, default: displayName }
+            id_attr: { type: string, default: objectGUID, description: Stable id (objectGUID or entryUUID) }
+            group_base: { type: string }
+            group_filter: { type: string, default: "(objectClass=group)" }
+            group_name_attr: { type: string, default: cn }
+            member_attr: { type: string, default: member }
+            interval_minutes: { type: integer, minimum: 5, maximum: 1440, default: 15 }
