@@ -25,7 +25,8 @@ table inet zentrust_host {
     ip protocol icmp icmp type { echo-request, destination-unreachable, time-exceeded } limit rate 20/second accept
     ip6 nexthdr icmpv6 icmpv6 type { echo-request, destination-unreachable, packet-too-big, time-exceeded, nd-neighbor-solicit, nd-neighbor-advert, nd-router-advert } accept
 
-    # Devices: enrolment and control channel (TLS), STUN and relay
+    # Devices: enrolment, control channel and relay over TLS (8443, and
+    # 443 redirected to it below), STUN and relay over UDP
     tcp dport { 443, 8443 } accept
     udp dport 3478 accept
 
@@ -42,5 +43,14 @@ table inet zentrust_host {
 
   chain output {
     type filter hook output priority filter; policy accept;
+  }
+}
+
+# Devices on networks that allow only HTTPS reach the device listener
+# (8443) on 443 too: enrolment, the control channel and the relay over TLS.
+table inet zentrust_devices_443 {
+  chain prerouting {
+    type nat hook prerouting priority dstnat; policy accept;
+    tcp dport 443 redirect to :8443
   }
 }

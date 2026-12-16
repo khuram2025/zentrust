@@ -493,6 +493,12 @@ async fn relay_session(
     debug!(device = %id, "relay stream open");
     let mut recheck = tokio::time::interval(Duration::from_secs(30));
     recheck.tick().await;
+    // Pings both ways, and a client that sends nothing for a minute (its
+    // own pings come every 20 seconds) is gone: free its relay slot rather
+    // than wait for TCP to give up.
+    let mut ping = tokio::time::interval(Duration::from_secs(20));
+    ping.tick().await;
+    let mut deadline = tokio::time::Instant::now() + Duration::from_secs(60);
     loop {
         tokio::select! {
             out = rx.recv() => {
@@ -501,11 +507,23 @@ async fn relay_session(
                     break;
                 }
             }
-            msg = stream.next() => match msg {
-                Some(Ok(Message::Binary(b))) => relay.stream_frame(&mut client, &b, Some(&wg)).await,
-                Some(Ok(Message::Ping(_) | Message::Pong(_))) => {}
-                _ => break,
-            },
+            msg = stream.next() => {
+                deadline = tokio::time::Instant::now() + Duration::from_secs(60);
+                match msg {
+                    Some(Ok(Message::Binary(b))) => relay.stream_frame(&mut client, &b, Some(&wg)).await,
+                    Some(Ok(Message::Ping(_) | Message::Pong(_))) => {}
+                    _ => break,
+                }
+            }
+            _ = ping.tick() => {
+                if sink.send(Message::Ping(Vec::new().into())).await.is_err() {
+                    break;
+                }
+            }
+            _ = tokio::time::sleep_until(deadline) => {
+                debug!(device = %id, "relay stream silent for 60s; closing");
+                break;
+            }
             _ = recheck.tick() => {
                 // a device revoked while connected loses the relay too
                 match db::device(&app.db, id).await {

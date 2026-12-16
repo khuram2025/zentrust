@@ -1,0 +1,337 @@
+#!/usr/bin/env python3
+"""Upgrade, compatibility and rollback run for a new ZenTrust version.
+
+Starts from an appliance and clients installed with the BASE packages (for
+example the build staged for the VMware pilot) and drives:
+
+  1. the appliance upgraded in place to NEXT with apt (old clients keep
+     working, identity, devices and audit trail kept),
+  2. old clients on the new controller, and old and new clients mixed,
+     on the direct path and on the UDP relay,
+  3. the relay over TLS: no UDP at all, an HTTPS-only network (port 443),
+     and a relay connection that dies silently,
+  4. rollback: the appliance and a client back to BASE with apt, enrolment
+     and audit trail kept,
+  5. forward to NEXT again, then the regular acceptance steps on the
+     upgraded appliance.
+
+Uses the same lab and environment as acceptance.py, plus:
+  ZT_BASE_DIR   directory with the BASE zentrust-controller and zentrust-node .debs
+  ZT_NEXT_DIR   directory with the NEXT .debs
+Clients a, b and c must have been created from the BASE node package
+(topology.sh up <base node .deb>) and the appliance installed from the
+BASE controller package.
+"""
+
+import json
+import os
+import sys
+import time
+
+import acceptance as A
+
+BASE_DIR = os.environ.get("ZT_BASE_DIR", "")
+NEXT_DIR = os.environ.get("ZT_NEXT_DIR", "")
+HTTPS_URL = os.environ.get("ZT_DEVICE_URL_443", "https://203.0.113.10")
+ctx = A.ctx
+step = A.step
+
+
+def deb(kind, where):
+    d = BASE_DIR if where == "base" else NEXT_DIR
+    f = next(f for f in sorted(os.listdir(d)) if f.startswith(f"zentrust-{kind}_") and f.endswith(".deb"))
+    return os.path.join(d, f), f.split("_")[1]
+
+
+def ctl_version():
+    return A.appliance("zt-controller --version").stdout.strip()
+
+
+def node_version(n):
+    return A.client(n, "zt-node --version").stdout.strip()
+
+
+def install_controller(where):
+    path, version = deb("controller", where)
+    name = os.path.basename(path)
+    A.scp_to_appliance(path, f"/tmp/{name}")
+    t0 = time.time()
+    # the same command an administrator runs; --allow-downgrades only
+    # matters for the rollback
+    A.appliance(
+        "set -e; sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -q --allow-downgrades "
+        f"-o Dpkg::Options::=--force-confnew /tmp/{name} >/dev/null; rm -f /tmp/{name}"
+    )
+    A.wait("controller answers", lambda: ctx["api"].call("GET", "/api/devices")[0] == 200, 90, 2)
+    got = ctl_version()
+    if not got.endswith(version):
+        raise RuntimeError(f"controller is {got}, wanted {version}")
+    return got, round(time.time() - t0, 1)
+
+
+def install_node(n, where):
+    path, version = deb("node", where)
+    A.run(["docker", "cp", path, f"zt-{n}:/tmp/zentrust-node.deb"])
+    # dpkg, as on a client without network access to a mirror; it takes
+    # a downgrade with a warning
+    A.client(n, "dpkg -i /tmp/zentrust-node.deb >/dev/null 2>&1 && rm -f /tmp/zentrust-node.deb")
+    A.start_node(n)  # zentrust-node.service is restarted by the package on real systems
+    A.wait(f"{n} up on {version}", lambda: A.status(n).get("state") == "up", 90)
+    got = node_version(n)
+    if not got.endswith(version):
+        raise RuntimeError(f"{n} runs {got}, wanted {version}")
+    return got
+
+
+def identity():
+    """What must survive an upgrade or a rollback."""
+    api = ctx["api"]
+    pin = A.appliance(
+        "sudo -u zentrust env ZT_TPM=device:/dev/tpmrm0 zt-controller pin --state-dir /var/lib/zentrust --name 203.0.113.10 2>/dev/null"
+    ).stdout.strip()
+    devices = sorted((d["id"], d["name"], d["state"], d.get("overlay_ip")) for d in api.ok("GET", "/api/devices"))
+    users = sorted(u["username"] for u in api.ok("GET", "/api/users"))
+    chain = api.ok("GET", "/api/audit/verify")
+    return {"pin": pin, "devices": devices, "users": users, "audit": chain}
+
+
+def same_identity(before, after):
+    if after["pin"] != before["pin"]:
+        raise RuntimeError("the controller pin changed")
+    if after["devices"] != before["devices"]:
+        raise RuntimeError(f"devices changed: {before['devices']} -> {after['devices']}")
+    if after["users"] != before["users"]:
+        raise RuntimeError("users changed")
+    if after["audit"].get("broken_at") is not None:
+        raise RuntimeError(f"audit chain broken at {after['audit']['broken_at']}")
+    if after["audit"]["entries"] < before["audit"]["entries"]:
+        raise RuntimeError("audit entries were lost")
+    return {"pin": "unchanged", "devices_kept": len(after["devices"]), "users_kept": len(after["users"]),
+            "audit_entries": f"{before['audit']['entries']} -> {after['audit']['entries']}, chain intact"}
+
+
+def transport(n):
+    return A.status(n).get("relay_transport") or "none"
+
+
+def both_ways(x, y):
+    if not A.pings(x, y) or not A.pings(y, x):
+        raise RuntimeError(f"overlay ping {x}<->{y} failed")
+
+
+def wait_direct(x, y, timeout=60):
+    return A.wait(f"direct {x}<->{y}", lambda: A.path_to(x, y).startswith("direct") and A.path_to(y, x).startswith("direct"), timeout)
+
+
+def relay_detour(x, y):
+    A.topo("block-direct")
+    try:
+        t = A.wait(f"relay {x}->{y}", lambda: A.path_to(x, y).startswith("relay"), 45)
+        both_ways(x, y)
+    finally:
+        A.topo("unblock-direct")
+    t2 = wait_direct(x, y)
+    return {"relay_after_seconds": t, "back_to_direct_seconds": t2}
+
+
+def restrict(what):
+    A.topo("restrict", what)
+
+
+def unrestrict(*what):
+    for w in what:
+        A.topo("unrestrict", w)
+
+
+# ---- steps -------------------------------------------------------------------
+
+@step("baseline versions: appliance and clients from the BASE packages")
+def baseline():
+    v = {"appliance": ctl_version(), **{n: node_version(n) for n in ("a", "b", "c")}}
+    base = deb("controller", "base")[1]
+    if not all(x.endswith(base) for x in v.values()):
+        raise RuntimeError(f"not all on {base}: {v}")
+    ctx["before_upgrade"] = identity()
+    return {"versions": v}
+
+
+@step("upgrade: appliance from BASE to NEXT with apt; identity, devices and audit trail kept")
+def upgrade_appliance():
+    before = ctx["before_upgrade"]
+    old = ctl_version()
+    new, secs = install_controller("next")
+    kept = same_identity(before, identity())
+    states = A.appliance("systemctl is-active zentrust-controller postgresql nftables apparmor auditd zentrust-backup.timer", check=False).stdout.split()
+    if any(x != "active" for x in states):
+        raise RuntimeError(f"services after upgrade: {states}")
+    profile = A.appliance(
+        "sudo aa-status --json 2>/dev/null | python3 -c 'import json,sys; print(json.load(sys.stdin)[\"profiles\"].get(\"zt-controller\"))'"
+    ).stdout.strip()
+    if profile != "enforce":
+        raise RuntimeError(f"zt-controller AppArmor profile is {profile} after the upgrade")
+    if A.appliance("sudo nft list table inet zentrust_devices_443", check=False).returncode != 0:
+        raise RuntimeError("the upgrade did not add the 443 redirect to the appliance firewall")
+    t = A.wait("old clients a and b talk", lambda: A.pings("a", "b", 1), 90, 2)
+    return {"appliance": f"{old} -> {new}", "back_after_seconds": secs, **kept,
+            "firewall": "443 redirect added by the package, SSH session kept", "old_clients_talk_after_seconds": t}
+
+
+@step("compatibility: BASE clients on the NEXT controller, direct and UDP relay", kind="simulated")
+def old_clients_new_controller():
+    t = wait_direct("a", "b")
+    both_ways("a", "b")
+    return {"clients": node_version("a"), "direct_after_seconds": t, **relay_detour("a", "b")}
+
+
+@step("compatibility: NEXT client a with BASE client b, direct and UDP relay", kind="simulated")
+def mixed_clients():
+    old = node_version("a")
+    new = install_node("a", "next")
+    t = wait_direct("a", "b")
+    both_ways("a", "b")
+    return {"a": f"{old} -> {new} (enrolment kept)", "b": node_version("b"), "direct_after_seconds": t, **relay_detour("a", "b")}
+
+
+@step("relay over TLS: NAT A drops all UDP; NEXT client a relays through the controller", kind="simulated")
+def tls_relay_no_udp():
+    restrict("udp")
+    try:
+        t = A.wait("a on the relay over TLS", lambda: transport("a") == "tcp", 90)
+        A.wait("relay path a->b", lambda: A.path_to("a", "b").startswith("relay"), 30)
+        both_ways("a", "b")
+        c_state = A.status("c")
+        c_note = f"BASE client c (same network) has no relay over TLS: state {c_state.get('state')}, relay transport {c_state.get('relay_transport') or 'n/a'}"
+    finally:
+        unrestrict("udp")
+    t2 = A.wait("a back on UDP", lambda: transport("a") == "udp", 90)
+    t3 = wait_direct("a", "b", 90)
+    both_ways("a", "b")
+    return {"tls_relay_after_seconds": t, "back_on_udp_seconds": t2, "direct_again_seconds": t3, "note": c_note}
+
+
+@step("relay over TLS on an HTTPS-only network: enrol and relay through port 443", kind="simulated")
+def https_only():
+    api = ctx["api"]
+    install_node("c", "next")
+    for d in api.ok("GET", "/api/devices"):
+        if d["name"] == "lab-c":
+            api.ok("DELETE", f"/api/devices/{d['id']}")
+    restrict("udp")
+    restrict("https")
+    try:
+        A.client("c", "pkill -x zt-node; rm -rf /var/lib/zentrust-node/*; true", check=False)
+        t0 = time.time()
+        A.client("c", f"zt-node enrol --controller {HTTPS_URL} --pin '{ctx['pin']}' --setup-key '{ctx['keys']['lab']}' --name lab-c")
+        A.start_node("c")
+        A.wait("c up", lambda: A.status("c").get("state") == "up", 90)
+        A.OVERLAY["c"] = A.status("c")["overlay_ip"]
+        t = A.wait("c on the relay over TLS", lambda: transport("c") == "tcp", 90)
+        A.wait("c reaches b", lambda: A.pings("c", "b", 1), 60, 2)
+        both_ways("c", "b")
+        enrol_to_traffic = round(time.time() - t0, 1)
+    finally:
+        unrestrict("https", "udp")
+    A.wait("a recovers once the network opens", lambda: A.pings("a", "b", 1), 120, 2)
+    return {"enrolled_via": "https://<appliance>:443 (redirected to the device listener)", "tls_relay_after_seconds": t,
+            "enrol_to_traffic_seconds": enrol_to_traffic, "c": node_version("c")}
+
+
+@step("relay over TLS: a connection that dies silently is noticed and replaced", kind="simulated")
+def dead_relay_connection():
+    restrict("udp")
+    try:
+        A.wait("a and c on the relay over TLS", lambda: transport("a") == "tcp" and transport("c") == "tcp", 90)
+        both_ways("a", "b")
+        restrict("tcp")
+        t0 = time.time()
+        try:
+            A.wait("a notices the dead relay connection", lambda: transport("a") != "tcp", 100)
+        finally:
+            noticed = round(time.time() - t0, 1)
+            unrestrict("tcp")
+        t1 = time.time()
+        A.wait("a reconnects the relay over TLS", lambda: transport("a") == "tcp", 100)
+        A.wait("a reaches b again", lambda: A.pings("a", "b", 1), 60, 2)
+        back = round(time.time() - t1, 1)
+    finally:
+        unrestrict("tcp", "udp")
+    wait_direct("a", "b", 90)
+    return {"dead_connection_noticed_seconds": noticed, "relay_back_after_tcp_returned_seconds": back}
+
+
+@step("rollback: appliance back to BASE with apt; identity, devices and audit trail kept")
+def rollback_appliance():
+    before = identity()
+    old = ctl_version()
+    got, secs = install_controller("base")
+    kept = same_identity(before, identity())
+    t = A.wait("a (NEXT) and b (BASE) talk", lambda: A.pings("a", "b", 1), 90, 2)
+    wait_direct("a", "b", 90)
+    both_ways("a", "b")
+    # the daily backup still works on the rolled-back appliance
+    r = A.appliance("sudo systemctl start zentrust-backup.service && systemctl show -p Result --value zentrust-backup.service")
+    if r.stdout.strip() != "success":
+        raise RuntimeError(f"backup after rollback: {r.stdout.strip()}")
+    return {"appliance": f"{old} -> {got}", "back_after_seconds": secs, **kept, "next_client_on_base_controller": "direct, UDP",
+            "traffic_after_seconds": t, "backup_after_rollback": "success"}
+
+
+@step("rollback: client a back to BASE with its enrolment kept")
+def rollback_client():
+    dev = A.status("a")
+    old = node_version("a")
+    got = install_node("a", "base")
+    after = A.status("a")
+    if after.get("overlay_ip") != dev.get("overlay_ip") or after.get("wg_key") != dev.get("wg_key"):
+        raise RuntimeError("client a lost its enrolment on the downgrade")
+    wait_direct("a", "b", 90)
+    both_ways("a", "b")
+    return {"a": f"{old} -> {got}", "enrolment": "kept (same overlay address and key)"}
+
+
+@step("forward again: appliance and all clients to NEXT")
+def forward_again():
+    got, secs = install_controller("next")
+    vers = {n: install_node(n, "next") for n in ("a", "b", "c")}
+    wait_direct("a", "b", 90)
+    both_ways("a", "b")
+    return {"appliance": got, "clients": vers, "back_after_seconds": secs}
+
+
+def main():
+    if not (BASE_DIR and NEXT_DIR):
+        sys.exit("set ZT_BASE_DIR and ZT_NEXT_DIR")
+    os.makedirs(A.OUT, exist_ok=True)
+    A.log_f = open(os.path.join(A.OUT, "run.log"), "w")
+    only = sys.argv[1:]
+    first = [A.check_appliance, A.mfa, A.policy_setup, A.enrol_all, A.direct]
+    ours = [baseline, upgrade_appliance, old_clients_new_controller, mixed_clients, tls_relay_no_udp,
+            https_only, dead_relay_connection, rollback_appliance, rollback_client, forward_again]
+    # the regular acceptance on the upgraded appliance (upgrade is ours)
+    after = [A.check_appliance, A.rbac, A.policy_setup, A.enrol_all, A.direct, A.default_deny, A.isolation,
+             A.time_limit, A.posture, A.relay, A.roam, A.revoke, A.reenrol, A.backup_restore]
+    if only:
+        A.check_appliance()
+        A.mfa()
+        A.discover()
+        seq = [s for s in ours + after if s.__name__ in only]
+    else:
+        seq = first + ours + after
+    for s in seq:
+        r = s()
+        if r["result"] != "PASS" and s in first + ours[:2]:
+            break  # later steps depend on these
+    with open(os.path.join(A.OUT, "results.json"), "w") as f:
+        json.dump(A.results, f, indent=2)
+    with open(os.path.join(A.OUT, "results.md"), "w") as f:
+        f.write("| Step | Result | Kind | Seconds | Detail |\n| --- | --- | --- | --- | --- |\n")
+        for r in A.results:
+            detail = {k: v for k, v in r.items() if k not in ("step", "result", "kind", "seconds")}
+            f.write(f"| {r['step']} | {r['result']} | {r['kind']} | {r['seconds']} | {json.dumps(detail)} |\n")
+    failed = [r["step"] for r in A.results if r["result"] != "PASS"]
+    A.log(f"done: {len(A.results) - len(failed)} passed, {len(failed)} failed {failed}")
+    sys.exit(1 if failed else 0)
+
+
+if __name__ == "__main__":
+    main()

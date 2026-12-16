@@ -179,10 +179,18 @@ jobs:
       # daily backup unit, and a restore with the same identity.
       - name: appliance install, backup and restore
         run: sudo lab/ci/appliance-install.sh dist
+      # checksums in the artifact and as annotations on this run, so the
+      # files can be checked after download without trusting the zip alone
+      - name: checksums
+        run: |
+          (cd dist && sha256sum -- *.deb > SHA256SUMS && cat SHA256SUMS)
+          while read -r h f; do echo "::notice title=sha256 $f::$h"; done < dist/SHA256SUMS
       - uses: actions/upload-artifact@v4
         with:
           name: debian-packages
-          path: dist/*.deb
+          path: |
+            dist/*.deb
+            dist/SHA256SUMS
 
   build-other-platforms:
     name: build ${{ matrix.os }}
@@ -191,6 +199,8 @@ jobs:
       matrix:
         os: [windows-latest, macos-latest]
     runs-on: ${{ matrix.os }}
+    env:
+      NEXT_MSI_VERSION: 0.0.250
     steps:
       - uses: actions/checkout@v4
         with:
@@ -207,27 +217,68 @@ jobs:
           cargo build -p zt-node --release --locked
           $version = (cargo metadata --no-deps --format-version 1 | ConvertFrom-Json).packages | Where-Object name -eq 'zt-node' | Select-Object -ExpandProperty version
           packaging\windows\build-msi.ps1 -Exe target\release\zt-node.exe -Version $version -Out zentrust-node.msi
+          # a higher-numbered copy, only to test upgrades below; never uploaded
+          packaging\windows\build-msi.ps1 -Exe target\release\zt-node.exe -Version $env:NEXT_MSI_VERSION -Out zentrust-node-next.msi
       - name: Windows installer and service smoke test
         if: runner.os == 'Windows'
         shell: pwsh
         run: |
+          function Msi($argv) {
+            $p = Start-Process msiexec -Wait -PassThru -ArgumentList $argv
+            return $p.ExitCode
+          }
+          function SvcArgs() { (Get-ItemProperty 'HKLM:\SYSTEM\CurrentControlSet\Services\ZenTrust').ImagePath }
           # no TPM on hosted runners: install with the software key provider
-          $p = Start-Process msiexec -Wait -PassThru -ArgumentList '/i','zentrust-node.msi','/qn','/l*v','msi.log','ZT_SERVICE_ARGS="--tpm software up --windows-service"'
-          if ($p.ExitCode -ne 0) { Get-Content msi.log -Tail 80; throw "install failed: $($p.ExitCode)" }
+          $rc = Msi @('/i','zentrust-node.msi','/qn','/l*v','msi.log','ZT_SERVICE_ARGS="--tpm software up --windows-service"')
+          if ($rc -ne 0) { Get-Content msi.log -Tail 80; throw "install failed: $rc" }
           Start-Sleep -Seconds 3
           $svc = Get-Service ZenTrust
           if ($svc.Status -ne 'Running') { throw "service is $($svc.Status)" }
           $acl = (Get-Acl 'C:\ProgramData\ZenTrust').Access | Where-Object { $_.IdentityReference -match 'Users' }
           if ($acl) { throw "state folder is readable by users" }
           & 'C:\Program Files\ZenTrust\zt-node.exe' --version
-          $p = Start-Process msiexec -Wait -PassThru -ArgumentList '/x','zentrust-node.msi','/qn'
-          if ($p.ExitCode -ne 0) { throw "uninstall failed: $($p.ExitCode)" }
+          # stands in for an enrolment: it must survive upgrades and uninstall
+          Set-Content -Path 'C:\ProgramData\ZenTrust\ci-marker' -Value 'enrolled'
+          # upgrade to a higher version without arguments: the no-TPM setting stays
+          $rc = Msi @('/i','zentrust-node-next.msi','/qn','/l*v','msi-up.log')
+          if ($rc -ne 0) { Get-Content msi-up.log -Tail 80; throw "upgrade failed: $rc" }
+          Start-Sleep -Seconds 3
+          if ((SvcArgs) -notmatch '--tpm software up --windows-service') { throw "upgrade lost the service arguments: $(SvcArgs)" }
+          if ((Get-Service ZenTrust).Status -ne 'Running') { throw "service not running after the upgrade" }
+          $products = Get-ChildItem 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall' | Get-ItemProperty | Where-Object DisplayName -eq 'ZenTrust'
+          if (@($products).Count -ne 1 -or $products.DisplayVersion -ne '${{ env.NEXT_MSI_VERSION }}') { throw "after the upgrade: $($products | Out-String)" }
+          # a downgrade is refused and leaves the installed version running
+          $rc = Msi @('/i','zentrust-node.msi','/qn')
+          if ($rc -eq 0) { throw "a downgrade was accepted" }
+          if ((Get-Service ZenTrust).Status -ne 'Running') { throw "a refused downgrade stopped the service" }
+          # rollback = uninstall, then the older package; the state stays
+          $rc = Msi @('/x','zentrust-node-next.msi','/qn')
+          if ($rc -ne 0) { throw "uninstall failed: $rc" }
           if (Get-Service ZenTrust -ErrorAction SilentlyContinue) { throw "service left behind" }
+          if (-not (Test-Path 'C:\ProgramData\ZenTrust\ci-marker')) { throw "uninstall removed the enrolment state" }
+          $rc = Msi @('/i','zentrust-node.msi','/qn','ZT_SERVICE_ARGS="--tpm software up --windows-service"')
+          if ($rc -ne 0) { throw "reinstall of the older package failed: $rc" }
+          Start-Sleep -Seconds 3
+          if ((Get-Service ZenTrust).Status -ne 'Running') { throw "service not running after the rollback" }
+          if (-not (Test-Path 'C:\ProgramData\ZenTrust\ci-marker')) { throw "state lost on the rollback" }
+          $rc = Msi @('/x','zentrust-node.msi','/qn')
+          if ($rc -ne 0) { throw "uninstall failed: $rc" }
+          if (Get-Service ZenTrust -ErrorAction SilentlyContinue) { throw "service left behind" }
+      - name: Windows installer checksum
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $h = (Get-FileHash zentrust-node.msi -Algorithm SHA256).Hash.ToLower()
+          "$h  zentrust-node.msi" | Out-File -Encoding ascii SHA256SUMS
+          Get-Content SHA256SUMS
+          Write-Output "::notice title=sha256 zentrust-node.msi::$h"
       - if: runner.os == 'Windows'
         uses: actions/upload-artifact@v4
         with:
           name: zentrust-node-windows
-          path: zentrust-node.msi
+          path: |
+            zentrust-node.msi
+            SHA256SUMS
       - name: macOS installer package (unsigned)
         if: runner.os == 'macOS'
         run: |

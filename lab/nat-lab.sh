@@ -280,6 +280,37 @@ EOF
   log "a relays over TLS after about $((SECONDS - t0))s; b uses [$(relay_transport_of "$dir/b.json")]"
   wait_path "$dir" relay 20 || die "no relay path with UDP blocked (logs in $dir)"
   overlay_ping || die "overlay ping failed over the relay with UDP blocked"
+  # The relay connection dies without a FIN or RST (the network drops it):
+  # a must notice from the silence, not wait for TCP to give up.
+  log "TCP to the controller silently dropped as well"
+  in_ns zt-nata nft -f - <<'EOF'
+table inet tcpblock {
+  chain blocked {
+    type filter hook forward priority -10;
+    ip daddr 203.0.113.10 meta l4proto tcp drop
+    ip saddr 203.0.113.10 meta l4proto tcp drop
+  }
+}
+EOF
+  t0=$SECONDS
+  for _ in $(seq 180); do
+    ta=$(relay_transport_of "$dir/a.json")
+    [ "$ta" != tcp ] && break
+    sleep 0.5
+  done
+  [ "$ta" != tcp ] || die "a still uses a relay connection that has been dead for 90s (logs in $dir)"
+  log "a dropped the dead relay connection after about $((SECONDS - t0))s"
+  in_ns zt-nata nft delete table inet tcpblock
+  t0=$SECONDS
+  for _ in $(seq 180); do
+    ta=$(relay_transport_of "$dir/a.json")
+    [ "$ta" = tcp ] && break
+    sleep 0.5
+  done
+  [ "$ta" = tcp ] || die "a did not reconnect the relay over TLS within 90s of TCP returning (logs in $dir)"
+  log "a relays over TLS again after about $((SECONDS - t0))s"
+  wait_path "$dir" relay 30 || die "no relay path after the reconnect (logs in $dir)"
+  overlay_ping || die "overlay ping failed after the relay reconnected"
   log "UDP allowed again"
   in_ns zt-nata nft delete table inet udpblock
   t0=$SECONDS

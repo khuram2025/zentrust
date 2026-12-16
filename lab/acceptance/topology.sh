@@ -89,11 +89,37 @@ NFT
 }
 unblock_direct() { in_ns zt-nata nft delete table inet block; }
 
+# Restrictive networks behind NAT A (any combination):
+#   udp    no UDP at all
+#   https  only TCP 443 (with udp: a network that allows only HTTPS)
+#   tcp    TCP to the appliance silently dropped (a dead connection, no RST)
+restrict() {
+  local rule
+  case $1 in
+    udp) rule='meta l4proto udp drop' ;;
+    https) rule='tcp dport != 443 tcp sport != 443 drop' ;;
+    tcp) rule='ip daddr 203.0.113.10 meta l4proto tcp drop
+    ip saddr 203.0.113.10 meta l4proto tcp drop' ;;
+    *) echo "restrict udp|https|tcp" >&2; exit 2 ;;
+  esac
+  in_ns zt-nata nft -f - <<NFT
+table inet restrict_$1 {
+  chain blocked {
+    type filter hook forward priority -10;
+    $rule
+  }
+}
+NFT
+}
+unrestrict() { in_ns zt-nata nft delete table inet "restrict_$1" 2>/dev/null || true; }
+
 case ${1:-} in
   up) up "${2:?node .deb}" ;;
   down) down ;;
   roam) roam "${2:?new WAN address for NAT A}" ;;
   block-direct) block_direct ;;
   unblock-direct) unblock_direct ;;
-  *) echo "usage: $0 up <node.deb> | down | roam <address> | block-direct | unblock-direct" >&2; exit 2 ;;
+  restrict) restrict "${2:?udp|https|tcp}" ;;
+  unrestrict) unrestrict "${2:?udp|https|tcp}" ;;
+  *) echo "usage: $0 up <node.deb> | down | roam <address> | block-direct | unblock-direct | restrict|unrestrict udp|https|tcp" >&2; exit 2 ;;
 esac
