@@ -88,6 +88,9 @@ pub struct NodeConfig {
     pub exit_node: Option<String>,
     /// Ask the local router to forward a public port to this node.
     pub port_mapping: crate::portmap::PortMapping,
+    /// Protections the binary turned on (`"lan"`, `"kill-switch"`), shown
+    /// in the status. See [`crate::lockdown`].
+    pub lockdown: Vec<String>,
 }
 
 /// Status of one peer, as reported in the status file.
@@ -165,6 +168,9 @@ pub struct Status {
     /// controller) when UDP to the edge is blocked.
     #[serde(default)]
     pub relay_transport: Option<String>,
+    /// Protections in force: `"lan"` (LAN lockdown) and `"kill-switch"`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub lockdown: Vec<String>,
 }
 
 /// A running node.
@@ -335,6 +341,7 @@ pub async fn spawn(cfg: NodeConfig) -> Result<NodeHandle> {
         name: cfg.name.clone(),
         wg_key: wg_public.to_base64(),
         local_addr: Some(local_addr),
+        lockdown: cfg.lockdown.clone(),
         ..Status::default()
     });
     let (from_os_tx, from_os_rx) = mpsc::channel(1024);
@@ -1249,6 +1256,7 @@ impl Runtime {
                 }
                 .to_string()
             }),
+            lockdown: self.cfg.lockdown.clone(),
         };
         if let Some(path) = &self.cfg.status_file {
             write_status_file(path, &status);

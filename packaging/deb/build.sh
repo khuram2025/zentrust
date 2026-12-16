@@ -170,6 +170,7 @@ install -D -m 0755 "$bin/zt-node" "$n/usr/bin/zt-node"
 install -D -m 0644 "$root/appliance/systemd/zentrust-node.service" "$n/usr/lib/systemd/system/zentrust-node.service"
 install -D -m 0644 "$root/appliance/systemd/zentrust-update.path" "$n/usr/lib/systemd/system/zentrust-update.path"
 install -D -m 0644 "$root/appliance/systemd/zentrust-update.service" "$n/usr/lib/systemd/system/zentrust-update.service"
+install -D -m 0644 "$root/appliance/systemd/zentrust-killswitch.service" "$n/usr/lib/systemd/system/zentrust-killswitch.service"
 install -D -m 0644 "$root/appliance/apparmor/usr.bin.zt-node" "$n/etc/apparmor.d/usr.bin.zt-node"
 install -D -m 0644 "$root/appliance/node.env" "$n/etc/zentrust/node.env"
 install -D -m 0644 "$root/README.md" "$n/usr/share/doc/zentrust-node/README.md"
@@ -187,6 +188,8 @@ if [ "$1" = configure ]; then
   if [ -d /run/systemd/system ]; then
     systemctl daemon-reload
     systemctl enable --now zentrust-update.path >/dev/null || true
+    # restores a kill switch at boot, if a client started with --kill-switch
+    systemctl enable zentrust-killswitch.service >/dev/null || true
     # starts once the device is enrolled: zt-node enrol ..., then
     # systemctl enable --now zentrust-node
     if systemctl is-active -q zentrust-node.service; then
@@ -200,6 +203,11 @@ cat >"$n/DEBIAN/prerm" <<'EOF'
 set -e
 if [ -d /run/systemd/system ] && [ "$1" = remove ]; then
   systemctl disable --now zentrust-node.service >/dev/null || true
+  systemctl disable zentrust-killswitch.service >/dev/null || true
+fi
+if [ "$1" = remove ]; then
+  # an uninstalled client must not leave the network closed
+  /usr/bin/zt-node --state-dir /var/lib/zentrust-node lockdown off >/dev/null 2>&1 || true
 fi
 EOF
 chmod 0755 "$n/DEBIAN/postinst" "$n/DEBIAN/prerm"

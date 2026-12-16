@@ -99,6 +99,7 @@ async fn join_opts(
         lock_file: None,
         exit_node: exit_node.map(str::to_string),
         port_mapping: zt_node::portmap::PortMapping::Off,
+        lockdown: Vec::new(),
     })
     .await
     .unwrap();
@@ -412,6 +413,7 @@ async fn expired_map_fails_closed() {
         lock_file: None,
         exit_node: None,
         port_mapping: zt_node::portmap::PortMapping::Off,
+        lockdown: Vec::new(),
     })
     .await
     .unwrap();
