@@ -465,6 +465,77 @@ async fn expired_map_fails_closed() {
     .await;
 }
 
+#[tokio::test]
+async fn required_lockdown_is_reported_only_once_in_force() {
+    let keys = DeviceKeys::generate();
+    let h = node::spawn(NodeConfig {
+        name: "x".into(),
+        listen: "127.0.0.1:0".parse().unwrap(),
+        wg_secret: keys.wg_secret,
+        disco_secret: keys.disco_secret,
+        advertise_local: false,
+        relay_only: true,
+        edge_udp_blocked: false,
+        status_file: None,
+        lock_file: None,
+        exit_node: None,
+        port_mapping: zt_node::portmap::PortMapping::Off,
+        lockdown: Vec::new(),
+    })
+    .await
+    .unwrap();
+    let signer = ed25519_dalek::SigningKey::from_bytes(&[1; 32]);
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    let required = zt_wire::control::Lockdown {
+        lan: true,
+        kill_switch: true,
+    };
+    let map = zt_wire::control::NetworkMap {
+        serial: 1,
+        issued_at: now,
+        expires_at: now + 300,
+        device_id: uuid::Uuid::from_u128(1),
+        overlay_ip: "100.64.0.1".parse().unwrap(),
+        overlay_net: "100.64.0.0/10".parse().unwrap(),
+        peers: vec![],
+        edges: vec!["127.0.0.1:9".parse().unwrap()],
+        relay_token: zt_wire::control::RelayToken::issue(
+            &signer,
+            &zt_wire::Key32([0; 32]),
+            now + 300,
+        ),
+        posture: vec![],
+        posture_interval_secs: 300,
+        dns: None,
+        update: None,
+        lock: vec![],
+        lockdown: Some(required.clone()),
+    };
+    h.control.send(Update::Map(Box::new(map))).await.unwrap();
+    wait_status(&h, "map applied", |s| s.state == MeshState::Up).await;
+    // the requirement reaches the binary at once...
+    assert_eq!(*h.map_lockdown.borrow(), Some(required));
+    // ...but the status claims nothing until the binary has it in place
+    // (the status is published every second)
+    sleep(Duration::from_millis(2500)).await;
+    assert!(
+        h.status.borrow().lockdown.is_empty(),
+        "{:?}",
+        h.status.borrow().lockdown
+    );
+    h.lockdown_in_force.send_replace(vec!["lan".into()]);
+    wait_status(&h, "the LAN lockdown in force", |s| s.lockdown == ["lan"]).await;
+    h.lockdown_in_force
+        .send_replace(vec!["lan".into(), "kill-switch".into()]);
+    wait_status(&h, "both in force", |s| {
+        s.lockdown == ["lan", "kill-switch"]
+    })
+    .await;
+}
+
 // ---- zero trust controls ----------------------------------------------------
 
 async fn sql(ctl: &zt_controller::Running, q: &str) {

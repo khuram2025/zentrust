@@ -91,8 +91,9 @@ pub struct NodeConfig {
     pub exit_node: Option<String>,
     /// Ask the local router to forward a public port to this node.
     pub port_mapping: crate::portmap::PortMapping,
-    /// Protections the binary turned on (`"lan"`, `"kill-switch"`), shown
-    /// in the status. See [`crate::lockdown`].
+    /// Protections the binary has in force at start (`"lan"`,
+    /// `"kill-switch"`), shown in the status until it reports otherwise
+    /// through [`NodeHandle::lockdown_in_force`]. See [`crate::lockdown`].
     pub lockdown: Vec<String>,
 }
 
@@ -197,6 +198,10 @@ pub struct NodeHandle {
     /// until the first map arrives, then what that map asks for (all
     /// false when it asks for nothing).
     pub map_lockdown: watch::Receiver<Option<zt_wire::control::Lockdown>>,
+    /// The binary reports here which protections are actually in force
+    /// once it has put them in place (or taken them away); the status shows
+    /// these, never a requirement that is not applied yet.
+    pub lockdown_in_force: watch::Sender<Vec<String>>,
     /// True while UDP to the edge is blocked and the relay should be
     /// reached over a stream (TLS to the controller) instead.
     pub want_stream: watch::Receiver<bool>,
@@ -298,6 +303,7 @@ struct Runtime {
     routes_tx: watch::Sender<Vec<Ipv4Net>>,
     dns_tx: watch::Sender<Option<String>>,
     lockdown_tx: watch::Sender<Option<zt_wire::control::Lockdown>>,
+    lockdown_in_force: watch::Receiver<Vec<String>>,
     /// Earliest time a grant in the current map ends (Unix seconds).
     next_grant_end: Option<u64>,
     /// The network lock state this device trusts.
@@ -361,6 +367,7 @@ pub async fn spawn(cfg: NodeConfig) -> Result<NodeHandle> {
     let (routes_tx, routes_rx) = watch::channel(Vec::new());
     let (dns_tx, dns_rx) = watch::channel(None);
     let (lockdown_tx, lockdown_rx) = watch::channel(None);
+    let (in_force_tx, in_force_rx) = watch::channel(cfg.lockdown.clone());
     let (want_stream_tx, want_stream_rx) = watch::channel(false);
     let (stream_ev_tx, stream_ev_rx) = mpsc::channel(1024);
 
@@ -393,6 +400,7 @@ pub async fn spawn(cfg: NodeConfig) -> Result<NodeHandle> {
         routes_tx,
         dns_tx,
         lockdown_tx,
+        lockdown_in_force: in_force_rx,
         next_grant_end: None,
         lock,
         stream_tx: None,
@@ -412,6 +420,7 @@ pub async fn spawn(cfg: NodeConfig) -> Result<NodeHandle> {
         routes: routes_rx,
         dns_domain: dns_rx,
         map_lockdown: lockdown_rx,
+        lockdown_in_force: in_force_tx,
         want_stream: want_stream_rx,
         stream: stream_ev_tx,
         task,
@@ -1215,20 +1224,9 @@ impl Runtime {
         }
     }
 
-    /// The protections in force: the binary's own (`cfg.lockdown`) and
-    /// those the map requires.
+    /// The protections in force, as the binary last reported them.
     fn lockdown_status(&self) -> Vec<String> {
-        let map = self.map.as_ref().and_then(|m| m.lockdown.as_ref());
-        let mut out = Vec::new();
-        for (name, required) in [
-            ("lan", map.is_some_and(|l| l.lan)),
-            ("kill-switch", map.is_some_and(|l| l.kill_switch)),
-        ] {
-            if required || self.cfg.lockdown.iter().any(|l| l == name) {
-                out.push(name.to_string());
-            }
-        }
-        out
+        self.lockdown_in_force.borrow().clone()
     }
 
     /// Notices a changed set of local interface addresses: publishes the new
