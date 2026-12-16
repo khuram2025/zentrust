@@ -244,8 +244,14 @@ impl<K: Hash + Eq + Clone> PacketFilter<K> {
             _ => UDP_IDLE,
         };
 
-        // an ICMP error about a flow we know passes
+        // an ICMP error about a flow we know passes, and only towards the
+        // host that sent the packet it is about: otherwise a peer with any
+        // open flow could aim ICMP errors (with any payload) at hosts its
+        // rules do not reach, such as a gateway's LAN
         if let Some(orig) = m.icmp_error_of {
+            if m.dst != orig.local {
+                return Err(Drop::NotAllowed);
+            }
             let orig = if out {
                 // we report an error about a packet the peer sent us
                 FlowKey {
@@ -435,6 +441,34 @@ mod tests {
         l4.extend_from_slice(&udp(ME, 1001, PEER, 9)[..28]);
         assert_eq!(
             f.inbound(&7, &ip(1, PEER, ME, &l4), now),
+            Err(Drop::NotAllowed)
+        );
+        // an error about a real flow, aimed at someone other than the host
+        // that sent the packet (a LAN host behind this gateway)
+        let mut l4 = vec![3u8, 4, 0, 0, 0, 0, 0, 0];
+        l4.extend_from_slice(&sent[..28]);
+        let lan = Ipv4Addr::new(10, 0, 0, 5);
+        assert_eq!(
+            f.inbound(&7, &ip(1, PEER, lan, &l4), now),
+            Err(Drop::NotAllowed)
+        );
+    }
+
+    #[test]
+    fn icmp_errors_we_send_go_to_the_sender_only() {
+        let now = Instant::now();
+        let mut f = filter(&[], &["udp:53"]);
+        let got = udp(PEER, 5555, ME, 53);
+        f.inbound(&7, &got, now).unwrap();
+        // a router on our side reports that the peer's packet went nowhere
+        let mut l4 = vec![3u8, 1, 0, 0, 0, 0, 0, 0];
+        l4.extend_from_slice(&got[..28]);
+        let router = Ipv4Addr::new(10, 0, 0, 1);
+        assert_eq!(f.outbound(&7, &ip(1, router, PEER, &l4), now), Ok(()));
+        // the same error addressed to another host on the peer's side
+        let other = Ipv4Addr::new(100, 64, 0, 3);
+        assert_eq!(
+            f.outbound(&7, &ip(1, router, other, &l4), now),
             Err(Drop::NotAllowed)
         );
     }

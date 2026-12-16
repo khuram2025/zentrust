@@ -1,6 +1,5 @@
 //! Directory sync over SCIM 2.0, as Entra ID and Okta drive it.
 
-use base64::Engine as _;
 use http_body_util::{BodyExt, Full};
 use hyper::body::Bytes;
 use serde_json::{Value, json};
@@ -59,27 +58,6 @@ impl Scim<'_> {
     }
 }
 
-async fn token(ctl: &zt_controller::Running, owner: uuid::Uuid, role: &str) -> String {
-    let raw = zt_controller::util::random::<32>();
-    sqlx::query(
-        "INSERT INTO api_tokens (id, name, token_hash, role, created_by, created_at, expires_at)
-         VALUES ($1, $2, $3, $4, $5, 0, $6)",
-    )
-    .bind(uuid::Uuid::new_v4())
-    .bind(format!("scim-{role}"))
-    .bind(zt_controller::auth::sha256(&raw))
-    .bind(role)
-    .bind(owner)
-    .bind(zt_controller::util::now() + 3600)
-    .execute(&ctl.app.db)
-    .await
-    .unwrap();
-    format!(
-        "Bearer ztk_{}",
-        base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(raw)
-    )
-}
-
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn directory_provisions_users_and_groups() {
     let Some(db) = testing::fresh_database().await else {
@@ -92,11 +70,11 @@ async fn directory_provisions_users_and_groups() {
         .unwrap();
     let scim = Scim {
         ctl: &ctl,
-        auth: token(&ctl, owner, "network_admin").await,
+        auth: testing::api_token(&ctl.app, owner, "network_admin").await,
     };
     let auditor = Scim {
         ctl: &ctl,
-        auth: token(&ctl, owner, "auditor").await,
+        auth: testing::api_token(&ctl.app, owner, "auditor").await,
     };
     assert_eq!(auditor.call("GET", "/scim/v2/Users", None).await.0, 403);
     // console cookies are not accepted

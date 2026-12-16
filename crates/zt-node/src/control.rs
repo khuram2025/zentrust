@@ -108,9 +108,8 @@ pub fn parse_url(url: &str) -> Result<(String, u16)> {
     }
 }
 
-/// Connects to the controller. On Linux the socket carries the node's
-/// firewall mark, so an exit gateway's policy routing leaves it on the
-/// physical network.
+/// Connects to the controller, keeping the connection on the physical
+/// network when an exit gateway takes the default route (see `bypass`).
 async fn connect_marked(host: &str, port: u16) -> std::io::Result<TcpStream> {
     let mut last = std::io::Error::other(format!("{host} has no address"));
     for addr in tokio::net::lookup_host((host, port)).await? {
@@ -119,8 +118,7 @@ async fn connect_marked(host: &str, port: u16) -> std::io::Result<TcpStream> {
         } else {
             tokio::net::TcpSocket::new_v6()?
         };
-        #[cfg(target_os = "linux")]
-        let _ = socket2::SockRef::from(&s).set_mark(crate::os::FWMARK);
+        crate::bypass::exclude(socket2::SockRef::from(&s), Some(addr.ip()));
         match s.connect(addr).await {
             Ok(t) => return Ok(t),
             Err(e) => last = e,

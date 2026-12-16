@@ -11,8 +11,10 @@ example the build staged for the VMware pilot) and drives:
      check kind they do not know (from 0.0.4),
   3. the relay over TLS: no UDP at all, an HTTPS-only network (port 443),
      and a relay connection that dies silently,
-  4. rollback: the appliance and a client back to BASE with apt, enrolment
-     and audit trail kept,
+  4. rollback: the appliance and a client back to BASE, enrolment and audit
+     trail kept (from 0.0.6 the appliance with appliance/rollback.sh, which
+     restores the database dump taken before the upgrade when NEXT added
+     database migrations),
   5. forward to NEXT again, then the regular acceptance steps on the
      upgraded appliance.
 
@@ -176,9 +178,17 @@ def upgrade_appliance():
         raise RuntimeError(f"zt-controller AppArmor profile is {profile} after the upgrade")
     if A.appliance("sudo nft list table inet zentrust_devices_443", check=False).returncode != 0:
         raise RuntimeError("no 443 redirect on the appliance firewall after the upgrade")
+    dump = "not kept (NEXT is before 0.0.6)"
+    if has_rollback_script():
+        base = deb("controller", "base")[1]
+        dumps = A.appliance("sudo ls -l /var/backups/zentrust-pre-upgrade").stdout
+        if f"zentrust-db_{base}_" not in dumps or "-rw------- 1 root root" not in dumps:
+            raise RuntimeError(f"no root-only database dump from {base} after the upgrade: {dumps}")
+        dump = f"kept from {base}, root only"
     t = A.wait("old clients a and b talk", lambda: A.pings("a", "b", 1), 90, 2)
     return {"appliance": f"{old} -> {new}", "back_after_seconds": secs, **kept,
             "firewall": ("443 redirect kept" if had_443 else "443 redirect added by the package") + ", SSH session kept",
+            "database_dump_before_upgrade": dump,
             "old_clients_talk_after_seconds": t}
 
 
@@ -199,6 +209,17 @@ def newer_kinds():
     return version_tuple(deb("controller", "next")[1]) >= (0, 0, 4)
 
 
+def base_knows_newer_kinds():
+    """Whether the BASE clients already run the kinds from 0.0.4."""
+    return version_tuple(deb("node", "base")[1]) >= (0, 0, 4)
+
+
+def has_rollback_script():
+    """From 0.0.6 the controller package keeps a database dump before an
+    upgrade and ships appliance/rollback.sh to go back with it."""
+    return version_tuple(deb("controller", "next")[1]) >= (0, 0, 6)
+
+
 def device(n):
     return next(d for d in ctx["api"].ok("GET", "/api/devices") if d["id"] == A.DEV_ID[n])
 
@@ -206,14 +227,31 @@ def device(n):
 SB = {"name": "lab-secure-boot", "description": "newer kind", "platforms": ["linux"], "spec": {"kind": "secure_boot"}}
 
 
-@step("compatibility: a health check kind BASE clients do not know (secure_boot)")
+@step("compatibility: a health check kind from 0.0.4 (secure_boot) with BASE clients")
 def newer_checks_old_clients():
     if not newer_kinds():
         return {"not_applicable": f"NEXT is {deb('controller', 'next')[1]}; the newer kinds start in 0.0.4"}
     api = ctx["api"]
     serial = A.status("a").get("map_serial") or 0
     api.ok("POST", "/api/posture-checks", {**SB, "required": False})
+    try:
+        return old_client_with_newer_kind(api, serial)
+    finally:
+        # removed whatever happened, so later steps can create it again
+        api.call("DELETE", "/api/posture-checks/lab-secure-boot")
+
+
+def old_client_with_newer_kind(api, serial):
     listed = [c["name"] for c in api.ok("GET", f"/api/devices/{A.DEV_ID['a']}/access").get("posture_checks") or []]
+    if base_knows_newer_kinds():
+        # BASE 0.0.4 or later runs the kind: it is handed the check and stays up
+        if "lab-secure-boot" not in listed:
+            raise RuntimeError(f"a BASE client that runs secure_boot was not handed the check: {listed}")
+        A.wait("a reports secure_boot", lambda: any(r["name"] == "lab-secure-boot" for r in device("a").get("posture") or []), 90, 2)
+        if A.status("a").get("state") != "up":
+            raise RuntimeError(f"a is {A.status('a').get('state')} with the check in place")
+        return {"clients": node_version("a"), "handed_the_check": True,
+                "note": "BASE already runs the 0.0.4 kinds, so the check is sent and reported"}
     if "lab-secure-boot" in listed:
         raise RuntimeError(f"a BASE client was handed a kind it cannot read: {listed}")
     # required: a is quarantined, so it gets a new map while the check exists
@@ -322,11 +360,19 @@ def dead_relay_connection():
     return {"dead_connection_noticed_seconds": noticed, "relay_back_after_tcp_returned_seconds": back}
 
 
-@step("rollback: appliance back to BASE with apt; identity, devices and audit trail kept")
+@step("rollback: appliance back to BASE; identity, devices and audit trail kept")
 def rollback_appliance():
     before = identity()
     old = ctl_version()
-    got, secs = install_controller("base")
+    if has_rollback_script():
+        got, secs, how = rollback_with_script()
+        if how == "database restored":
+            # back to the database as it was just before the upgrade: what
+            # changed since is gone by design, the rest must be the same
+            before = ctx["before_upgrade"]
+    else:
+        got, secs = install_controller("base")
+        how = "apt (no database migration between the versions)"
     kept = same_identity(before, identity())
     t = A.wait("a (NEXT) and b (BASE) talk", lambda: A.pings("a", "b", 1), 90, 2)
     wait_direct("a", "b", 90)
@@ -335,8 +381,34 @@ def rollback_appliance():
     r = A.appliance("sudo systemctl start zentrust-backup.service && systemctl show -p Result --value zentrust-backup.service")
     if r.stdout.strip() != "success":
         raise RuntimeError(f"backup after rollback: {r.stdout.strip()}")
-    return {"appliance": f"{old} -> {got}", "back_after_seconds": secs, **kept, "next_client_on_base_controller": "direct, UDP",
-            "traffic_after_seconds": t, "backup_after_rollback": "success"}
+    return {"appliance": f"{old} -> {got}", "how": how, "back_after_seconds": secs, **kept,
+            "next_client_on_base_controller": "direct, UDP", "traffic_after_seconds": t, "backup_after_rollback": "success"}
+
+
+def rollback_with_script():
+    """The documented way back from 0.0.6: rollback.sh from the installed
+    package, with the BASE package and the dump the upgrade kept."""
+    path, version = deb("controller", "base")
+    name = os.path.basename(path)
+    dumps = A.appliance("sudo ls /var/backups/zentrust-pre-upgrade").stdout.split()
+    if not any(d.startswith(f"zentrust-db_{version}_") for d in dumps):
+        raise RuntimeError(f"the upgrade kept no database dump from {version}: {dumps}")
+    A.scp_to_appliance(path, f"/tmp/{name}")
+    t0 = time.time()
+    out = A.appliance(f"sudo /usr/share/zentrust/appliance/rollback.sh --yes /tmp/{name}; rc=$?; rm -f /tmp/{name}; exit $rc").stdout
+    A.log(out)
+    A.wait("controller answers", lambda: ctx["api"].call("GET", "/api/devices")[0] == 200, 90, 2)
+    got = ctl_version()
+    if not got.endswith(version):
+        raise RuntimeError(f"controller is {got}, wanted {version}")
+    how = "database restored" if "database restored from" in out else "package only (same schema)"
+    if how == "database restored":
+        # the newer database is kept until dropped; drop it as the runbook says
+        kept = [l.split()[-1] for l in out.splitlines() if "sudo -u postgres dropdb" in l]
+        if not kept:
+            raise RuntimeError("rollback.sh restored the database but named no kept database")
+        A.appliance(f"sudo -u postgres dropdb {kept[0]}")
+    return got, round(time.time() - t0, 1), how
 
 
 @step("rollback: client a back to BASE with its enrolment kept")

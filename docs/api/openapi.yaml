@@ -23,6 +23,9 @@ info:
     from this API at `/scim/v2` and takes API tokens only; see
     docs/operations/directory-sync.md.
 
+    **Metrics.** Prometheus metrics are served apart from this API at
+    `GET /metrics` (any role); see docs/operations/monitoring.md.
+
     **Roles.** Each operation lists the permission it needs in
     `x-zentrust-permission`:
 
@@ -1237,6 +1240,14 @@ components:
             policy admin (see /api/changes). Turning it on needs two such
             administrators; turning it off answers 202 and waits for approval
             like a policy change, while the other settings save at once.
+        lockdown_lan:
+          type: array
+          items: { $ref: "#/components/schemas/Selector" }
+          description: Devices that must block their local network while connected (sent in their maps as lockdown.lan)
+        lockdown_kill_switch:
+          type: array
+          items: { $ref: "#/components/schemas/Selector" }
+          description: Devices that must block traffic outside the mesh while the tunnel is down (lockdown.kill_switch)
         siem:
           type: [object, "null"]
           properties:

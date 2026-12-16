@@ -36,7 +36,8 @@ enum Cmd {
         /// `zt-node` or `zt-controller`.
         #[arg(long)]
         product: String,
-        /// Such as `linux-x86_64` or `windows-x86_64`.
+        /// Such as `linux-x86_64` (Debian), `linux-x86_64-rpm` or
+        /// `windows-x86_64`.
         #[arg(long)]
         platform: String,
         #[arg(long)]
@@ -93,7 +94,8 @@ fn main() -> Result<()> {
                 Some("deb") => Kind::Deb,
                 Some("msi") => Kind::Msi,
                 Some("pkg") => Kind::Pkg,
-                _ => bail!("release files are .deb, .msi or .pkg"),
+                Some("rpm") => Kind::Rpm,
+                _ => bail!("release files are .deb, .rpm, .msi or .pkg"),
             };
             if zt_wire::update::compare_versions(&version, &version).is_none() {
                 bail!("versions look like 1.2.3");
