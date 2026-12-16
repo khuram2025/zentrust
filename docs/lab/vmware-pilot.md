@@ -50,8 +50,10 @@ What happens, in order:
    changed.
 2. `sudo` asks for the password on the terminal (never in a log or chat).
 3. The current firewall and SSH settings are saved under
-   `/var/backups/zentrust-lab-preinstall-<time>/`, and a timer is armed: in 10
-   minutes it puts them back unless step 6 has happened.
+   `/var/backups/zentrust-lab-preinstall-<time>/`, and a timer is armed that
+   puts them back: 60 minutes while the install runs (in case it stops
+   halfway), re-armed to 10 minutes when it finishes, unless step 6 has
+   happened by then.
 4. The appliance installer from inside the package runs: PostgreSQL,
    nftables (SSH and console only from the guest's LAN; device ports 8443/TCP
    and 3478/UDP open), SSH keys-only, AppArmor enforce, auditd, the daily

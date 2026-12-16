@@ -8,7 +8,8 @@
 #
 # The second command proves that a new SSH connection still works under the
 # appliance's firewall and SSH settings. Without it, a timer puts the old
-# firewall and SSH settings back 10 minutes after the install. The VMware
+# firewall and SSH settings back 10 minutes after the install (60 minutes
+# after the start, if the install stops halfway). The VMware
 # snapshot taken before the install is the full rollback.
 #
 # Expects in ~/zentrust-lab: SHA256SUMS and the .deb files it lists
@@ -65,9 +66,16 @@ sudo cp -a /etc/ssh/sshd_config.d "$save/sshd_config.d"
 if systemctl is-enabled nftables >/dev/null 2>&1; then echo enabled | sudo tee "$save/nftables.enabled" >/dev/null; fi
 sudo install -m 0755 "$lab/undo-access.sh" /usr/local/sbin/zentrust-lab-undo-access
 rm -f "$lab/ssh-confirmed"
-sudo systemd-run --quiet --unit "zentrust-lab-undo-access" --on-active=10min \
-  /usr/local/sbin/zentrust-lab-undo-access "$save" "$lab/ssh-confirmed" "$ts"
-echo "saved to $save; access settings go back in 10 minutes unless a new SSH connection confirms them"
+# Armed for the whole install (package downloads can be slow), then re-armed
+# for 10 minutes once it is done.
+arm() {
+  sudo systemctl stop zentrust-lab-undo-access.timer 2>/dev/null || true
+  sudo systemctl reset-failed zentrust-lab-undo-access.service zentrust-lab-undo-access.timer 2>/dev/null || true
+  sudo systemd-run --quiet --unit "zentrust-lab-undo-access" --on-active="$1" \
+    /usr/local/sbin/zentrust-lab-undo-access "$save" "$lab/ssh-confirmed" "$ts"
+}
+arm 60min
+echo "saved to $save; if this install stops halfway, the access settings go back in 60 minutes"
 
 step "appliance install"
 echo "You will be asked for a NEW password for the console owner 'admin' (twice)."
@@ -75,6 +83,9 @@ echo "It is typed here only and never written to logs."
 # the controller name only goes into its certificate; devices trust it by pin
 # (stdin is the terminal, so the owner's password prompt reads from it)
 sudo "$inst" --name zentrust.lab --public-ip "$addr" --mgmt-net "$mgmt" --deb "$lab/$ctrl" --owner admin
+
+arm 10min
+echo "access settings go back in 10 minutes unless a new SSH connection confirms them"
 
 step "privileged checks"
 fail=0
