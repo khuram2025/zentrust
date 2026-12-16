@@ -191,6 +191,16 @@ same password and authenticator through upgrade, rollback and forward again,
 and settings and access rules were unchanged. Files and results are in
 [results/2026-12-16-ci-artifacts-0.0.17.md](results/2026-12-16-ci-artifacts-0.0.17.md).
 
+Three-peer mesh on 0.0.17 (build 217, disposable runners, not the pilot):
+13 of 13 on three Linux clients behind separate NATs, and 13 of 13 with the
+Windows service plus two Linux clients. Every pair was proven direct in both
+directions with a 2 MiB transfer counted at both ends; relay fallback,
+restarts, policy and revocation were checked too. Findings: Windows Firewall
+needs inbound rules for the mesh, a controller with several addresses can
+push clients onto relay over TLS, and direct paths take about 50 to 73 s to
+return after a client changes network. See
+[results/2026-12-16-mesh-0.0.17.md](results/2026-12-16-mesh-0.0.17.md).
+
 Deferred by the owner on 2026-12-16 (not being worked on; the existing code
 stays):
 
