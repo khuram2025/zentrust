@@ -87,7 +87,17 @@ ovmf_code=/usr/share/OVMF/OVMF_CODE_4M.fd
 cp /usr/share/OVMF/OVMF_VARS_4M.fd "$work/vars.fd"
 qemu-img create -q -f qcow2 "$work/disk.qcow2" 25G
 mkdir -p "$work/tpm"
-swtpm socket --tpmstate dir="$work/tpm" --ctrl type=unixio,path="$work/tpm/sock" --tpm2 --daemon --log file="$work/tpm/log"
+# swtpm ends when QEMU closes its connection (at the installer's reboot), so
+# it is started again, on the same state, before every boot.
+start_tpm() {
+  pkill -f "swtpm socket --tpmstate dir=$work/tpm" 2>/dev/null || true
+  rm -f "$work/tpm/sock"
+  swtpm socket --tpmstate dir="$work/tpm" --ctrl type=unixio,path="$work/tpm/sock" --tpm2 --daemon --log file="$work/tpm/log"
+  for _ in $(seq 50); do [[ -S $work/tpm/sock ]] && return 0; sleep 0.1; done
+  echo "swtpm did not start; see $work/tpm/log" >&2
+  return 1
+}
+start_tpm
 # shellcheck disable=SC2054  # QEMU options are comma separated
 common=(-name ztauto -machine "q35,accel=$accel" -cpu max -smp 4 -m 4096
   -drive "if=pflash,format=raw,readonly=on,file=$ovmf_code" -drive "if=pflash,format=raw,file=$work/vars.fd"
@@ -121,7 +131,11 @@ wait_ssh() {
   return 1
 }
 boot() { # name
-  qemu-system-x86_64 "${common[@]}" -serial file:"$out/boot-$1-console.log" -daemonize
+  start_tpm >&2 || return 1
+  if ! qemu-system-x86_64 "${common[@]}" -serial file:"$out/boot-$1-console.log" -daemonize >&2; then
+    echo "QEMU did not start" >&2
+    return 1
+  fi
   wait_ssh
 }
 
@@ -129,8 +143,8 @@ echo "== first boot of the installed system: the disk must unlock with the TPM"
 if s=$(boot first); then
   record "first boot unlocks the encrypted disk with the TPM, no passphrase typed" PASS "SSH after ${s} s"
 else
-  record "first boot unlocks the encrypted disk with the TPM, no passphrase typed" FAIL "no SSH in 15 min; see boot-first-console.log"
-  tail -30 "$out/boot-first-console.log" | sed 's/\x1b\[[0-9;]*[a-zA-Z]//g'
+  record "first boot unlocks the encrypted disk with the TPM, no passphrase typed" FAIL "no SSH; see boot-first-console.log"
+  tail -30 "$out/boot-first-console.log" 2>/dev/null | sed 's/\x1b\[[0-9;]*[a-zA-Z]//g'
   exit 1
 fi
 
