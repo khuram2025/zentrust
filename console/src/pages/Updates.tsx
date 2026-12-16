@@ -28,7 +28,8 @@ export default function Updates({ canEdit }: { canEdit: boolean }) {
     <Page title="Client updates">
       <p className="muted">
         Releases are signed offline with a ZenTrust release key. Devices check that signature against the key built into them, so this
-        controller can only pass releases on, never make its own. Add a release on the appliance with{" "}
+        controller can only pass releases on, never make its own. To add a release, copy it and its manifest into{" "}
+        <code>/var/lib/zentrust-releases</code> on the appliance, run{" "}
         <code>zt-controller add-update --manifest FILE.manifest.json --file FILE</code>, then offer it here. Devices on that platform with
         an older version download it and install it. Offering never downgrades a device.
       </p>

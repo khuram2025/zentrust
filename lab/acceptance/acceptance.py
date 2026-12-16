@@ -424,13 +424,20 @@ def relay():
 
 @step("roaming: NAT A's public address changes", kind="simulated")
 def roam():
+    # c is stopped meanwhile: two clients behind one Linux NAT on the same
+    # local port make the NAT map one of them per destination (a "hard" NAT
+    # as seen from outside), and then relay is the correct outcome, not a
+    # roaming failure. That case is covered by the relay step.
+    client("c", "pkill -x zt-node; true", check=False)
     cur = status("a").get("reflexive", "").split(":")[0]
     new = "203.0.113.22" if cur == "203.0.113.21" else "203.0.113.21"
-    topo("roam", new)
-    t = wait("b finds a at its new address", lambda: path_to("b", "a").startswith(f"direct {new}:"), 90)
-    if not pings("a", "b"):
-        raise RuntimeError("overlay ping failed after roaming")
-    return {"old_public_address": cur, "new_public_address": new, "recovered_seconds": t, "path": path_to("b", "a")}
+    try:
+        topo("roam", new)
+        t_ping = wait("a and b talk again", lambda: pings("a", "b", 1), 90, 1)
+        t = wait("b finds a at its new address", lambda: path_to("b", "a").startswith(f"direct {new}:"), 90)
+    finally:
+        start_node("c")
+    return {"old_public_address": cur, "new_public_address": new, "traffic_back_seconds": t_ping, "direct_at_new_address_seconds": t, "path": path_to("b", "a")}
 
 
 @step("revocation removes a device from its peers within seconds")
@@ -475,7 +482,7 @@ def backup_restore():
     r = appliance(
         "set -eo pipefail; sudo cat /etc/zentrust/backup.passphrase | sudo -u zentrust env "
         "ZT_DATABASE_URL='postgres:///zentrust?host=/var/run/postgresql' ZT_TPM=device:/dev/tpmrm0 "
-        f"zt-controller restore --state-dir /var/lib/zentrust --passphrase-file - --in /var/backups/zentrust/{name} 2>&1 | tail -2;"
+        f"zt-controller restore --state-dir /var/lib/zentrust --passphrase-file - --in /var/backups/zentrust/{name} 2>&1;"
         "sudo systemctl start zentrust-controller; sleep 3; systemctl is-active zentrust-controller",
         check=False,
     )
@@ -502,6 +509,72 @@ def backup_restore():
     return {"backup": "encrypted, made by the daily backup unit", "devices_before": devices_before, "devices_after": devices_after, "pin_unchanged": True}
 
 
+UPGRADE_DIR = os.environ.get("ZT_UPGRADE_DIR", "")
+
+
+def scp_to_appliance(local, remote):
+    # vm.sh is ssh; derive scp from the same key and port
+    run(["scp", "-q", "-o", "StrictHostKeyChecking=no", "-o", "UserKnownHostsFile=/dev/null", "-o", "LogLevel=ERROR",
+         "-i", os.environ.get("ZT_APPLIANCE_KEY", "/home/user/lab-vm/labkey"), "-P", os.environ.get("ZT_APPLIANCE_PORT", "2222"),
+         local, f"lab@127.0.0.1:{remote}"])
+
+
+@step("upgrade: appliance package in place, then a signed client update offered from the console")
+def upgrade():
+    if not UPGRADE_DIR:
+        raise RuntimeError("set ZT_UPGRADE_DIR to the directory with the next version's .debs")
+    api = ctx["api"]
+    debs = sorted(os.listdir(UPGRADE_DIR))
+    ctrl = next(f for f in debs if f.startswith("zentrust-controller_") and f.endswith(".deb"))
+    node = next(f for f in debs if f.startswith("zentrust-node_") and f.endswith(".deb"))
+    version = ctrl.split("_")[1]
+    devices_before = len(api.ok("GET", "/api/devices"))
+    old = appliance("zt-controller --version").stdout.strip()
+    # 1. the appliance: apt upgrade keeps the database, keys and settings
+    scp_to_appliance(os.path.join(UPGRADE_DIR, ctrl), f"/tmp/{ctrl}")
+    t0 = time.time()
+    appliance(f"set -e; sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -q -o Dpkg::Options::=--force-confnew /tmp/{ctrl} >/dev/null")
+    wait("controller answers after upgrade", lambda: ctx["api"].call("GET", "/api/devices")[0] == 200, 60, 2)
+    t_ctrl = round(time.time() - t0, 1)
+    new = appliance("zt-controller --version").stdout.strip()
+    if not new.endswith(version):
+        raise RuntimeError(f"controller is {new}, wanted {version}")
+    if len(api.ok("GET", "/api/devices")) != devices_before:
+        raise RuntimeError("devices changed across the upgrade")
+    wait("a and b still talk", lambda: pings("a", "b", 1), 60, 2)
+    # 2. the client: sign with the lab release key, upload, offer
+    signed = os.path.join(OUT, node)
+    run(["cp", os.path.join(UPGRADE_DIR, node), signed])
+    run([os.path.join(SECRETS, "zt-release"), "sign", "--key", os.path.join(SECRETS, "lab-release.key"),
+         "--product", "zt-node", "--platform", "linux-x86_64", "--version", version, signed])
+    scp_to_appliance(signed, f"/tmp/{node}")
+    scp_to_appliance(signed + ".manifest.json", f"/tmp/{node}.manifest.json")
+    appliance(
+        "set -e; sudo install -m 0644 /tmp/%s /tmp/%s.manifest.json /var/lib/zentrust-releases/;"
+        "sudo -u zentrust env ZT_DATABASE_URL='postgres:///zentrust?host=/var/run/postgresql' "
+        "zt-controller add-update --manifest /var/lib/zentrust-releases/%s.manifest.json --file /var/lib/zentrust-releases/%s" % (node, node, node, node)
+    )
+    upd = next(u for u in api.ok("GET", "/api/updates")["updates"] if u["product"] == "zt-node" and u["version"] == version)
+    api.ok("POST", f"/api/updates/{upd['sha256']}/offer")
+    t1 = time.time()
+    wait("a stages the update", lambda: client("a", "test -f /var/lib/zentrust-node/updates/pending", check=False).returncode == 0, 120, 2)
+    t_stage = round(time.time() - t1, 1)
+    # zentrust-update.path would start this; the client containers run no systemd
+    r = client("a", "zt-node --state-dir /var/lib/zentrust-node apply-update", check=False)
+    if r.returncode != 0:
+        raise RuntimeError(f"apply-update failed: {r.stdout[-300:]} {r.stderr[-300:]}")
+    start_node("a")
+    wait("a up on the new version", lambda: status("a").get("state") == "up", 60)
+    ver = client("a", "zt-node --version").stdout.strip()
+    if not ver.endswith(version):
+        raise RuntimeError(f"a runs {ver}")
+    wait("a reaches b after the update", lambda: pings("a", "b", 1), 60, 2)
+    api.ok("POST", f"/api/updates/{upd['sha256']}/withdraw")
+    return {"appliance": f"{old} -> {new}", "appliance_back_seconds": t_ctrl, "devices_kept": devices_before,
+            "client_update_staged_seconds": t_stage, "client": ver, "signature": "lab release key, checked when staged and again at install",
+            "note": "apply-update run by hand: the client containers have no systemd to start zentrust-update.path"}
+
+
 def discover():
     """Pick up clients enrolled by an earlier run (to rerun single steps)."""
     for n in ("a", "b", "c"):
@@ -521,7 +594,7 @@ def main():
     os.makedirs(OUT, exist_ok=True)
     log_f = open(os.path.join(OUT, "run.log"), "w")
     only = sys.argv[1:]
-    steps = [check_appliance, mfa, rbac, policy_setup, enrol_all, direct, default_deny, isolation, time_limit, posture, relay, roam, revoke, reenrol, backup_restore]
+    steps = [check_appliance, mfa, rbac, policy_setup, enrol_all, direct, default_deny, isolation, time_limit, posture, relay, roam, revoke, reenrol, backup_restore, upgrade]
     for s in steps:
         if only and s.__name__ not in only and s.__name__ not in ("check_appliance", "mfa"):
             continue

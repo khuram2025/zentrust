@@ -37,6 +37,10 @@ profile zt-controller /usr/bin/zt-controller flags=(enforce, attach_disconnected
   /{,var/}run/credentials/zentrust-backup.service/ r,
   /{,var/}run/credentials/zentrust-backup.service/passphrase r,
 
+  # signed client releases an administrator adds (zt-controller add-update)
+  /var/lib/zentrust-releases/ r,
+  /var/lib/zentrust-releases/** r,
+
   # the console's static files
   /usr/share/zentrust/console/ r,
   /usr/share/zentrust/console/** r,

@@ -97,6 +97,9 @@ if [ "$1" = configure ]; then
     --home /var/lib/zentrust --no-create-home --shell /usr/sbin/nologin zentrust
   getent group tss >/dev/null && adduser zentrust tss >/dev/null || true
   install -d -m 0750 -o root -g zentrust /etc/zentrust
+  # signed client releases for zt-controller add-update (the AppArmor
+  # profile lets the controller read release files only from here)
+  install -d -m 0755 -o root -g root /var/lib/zentrust-releases
   # /etc/zentrust/controller.env is written by appliance/install.sh with this
   # appliance's name and addresses; until then the service does not start.
   if command -v apparmor_parser >/dev/null && [ -d /sys/kernel/security/apparmor ]; then
