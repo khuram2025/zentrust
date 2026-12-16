@@ -204,8 +204,22 @@ chk "snapd not running" "systemctl is-active snapd.service; true" "inactive"
 chk "minimal server with the appliance packages" "dpkg-query -W -f '\${db:Status-Status} ' postgresql nftables apparmor auditd chrony unattended-upgrades tpm2-tools clevis-luks" "installed installed installed installed installed installed installed installed"
 chk "dracut kept, with the clevis unlock hook (26.04)" "dpkg-query -W -f '\${db:Status-Status} ' dracut clevis-dracut" "installed installed"
 chk "Ubuntu 26.04" ". /etc/os-release; echo \$VERSION_ID" "26.04"
-chk "the recovery passphrase is not stored in plain text on the system" \
-  "umask 077; cat >/run/zt-pass; l=\$(grep -rlF -f /run/zt-pass /etc /var/log /var/lib/cloud /root /home /opt 2>/dev/null); rm -f /run/zt-pass; echo \"files with it: \$(printf '%s' \"\$l\" | grep -c .)\"; printf '%s\\n' \"\$l\"" "files with it: 0" "$diskpass"
+# The passphrase goes in on standard input. The scan proves it can see:
+# the passphrase must be non-empty, and a copy planted in a scanned folder
+# must be found before the real scan runs. Binary files are searched too;
+# zgrep covers rotated .gz logs;
+# the journal is read through journalctl, since its files may be compressed.
+SSH_LIMIT=900 chk "the recovery passphrase is not stored in plain text on the system" \
+  "umask 077; cat >/run/zt-pass; [ -s /run/zt-pass ] || { echo 'empty passphrase'; exit 0; }
+   d=/var/tmp/zt-probe; mkdir -p \$d; cp /run/zt-pass \$d/probe
+   grep -rqF -f /run/zt-pass /var/tmp || { echo 'scan blind'; exit 0; }
+   rm -rf \$d
+   l=\$(grep -rlF -f /run/zt-pass /etc /boot /root /home /opt /srv /tmp /var 2>/dev/null)
+   z=\$(find /var/log -name '*.gz' -exec zgrep -lF -f /run/zt-pass {} + 2>/dev/null)
+   j=\$(journalctl -o cat --no-pager 2>/dev/null | grep -cF -f /run/zt-pass)
+   rm -f /run/zt-pass
+   echo \"files with it: \$(printf '%s\n%s' \"\$l\" \"\$z\" | grep -c .) journal entries with it: \$j\"; printf '%s\n' \$l \$z" \
+  "files with it: 0 journal entries with it: 0" "$diskpass"
 
 echo "== ZenTrust installed with appliance/install.sh from the package"
 pkgroot=$(mktemp -d)
