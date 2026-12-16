@@ -80,8 +80,13 @@ sudo -u postgres psql -qtAc "SELECT 1 FROM pg_database WHERE datname='zentrust'"
 step "kernel and SSH hardening"
 install -m 0644 "$here/sysctl/90-zentrust.conf" /etc/sysctl.d/90-zentrust.conf
 sysctl -q --system
-install -m 0644 "$here/ssh/90-zentrust.conf" /etc/ssh/sshd_config.d/90-zentrust.conf
-sshd -t && systemctl reload ssh
+if command -v sshd >/dev/null; then
+  install -m 0644 "$here/ssh/90-zentrust.conf" /etc/ssh/sshd_config.d/90-zentrust.conf
+  sshd -t
+  # Ubuntu starts sshd on demand (ssh.socket): reload only a running one,
+  # because reloading a stopped service fails.
+  systemctl try-reload-or-restart ssh
+fi
 
 step "host firewall"
 tmp=$(mktemp)
