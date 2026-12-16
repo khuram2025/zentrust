@@ -371,12 +371,15 @@ pub fn lan_on(tun: &str) -> bool {
     }
 }
 
-/// Removes the LAN lockdown filters.
-pub fn lan_off() {
+/// Removes the LAN lockdown filters. Returns false if they could not be
+/// removed.
+pub fn lan_off() -> bool {
     #[cfg(windows)]
     if let Err(e) = replace(LAN_KEYS, &[], false) {
         tracing::warn!(error = %e, "could not remove the LAN lockdown filters");
+        return false;
     }
+    true
 }
 
 /// Whether the LAN lockdown filters are installed.
@@ -432,12 +435,15 @@ pub fn kill_switch_active() -> bool {
     }
 }
 
-/// Removes the kill switch filters.
-pub fn kill_switch_off() {
+/// Removes the kill switch filters. Returns false if they could not be
+/// removed.
+pub fn kill_switch_off() -> bool {
     #[cfg(windows)]
     if let Err(e) = replace(KILL_SWITCH_KEYS, &[], true) {
         tracing::warn!(error = %e, "could not remove the kill switch filters");
+        return false;
     }
+    true
 }
 
 /// This program, for the filters that let the client through.

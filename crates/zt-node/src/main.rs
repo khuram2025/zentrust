@@ -259,15 +259,6 @@ struct UpOpts {
 /// How soon a protection that could not be put in place is tried again.
 const LOCKDOWN_RETRY: std::time::Duration = std::time::Duration::from_secs(10);
 
-/// The protections in force, as the status shows them.
-fn in_force(lan: bool, kill_switch: bool) -> Vec<String> {
-    [(lan, "lan"), (kill_switch, "kill-switch")]
-        .into_iter()
-        .filter(|(on, _)| *on)
-        .map(|(_, n)| n.to_string())
-        .collect()
-}
-
 /// What the kill switch and LAN lockdown need from the system.
 const NEEDS: &str = if cfg!(windows) {
     "needs an administrator and the Base Filtering Engine service"
@@ -362,7 +353,7 @@ async fn run_up(args: &Args, o: UpOpts, stop: impl std::future::Future<Output = 
         exit_node: exit_node.clone(),
         port_mapping,
         // the LAN lockdown is reported once it is in place, below
-        lockdown: in_force(false, kill.is_some()),
+        lockdown: lockdown::in_force(false, kill_switch),
     };
     let mut handle = node::spawn(cfg).await?;
     let udp_port = handle.status.borrow().local_addr.map_or(port, |a| a.port());
@@ -373,7 +364,7 @@ async fn run_up(args: &Args, o: UpOpts, stop: impl std::future::Future<Output = 
         }
         handle
             .lockdown_in_force
-            .send_replace(in_force(true, kill.is_some()));
+            .send_replace(lockdown::in_force(true, kill_switch));
     } else {
         // a client that died with the lockdown on left it behind
         lockdown::lan_off();
@@ -425,85 +416,49 @@ async fn run_up(args: &Args, o: UpOpts, stop: impl std::future::Future<Output = 
     let mut lockdown_rx = handle.map_lockdown.clone();
     let tun_os = tun_name.to_string();
     let exit = exit_node.is_some();
-    // whether the kill switch is in force, for what a stop leaves behind
+    // whether the kill switch is set, for what a stop leaves behind
     let kill_on = Arc::new(std::sync::atomic::AtomicBool::new(kill.is_some()));
     let kill_on_task = kill_on.clone();
     // the status reports a protection only once it is in place
     let in_force_tx = handle.lockdown_in_force.clone();
+    // A kill switch from the flag was put in place above; one loaded from
+    // an earlier run is applied again before it is reported.
+    let mut protect = lockdown::Protections::new(
+        (lan_lockdown, kill_switch),
+        overlay_net,
+        exit,
+        lan_lockdown,
+        kill,
+        kill_switch,
+    );
+    let mut sys = lockdown::Os {
+        tun: tun_os.clone(),
+        udp_port,
+        state_dir: state_dir.clone(),
+        exit,
+    };
     // asks the task to stop between steps, so a stop never races a change
     // that is half done (a blocking call cannot be aborted)
     let (os_stop_tx, mut os_stop_rx) = tokio::sync::watch::channel(false);
     let os_task = tokio::spawn(async move {
         let mut current: Vec<zt_policy::Ipv4Net> = Vec::new();
         let mut domain: Option<String> = None;
-        let mut kill_ok = kill.is_some();
-        let mut kill = kill;
-        let mut lan_on = lan_lockdown;
         loop {
             let want = routes_rx.borrow_and_update().clone();
-            // The stricter of this device's flags and what the map requires.
-            // Until the first map, a kill switch already in place stays.
             let required = lockdown_rx.borrow_and_update().clone();
-            let want_lan = lan_lockdown || required.as_ref().is_some_and(|l| l.lan);
-            let want_kill =
-                kill_switch || required.as_ref().map_or(kill.is_some(), |l| l.kill_switch);
-            if want_lan != lan_on {
-                let t = tun_os.clone();
-                let ok = tokio::task::spawn_blocking(move || {
-                    if want_lan {
-                        let ok = lockdown::lan_on(&t, udp_port);
-                        if !ok {
-                            warn!("the administrator requires LAN lockdown, but it could not be set up");
-                        }
-                        ok
-                    } else {
-                        info!("LAN lockdown no longer required");
-                        lockdown::lan_off();
-                        true
-                    }
-                })
-                .await
-                .unwrap_or(false);
-                // a failed setup is tried again at the next change
-                lan_on = want_lan && ok;
-            }
-            if want_kill {
-                // before the first map, keep protecting what was protected
-                let mut nets = want.clone();
-                if required.is_none()
-                    && let Some(k) = &kill
-                {
-                    nets.extend(k.nets.iter().copied());
-                }
-                let new = lockdown::KillSwitch::new(overlay_net, &nets, exit);
-                // a failed apply is tried again (see the retry below)
-                if kill.as_ref() != Some(&new) || !kill_ok {
-                    if kill.is_none() {
-                        info!("the administrator requires the kill switch");
-                    }
-                    let (dir, o, n) = (state_dir.clone(), kill.clone(), new.clone());
-                    kill_ok =
-                        tokio::task::spawn_blocking(move || lockdown::apply(&dir, o.as_ref(), &n))
-                            .await
-                            .unwrap_or(false);
-                    kill = Some(new);
-                }
-            } else if let Some(old) = kill.take() {
-                info!("kill switch no longer required");
-                let dir = state_dir.clone();
-                let _ = tokio::task::spawn_blocking(move || {
-                    lockdown::remove_fallbacks(&dir, &old);
-                    // exit rules belong to this run's --exit-node, if any
-                    if cfg!(target_os = "linux") && old.exit && !exit {
-                        os::set_exit("", false);
-                    }
-                })
-                .await;
-            }
-            kill_on_task.store(kill.is_some(), std::sync::atomic::Ordering::Relaxed);
-            // what is wanted but not in place (a setup failed): try again soon
-            let retry = want_lan != lan_on || (want_kill && !kill_ok);
-            let now = in_force(lan_on, kill.is_some() && kill_ok);
+            let (routes, mut p, mut s) = (want.clone(), protect, sys);
+            let Ok((p, s, retry)) = tokio::task::spawn_blocking(move || {
+                let retry = p.step(&mut s, &routes, required.as_ref());
+                (p, s, retry)
+            })
+            .await
+            else {
+                warn!("changing the protections failed; they stay as they are");
+                break;
+            };
+            (protect, sys) = (p, s);
+            kill_on_task.store(protect.kill_set(), std::sync::atomic::Ordering::Relaxed);
+            let now = protect.in_force();
             in_force_tx.send_if_modified(|v| {
                 let changed = *v != now;
                 *v = now;
@@ -803,8 +758,18 @@ async fn cli(args: Args) -> Result<()> {
                 Ok(())
             }
             LockdownCmd::Off => {
-                lockdown::kill_switch_off(&args.state_dir);
-                lockdown::lan_off();
+                let kill = lockdown::kill_switch_off(&args.state_dir);
+                let lan = lockdown::lan_off();
+                if !(kill && lan) {
+                    anyhow::bail!(
+                        "could not remove the {} ({NEEDS})",
+                        match (kill, lan) {
+                            (false, false) => "kill switch and the LAN lockdown",
+                            (false, true) => "kill switch",
+                            _ => "LAN lockdown",
+                        }
+                    );
+                }
                 println!("kill switch and LAN lockdown off");
                 Ok(())
             }
