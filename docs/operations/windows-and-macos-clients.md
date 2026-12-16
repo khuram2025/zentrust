@@ -14,6 +14,11 @@
 3. `zt-node status` shows the node's state. Any user signed in at the
    computer can run it; only the service can answer it (a program posing
    as the service is refused).
+4. A ZenTrust icon in the notification area (`zt-tray.exe`, started at
+   every sign-in) shows each signed-in user whether the device is
+   connected, its peers, the exit gateway and the protections in force,
+   and can copy the device's mesh address. It only reads the status and
+   needs no administrator. `zt-tray --print` prints the same summary.
 
 Keys are sealed to the TPM by default. On a machine without a TPM, install
 with the service arguments changed and enrol without `--tpm`:

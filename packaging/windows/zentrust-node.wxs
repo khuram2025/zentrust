@@ -70,6 +70,13 @@
           <RegistryValue Root="HKLM" Key="SOFTWARE\ZenTrust" Name="ServiceArgs" Type="string"
                          Value="[ZT_SERVICE_ARGS]" KeyPath="yes" />
         </Component>
+        <!-- Tray icon for whoever signs in (reads the status only), started
+             at every sign-in. BinDir also holds zt-tray.exe. -->
+        <Component Id="Tray" Bitness="always64">
+          <File Id="ZtTray" Source="$(var.BinDir)\zt-tray.exe" KeyPath="yes" />
+          <RegistryValue Root="HKLM" Key="SOFTWARE\Microsoft\Windows\CurrentVersion\Run"
+                         Name="ZenTrust" Type="string" Value="&quot;[INSTALLFOLDER]zt-tray.exe&quot;" />
+        </Component>
         <Component Id="Wintun" Bitness="always64">
           <File Id="WintunDll" Source="$(var.BinDir)\wintun.dll" KeyPath="yes" />
         </Component>
@@ -90,6 +97,7 @@
 
     <Feature Id="Main" Title="ZenTrust">
       <ComponentRef Id="Node" />
+      <ComponentRef Id="Tray" />
       <ComponentRef Id="Wintun" />
       <ComponentRef Id="SavedArgs" />
       <ComponentRef Id="State" />

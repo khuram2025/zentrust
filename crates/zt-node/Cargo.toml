@@ -11,6 +11,11 @@ publish.workspace = true
 name = "zt-node"
 path = "src/main.rs"
 
+# Windows tray icon (a stub elsewhere).
+[[bin]]
+name = "zt-tray"
+path = "src/bin/zt-tray.rs"
+
 [features]
 default = []
 # Seal device keys to a TPM 2.0 (Linux). See docs/adr/0003.
