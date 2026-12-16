@@ -122,6 +122,8 @@ map. `zt-node status --text` shows what is in force under `lockdown`.
 A kill switch the appliance required stays in place across restarts until
 a map says it is no longer required, so a restart opens no gap.
 
-Both protections are Linux only so far and need `nft` and `ip`; if either
-cannot be installed the client refuses to start rather than run without
-it.
+On Linux both protections need `nft` and `ip`; if either cannot be
+installed the client refuses to start rather than run without it.
+Windows clients apply them, and an appliance requirement, through the
+filtering platform instead (see
+[windows-and-macos-clients.md](windows-and-macos-clients.md)).
