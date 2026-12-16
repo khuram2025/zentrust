@@ -42,6 +42,9 @@ pub struct DeviceRow {
     pub approved_routes: Vec<String>,
     pub platform: String,
     pub lock_sig: Option<serde_json::Value>,
+    /// Source address of the latest control connection, as the
+    /// controller's own socket saw it.
+    pub last_addr: Option<String>,
 }
 
 impl DeviceRow {
@@ -74,6 +77,8 @@ pub struct UserRow {
     pub failed_logins: i32,
     pub locked_until: i64,
     pub created_at: i64,
+    /// When the user last completed MFA.
+    pub mfa_at: Option<i64>,
 }
 
 pub async fn connect(url: &str) -> anyhow::Result<PgPool> {
@@ -82,7 +87,17 @@ pub async fn connect(url: &str) -> anyhow::Result<PgPool> {
         .acquire_timeout(std::time::Duration::from_secs(10))
         .connect(url)
         .await?;
-    MIGRATOR.run(&pool).await?;
+    if let Err(e) = MIGRATOR.run(&pool).await {
+        if let sqlx::migrate::MigrateError::VersionMissing(v) = e {
+            anyhow::bail!(
+                "the database has migration {v} from a newer controller, which this version \
+                 does not know: the package was downgraded without its database. Install the \
+                 newer package again, then go back with /usr/share/zentrust/appliance/rollback.sh, \
+                 which also restores the database dump taken before the upgrade"
+            );
+        }
+        return Err(e.into());
+    }
     Ok(pool)
 }
 
@@ -90,7 +105,7 @@ pub async fn connect(url: &str) -> anyhow::Result<PgPool> {
 #[macro_export]
 macro_rules! device_cols {
     () => {
-        "id, name, user_id, os, wg_key, disco_key, identity_key, overlay_ip, tags, state, setup_key_id, created_at, approved_at, last_seen, quarantined, quarantine_reason, posture, posture_at, client_version, advertised_routes, approved_routes, platform, lock_sig"
+        "id, name, user_id, os, wg_key, disco_key, identity_key, overlay_ip, tags, state, setup_key_id, created_at, approved_at, last_seen, quarantined, quarantine_reason, posture, posture_at, client_version, advertised_routes, approved_routes, platform, lock_sig, last_addr"
     };
 }
 
@@ -98,7 +113,7 @@ macro_rules! device_cols {
 #[macro_export]
 macro_rules! user_cols {
     () => {
-        "id, username, display_name, password_hash, password_reset, totp_secret, totp_pending, totp_last_step, admin_role, disabled, failed_logins, locked_until, created_at"
+        "id, username, display_name, password_hash, password_reset, totp_secret, totp_pending, totp_last_step, admin_role, disabled, failed_logins, locked_until, created_at, mfa_at"
     };
 }
 
@@ -174,13 +189,15 @@ pub struct RuleRow {
     pub remediation: bool,
     pub requestable: bool,
     pub max_request_minutes: i32,
+    /// Source users must have completed MFA within this many minutes.
+    pub mfa_max_age_minutes: Option<i32>,
 }
 
 /// Column list matching [`RuleRow`].
 #[macro_export]
 macro_rules! rule_cols {
     () => {
-        "id, name, enabled, position, src, dst, ports, action, schedule, valid_from, valid_until, require_posture, remediation, requestable, max_request_minutes"
+        "id, name, enabled, position, src, dst, ports, action, schedule, valid_from, valid_until, require_posture, remediation, requestable, max_request_minutes, mfa_max_age_minutes"
     };
 }
 
@@ -262,6 +279,10 @@ pub struct Snapshot {
     pub rules: Vec<RuleRow>,
     pub posture: Vec<PostureRow>,
     pub grants: Vec<ActiveGrant>,
+    /// When each user last completed MFA (Unix seconds).
+    pub mfa_at: BTreeMap<Uuid, i64>,
+    /// What outside systems last reported about each device.
+    pub signals: crate::signals::Signals,
 }
 
 pub async fn snapshot(db: &PgPool) -> sqlx::Result<Snapshot> {
@@ -288,7 +309,24 @@ pub async fn snapshot(db: &PgPool) -> sqlx::Result<Snapshot> {
     .bind(now())
     .fetch_all(&mut *tx)
     .await?;
+    let mfa_at: Vec<(Uuid, i64)> =
+        sqlx::query_as("SELECT id, mfa_at FROM users WHERE mfa_at IS NOT NULL AND NOT disabled")
+            .fetch_all(&mut *tx)
+            .await?;
+    let signal_rows: Vec<(Uuid, String, bool, String, i64)> =
+        sqlx::query_as("SELECT device_id, attribute, value, source, at FROM device_signals")
+            .fetch_all(&mut *tx)
+            .await?;
     tx.commit().await?;
+    let mut signals = crate::signals::Signals::new();
+    for (d, attribute, value, source, at) in signal_rows {
+        signals.entry(d).or_default().push(crate::signals::Signal {
+            attribute,
+            value,
+            source,
+            at,
+        });
+    }
     let mut groups_of: BTreeMap<Uuid, BTreeSet<String>> = BTreeMap::new();
     for (g, u) in members {
         groups_of.entry(u).or_default().insert(g);
@@ -305,7 +343,20 @@ pub async fn snapshot(db: &PgPool) -> sqlx::Result<Snapshot> {
         rules,
         posture,
         grants,
+        mfa_at: mfa_at.into_iter().collect(),
+        signals,
     })
+}
+
+/// Records that the user has just completed MFA, so rules that need
+/// recent MFA open again for the user's devices.
+pub async fn record_mfa<'e, E: sqlx::PgExecutor<'e>>(db: E, user: Uuid) -> sqlx::Result<()> {
+    sqlx::query("UPDATE users SET mfa_at = $2 WHERE id = $1")
+        .bind(user)
+        .bind(now())
+        .execute(db)
+        .await?;
+    Ok(())
 }
 
 /// Picks the lowest free overlay address in `net`, skipping the network

@@ -9,6 +9,7 @@ use crate::db::{self, PostureRow, RuleRow};
 use crate::error::{ApiError, ApiResult};
 use crate::policy;
 use crate::schedule::Schedule;
+use crate::signals::{ServerCheck, valid_attribute};
 use crate::util::{now, valid_display_name};
 use axum::extract::{Path, Query, State};
 use axum::http::StatusCode;
@@ -16,7 +17,7 @@ use axum::routing::{get, post, put};
 use axum::{Json, Router};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 use uuid::Uuid;
 use zt_policy::{Ipv4Net, Port, Selector};
@@ -31,11 +32,13 @@ pub fn routes() -> Router<Arc<App>> {
         .route("/devices/{id}/release", post(release))
         .route("/devices/{id}/routes", put(set_routes))
         .route("/posture-checks", get(list_checks).post(create_check))
+        .route("/device-signals", post(post_signals))
         .route(
             "/posture-checks/{name}",
             put(update_check).delete(delete_check),
         )
         .route("/me/requestable", get(my_requestable))
+        .route("/me/mfa-rules", get(my_mfa_rules))
         .route("/me/requests", get(my_requests).post(create_request))
         .route("/me/requests/{id}/cancel", post(cancel_request))
         .route("/requests", get(list_requests))
@@ -221,6 +224,9 @@ pub(crate) struct RuleBody {
     requestable: bool,
     #[serde(default = "sixty")]
     max_request_minutes: i32,
+    /// Source users must have completed MFA within this many minutes.
+    #[serde(default)]
+    mfa_max_age_minutes: Option<i32>,
 }
 
 async fn check_rule(app: &App, r: &mut RuleBody) -> ApiResult<()> {
@@ -235,9 +241,13 @@ async fn check_rule(app: &App, r: &mut RuleBody) -> ApiResult<()> {
     if isolate {
         // isolation blocks everything; ports and the rest do not apply
         r.ports = vec!["any".into()];
-        if r.requestable || r.remediation || !r.require_posture.is_empty() {
+        if r.requestable
+            || r.remediation
+            || !r.require_posture.is_empty()
+            || r.mfa_max_age_minutes.is_some()
+        {
             return Err(ApiError::bad(
-                "isolation rules cannot be requestable, remediation or need posture",
+                "isolation rules cannot be requestable, remediation or need posture or MFA",
             ));
         }
     }
@@ -277,6 +287,13 @@ async fn check_rule(app: &App, r: &mut RuleBody) -> ApiResult<()> {
         && a >= b
     {
         return Err(ApiError::bad("the rule must start before it ends"));
+    }
+    if r.mfa_max_age_minutes
+        .is_some_and(|m| !(5..=30 * 24 * 60).contains(&m))
+    {
+        return Err(ApiError::bad(
+            "recent MFA means within 5 minutes to 30 days",
+        ));
     }
     if !(5..=7 * 24 * 60).contains(&r.max_request_minutes) {
         return Err(ApiError::bad("requests may last 5 minutes to 7 days"));
@@ -347,6 +364,7 @@ fn rule_view(r: RuleRow, t: i64) -> RuleView {
             remediation: r.remediation,
             requestable: r.requestable,
             max_request_minutes: r.max_request_minutes,
+            mfa_max_age_minutes: r.mfa_max_age_minutes,
         },
     }
 }
@@ -369,10 +387,10 @@ async fn write_rule(app: &App, id: Uuid, r: &RuleBody, create: bool) -> ApiResul
         .as_ref()
         .map(|s| serde_json::to_value(s).unwrap_or_default());
     let q = if create {
-        "INSERT INTO rules (id, name, enabled, position, src, dst, ports, action, schedule, valid_from, valid_until, require_posture, remediation, requestable, max_request_minutes, created_at, updated_at)
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $16)"
+        "INSERT INTO rules (id, name, enabled, position, src, dst, ports, action, schedule, valid_from, valid_until, require_posture, remediation, requestable, max_request_minutes, created_at, updated_at, mfa_max_age_minutes)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $16, $17)"
     } else {
-        "UPDATE rules SET name = $2, enabled = $3, position = $4, src = $5, dst = $6, ports = $7, action = $8, schedule = $9, valid_from = $10, valid_until = $11, require_posture = $12, remediation = $13, requestable = $14, max_request_minutes = $15, updated_at = $16 WHERE id = $1"
+        "UPDATE rules SET name = $2, enabled = $3, position = $4, src = $5, dst = $6, ports = $7, action = $8, schedule = $9, valid_from = $10, valid_until = $11, require_posture = $12, remediation = $13, requestable = $14, max_request_minutes = $15, updated_at = $16, mfa_max_age_minutes = $17 WHERE id = $1"
     };
     let n = sqlx::query(q)
         .bind(id)
@@ -391,6 +409,7 @@ async fn write_rule(app: &App, id: Uuid, r: &RuleBody, create: bool) -> ApiResul
         .bind(r.requestable)
         .bind(r.max_request_minutes)
         .bind(now())
+        .bind(r.mfa_max_age_minutes)
         .execute(&app.db)
         .await?
         .rows_affected();
@@ -619,7 +638,17 @@ async fn set_routes(
 
 // ---- posture checks --------------------------------------------------------
 
-fn check_posture(c: &PostureRow) -> ApiResult<CheckKind> {
+fn check_posture(c: &PostureRow) -> ApiResult<()> {
+    if ServerCheck::is_server_kind(&c.spec) {
+        check_common(c)?;
+        let sc: ServerCheck = serde_json::from_value(c.spec.clone())
+            .map_err(|e| ApiError::bad(format!("check spec: {e}")))?;
+        return sc.validate().map_err(ApiError::bad);
+    }
+    check_client_kind(c).map(|_| ())
+}
+
+fn check_common(c: &PostureRow) -> ApiResult<()> {
     if format!("tag:{}", c.name).parse::<Selector>().is_err() {
         return Err(ApiError::bad(
             "check names use letters, digits, '-', '_' and '.' (at most 64)",
@@ -635,6 +664,11 @@ fn check_posture(c: &PostureRow) -> ApiResult<CheckKind> {
     {
         return Err(ApiError::bad(format!("unknown platform {p:?}")));
     }
+    Ok(())
+}
+
+fn check_client_kind(c: &PostureRow) -> ApiResult<CheckKind> {
+    check_common(c)?;
     let kind: CheckKind = serde_json::from_value(c.spec.clone())
         .map_err(|e| ApiError::bad(format!("check spec: {e}")))?;
     let dotted = |s: &str| {
@@ -837,11 +871,146 @@ async fn delete_check(
     Ok(StatusCode::NO_CONTENT)
 }
 
+// ---- signals from outside systems -------------------------------------------
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SignalsReq {
+    /// The reporting system, such as `crowdstrike` or `intune`.
+    source: String,
+    devices: Vec<DeviceSignals>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct DeviceSignals {
+    /// Device id, or its exact name when that is unique.
+    device: String,
+    attributes: BTreeMap<String, bool>,
+}
+
+/// Records what an EDR, MDM or other outside system says about devices.
+/// `external` posture checks judge devices by these reports, which the
+/// device itself cannot forge. Devices the controller does not know are
+/// listed back rather than failing the whole report.
+async fn post_signals(
+    State(app): State<Arc<App>>,
+    s: Session,
+    Json(req): Json<SignalsReq>,
+) -> ApiResult<Json<serde_json::Value>> {
+    s.require(Perm::Devices)?;
+    if !valid_display_name(&req.source) {
+        return Err(ApiError::bad("the source is 1 to 64 printable characters"));
+    }
+    if req.devices.len() > 5000 {
+        return Err(ApiError::bad("at most 5000 devices per report"));
+    }
+    for d in &req.devices {
+        if d.attributes.is_empty() || d.attributes.len() > 32 {
+            return Err(ApiError::bad("give 1 to 32 attributes per device"));
+        }
+        if let Some(a) = d.attributes.keys().find(|a| !valid_attribute(a)) {
+            return Err(ApiError::bad(format!(
+                "attribute {a:?}: names use letters, digits, '-', '_' and '.' (at most 64)"
+            )));
+        }
+    }
+    let devices: Vec<(Uuid, String)> =
+        sqlx::query_as("SELECT id, name FROM devices WHERE state <> 'revoked'")
+            .fetch_all(&app.db)
+            .await?;
+    let mut by_name: BTreeMap<String, Vec<Uuid>> = BTreeMap::new();
+    for (id, name) in &devices {
+        by_name.entry(name.to_lowercase()).or_default().push(*id);
+    }
+    let ids: BTreeSet<Uuid> = devices.iter().map(|(id, _)| *id).collect();
+    let mut unknown = Vec::new();
+    let mut ambiguous = Vec::new();
+    let mut changes = Vec::new();
+    let mut updated = 0usize;
+    let t = now();
+    let mut tx = app.db.begin().await?;
+    for d in &req.devices {
+        let id = match d.device.parse::<Uuid>() {
+            Ok(id) if ids.contains(&id) => id,
+            Ok(_) => {
+                unknown.push(d.device.clone());
+                continue;
+            }
+            Err(_) => match by_name.get(&d.device.to_lowercase()).map(Vec::as_slice) {
+                Some([id]) => *id,
+                Some(_) => {
+                    ambiguous.push(d.device.clone());
+                    continue;
+                }
+                None => {
+                    unknown.push(d.device.clone());
+                    continue;
+                }
+            },
+        };
+        for (attribute, value) in &d.attributes {
+            let before: Option<bool> = sqlx::query_scalar(
+                "SELECT value FROM device_signals WHERE device_id = $1 AND attribute = $2",
+            )
+            .bind(id)
+            .bind(attribute)
+            .fetch_optional(&mut *tx)
+            .await?;
+            sqlx::query(
+                "INSERT INTO device_signals (device_id, attribute, value, source, at) VALUES ($1, $2, $3, $4, $5)
+                 ON CONFLICT (device_id, attribute) DO UPDATE SET value = EXCLUDED.value, source = EXCLUDED.source, at = EXCLUDED.at",
+            )
+            .bind(id)
+            .bind(attribute)
+            .bind(value)
+            .bind(&req.source)
+            .bind(t)
+            .execute(&mut *tx)
+            .await?;
+            if before != Some(*value) {
+                changes.push(json!({ "device": id, "attribute": attribute, "value": value }));
+            }
+        }
+        updated += 1;
+    }
+    tx.commit().await?;
+    // reports usually repeat; only changes go to the audit trail
+    if !changes.is_empty() {
+        let n = changes.len();
+        changes.truncate(100);
+        audit::record(
+            &app.db,
+            &s.actor(),
+            "device.signals",
+            &req.source,
+            json!({ "changed": n, "changes": changes }),
+        )
+        .await?;
+    }
+    app.hub.mark_dirty();
+    Ok(Json(json!({
+        "updated": updated,
+        "unknown": unknown,
+        "ambiguous": ambiguous,
+    })))
+}
+
 // ---- just-in-time access ---------------------------------------------------
 
-/// Requestable rules whose sources cover the user (through any of the
-/// user's devices, or the user and groups alone if there are none yet).
+/// Requestable rules whose sources cover the user.
 async fn requestable_for(app: &App, user: Uuid) -> ApiResult<Vec<RuleRow>> {
+    rules_for_user(app, user, |r| r.requestable).await
+}
+
+/// Enabled allow rules matching `pick` whose sources cover the user
+/// (through any of the user's devices, or the user and groups alone if
+/// there are none yet).
+async fn rules_for_user(
+    app: &App,
+    user: Uuid,
+    pick: impl Fn(&RuleRow) -> bool,
+) -> ApiResult<Vec<RuleRow>> {
     let snap = db::snapshot(&app.db).await?;
     let groups = snap.groups_of.get(&user).cloned().unwrap_or_default();
     let mut candidates: Vec<zt_policy::Device> = snap
@@ -864,7 +1033,7 @@ async fn requestable_for(app: &App, user: Uuid) -> ApiResult<Vec<RuleRow>> {
     Ok(snap
         .rules
         .into_iter()
-        .filter(|r| r.enabled && r.requestable && r.action == "allow")
+        .filter(|r| r.enabled && r.action == "allow" && pick(r))
         .filter(|r| {
             let pr = r.to_policy();
             candidates
@@ -893,6 +1062,36 @@ async fn my_requestable(
             })
             .collect(),
     ))
+}
+
+/// Rules that need recent MFA and cover the user, with when each closes
+/// for the user's devices (None: closed until the user verifies again).
+async fn my_mfa_rules(
+    State(app): State<Arc<App>>,
+    s: Session,
+) -> ApiResult<Json<serde_json::Value>> {
+    let t = now();
+    let mfa_at = db::user(&app.db, s.user.id)
+        .await?
+        .ok_or_else(ApiError::not_found)?
+        .mfa_at;
+    let rules: Vec<serde_json::Value> =
+        rules_for_user(&app, s.user.id, |r| r.mfa_max_age_minutes.is_some())
+            .await?
+            .into_iter()
+            .map(|r| {
+                let age = i64::from(r.mfa_max_age_minutes.unwrap_or(0)) * 60;
+                let open_until = mfa_at.map(|m| m + age).filter(|e| *e > t);
+                json!({
+                    "id": r.id, "name": r.name, "dst": r.dst, "ports": r.ports,
+                    "mfa_max_age_minutes": r.mfa_max_age_minutes,
+                    "requestable": r.requestable,
+                    "status": rule_status(&r, t),
+                    "open_until": open_until,
+                })
+            })
+            .collect();
+    Ok(Json(json!({ "mfa_at": mfa_at, "rules": rules })))
 }
 
 #[derive(Deserialize)]

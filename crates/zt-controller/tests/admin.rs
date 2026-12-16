@@ -884,3 +884,343 @@ async fn api_tokens_for_automation() {
     assert_eq!(tf.get("/api/devices").await.0, 401);
     ctl.abort();
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn rules_that_need_recent_mfa() {
+    let Some(db) = testing::fresh_database().await else {
+        return;
+    };
+    let ctl = testing::controller(db.clone()).await;
+    let pool = ctl.app.db.clone();
+    zt_controller::create_user(&db, "owner", "correct horse 123", Some("owner"))
+        .await
+        .unwrap();
+    let (mut owner, _) = sign_in_with_new_totp(&ctl, "owner", "correct horse 123").await;
+    assert_eq!(
+        owner.post("/api/groups", json!({ "name": "eng" })).await.0,
+        201
+    );
+    let (_, u) = owner
+        .post(
+            "/api/users",
+            json!({ "username": "dev", "groups": ["eng"] }),
+        )
+        .await;
+    let dev_id: uuid::Uuid = u["id"].as_str().unwrap().parse().unwrap();
+    let temp = u["temporary_password"].as_str().unwrap().to_string();
+    let mut dev = Client::new(&ctl);
+    dev.post("/api/login", json!({ "username": "dev", "password": temp }))
+        .await;
+    dev.post(
+        "/api/me/password",
+        json!({ "current": temp, "new": "another phrase 77" }),
+    )
+    .await;
+    let (mut dev, secret) = sign_in_with_new_totp(&ctl, "dev", "another phrase 77").await;
+    let (_, me) = dev.get("/api/me").await;
+    let first_mfa = me["mfa_at"].as_i64().expect("TOTP set-up counts as MFA");
+    assert!((zt_controller::util::now() - first_mfa).abs() < 10);
+
+    // a laptop of dev's and a database server with no user
+    for (n, (name, user, tags)) in [
+        ("laptop", Some(dev_id), vec![]),
+        ("db1", None, vec!["db".to_string()]),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        sqlx::query(
+            "INSERT INTO devices (id, name, user_id, wg_key, disco_key, identity_key, overlay_ip, tags, state, created_at)
+             VALUES ($1, $2, $3, $4, $4, $5, $6, $7, 'approved', 0)",
+        )
+        .bind(uuid::Uuid::new_v4())
+        .bind(name)
+        .bind(user)
+        .bind(vec![n as u8 + 1; 32])
+        .bind(vec![n as u8 + 10; 32])
+        .bind(0x6440_0010_i64 + n as i64)
+        .bind(tags)
+        .execute(&pool)
+        .await
+        .unwrap();
+    }
+
+    for bad in [
+        json!({ "name": "b", "src": ["*"], "dst": ["*"], "ports": ["any"], "mfa_max_age_minutes": 1 }),
+        json!({ "name": "b", "src": ["*"], "dst": ["*"], "ports": ["any"], "mfa_max_age_minutes": 50000 }),
+        json!({ "name": "b", "src": ["*"], "dst": ["*"], "action": "isolate", "mfa_max_age_minutes": 60 }),
+    ] {
+        assert_eq!(owner.post("/api/rules", bad.clone()).await.0, 400, "{bad}");
+    }
+    let (s, r) = owner
+        .post("/api/rules", json!({ "name": "db with recent MFA", "src": ["group:eng"], "dst": ["tag:db"], "ports": ["tcp:5432"], "mfa_max_age_minutes": 60 }))
+        .await;
+    assert_eq!(s, 200, "{r}");
+    let rule: uuid::Uuid = r["id"].as_str().unwrap().parse().unwrap();
+    // servers never satisfy it: they have no user to do MFA
+    let (s, _) = owner
+        .post("/api/rules", json!({ "name": "servers", "src": ["tag:db"], "dst": ["tag:db"], "ports": ["any"], "mfa_max_age_minutes": 60 }))
+        .await;
+    assert_eq!(s, 200);
+    let (_, rules) = owner.get("/api/rules").await;
+    assert_eq!(rules[0]["mfa_max_age_minutes"], 60, "{rules}");
+
+    let gpool = pool.clone();
+    let grants = || {
+        let db = gpool.clone();
+        async move {
+            let snap = zt_controller::db::snapshot(&db).await.unwrap();
+            let now = zt_controller::util::now();
+            let inputs = zt_controller::policy::build(&snap, 300, &Default::default(), now);
+            (
+                inputs
+                    .rules
+                    .into_iter()
+                    .filter(|r| r.id == rule || r.name == "servers")
+                    .collect::<Vec<_>>(),
+                inputs.next_change,
+            )
+        }
+    };
+    let (g, next) = grants().await;
+    assert_eq!(g.len(), 1, "{g:?}");
+    assert_eq!(g[0].id, rule);
+    assert_eq!(g[0].for_user, Some(dev_id));
+    assert_eq!(g[0].until, Some((first_mfa + 3600) as u64));
+    assert_eq!(
+        next,
+        Some(first_mfa + 3600),
+        "maps are rebuilt when it lapses"
+    );
+    let (_, mine) = dev.get("/api/me/mfa-rules").await;
+    assert_eq!(mine["rules"][0]["name"], "db with recent MFA", "{mine}");
+    assert_eq!(mine["rules"][0]["open_until"], first_mfa + 3600);
+
+    // two hours later the rule is closed for dev's devices
+    sqlx::query("UPDATE users SET mfa_at = mfa_at - 7200 WHERE id = $1")
+        .bind(dev_id)
+        .execute(&pool)
+        .await
+        .unwrap();
+    assert!(grants().await.0.is_empty());
+    let (_, mine) = dev.get("/api/me/mfa-rules").await;
+    assert_eq!(mine["rules"][0]["open_until"], Value::Null, "{mine}");
+    assert_eq!(owner.get("/api/me/mfa-rules").await.1["rules"], json!([]));
+
+    // a fresh code opens it again for another hour
+    let (s, me) = dev
+        .post("/api/me/totp/verify", json!({ "code": code(&secret, 1) }))
+        .await;
+    assert_eq!(s, 200, "{me}");
+    let (g, _) = grants().await;
+    assert_eq!(g.len(), 1);
+    let left = g[0].until.unwrap() as i64 - zt_controller::util::now();
+    assert!((3590..=3600).contains(&left), "{left}");
+
+    // a just-in-time grant on such a rule ends with the MFA too
+    let (s, r) = owner
+        .post("/api/rules", json!({ "name": "jit", "src": ["group:eng"], "dst": ["tag:db"], "ports": ["tcp:22"], "requestable": true, "max_request_minutes": 240, "mfa_max_age_minutes": 30 }))
+        .await;
+    assert_eq!(s, 200);
+    let jit = r["id"].as_str().unwrap().to_string();
+    let (_, req) = dev
+        .post(
+            "/api/me/requests",
+            json!({ "rule_id": jit, "minutes": 240, "reason": "upgrade" }),
+        )
+        .await;
+    let req = req["id"].as_str().unwrap().to_string();
+    assert_eq!(
+        owner
+            .post(&format!("/api/requests/{req}/approve"), json!({}))
+            .await
+            .0,
+        204
+    );
+    let snap = zt_controller::db::snapshot(&pool).await.unwrap();
+    let now = zt_controller::util::now();
+    let inputs = zt_controller::policy::build(&snap, 300, &Default::default(), now);
+    let j: Vec<_> = inputs.rules.iter().filter(|r| r.name == "jit").collect();
+    assert_eq!(j.len(), 1);
+    let left = j[0].until.unwrap() as i64 - now;
+    assert!((1790..=1800).contains(&left), "{left}");
+    sqlx::query("UPDATE users SET mfa_at = mfa_at - 3600 WHERE id = $1")
+        .bind(dev_id)
+        .execute(&pool)
+        .await
+        .unwrap();
+    let snap = zt_controller::db::snapshot(&pool).await.unwrap();
+    let inputs = zt_controller::policy::build(&snap, 300, &Default::default(), now);
+    assert!(inputs.rules.iter().all(|r| r.name != "jit"));
+    ctl.abort();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn health_the_controller_judges_itself() {
+    let Some(db) = testing::fresh_database().await else {
+        return;
+    };
+    let ctl = testing::controller(db.clone()).await;
+    let pool = ctl.app.db.clone();
+    zt_controller::create_user(&db, "owner", "correct horse 123", Some("owner"))
+        .await
+        .unwrap();
+    let (mut owner, _) = sign_in_with_new_totp(&ctl, "owner", "correct horse 123").await;
+
+    for bad in [
+        json!({ "name": "x", "spec": { "kind": "source_network", "networks": [] } }),
+        json!({ "name": "x", "spec": { "kind": "source_network", "networks": ["10.1.2.3/8"] } }),
+        json!({ "name": "x", "spec": { "kind": "source_network", "networks": ["office"] } }),
+        json!({ "name": "x", "spec": { "kind": "source_network" } }),
+        json!({ "name": "x", "spec": { "kind": "external", "attribute": "edr healthy" } }),
+        json!({ "name": "x", "spec": { "kind": "external", "attribute": "edr", "max_age_minutes": 0 } }),
+        json!({ "name": "x", "spec": { "kind": "external", "attribute": "edr", "extra": 1 } }),
+    ] {
+        assert_eq!(
+            owner.post("/api/posture-checks", bad.clone()).await.0,
+            400,
+            "{bad}"
+        );
+    }
+    for good in [
+        json!({ "name": "office", "spec": { "kind": "source_network", "networks": ["198.51.100.0/24", "2001:db8::/32"] } }),
+        json!({ "name": "edr", "spec": { "kind": "external", "attribute": "edr_healthy", "max_age_minutes": 60 }, "required": true }),
+    ] {
+        let (s, e) = owner.post("/api/posture-checks", good.clone()).await;
+        assert_eq!(s, 201, "{good}: {e}");
+    }
+
+    let mut ids = Vec::new();
+    for (n, name) in ["laptop", "kiosk", "kiosk"].into_iter().enumerate() {
+        let id = uuid::Uuid::new_v4();
+        sqlx::query(
+            "INSERT INTO devices (id, name, wg_key, disco_key, identity_key, overlay_ip, state, created_at, client_version)
+             VALUES ($1, $2, $3, $3, $4, $5, 'approved', 0, '0.0.1')",
+        )
+        .bind(id)
+        .bind(name)
+        .bind(vec![n as u8 + 1; 32])
+        .bind(vec![n as u8 + 10; 32])
+        .bind(0x6440_0010_i64 + n as i64)
+        .execute(&pool)
+        .await
+        .unwrap();
+        ids.push(id);
+    }
+    let laptop = ids[0];
+    let judge = || {
+        let db = pool.clone();
+        async move {
+            let snap = zt_controller::db::snapshot(&db).await.unwrap();
+            let dev = snap.devices[&laptop].clone();
+            // never sent to devices, whatever their version
+            assert!(zt_controller::policy::checks_for(&snap, &dev).is_empty());
+            let inputs = zt_controller::policy::build(
+                &snap,
+                300,
+                &Default::default(),
+                zt_controller::util::now(),
+            );
+            let d = inputs.devices.into_iter().find(|d| d.id == laptop).unwrap();
+            (d.posture_ok, inputs.quarantine.get(&laptop).cloned())
+        }
+    };
+    let (ok, q) = judge().await;
+    assert!(ok.is_empty(), "{ok:?}");
+    assert_eq!(q.as_deref(), Some("fails required posture: edr"));
+
+    // where it connects from, as the controller saw it
+    sqlx::query("UPDATE devices SET last_addr = '198.51.100.7' WHERE id = $1")
+        .bind(laptop)
+        .execute(&pool)
+        .await
+        .unwrap();
+    assert!(judge().await.0.contains("office"));
+    sqlx::query("UPDATE devices SET last_addr = '203.0.113.7' WHERE id = $1")
+        .bind(laptop)
+        .execute(&pool)
+        .await
+        .unwrap();
+    assert!(!judge().await.0.contains("office"));
+
+    // an EDR reports through the API
+    let (s, r) = owner
+        .post(
+            "/api/device-signals",
+            json!({ "source": "edr-server", "devices": [
+                { "device": "LAPTOP", "attributes": { "edr_healthy": true } },
+                { "device": "kiosk", "attributes": { "edr_healthy": true } },
+                { "device": "ghost", "attributes": { "edr_healthy": true } },
+                { "device": ids[1].to_string(), "attributes": { "edr_healthy": false } },
+            ] }),
+        )
+        .await;
+    assert_eq!(s, 200, "{r}");
+    assert_eq!(r["updated"], 2, "{r}");
+    assert_eq!(r["unknown"], json!(["ghost"]));
+    assert_eq!(r["ambiguous"], json!(["kiosk"]));
+    let (ok, q) = judge().await;
+    assert!(ok.contains("edr") && q.is_none(), "{ok:?} {q:?}");
+    let (_, devs) = owner.get("/api/devices").await;
+    let lap = devs
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|d| d["name"] == "laptop")
+        .unwrap();
+    assert_eq!(lap["signals"][0]["source"], "edr-server", "{lap}");
+    let sp = lap["server_posture"].as_array().unwrap();
+    assert!(
+        sp.iter().any(|r| r["name"] == "office"
+            && r["ok"] == false
+            && r["detail"].as_str().unwrap().contains("203.0.113.7")),
+        "{sp:?}"
+    );
+
+    // repeating a report changes nothing in the audit trail
+    for _ in 0..2 {
+        owner
+            .post(
+                "/api/device-signals",
+                json!({ "source": "edr-server", "devices": [{ "device": laptop.to_string(), "attributes": { "edr_healthy": true } }] }),
+            )
+            .await;
+    }
+    let (_, log) = owner.get("/api/audit?limit=200").await;
+    let n = log
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|e| e["action"] == "device.signals")
+        .count();
+    assert_eq!(n, 1, "{log}");
+
+    // stale and negative reports fail the check
+    sqlx::query("UPDATE device_signals SET at = at - 7200")
+        .execute(&pool)
+        .await
+        .unwrap();
+    assert!(!judge().await.0.contains("edr"));
+    owner
+        .post(
+            "/api/device-signals",
+            json!({ "source": "edr-server", "devices": [{ "device": "laptop", "attributes": { "edr_healthy": false } }] }),
+        )
+        .await;
+    let (ok, q) = judge().await;
+    assert!(!ok.contains("edr"));
+    assert!(q.is_some());
+
+    for bad in [
+        json!({ "source": "", "devices": [] }),
+        json!({ "source": "x", "devices": [{ "device": "laptop", "attributes": {} }] }),
+        json!({ "source": "x", "devices": [{ "device": "laptop", "attributes": { "a b": true } }] }),
+    ] {
+        assert_eq!(
+            owner.post("/api/device-signals", bad.clone()).await.0,
+            400,
+            "{bad}"
+        );
+    }
+    ctl.abort();
+}

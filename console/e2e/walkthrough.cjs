@@ -1,5 +1,5 @@
 // End-to-end walkthrough of the admin console in Chromium: sign-in and TOTP,
-// health checks, every kind of rule, just-in-time requests, settings, passkeys
+// health checks, every kind of rule, recent MFA, just-in-time requests, settings, passkeys
 // (virtual authenticator), enrolling a device by code, quarantine.
 // Run through run.sh, which starts a controller against a scratch database.
 const { chromium } = require('playwright');
@@ -69,6 +69,20 @@ const PIN = process.env.PIN;
   await p.fill('label:has-text("Must equal") input','0');
   await p.click('button:has-text("Add check")');
   await p.waitForSelector('td:has-text("DisableAntiSpyware = 0")');
+  // judged by the controller: source network and an EDR's report
+  await p.click('button:has-text("New check")');
+  await p.fill('input[placeholder="edr-running"]','on-site');
+  await p.selectOption('label:has-text("What to check") select','source_network');
+  await p.fill('label:has-text("Networks") input','127.0.0.0/8, 10.0.0.0/8');
+  await p.click('button:has-text("Add check")');
+  await p.waitForSelector('td:has-text("connects from 127.0.0.0/8, 10.0.0.0/8")');
+  await p.click('button:has-text("New check")');
+  await p.fill('input[placeholder="edr-running"]','edr-report');
+  await p.selectOption('label:has-text("What to check") select','external');
+  await p.fill('label:has-text("Attribute") input','edr_healthy');
+  await p.fill('label:has-text("Report no older than") input','60');
+  await p.click('button:has-text("Add check")');
+  await p.waitForSelector('td:has-text("edr_healthy reported true within 60 min")');
   await p.screenshot({path:S('02-health')});
 
   // rules
@@ -94,6 +108,15 @@ const PIN = process.env.PIN;
   await p.click('button:has-text("Add rule")');
   await p.waitForSelector('td:has-text("Database on request")');
   await p.click('button:has-text("New rule")');
+  await p.fill('input[placeholder="Engineers to databases"]','Admin consoles with recent MFA');
+  await p.fill('input[placeholder="group:eng"]','*');
+  await p.fill('input[placeholder^="tag:db"]','tag:admin');
+  await p.fill('input[placeholder^="tcp:5432"]','tcp:443');
+  await p.check('label:has-text("Recent MFA") input');
+  await p.fill('label:has-text("MFA within (hours)") input','2');
+  await p.click('button:has-text("Add rule")');
+  await p.waitForSelector('td:has-text("MFA within 2 h")');
+  await p.click('button:has-text("New rule")');
   await p.fill('input[placeholder="Engineers to databases"]','Keep guests apart');
   await p.selectOption('label:has-text("Kind") select','isolate');
   await p.fill('input[placeholder="group:eng"]','tag:guest');
@@ -102,8 +125,15 @@ const PIN = process.env.PIN;
   await p.waitForSelector('td:has-text("Keep guests apart")');
   await p.screenshot({path:S('04-rules'), fullPage: true});
 
-  // just in time
+  // recent MFA: open after sign-in, and a fresh code renews it
   await nav('Request access');
+  await p.waitForSelector('h2:has-text("Access that needs recent MFA")');
+  await p.waitForSelector('tr:has-text("Admin consoles with recent MFA") .badge:has-text("open")');
+  await p.fill('input[aria-label="authenticator code"]', totp(secret, 1));
+  await p.click('button:has-text("Verify now")');
+  await p.waitForSelector('text=Verified. Your access is open again.');
+
+  // just in time
   await p.click('tr:has-text("Database on request") button:has-text("Request")');
   await p.fill('label:has-text("For how long") input','45');
   await p.fill('textarea','INC-1234: restore the reporting database');
@@ -159,8 +189,17 @@ const PIN = process.env.PIN;
   console.log('node said:', out.trim().split('\n').slice(-2).join(' | '));
   await p.screenshot({path:S('11-my-devices')});
 
+  const report = await p.evaluate(async () => {
+    const r = await fetch('/api/device-signals', { method: 'POST', headers: { 'content-type': 'application/json', 'x-zentrust': '1' },
+      body: JSON.stringify({ source: 'edr-server', devices: [{ device: 'lab-laptop', attributes: { edr_healthy: true } }] }) });
+    return r.json();
+  });
+  if (report.updated !== 1) throw new Error('signal report: ' + JSON.stringify(report));
   await nav('Devices');
   await p.click('button.link:has-text("lab-laptop")');
+  await p.waitForSelector('h3:has-text("Checked by the controller")');
+  await p.waitForSelector('td:has-text("edr_healthy reported by edr-server")');
+  await p.waitForSelector('h3:has-text("Reported by other systems")');
   await p.fill('input[placeholder^="reason"]','suspected malware');
   await p.click('button:has-text("Quarantine")');
   await p.waitForSelector('button:has-text("Release")');

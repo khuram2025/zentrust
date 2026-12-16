@@ -1,5 +1,5 @@
 import { useState } from "react";
-import { AccessRequest, api, Requestable, requestState, when } from "../api";
+import { AccessRequest, api, Me, MfaRules, minutesText, Requestable, requestState, when } from "../api";
 import { act, Badge, Err, Page, useLoad } from "../ui";
 
 export default function MyAccess() {
@@ -23,6 +23,7 @@ export default function MyAccess() {
 
   return (
     <Page title="Request access">
+      <RecentMfa />
       <p className="muted">
         Some access opens only when you ask for it. Pick what you need, say why and for how long, and an administrator approves it. It
         closes by itself when the time is up.
@@ -99,5 +100,75 @@ export default function MyAccess() {
         </tbody>
       </table>
     </Page>
+  );
+}
+
+/** Access that needs recent MFA, and a way to verify again. */
+function RecentMfa() {
+  const mfa = useLoad(() => api.get<MfaRules>("/me/mfa-rules"));
+  const me = useLoad(() => api.get<Me>("/me"));
+  const [code, setCode] = useState("");
+  const [err, setErr] = useState<string | null>(null);
+  const [done, setDone] = useState(false);
+  const run = act(setErr, () => {
+    setCode("");
+    setDone(true);
+    mfa.reload();
+  });
+  const rules = mfa.data?.rules ?? [];
+  if (rules.length === 0) return null;
+  const closed = rules.some((r) => r.open_until == null);
+  return (
+    <div className="card">
+      <h2>Access that needs recent MFA</h2>
+      <p className="muted small">
+        {mfa.data?.mfa_at ? <>You last verified {when(mfa.data.mfa_at)}.</> : <>You have not verified yet.</>} Verify again to reopen access
+        that has lapsed; it reaches your devices within seconds.
+      </p>
+      <Err msg={mfa.error ?? err} />
+      {done && !err && <div className="ok">Verified. Your access is open again.</div>}
+      <table>
+        <thead><tr><th>Access</th><th>To</th><th>Needs MFA within</th><th>State</th></tr></thead>
+        <tbody>
+          {rules.map((r) => (
+            <tr key={r.id}>
+              <td>{r.name}{r.requestable && <div className="muted small">also needs an approved request</div>}</td>
+              <td>{r.dst.join(", ")} <span className="muted small">{r.ports.join(", ")}</span></td>
+              <td>{minutesText(r.mfa_max_age_minutes)}</td>
+              <td>
+                {r.open_until != null ? (
+                  <><Badge kind="approved">open</Badge><div className="muted small">until {when(r.open_until)}</div></>
+                ) : (
+                  <Badge kind="revoked">verify again</Badge>
+                )}
+              </td>
+            </tr>
+          ))}
+        </tbody>
+      </table>
+      {me.data?.totp_enabled ? (
+        <form
+          className="row"
+          onSubmit={(e) => {
+            e.preventDefault();
+            setDone(false);
+            run(() => api.post("/me/totp/verify", { code }));
+          }}
+        >
+          <input
+            aria-label="authenticator code"
+            inputMode="numeric"
+            autoComplete="one-time-code"
+            maxLength={6}
+            placeholder="123456"
+            value={code}
+            onChange={(e) => setCode(e.target.value.replace(/\D/g, ""))}
+          />
+          <button disabled={code.length !== 6}>{closed ? "Verify and reopen" : "Verify now"}</button>
+        </form>
+      ) : (
+        <p className="muted small">Sign out and sign in again with your passkey or single sign-on to verify.</p>
+      )}
+    </div>
   );
 }

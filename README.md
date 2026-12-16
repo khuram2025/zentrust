@@ -54,7 +54,9 @@ Added in Phase 2:
   remediation rules. Administrators can quarantine by hand too. Results are
   reported by the client over its authenticated control channel: they show
   what the device says about itself, so a fully compromised device can lie
-  (see the threat model).
+  (see the threat model) Two kinds are judged by the controller
+  instead and cannot be faked by the device: the network its connection
+  comes from, and attributes an EDR or MDM server reports through the API.
 - **Isolation rules** that block all traffic between sets of devices and win
   over every allow rule.
 - **Gateways.** `zt-node up --advertise-route 10.20.0.0/16` offers a network;
@@ -87,6 +89,10 @@ Added in Phase 3:
   ChaCha20-Poly1305), daily on a timer, and a warm standby with PostgreSQL
   streaming replication and keepalived
   ([runbook](docs/operations/backup-and-standby.md)).
+- **Monitoring.** Prometheus metrics at `/metrics` on the admin listener,
+  read with an auditor API token: devices, connections, quarantines,
+  policy recomputes, sign-in failures, expiring tokens
+  ([monitoring](docs/operations/monitoring.md)).
 - **Local control socket.** `zt-node status` asks the running client over a
   socket limited to root and the `zentrust-users` group (a local-only named
   pipe on Windows).
@@ -128,8 +134,7 @@ Planned but not built yet; see [the lab report](docs/lab/README.md#remaining):
 
 - Router port mapping (UPnP, NAT-PMP, PCP) to get more direct paths.
 - Posture checks for screen lock, Secure Boot and TPM presence, Windows
-  registry values, domain or MDM membership, device certificates; and
-  "MFA within the last N hours" per rule.
+  registry values, domain or MDM membership, device certificates.
 - Directory sync (SCIM or LDAP), two-person approval for sensitive changes.
 - LAN lockdown and the kill switch on Windows and macOS, and turning them on
   from the appliance (Linux client flags only today).

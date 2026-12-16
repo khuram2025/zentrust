@@ -1,6 +1,6 @@
 [package]
 name = "zt-winsys"
-description = "The one ZenTrust crate allowed unsafe code: small, reviewed wrappers over Windows APIs (service control, CNG key storage, routes and socket options)"
+description = "The one ZenTrust crate allowed unsafe code: small, reviewed wrappers over Windows APIs (service control, CNG key storage, routes, socket options, pipe security)"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -9,14 +9,21 @@ publish.workspace = true
 
 [target.'cfg(windows)'.dependencies]
 thiserror.workspace = true
-tokio = { workspace = true, features = ["sync"] }
+tokio = { workspace = true, features = ["sync", "net"] }
 windows-service = "0.8"
 windows-sys = { version = "0.61", features = [
     "Win32_Foundation",
     "Win32_NetworkManagement_IpHelper",
     "Win32_NetworkManagement_Ndis",
+    "Win32_NetworkManagement_WindowsFilteringPlatform",
     "Win32_Networking_WinSock",
+    "Win32_Security",
+    "Win32_Security_Authorization",
     "Win32_Security_Cryptography",
+    "Win32_Storage_FileSystem",
+    "Win32_System_Pipes",
+    "Win32_System_Rpc",
+    "Win32_System_Threading",
 ] }
 
 # Not the workspace lints: unsafe is allowed here, and only here (ADR 0008).

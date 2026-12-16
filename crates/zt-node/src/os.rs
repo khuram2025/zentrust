@@ -306,7 +306,7 @@ fn set_exit_windows(tun: &str, on: bool) -> bool {
 }
 
 /// The `ip` commands that send internet traffic into the tunnel (Linux):
-/// the rules of [`exit_rule_commands`], a default route into the tunnel in
+/// the exit routing rules, a default route into the tunnel in
 /// the exit table, and an unreachable IPv6 default there, so IPv6 internet
 /// traffic is refused rather than leaked around the exit gateway.
 pub fn exit_commands(tun: &str, on: bool) -> Vec<Vec<String>> {
