@@ -10,7 +10,9 @@ set -euo pipefail
 cmd=${1:?start or stop} dir=${2:?directory}
 case $cmd in
 stop)
-  [[ -f $dir/slapd.pid ]] && kill "$(cat "$dir/slapd.pid")" 2>/dev/null || true
+  if [[ -f $dir/slapd.pid ]]; then
+    kill "$(cat "$dir/slapd.pid")" 2>/dev/null || true
+  fi
   exit 0
   ;;
 start) ;;
