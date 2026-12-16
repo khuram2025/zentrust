@@ -15,6 +15,7 @@ The MSI must be installed with ZT_SERVICE_ARGS="--tpm software up
 """
 
 import json
+import re
 import os
 import secrets
 import subprocess
@@ -304,7 +305,7 @@ def linux_side():
 export DEBIAN_FRONTEND=noninteractive
 apt-get update -q >/dev/null || echo 'some indexes failed'
 mkdir -p /tmp/debs; cp '{debs}'/*.deb /tmp/debs/
-apt-get install -y -q postgresql nftables iproute2 iputils-ping python3 /tmp/debs/zentrust-controller_*.deb /tmp/debs/zentrust-node_*.deb >/tmp/apt.log 2>&1 || {{ tail -5 /tmp/apt.log >&2; exit 1; }}
+apt-get install -y -q postgresql nftables iproute2 iputils-ping python3 tcpdump /tmp/debs/zentrust-controller_*.deb /tmp/debs/zentrust-node_*.deb >/tmp/apt.log 2>&1 || {{ tail -5 /tmp/apt.log >&2; exit 1; }}
 systemctl stop zentrust-node zentrust-controller 2>/dev/null || true
 service postgresql start >/dev/null
 for i in $(seq 30); do runuser -u postgres -- pg_isready -q && break; sleep 1; done
@@ -335,6 +336,9 @@ ip saddr 10.9.0.0/24 ip daddr {{ {', '.join(other)} }} drop
 }}
 }}
 NFT""")
+    # lab diagnostics: every packet of the console port, headers only, so a
+    # lost answer shows who closed the connection (kept to the first steps)
+    spawn("pcap", "exec tcpdump -i any -nn -U -s 96 -w /root/console.pcap tcp port 9443\n")
     start_controller()
     pw = secrets.token_hex(16)
     with open(A.PW_FILE, "w") as f:
@@ -550,7 +554,14 @@ def diagnose():
         out["oidc_info_now"] = A.Api().call("GET", "/api/oidc/info")[0]
     except OSError as e:
         out["oidc_info_now"] = f"no answer: {e}"
-    A.log("   diagnosis: " + json.dumps(out, indent=1))
+    out["console_sockets"] = wsl("ss -tnoi state all '( sport = :9443 )'", check=False).stdout.strip()[-1500:]
+    # the server ends an idle connection after 15 s and logs it at debug
+    time.sleep(20)
+    if "controller" in PROCS:
+        out["controller_log_20s_later"] = log_tail("controller", 1500)
+    out["console_packets"] = wsl("tcpdump -nn -tttt -r /root/console.pcap 2>/dev/null | tail -60", check=False).stdout.strip()
+    for k, v in out.items():
+        A.log(f"   diagnosis, {k}:\n" + re.sub(r"\x1b\[[0-9;]*m", "", str(v)))
 
 
 def main():
