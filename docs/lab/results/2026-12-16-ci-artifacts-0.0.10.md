@@ -52,9 +52,6 @@ Rollback across the migrations, all three with `appliance/rollback.sh`:
 | 0.0.4 | `zentrust-db_0.0.4_schema6_…` | schema 11 to 6: database restored, same identity | 24.6 s |
 | 0.0.1 | `zentrust-db_0.0.1_schema6_…` | schema 11 to 6: database restored, same identity | 23.6 s |
 
-The run from 0.0.6 is the first in which the BASE package itself kept the
-dump (0.0.6's own preinst ran during the forward-again step).
-
 ## Pilot
 
 No pilot change is proposed. The staged pilot route (0.0.1 to 0.0.3 or
