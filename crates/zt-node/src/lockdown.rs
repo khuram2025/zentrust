@@ -126,7 +126,7 @@ pub fn lan_on(tun: &str, udp_port: u16) -> bool {
         return crate::winlock::lan_on(tun);
     }
     if !cfg!(target_os = "linux") {
-        warn!("LAN lockdown is only supported on Linux so far");
+        warn!("LAN lockdown is only supported on Linux and Windows");
         return false;
     }
     match nft(&lan_ruleset(tun, udp_port)) {
@@ -302,7 +302,7 @@ pub fn apply(state_dir: &Path, old: Option<&KillSwitch>, new: &KillSwitch) -> bo
         return ok;
     }
     if !cfg!(target_os = "linux") {
-        warn!("the kill switch is only supported on Linux so far");
+        warn!("the kill switch is only supported on Linux and Windows");
         return false;
     }
     let mut ok = true;
