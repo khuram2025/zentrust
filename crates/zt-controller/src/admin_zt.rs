@@ -877,6 +877,60 @@ fn check_client_kind(c: &PostureRow) -> ApiResult<CheckKind> {
                 return Err(ApiError::bad("the expected data is too long"));
             }
         }
+        CheckKind::DeviceCertificate {
+            ca_pem,
+            path,
+            key_path,
+        } => {
+            use rustls::pki_types::{CertificateDer, pem::PemObject};
+            let cas: Vec<_> = CertificateDer::pem_slice_iter(ca_pem.as_bytes()).collect();
+            if ca_pem.len() > 64 * 1024
+                || cas.is_empty()
+                || cas.len() > 16
+                || cas.iter().any(|c| {
+                    c.as_ref()
+                        .map_or(true, |c| webpki::anchor_from_trusted_cert(c).is_err())
+                })
+            {
+                return Err(ApiError::bad(
+                    "give the issuing CA as 1 to 16 PEM certificates (BEGIN CERTIFICATE)",
+                ));
+            }
+            // Windows reads the machine store; elsewhere the client reads files
+            let files = c.platforms.is_empty() || c.platforms.iter().any(|p| p != "windows");
+            if files && path.is_none() {
+                return Err(ApiError::bad(
+                    "give the certificate path for Linux and macOS, or set platforms to windows",
+                ));
+            }
+            let abs = |p: &str| {
+                p.starts_with('/') && p.len() <= 1024 && !p.chars().any(|c| c.is_control())
+            };
+            if path.as_deref().is_some_and(|p| !abs(p))
+                || key_path.as_deref().is_some_and(|p| !abs(p))
+            {
+                return Err(ApiError::bad("certificate and key paths must be absolute"));
+            }
+        }
+        CheckKind::Mdm { provider } => {
+            // Linux has no common MDM enrolment to read
+            if c.platforms.is_empty() || c.platforms.iter().any(|p| p != "windows" && p != "macos")
+            {
+                return Err(ApiError::bad(
+                    "MDM enrolment checks run on Windows and macOS: set platforms to windows, macos or both",
+                ));
+            }
+            if let Some(p) = provider {
+                if c.platforms != ["windows"] {
+                    return Err(ApiError::bad(
+                        "only Windows reports the MDM provider: set platforms to windows, or leave the provider out",
+                    ));
+                }
+                if p.trim().is_empty() || p.len() > 128 || p.chars().any(|c| c.is_control()) {
+                    return Err(ApiError::bad("give a provider name such as MS DM Server"));
+                }
+            }
+        }
         CheckKind::Unsupported => {
             return Err(ApiError::bad("check spec: unknown kind"));
         }

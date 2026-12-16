@@ -160,6 +160,34 @@ pub enum CheckKind {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         equals: Option<String>,
     },
+    /// A certificate issued by the organisation's certificate authority is
+    /// installed for the device, valid now, with its private key. Windows
+    /// looks in the machine's personal store (`LocalMachine\My`); Linux and
+    /// macOS read the file at `path`. Clients from 0.0.13.
+    DeviceCertificate {
+        /// The issuing CA certificates, PEM. The device certificate must
+        /// chain to one of them; an intermediate CA is enough.
+        ca_pem: String,
+        /// Linux and macOS: the device certificate, PEM (any intermediate
+        /// certificates may follow it in the same file).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        path: Option<String>,
+        /// Linux and macOS: the certificate's private key, PEM (PKCS #8, or
+        /// PKCS #1 for RSA). When given, the key must match the
+        /// certificate; otherwise only the certificate is checked.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        key_path: Option<String>,
+    },
+    /// The device is enrolled in mobile device management. Windows (the
+    /// enrolments under `HKLM\SOFTWARE\Microsoft\Enrollments`) and macOS
+    /// (`profiles status`). Clients from 0.0.13.
+    Mdm {
+        /// Text the enrolment's provider must contain, compared without
+        /// case, such as `MS DM Server` (Intune). Windows only. Any
+        /// provider when absent.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        provider: Option<String>,
+    },
     /// A kind this build does not know, from a newer controller. It cannot
     /// pass. Administrators cannot create it.
     #[serde(other)]
@@ -184,6 +212,7 @@ impl CheckKind {
             | CheckKind::Domain { .. }
             | CheckKind::Registry { .. }
             | CheckKind::Unsupported => "0.0.4",
+            CheckKind::DeviceCertificate { .. } | CheckKind::Mdm { .. } => "0.0.13",
         }
     }
 
@@ -201,6 +230,8 @@ impl CheckKind {
             CheckKind::Tpm => "tpm",
             CheckKind::Domain { .. } => "domain",
             CheckKind::Registry { .. } => "registry",
+            CheckKind::DeviceCertificate { .. } => "device_certificate",
+            CheckKind::Mdm { .. } => "mdm",
             CheckKind::Unsupported => "unsupported",
         }
     }
@@ -825,6 +856,35 @@ mod tests {
         assert_eq!(spec["kind"], "registry");
         assert_eq!(serde_json::from_value::<CheckKind>(spec).unwrap(), reg);
         assert_eq!(CheckKind::Firewall.min_client_version(), "0.0.1");
+    }
+
+    #[test]
+    fn device_certificate_and_mdm_kinds() {
+        let cert: CheckKind = serde_json::from_str(
+            r#"{"kind":"device_certificate","ca_pem":"-----BEGIN CERTIFICATE-----"}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            cert,
+            CheckKind::DeviceCertificate {
+                ca_pem: "-----BEGIN CERTIFICATE-----".into(),
+                path: None,
+                key_path: None,
+            }
+        );
+        let mdm: CheckKind = serde_json::from_str(r#"{"kind":"mdm"}"#).unwrap();
+        assert_eq!(mdm, CheckKind::Mdm { provider: None });
+        for k in [cert, mdm] {
+            assert_eq!(k.min_client_version(), "0.0.13");
+            let spec = serde_json::to_value(&k).unwrap();
+            assert_eq!(spec["kind"], k.name());
+            // unset fields stay out of the map
+            assert_eq!(
+                spec.as_object().unwrap().len(),
+                1 + usize::from(k.name() != "mdm")
+            );
+            assert_eq!(serde_json::from_value::<CheckKind>(spec).unwrap(), k);
+        }
     }
 
     #[test]

@@ -322,8 +322,22 @@ Clients from 0.0.4 also run:
 | `domain` | optional `domain` | Active Directory (`Win32_ComputerSystem`) or Entra ID (`dsregcmd`, tenant name) | `realm list`, else `domains` in sssd.conf | `dsconfigad -show` |
 | `registry` | `key` under HKLM, `value`, optional `equals` | `reg query`; DWORD and QWORD compare as numbers, text without case | not run | not run |
 
+Clients from 0.0.13 also run:
+
+| Kind | Fields | Windows | Linux | macOS |
+| --- | --- | --- | --- | --- |
+| `device_certificate` | `ca_pem`; `path` and optional `key_path` for Linux and macOS | a certificate in `LocalMachine\My` with its private key, chaining to `ca_pem` (intermediates from `LocalMachine\CA`) | the certificate at `path` (intermediates may follow it), chaining to `ca_pem`; with `key_path`, the key must sign what the certificate verifies | as Linux |
+| `mdm` | optional `provider` (Windows) | a GUID subkey of `HKLM\SOFTWARE\Microsoft\Enrollments` with `EnrollmentState` 1 and a `ProviderID` containing `provider` (Intune is `MS DM Server`) | not run | `profiles status -type enrollment` says `MDM enrollment: Yes` |
+
+A device certificate passes when it is valid now, chains to one of the CA
+certificates in `ca_pem` (an intermediate CA is enough) and allows client
+authentication (or names no extended key usage). It is checked by
+`rustls-webpki`; revocation is not checked.
+
 The administrator API refuses `secure_boot` and `tpm` unless the platforms
-are Windows, Linux or both, and `registry` unless they are just Windows, so
+are Windows, Linux or both, `registry` unless they are just Windows, `mdm`
+unless they are Windows, macOS or both (just Windows with a `provider`),
+and `device_certificate` without a `path` unless they are just Windows, so
 such a check never lands on a device that cannot run it.
 
 A map must only hold kinds the client knows: clients before 0.0.4 fail to
