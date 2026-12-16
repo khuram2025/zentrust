@@ -379,7 +379,7 @@ async fn info(State(app): State<Arc<App>>) -> ApiResult<Json<Value>> {
     }))
 }
 
-fn redirect(to: &str, cookie: Option<String>) -> Response {
+pub(crate) fn redirect(to: &str, cookie: Option<String>) -> Response {
     let mut r = (StatusCode::FOUND, [(header::LOCATION, to.to_string())]).into_response();
     if let Some(c) = cookie
         && let Ok(v) = HeaderValue::from_str(&c)
@@ -389,7 +389,7 @@ fn redirect(to: &str, cookie: Option<String>) -> Response {
     r
 }
 
-fn fail(why: &str) -> Response {
+pub(crate) fn fail(why: &str) -> Response {
     redirect(&format!("/?sso_error={}", httpc::query_encode(why)), None)
 }
 
@@ -580,43 +580,88 @@ async fn finish(app: &App, headers: &HeaderMap, q: CallbackQuery, from: &str) ->
     let username = claims[cfg.username_claim.as_str()]
         .as_str()
         .ok_or_else(|| anyhow!("the token has no {} claim", cfg.username_claim))?
-        .to_ascii_lowercase();
+        .to_string();
+    let groups = cfg.groups_claim.as_ref().and_then(|gc| {
+        claims[gc.as_str()].as_array().map(|a| {
+            a.iter()
+                .filter_map(|g| g.as_str())
+                .map(String::from)
+                .collect()
+        })
+    });
+    sign_in(
+        app,
+        Identity {
+            issuer: &cfg.issuer,
+            subject: &sub,
+            username,
+            display_name: claims["name"].as_str().unwrap_or("").to_string(),
+            groups,
+            mfa_ok: cfg.trust_idp_mfa || amr_is_mfa(&claims["amr"]),
+            auto_create: cfg.auto_create,
+            via: "sso",
+        },
+        from,
+    )
+    .await
+}
+
+/// Who the identity provider (OIDC or SAML) says signed in.
+pub(crate) struct Identity<'a> {
+    /// The provider: OIDC issuer or SAML entity ID.
+    pub issuer: &'a str,
+    /// The person's stable identifier there.
+    pub subject: &'a str,
+    pub username: String,
+    pub display_name: String,
+    /// Group names, when the provider sends them.
+    pub groups: Option<Vec<String>>,
+    pub mfa_ok: bool,
+    pub auto_create: bool,
+    /// Session method recorded in the audit log.
+    pub via: &'a str,
+}
+
+/// Finds (or creates) the user an identity provider vouched for, syncs
+/// groups and opens a session; returns the Set-Cookie value.
+pub(crate) async fn sign_in(app: &App, id: Identity<'_>, from: &str) -> Result<String> {
+    let t = now();
+    let username = id.username.to_ascii_lowercase();
+    let (issuer, sub) = (id.issuer, id.subject);
+    if sub.is_empty() {
+        bail!("the identity provider sent no subject");
+    }
     // The provider's subject identifies the person; the username claim only
     // finds the account the first time. A user already linked to this
     // subject signs in as that user even if the claim changed.
     let linked: Option<uuid::Uuid> =
         sqlx::query_scalar("SELECT id FROM users WHERE oidc_issuer = $1 AND oidc_subject = $2")
-            .bind(&cfg.issuer)
-            .bind(&sub)
+            .bind(issuer)
+            .bind(sub)
             .fetch_optional(&app.db)
             .await?;
     let user = match linked {
-        Some(id) => db::user(&app.db, id)
+        Some(uid) => db::user(&app.db, uid)
             .await?
             .ok_or_else(|| anyhow!("user vanished"))?,
         None => match db::user_by_name(&app.db, &username).await? {
             Some(u) => {
-                link(app, &u, &cfg.issuer, &sub).await?;
+                link(app, &u, issuer, sub).await?;
                 u
             }
-            None if cfg.auto_create => {
+            None if id.auto_create => {
                 if !crate::admin_api::valid_username_pub(&username) {
                     bail!("{username:?} is not a valid ZenTrust username");
                 }
-                let id = uuid::Uuid::new_v4();
-                let display = claims["name"]
-                    .as_str()
-                    .unwrap_or("")
-                    .chars()
-                    .take(64)
-                    .collect::<String>();
+                let uid = uuid::Uuid::new_v4();
+                let display = id.display_name.chars().take(64).collect::<String>();
                 sqlx::query("INSERT INTO users (id, username, display_name, created_at, oidc_issuer, oidc_subject) VALUES ($1, $2, $3, $4, $5, $6)")
-                    .bind(id)
+                    .bind(uid)
                     .bind(&username)
                     .bind(display.trim())
                     .bind(t)
-                    .bind(&cfg.issuer)
-                    .bind(&sub)
+                    .bind(issuer)
+                    .bind(sub)
                     .execute(&app.db)
                     .await?;
                 audit::record(
@@ -624,10 +669,10 @@ async fn finish(app: &App, headers: &HeaderMap, q: CallbackQuery, from: &str) ->
                     &Actor::System,
                     "user.create",
                     &username,
-                    json!({ "via": "sso" }),
+                    json!({ "via": id.via }),
                 )
                 .await?;
-                db::user(&app.db, id)
+                db::user(&app.db, uid)
                     .await?
                     .ok_or_else(|| anyhow!("user vanished"))?
             }
@@ -637,14 +682,7 @@ async fn finish(app: &App, headers: &HeaderMap, q: CallbackQuery, from: &str) ->
     if user.disabled {
         bail!("this account is disabled");
     }
-    if let Some(gc) = &cfg.groups_claim
-        && let Some(groups) = claims[gc.as_str()].as_array()
-    {
-        let names: Vec<String> = groups
-            .iter()
-            .filter_map(|g| g.as_str())
-            .map(String::from)
-            .collect();
+    if let Some(names) = &id.groups {
         let mut tx = app.db.begin().await?;
         // groups SCIM or LDAP manage take their members from the directory
         sqlx::query(
@@ -659,14 +697,13 @@ async fn finish(app: &App, headers: &HeaderMap, q: CallbackQuery, from: &str) ->
              WHERE name = ANY($2) AND NOT scim AND ldap_id IS NULL",
         )
         .bind(user.id)
-        .bind(&names)
+        .bind(names)
         .execute(&mut *tx)
         .await?;
         tx.commit().await?;
         app.hub.mark_dirty();
     }
-    let mfa_ok = cfg.trust_idp_mfa || amr_is_mfa(&claims["amr"]);
-    start_session(app, &user, mfa_ok, from, "sso")
+    start_session(app, &user, id.mfa_ok, from, id.via)
         .await
         .map_err(|e| anyhow!("{}", e.message))
 }

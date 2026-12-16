@@ -285,6 +285,20 @@ export interface OidcConfig {
   label: string;
 }
 
+export interface SamlConfig {
+  idp_entity_id: string;
+  idp_sso_url: string;
+  idp_certificate: string;
+  sp_entity_id: string;
+  acs_url: string;
+  username_attribute: string | null;
+  display_name_attribute: string | null;
+  groups_attribute: string | null;
+  auto_create: boolean;
+  trust_idp_mfa: boolean;
+  label: string;
+}
+
 export interface Settings {
   require_device_approval: boolean;
   require_mfa_for_enrolment: boolean;
@@ -298,6 +312,7 @@ export interface Settings {
   siem: SiemConfig | null;
   oidc: OidcConfig | null;
   ldap: LdapConfig | null;
+  saml: SamlConfig | null;
   console_url: string;
   two_person_approval: boolean;
   lockdown_lan: string[];

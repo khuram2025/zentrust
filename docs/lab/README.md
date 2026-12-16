@@ -174,9 +174,10 @@ See [the runbook](vmware-pilot.md). Results are added here after the pilot.
 
 Engineering gaps against the plan (in scope, not built yet):
 
-- Identity: SAML sign-in, custom admin roles. (OIDC, passkeys, SCIM 2.0
+- Identity: custom admin roles. (OIDC and SAML sign-in, passkeys, SCIM 2.0
   provisioning, LDAP or Active Directory sync, recent-MFA rules and
-  two-person approval are done; see docs/operations/directory-sync.md.)
+  two-person approval are done; see docs/operations/single-sign-on.md and
+  docs/operations/directory-sync.md.)
 - macOS: exit gateway, LAN lockdown and kill switch. (Router port mapping
   is done in 0.0.5; LAN lockdown, kill switch and exit gateways on Linux and
   Windows, also when the appliance requires them, by 0.0.11.)

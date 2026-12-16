@@ -425,6 +425,8 @@ pub struct Settings {
     pub oidc: Option<crate::oidc::OidcConfig>,
     /// Directory sync from LDAP or Active Directory (ADR 0011).
     pub ldap: Option<crate::ldap::LdapConfig>,
+    /// SAML 2.0 single sign-on to the console (ADR 0012).
+    pub saml: Option<crate::saml::SamlConfig>,
     /// The console's address as browsers use it, such as
     /// `https://zentrust.example.com:9443`. Passkeys are bound to its host
     /// name. Empty: the host each browser connects to.
@@ -454,6 +456,7 @@ impl Default for Settings {
             siem: None,
             oidc: None,
             ldap: None,
+            saml: None,
             console_url: String::new(),
             two_person_approval: false,
             lockdown_lan: Vec::new(),

@@ -146,10 +146,14 @@ const PIN = process.env.PIN;
 
   // settings
   await nav('Settings');
-  await p.check('label:has-text("Let people sign in") input');
+  await p.check('label:has-text("through your identity provider") input');
   await p.fill('label:has-text("Issuer URL") input','https://login.example.com/realms/corp');
   await p.fill('label:has-text("Client ID") input','zentrust-console');
   await p.fill('label:has-text("Client secret") input','s3cret-value');
+  await p.check('label:has-text("through a SAML identity provider") input');
+  await p.fill('label:has-text("Provider entity ID") input','https://sts.example.com/adfs/services/trust');
+  await p.fill('label:has-text("Provider single sign-on URL") input','https://sts.example.com/adfs/ls/');
+  await p.fill('label:has-text("Provider signing certificate") textarea', require('fs').readFileSync(require('path').join(__dirname, '../../crates/zt-controller/src/testdata/saml/idp-rsa.crt'), 'utf8'));
   await p.check('label:has-text("Send the audit trail") input');
   await p.fill('label:has-text("Collector host") input','127.0.0.1');
   await p.uncheck('label:has-text("Use TLS") input');
@@ -167,6 +171,7 @@ const PIN = process.env.PIN;
   await p.screenshot({path:S('08-passkeys')});
   await p.click('button:has-text("Sign out")');
   await p.waitForSelector('text=Sign in with a passkey');
+  await p.waitForSelector('text=Sign in with SAML');
   await p.screenshot({path:S('09-login-sso')});
   await p.click('button:has-text("Sign in with a passkey")');
   await p.waitForSelector('button.nav:has-text("Device health")');

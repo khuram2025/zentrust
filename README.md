@@ -132,9 +132,8 @@ Added after Phase 4:
 
 Planned but not built yet; see [the lab report](docs/lab/README.md#remaining):
 
-- SAML sign-in (OIDC sign-in, SCIM provisioning and LDAP or Active
-  Directory sync are done).
-- Custom admin roles (the five fixed roles are done).
+- Custom admin roles (the five fixed roles are done; OIDC and SAML sign-in,
+  SCIM provisioning and LDAP or Active Directory sync are done).
 - Exit gateways, LAN lockdown and the kill switch on macOS (done on Linux
   and Windows, including when the appliance requires them).
 - Mobile clients (deferred by decision until after the first release).

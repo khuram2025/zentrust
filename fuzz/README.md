@@ -12,6 +12,7 @@ that reads bytes ZenTrust does not control. Threat model T13.
 | `control_messages` | control channel, enrolment, network map, update manifest and network lock JSON, version strings | the controller, the device |
 | `webauthn` | CBOR, authenticator data and whole passkey assertions | browsers |
 | `id_token` | ID tokens and key sets | the identity provider, the network path to it |
+| `saml_response` | the XML reader, exclusive canonicalization and whole SAML responses | browsers (posted to the ACS) |
 | `policy_text` | prefixes, ports and selectors | administrators and API tokens |
 
 Each target also checks a property, not only "no panic": nothing made of
