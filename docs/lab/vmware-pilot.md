@@ -112,6 +112,21 @@ ssh -N -L 9443:127.0.0.1:9443 <guest>
 Open `https://127.0.0.1:9443`, accept the self-signed certificate (lab), sign
 in as `admin`, and set up TOTP when asked: nothing else is allowed before MFA.
 
+### 4a. Fewer codes to type, without turning MFA off
+
+Every console session needs a second factor. The controller has no setting
+that turns this off, and none should be added for the pilot: it would apply
+to every build and every user. These supported options make sign-in
+quicker, and each can be undone:
+
+| Option | How | Undo |
+| --- | --- | --- |
+| Passkey (Windows Hello PIN, fingerprint or face). It counts as both factors, so there is no password and no code. | Browsers refuse passkeys on an IP address or with a certificate warning. So first, on the PC only: add a hosts entry for the certificate's name (`zentrust.lab`) pointing at the guest, and trust the controller's certificate for the current user. Open `https://zentrust.lab:9443`, sign in once with password and code, then go to **Sign-in and passkeys** and add a passkey. Next time, choose **Sign in with a passkey**. | Remove the passkey on the same page. Delete the hosts entry and the trusted certificate. |
+| Longer sessions | **Settings**, session limits: idle time up to 24 hours (default 30 minutes), session length up to 7 days (default 12 hours). Sign in once a day with the code. | Set both back to 30 minutes and 12 hours. |
+| API token for scripted read-only checks | **API tokens**, role `auditor`, expiry 1 day. Use it with `Authorization: Bearer`. Keep it on the PC only. | Revoke the token; it also expires by itself. |
+
+None of these touches the owner account, the authenticator or LDAP/SAML (both stay off).
+
 ## 5. Pilot checks
 
 | # | Check | How | Expected |
@@ -175,6 +190,59 @@ package keeps before an upgrade: see
 `docs/operations/backup-and-standby.md`, "Upgrades and rollback". The
 pilot does not move past 0.0.4 until that has passed the lab upgrade check.
 
+## 5b. Three clients on 0.0.17: enrolment and direct-path proof
+
+Prerequisite: the guest runs controller 0.0.17. All clients use the 0.0.17
+client files from the same CI run as the controller (check their SHA-256
+first). The example uses `pilot-win` (Windows), `pilot-lnx1` and `pilot-lnx2`
+(Linux). Each is a dedicated VM with a fresh snapshot. Setup keys and the pin
+stay on the PC and are typed into the VMs. They are never pasted into chat
+or tickets.
+
+**Console (owner):**
+1. **Overview:** copy the enrol command. It holds the device address and
+   the controller's key pin.
+2. **Setup keys:** create `pilot` with tag `pilot`, reusable, expiring in
+   24 hours. It is shown once. Revoke it when all three clients have
+   joined.
+3. **Rules:** with no rule, nothing may talk (default deny). Add
+   `pilot mesh`, from `tag:pilot` to `tag:pilot`, ports `icmp`. Add
+   `tcp:22` or `tcp:3389` later if needed.
+
+**Each client:**
+- **Linux:** `sudo apt install ./zentrust-node_0.0.17_amd64.deb`, then
+  `sudo zt-node enrol --controller <device address> --pin <pin> --setup-key <key> --name pilot-lnx1`,
+  then `sudo systemctl enable --now zentrust-node`.
+- **Windows:** in an elevated prompt, install the MSI.
+  - Without a virtual TPM: `msiexec /i zentrust-node.msi ZT_SERVICE_ARGS="up --windows-service"`.
+  - Then `zt-node enrol ... --name pilot-win`. Add `--tpm platform` before
+    `enrol` when the VM has a TPM.
+- **Then:** `zt-node status --text` must say `up`. Linux users outside
+  `zentrust-users` need `sudo`.
+
+**Direct-path proof, for every pair, from both ends:**
+
+| # | On | Do | Expected |
+| --- | --- | --- | --- |
+| M1 | each client | `zt-node peers` | The other two are listed. `PATH` is `direct <address:port>`, not `relay`. `PQ` is `yes`. |
+| M2 | each client | `ping` each peer's `ADDRESS` (100.64.x.x), 10 times | No loss. |
+| M3 | each client | `zt-node peers` again | `SENT` and `RECEIVED` grew for both peers. |
+| M4 | one client | Restart it: `sudo systemctl restart zentrust-node` on Linux; `Restart-Service ZenTrust` on Windows | Pings resume within about 10 s; the peers show `direct` again. |
+| M5 | console | Disable the `pilot mesh` rule | Within seconds, pings fail and `zt-node peers` says no peers. Enable the rule again: traffic returns. |
+| M6 | console | Revoke `pilot-lnx2` | The other two drop it within seconds; its own status says `revoked`. Re-enrol it with a new key afterwards. |
+
+How to read `PATH`:
+- `direct 10.x.x.x:port` (a LAN address) is expected when the VMs share a
+  network.
+- `direct <public address>:port` means the path crosses NAT.
+- `relay` means traffic flows through the guest. It is correct behind a
+  hard NAT, or when UDP between the clients is blocked.
+- `relay` between two VMs on the same bridged LAN is a fault. Run
+  `zt-node netcheck` on both and keep its output, without addresses.
+
+The console does not show per-peer paths. The client is where to check
+them. On Windows, the tray icon also shows "N peers, M direct".
+
 ## 6. Rollback
 
 | Situation | Action |
@@ -200,5 +268,6 @@ apt purge zentrust-node`.
 - [ ] Default deny, allow, time limit, posture, quarantine, revocation, re-enrol
 - [ ] Upgrade to 0.0.3 (section 5a): appliance, Linux client, Windows client
 - [ ] Relay over TLS with UDP blocked on the Linux client (U6)
+- [ ] Three clients on 0.0.17 (section 5b): M1 to M6 on every pair, both ends
 - [ ] Results file written; no secrets or addresses in it
 - [ ] After the pilot: snapshot revert or clean removal decided
