@@ -299,6 +299,8 @@ struct MeResp {
     mfa_ok: bool,
     totp_enabled: bool,
     password_reset: bool,
+    /// When the user last completed MFA (Unix seconds).
+    mfa_at: Option<i64>,
 }
 
 fn me_of(u: &UserRow, mfa_ok: bool) -> MeResp {
@@ -310,6 +312,7 @@ fn me_of(u: &UserRow, mfa_ok: bool) -> MeResp {
         mfa_ok,
         totp_enabled: u.totp_secret.is_some(),
         password_reset: u.password_reset,
+        mfa_at: u.mfa_at,
     }
 }
 
@@ -353,6 +356,10 @@ pub(crate) async fn start_session(
     .bind(t + settings.session_max_secs)
     .execute(&app.db)
     .await?;
+    if mfa_ok {
+        db::record_mfa(&app.db, user.id).await?;
+        app.hub.mark_dirty();
+    }
     audit::record(
         &app.db,
         &Actor::User(user.username.clone()),
@@ -504,6 +511,8 @@ async fn totp_confirm(
         .bind(&s.token_hash)
         .execute(&app.db)
         .await?;
+    db::record_mfa(&app.db, s.user.id).await?;
+    app.hub.mark_dirty();
     audit::record(
         &app.db,
         &Actor::User(s.user.username.clone()),
@@ -550,6 +559,8 @@ async fn totp_verify(
         .bind(&s.token_hash)
         .execute(&app.db)
         .await?;
+    db::record_mfa(&app.db, s.user.id).await?;
+    app.hub.mark_dirty();
     audit::record(
         &app.db,
         &Actor::User(s.user.username.clone()),
@@ -794,6 +805,8 @@ struct UserView {
     totp_enabled: bool,
     locked: bool,
     created_at: i64,
+    /// When the user last completed MFA.
+    mfa_at: Option<i64>,
 }
 
 async fn list_users(State(app): State<Arc<App>>, s: Session) -> ApiResult<Json<Vec<UserView>>> {
@@ -827,6 +840,7 @@ async fn list_users(State(app): State<Arc<App>>, s: Session) -> ApiResult<Json<V
                 totp_enabled: u.totp_secret.is_some(),
                 locked: u.locked_until > t,
                 created_at: u.created_at,
+                mfa_at: u.mfa_at,
             })
             .collect(),
     ))

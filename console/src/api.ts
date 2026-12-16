@@ -41,6 +41,7 @@ export interface Me {
   mfa_ok: boolean;
   totp_enabled: boolean;
   password_reset: boolean;
+  mfa_at: number | null;
 }
 
 export interface Device {
@@ -116,6 +117,7 @@ export interface RuleBody {
   remediation: boolean;
   requestable: boolean;
   max_request_minutes: number;
+  mfa_max_age_minutes: number | null;
 }
 
 export interface Rule extends RuleBody {
@@ -166,6 +168,29 @@ export interface Requestable {
   ports: string[];
   max_minutes: number;
   status: Rule["status"];
+}
+
+export interface MfaRule {
+  id: string;
+  name: string;
+  dst: string[];
+  ports: string[];
+  mfa_max_age_minutes: number;
+  requestable: boolean;
+  status: Rule["status"];
+  open_until: number | null;
+}
+
+export interface MfaRules {
+  mfa_at: number | null;
+  rules: MfaRule[];
+}
+
+/** "90 min", "8 h" or "2 days". */
+export function minutesText(m: number): string {
+  if (m % 1440 === 0) return m === 1440 ? "1 day" : `${m / 1440} days`;
+  if (m % 60 === 0) return `${m / 60} h`;
+  return `${m} min`;
 }
 
 export interface Passkey {

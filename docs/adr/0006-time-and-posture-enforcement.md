@@ -33,6 +33,17 @@ working, and fail safe, while the controller is unreachable.
 4. **Quarantine is a policy state, not a separate mechanism.** A quarantined
    device takes part only in rules marked `remediation`; the same compiler
    and the same stateful filters enforce it.
+5. **Recent MFA is a time limit per user.** A rule may set
+   `mfa_max_age_minutes`. The controller records when each user last
+   completed MFA (console sign-in with TOTP or a user-verified passkey, SSO
+   whose MFA is trusted, a fresh TOTP code under *Request access*, or
+   enrolment with password and TOTP) and compiles such a rule into one
+   grant per user whose MFA is recent enough, limited to that user's
+   devices and ending when the MFA grows too old. That end travels to the
+   device as `until`, exactly like a schedule window, so an offline device
+   closes on time too. Devices without a user (tagged servers) never match.
+   Old clients need nothing new. Re-prompting on the device itself after
+   sleep or unlock needs a client UI and is left to the clients.
 
 ## Consequences
 

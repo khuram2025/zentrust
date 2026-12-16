@@ -11,7 +11,10 @@
 //! - a device passes the posture checks whose latest fresh result is a pass,
 //!   plus every check that does not apply to its platform;
 //! - a device is quarantined if an administrator said so or if it fails a
-//!   required check.
+//!   required check;
+//! - a rule that needs recent MFA becomes one copy per user whose last MFA
+//!   is recent enough, limited to that user's devices and ending when the
+//!   MFA grows too old. Devices without a user never satisfy it.
 
 use crate::db::{DeviceRow, PostureRow, Snapshot};
 use std::collections::{BTreeMap, BTreeSet};
@@ -146,7 +149,7 @@ fn earliest(a: Option<i64>, b: Option<i64>) -> Option<i64> {
 /// Builds the inputs for [`zt_policy::compile`].
 pub fn build(snap: &Snapshot, posture_interval: u64, online: &BTreeSet<Uuid>, now: i64) -> Inputs {
     let mut quarantine = BTreeMap::new();
-    let devices = snap
+    let devices: Vec<Device> = snap
         .devices
         .values()
         .map(|d| {
@@ -220,12 +223,43 @@ pub fn build(snap: &Snapshot, posture_interval: u64, online: &BTreeSet<Uuid>, no
             Some(Err(_)) => continue,
         }
         let base = row.to_policy();
+        // when the user's MFA stops being recent enough for this rule; None
+        // if it already has (or the user never did MFA)
+        let mfa_end = |user: Uuid| -> Option<i64> {
+            let age = i64::from(row.mfa_max_age_minutes?) * 60;
+            snap.mfa_at
+                .get(&user)
+                .map(|at| at + age)
+                .filter(|end| *end > now)
+        };
         if row.requestable {
             for g in snap.grants.iter().filter(|g| g.rule_id == row.id) {
-                next_change = earliest(next_change, Some(g.expires_at));
+                let mut end = Some(g.expires_at);
+                if row.mfa_max_age_minutes.is_some() {
+                    match mfa_end(g.user_id) {
+                        Some(m) => end = earliest(end, Some(m)),
+                        None => continue,
+                    }
+                }
+                next_change = earliest(next_change, end);
                 let mut r = base.clone();
                 r.for_user = Some(g.user_id);
-                r.until = earliest(until, Some(g.expires_at)).map(|t| t as u64);
+                r.until = earliest(until, end).map(|t| t as u64);
+                rules.push(r);
+            }
+        } else if row.mfa_max_age_minutes.is_some() {
+            // users with a device among the rule's sources
+            let users: BTreeSet<Uuid> = devices
+                .iter()
+                .filter(|d| base.src.iter().any(|s| s.matches(d)))
+                .filter_map(|d| d.user)
+                .collect();
+            for user in &users {
+                let Some(end) = mfa_end(*user) else { continue };
+                next_change = earliest(next_change, Some(end));
+                let mut r = base.clone();
+                r.for_user = Some(*user);
+                r.until = earliest(until, Some(end)).map(|t| t as u64);
                 rules.push(r);
             }
         } else {
@@ -347,6 +381,7 @@ mod tests {
             rules: vec![],
             posture: checks,
             grants: vec![],
+            mfa_at: BTreeMap::new(),
         }
     }
 

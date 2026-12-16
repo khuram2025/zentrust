@@ -139,6 +139,8 @@ pub async fn check_password(
                     .bind(step)
                     .execute(&app.db)
                     .await?;
+                db::record_mfa(&app.db, user.id).await?;
+                app.hub.mark_dirty();
                 mfa_ok = true;
             }
             None => good = false,

@@ -1,5 +1,5 @@
 // End-to-end walkthrough of the admin console in Chromium: sign-in and TOTP,
-// health checks, every kind of rule, just-in-time requests, settings, passkeys
+// health checks, every kind of rule, recent MFA, just-in-time requests, settings, passkeys
 // (virtual authenticator), enrolling a device by code, quarantine.
 // Run through run.sh, which starts a controller against a scratch database.
 const { chromium } = require('playwright');
@@ -94,6 +94,15 @@ const PIN = process.env.PIN;
   await p.click('button:has-text("Add rule")');
   await p.waitForSelector('td:has-text("Database on request")');
   await p.click('button:has-text("New rule")');
+  await p.fill('input[placeholder="Engineers to databases"]','Admin consoles with recent MFA');
+  await p.fill('input[placeholder="group:eng"]','*');
+  await p.fill('input[placeholder^="tag:db"]','tag:admin');
+  await p.fill('input[placeholder^="tcp:5432"]','tcp:443');
+  await p.check('label:has-text("Recent MFA") input');
+  await p.fill('label:has-text("MFA within (hours)") input','2');
+  await p.click('button:has-text("Add rule")');
+  await p.waitForSelector('td:has-text("MFA within 2 h")');
+  await p.click('button:has-text("New rule")');
   await p.fill('input[placeholder="Engineers to databases"]','Keep guests apart');
   await p.selectOption('label:has-text("Kind") select','isolate');
   await p.fill('input[placeholder="group:eng"]','tag:guest');
@@ -102,8 +111,15 @@ const PIN = process.env.PIN;
   await p.waitForSelector('td:has-text("Keep guests apart")');
   await p.screenshot({path:S('04-rules'), fullPage: true});
 
-  // just in time
+  // recent MFA: open after sign-in, and a fresh code renews it
   await nav('Request access');
+  await p.waitForSelector('h2:has-text("Access that needs recent MFA")');
+  await p.waitForSelector('tr:has-text("Admin consoles with recent MFA") .badge:has-text("open")');
+  await p.fill('input[aria-label="authenticator code"]', totp(secret, 1));
+  await p.click('button:has-text("Verify now")');
+  await p.waitForSelector('text=Verified. Your access is open again.');
+
+  // just in time
   await p.click('tr:has-text("Database on request") button:has-text("Request")');
   await p.fill('label:has-text("For how long") input','45');
   await p.fill('textarea','INC-1234: restore the reporting database');

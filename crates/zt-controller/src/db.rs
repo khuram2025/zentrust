@@ -74,6 +74,8 @@ pub struct UserRow {
     pub failed_logins: i32,
     pub locked_until: i64,
     pub created_at: i64,
+    /// When the user last completed MFA.
+    pub mfa_at: Option<i64>,
 }
 
 pub async fn connect(url: &str) -> anyhow::Result<PgPool> {
@@ -98,7 +100,7 @@ macro_rules! device_cols {
 #[macro_export]
 macro_rules! user_cols {
     () => {
-        "id, username, display_name, password_hash, password_reset, totp_secret, totp_pending, totp_last_step, admin_role, disabled, failed_logins, locked_until, created_at"
+        "id, username, display_name, password_hash, password_reset, totp_secret, totp_pending, totp_last_step, admin_role, disabled, failed_logins, locked_until, created_at, mfa_at"
     };
 }
 
@@ -174,13 +176,15 @@ pub struct RuleRow {
     pub remediation: bool,
     pub requestable: bool,
     pub max_request_minutes: i32,
+    /// Source users must have completed MFA within this many minutes.
+    pub mfa_max_age_minutes: Option<i32>,
 }
 
 /// Column list matching [`RuleRow`].
 #[macro_export]
 macro_rules! rule_cols {
     () => {
-        "id, name, enabled, position, src, dst, ports, action, schedule, valid_from, valid_until, require_posture, remediation, requestable, max_request_minutes"
+        "id, name, enabled, position, src, dst, ports, action, schedule, valid_from, valid_until, require_posture, remediation, requestable, max_request_minutes, mfa_max_age_minutes"
     };
 }
 
@@ -262,6 +266,8 @@ pub struct Snapshot {
     pub rules: Vec<RuleRow>,
     pub posture: Vec<PostureRow>,
     pub grants: Vec<ActiveGrant>,
+    /// When each user last completed MFA (Unix seconds).
+    pub mfa_at: BTreeMap<Uuid, i64>,
 }
 
 pub async fn snapshot(db: &PgPool) -> sqlx::Result<Snapshot> {
@@ -288,6 +294,10 @@ pub async fn snapshot(db: &PgPool) -> sqlx::Result<Snapshot> {
     .bind(now())
     .fetch_all(&mut *tx)
     .await?;
+    let mfa_at: Vec<(Uuid, i64)> =
+        sqlx::query_as("SELECT id, mfa_at FROM users WHERE mfa_at IS NOT NULL AND NOT disabled")
+            .fetch_all(&mut *tx)
+            .await?;
     tx.commit().await?;
     let mut groups_of: BTreeMap<Uuid, BTreeSet<String>> = BTreeMap::new();
     for (g, u) in members {
@@ -305,7 +315,19 @@ pub async fn snapshot(db: &PgPool) -> sqlx::Result<Snapshot> {
         rules,
         posture,
         grants,
+        mfa_at: mfa_at.into_iter().collect(),
     })
+}
+
+/// Records that the user has just completed MFA, so rules that need
+/// recent MFA open again for the user's devices.
+pub async fn record_mfa<'e, E: sqlx::PgExecutor<'e>>(db: E, user: Uuid) -> sqlx::Result<()> {
+    sqlx::query("UPDATE users SET mfa_at = $2 WHERE id = $1")
+        .bind(user)
+        .bind(now())
+        .execute(db)
+        .await?;
+    Ok(())
 }
 
 /// Picks the lowest free overlay address in `net`, skipping the network
