@@ -47,8 +47,17 @@ The launcher is no longer paused. It checks the VM identity, the rollback
 snapshot, the checksums and that no install has started, then runs the
 install step and the SSH confirmation below.
 
-- Its check-only mode passed on 16 December 2026: VM identity, rollback
-  snapshot and checksums. The install itself has not been run.
+```powershell
+& "<staged folder>\Start-ZenTrustLab.cmd" -CheckOnly   # checks only, changes nothing
+& "<staged folder>\Start-ZenTrustLab.cmd"              # the install; waits for a key first
+```
+
+- `-CheckOnly` passed through this launcher on 16 December 2026: VM
+  identity, rollback snapshot and checksums. The install itself has not
+  been run.
+- If it says "PowerShell 7 runtime unavailable", an update of the app that
+  provides the runtime has moved it. Have the launcher refreshed; nothing on
+  the guest has changed at that point.
 - **Privileged authentication stays local.** The owner starts the launcher
   and types the guest's sudo password and the new console password in that
   window only. Nobody else runs this step. No password goes into chat, a
