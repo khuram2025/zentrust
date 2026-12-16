@@ -34,7 +34,8 @@ echo "== the files under test"
 
 echo "== lab tools"
 export DEBIAN_FRONTEND=noninteractive
-apt-get update -qq
+# a third-party repository of the runner that fails (it happens) must not stop the lab
+apt-get update -qq || echo "apt-get update reported errors; using the indexes it got"
 apt-get install -y -qq qemu-system-x86 qemu-utils cloud-image-utils swtpm swtpm-tools nftables python3 >/dev/null
 if [[ -e /dev/kvm ]]; then chmod 0666 /dev/kvm; echo "KVM available"; else echo "no KVM: TCG (slow)"; fi
 
