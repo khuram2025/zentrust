@@ -394,7 +394,7 @@ def enrol():
     ctx["server"] = subprocess.Popen([sys.executable, "-c", SERVER])
 
 
-@step("300 requests from Windows with the body in a separate TLS record: every one answered")
+@step("2 x 300 requests from Windows with the body in a separate TLS record (at once, 20 ms later): every one answered")
 def body_after_headers():
     """POST /api/logout (no session: 401, no sign-in attempt used) the way
     Python's urllib sends it: headers, then the body "{}" in a second write,
@@ -407,29 +407,35 @@ def body_after_headers():
     tls.check_hostname, tls.verify_mode = False, ssl.CERT_NONE
     head = (f"POST /api/logout HTTP/1.1\r\nHost: {EDGE}:9443\r\nContent-Type: application/json\r\n"
             "X-Zentrust: 1\r\nContent-Length: 2\r\nConnection: close\r\n\r\n").encode()
-    lost, other = [], {}
-    for i in range(300):
-        try:
-            with socket.create_connection((EDGE, 9443), timeout=10) as raw, tls.wrap_socket(raw) as c:
-                c.sendall(head)
-                c.sendall(b"{}")
-                got = b""
-                while True:
-                    d = c.recv(4096)
-                    if not d:
-                        break
-                    got += d
-        except OSError as e:
-            lost.append(f"{i}: {type(e).__name__}")
-            continue
-        status = got.split(b" ", 2)[1].decode(errors="replace") if got.startswith(b"HTTP/1.1 ") else "none"
-        if status == "none":
-            lost.append(f"{i}: no answer")
-        elif status != "401":
-            other[status] = other.get(status, 0) + 1
-    if lost or other:
-        raise RuntimeError(f"{len(lost)} of 300 lost {lost[:8]}; other answers {other}")
-    return {"answered": "300 of 300, all 401"}
+    out = {}
+    for pause in (0, 0.02):
+        lost, other = [], {}
+        for i in range(300):
+            try:
+                with socket.create_connection((EDGE, 9443), timeout=10) as raw, tls.wrap_socket(raw) as c:
+                    c.sendall(head)
+                    if pause:
+                        time.sleep(pause)
+                    c.sendall(b"{}")
+                    got = b""
+                    while True:
+                        d = c.recv(4096)
+                        if not d:
+                            break
+                        got += d
+            except OSError as e:
+                lost.append(f"{i}: {type(e).__name__}")
+                continue
+            status = got.split(b" ", 2)[1].decode(errors="replace") if got.startswith(b"HTTP/1.1 ") else "none"
+            if status == "none":
+                lost.append(f"{i}: no answer")
+            elif status != "401":
+                other[status] = other.get(status, 0) + 1
+        key = f"body_{int(pause * 1000)}ms_after_headers"
+        out[key] = f"{300 - len(lost)} of 300 answered" + (f", lost {lost[:6]}" if lost else "") + (f", other {other}" if other else "")
+    if any("lost" in v or "other" in v for v in out.values()):
+        raise RuntimeError(json.dumps(out))
+    return out
 
 
 @step("finding: is a Windows client's mesh address reachable before its own firewall allows it")
@@ -607,8 +613,12 @@ def main():
     A.log_f = open(os.path.join(A.OUT, "run.log"), "w", encoding="utf-8")
     needed = [linux_side, A.mfa, A.policy_setup, enrol]
     try:
-        for s in needed + [body_after_headers, edge_udp, windows_firewall, full_mesh, port_denied, relay, restarts, policy,
-                           edge_on_every_address, revoke]:
+        # runs before the sign-in steps, so it is measured even when they fail
+        ready = linux_side()["result"] == "PASS"
+        if ready:
+            body_after_headers()
+        for s in (needed[1:] + [edge_udp, windows_firewall, full_mesh, port_denied, relay, restarts, policy,
+                                edge_on_every_address, revoke]) if ready else []:
             r = s()
             if r["result"] != "PASS":
                 diagnose()
