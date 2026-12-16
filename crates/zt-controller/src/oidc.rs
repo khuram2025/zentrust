@@ -576,43 +576,63 @@ async fn finish(app: &App, headers: &HeaderMap, q: CallbackQuery, from: &str) ->
     }
     .map_err(|e| anyhow!("ID token refused: {e}"))?;
 
+    let sub = claims["sub"].as_str().unwrap_or_default().to_string();
     let username = claims[cfg.username_claim.as_str()]
         .as_str()
         .ok_or_else(|| anyhow!("the token has no {} claim", cfg.username_claim))?
         .to_ascii_lowercase();
-    let user = match db::user_by_name(&app.db, &username).await? {
-        Some(u) => u,
-        None if cfg.auto_create => {
-            if !crate::admin_api::valid_username_pub(&username) {
-                bail!("{username:?} is not a valid ZenTrust username");
-            }
-            let id = uuid::Uuid::new_v4();
-            let display = claims["name"]
-                .as_str()
-                .unwrap_or("")
-                .chars()
-                .take(64)
-                .collect::<String>();
-            sqlx::query("INSERT INTO users (id, username, display_name, created_at) VALUES ($1, $2, $3, $4)")
-                .bind(id)
-                .bind(&username)
-                .bind(display.trim())
-                .bind(t)
-                .execute(&app.db)
-                .await?;
-            audit::record(
-                &app.db,
-                &Actor::System,
-                "user.create",
-                &username,
-                json!({ "via": "sso" }),
-            )
+    // The provider's subject identifies the person; the username claim only
+    // finds the account the first time. A user already linked to this
+    // subject signs in as that user even if the claim changed.
+    let linked: Option<uuid::Uuid> =
+        sqlx::query_scalar("SELECT id FROM users WHERE oidc_issuer = $1 AND oidc_subject = $2")
+            .bind(&cfg.issuer)
+            .bind(&sub)
+            .fetch_optional(&app.db)
             .await?;
-            db::user(&app.db, id)
-                .await?
-                .ok_or_else(|| anyhow!("user vanished"))?
-        }
-        None => bail!("{username} has no ZenTrust account"),
+    let user = match linked {
+        Some(id) => db::user(&app.db, id)
+            .await?
+            .ok_or_else(|| anyhow!("user vanished"))?,
+        None => match db::user_by_name(&app.db, &username).await? {
+            Some(u) => {
+                link(app, &u, &cfg.issuer, &sub).await?;
+                u
+            }
+            None if cfg.auto_create => {
+                if !crate::admin_api::valid_username_pub(&username) {
+                    bail!("{username:?} is not a valid ZenTrust username");
+                }
+                let id = uuid::Uuid::new_v4();
+                let display = claims["name"]
+                    .as_str()
+                    .unwrap_or("")
+                    .chars()
+                    .take(64)
+                    .collect::<String>();
+                sqlx::query("INSERT INTO users (id, username, display_name, created_at, oidc_issuer, oidc_subject) VALUES ($1, $2, $3, $4, $5, $6)")
+                    .bind(id)
+                    .bind(&username)
+                    .bind(display.trim())
+                    .bind(t)
+                    .bind(&cfg.issuer)
+                    .bind(&sub)
+                    .execute(&app.db)
+                    .await?;
+                audit::record(
+                    &app.db,
+                    &Actor::System,
+                    "user.create",
+                    &username,
+                    json!({ "via": "sso" }),
+                )
+                .await?;
+                db::user(&app.db, id)
+                    .await?
+                    .ok_or_else(|| anyhow!("user vanished"))?
+            }
+            None => bail!("{username} has no ZenTrust account"),
+        },
     };
     if user.disabled {
         bail!("this account is disabled");
@@ -640,14 +660,56 @@ async fn finish(app: &App, headers: &HeaderMap, q: CallbackQuery, from: &str) ->
         tx.commit().await?;
         app.hub.mark_dirty();
     }
-    let amr_mfa = claims["amr"].as_array().is_some_and(|a| {
-        a.iter()
-            .any(|m| matches!(m.as_str(), Some("mfa" | "hwk" | "otp" | "swk")))
-    });
-    let mfa_ok = cfg.trust_idp_mfa || amr_mfa;
+    let mfa_ok = cfg.trust_idp_mfa || amr_is_mfa(&claims["amr"]);
     start_session(app, &user, mfa_ok, from, "sso")
         .await
         .map_err(|e| anyhow!("{}", e.message))
+}
+
+/// Whether the `amr` claim (RFC 8176) shows multi-factor authentication:
+/// the provider says `mfa`, or lists at least two different methods. One
+/// method alone, even a code or a key, is a single factor (an emailed code
+/// in place of a password, or a security key without a PIN).
+pub fn amr_is_mfa(amr: &Value) -> bool {
+    let Some(methods) = amr.as_array() else {
+        return false;
+    };
+    let names: std::collections::BTreeSet<&str> =
+        methods.iter().filter_map(Value::as_str).collect();
+    names.contains("mfa") || names.len() >= 2
+}
+
+/// Links `user` to the provider account `(issuer, sub)` on its first SSO
+/// sign-in (or the first since an owner moved SSO to another provider).
+/// Refuses if the user is already linked to another account there: then
+/// someone else at the provider carries this username now (renamed, reused
+/// or self-chosen), and must not become this user.
+async fn link(app: &App, user: &db::UserRow, issuer: &str, sub: &str) -> Result<()> {
+    let n = sqlx::query(
+        "UPDATE users SET oidc_issuer = $2, oidc_subject = $3
+         WHERE id = $1 AND (oidc_subject IS NULL OR oidc_issuer IS DISTINCT FROM $2)",
+    )
+    .bind(user.id)
+    .bind(issuer)
+    .bind(sub)
+    .execute(&app.db)
+    .await?
+    .rows_affected();
+    if n == 0 {
+        bail!(
+            "{} is linked to a different account at the identity provider; an administrator can reset the link",
+            user.username
+        );
+    }
+    audit::record(
+        &app.db,
+        &Actor::User(user.username.clone()),
+        "user.sso_linked",
+        &user.username,
+        json!({ "issuer": issuer }),
+    )
+    .await?;
+    Ok(())
 }
 
 #[cfg(test)]
@@ -665,6 +727,25 @@ mod tests {
 
     fn claims(now: i64) -> Value {
         json!({ "iss": "https://idp", "aud": "zt", "sub": "1", "exp": now + 60, "iat": now, "nonce": "n1", "preferred_username": "dev" })
+    }
+
+    #[test]
+    fn amr_needs_two_factors() {
+        for (amr, mfa) in [
+            (json!(["pwd", "mfa"]), true),
+            (json!(["mfa"]), true),
+            (json!(["pwd", "otp"]), true),
+            (json!(["hwk", "pin"]), true),
+            (json!(["otp"]), false),
+            (json!(["hwk"]), false),
+            (json!(["swk"]), false),
+            (json!(["pwd"]), false),
+            (json!(["otp", "otp"]), false),
+            (json!("mfa"), false),
+            (Value::Null, false),
+        ] {
+            assert_eq!(amr_is_mfa(&amr), mfa, "{amr}");
+        }
     }
 
     #[test]
