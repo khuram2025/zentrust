@@ -57,6 +57,23 @@ async fn join_full(
     updater: Option<zt_node::updater::UpdaterConfig>,
     exit_node: Option<&str>,
 ) -> TestNode {
+    join_opts(
+        ctl, name, key, relay_only, routes, updater, exit_node, false,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn join_opts(
+    ctl: &zt_controller::Running,
+    name: &str,
+    key: &str,
+    relay_only: bool,
+    routes: Vec<zt_policy::Ipv4Net>,
+    updater: Option<zt_node::updater::UpdaterConfig>,
+    exit_node: Option<&str>,
+    edge_udp_blocked: bool,
+) -> TestNode {
     let keys = DeviceKeys::generate();
     let url = format!("https://localhost:{}", ctl.device_addr.port());
     let enr = control::enrol(
@@ -77,12 +94,19 @@ async fn join_full(
         disco_secret: keys.disco_secret,
         advertise_local: true,
         relay_only,
+        edge_udp_blocked,
         status_file: None,
         lock_file: None,
         exit_node: exit_node.map(str::to_string),
     })
     .await
     .unwrap();
+    tokio::spawn(control::relay_stream(
+        enr.clone(),
+        keys.identity_secret,
+        h.want_stream.clone(),
+        h.stream.clone(),
+    ));
     tokio::spawn(control::run(
         enr.clone(),
         keys.identity_secret,
@@ -246,6 +270,55 @@ async fn relay_carries_traffic_when_direct_is_impossible() {
     ctl.abort();
 }
 
+/// A device whose network blocks UDP entirely still joins: after the edge
+/// stays silent it relays over TLS to the controller's device listener, and
+/// talks to a device on the UDP relay.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn relay_over_tls_when_udp_is_blocked() {
+    logs();
+    let Some(db) = testing::fresh_database().await else {
+        return;
+    };
+    let ctl = testing::controller(db).await;
+    let k = testing::setup_key(&ctl.app, &["lab"], true).await;
+    testing::add_rule(&ctl.app, &["tag:lab"], &["tag:lab"], &["any"]).await;
+    let mut a = join(&ctl, "a", &k, true).await;
+    let mut b = join_opts(&ctl, "b", &k, true, vec![], None, None, true).await;
+    let t0 = std::time::Instant::now();
+    let mut st = b.h.status.clone();
+    timeout(Duration::from_secs(60), async {
+        loop {
+            if st.borrow_and_update().relay_transport.as_deref() == Some("tcp") {
+                break;
+            }
+            st.changed().await.unwrap();
+        }
+    })
+    .await
+    .expect("b switches to the relay over TLS");
+    eprintln!("relay over TLS after {:?}", t0.elapsed());
+    assert_eq!(a.h.status.borrow().relay_transport.as_deref(), Some("udp"));
+    wait_path(&a, "b", "relay").await;
+    sleep(Duration::from_millis(500)).await; // registration over the stream
+    let p = ping(a.ip(), b.ip(), b"udp to tls");
+    let ok = timeout(Duration::from_secs(20), async {
+        loop {
+            a.h.from_os.send(p.clone()).await.unwrap();
+            if let Ok(Some(got)) = timeout(Duration::from_secs(1), b.h.to_os.recv()).await
+                && got == p
+            {
+                break;
+            }
+        }
+    })
+    .await;
+    assert!(ok.is_ok(), "a reaches b over the relay");
+    let r = ping(b.ip(), a.ip(), b"tls to udp");
+    b.h.from_os.send(r.clone()).await.unwrap();
+    delivered(&mut a, &r).await;
+    ctl.abort();
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn spoofed_sources_and_unknown_destinations_are_dropped() {
     logs();
@@ -333,6 +406,7 @@ async fn expired_map_fails_closed() {
         disco_secret: keys.disco_secret,
         advertise_local: false,
         relay_only: true,
+        edge_udp_blocked: false,
         status_file: None,
         lock_file: None,
         exit_node: None,

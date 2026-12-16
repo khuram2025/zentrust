@@ -512,6 +512,89 @@ async fn session(
     }
 }
 
+/// Keeps the relay-over-TLS connection (a WebSocket to the controller's
+/// device listener, `/v1/relay`) up while the runtime asks for it, that is
+/// while UDP to the edge is blocked. Frames are passed through unchanged;
+/// the runtime registers and forwards exactly as over UDP.
+pub async fn relay_stream(
+    enr: Enrolment,
+    identity: [u8; 32],
+    mut want: watch::Receiver<bool>,
+    events: mpsc::Sender<crate::node::StreamEvent>,
+) {
+    use crate::node::StreamEvent;
+    let mut backoff = Duration::from_secs(1);
+    loop {
+        // wait until the runtime wants the stream
+        while !*want.borrow_and_update() {
+            if want.changed().await.is_err() {
+                return;
+            }
+        }
+        let connected = async {
+            let (host, port) = parse_url(&enr.controller)?;
+            let tls = tls_connect(&enr.controller, &enr.pin, &identity).await?;
+            let url = format!("wss://{host}:{port}/v1/relay");
+            let (ws, _) = tokio_tungstenite::client_async(url, tls)
+                .await
+                .context("relay stream handshake")?;
+            anyhow::Ok(ws)
+        }
+        .await;
+        let ws = match connected {
+            Ok(ws) => ws,
+            Err(e) => {
+                warn!(error = %e, "relay over TLS unavailable; retrying in {}s", backoff.as_secs());
+                tokio::time::sleep(backoff).await;
+                backoff = (backoff * 2).min(Duration::from_secs(30));
+                continue;
+            }
+        };
+        backoff = Duration::from_secs(1);
+        let (mut sink, mut stream) = ws.split();
+        let (tx, mut rx) = mpsc::channel::<Vec<u8>>(256);
+        if events.send(StreamEvent::Up(tx)).await.is_err() {
+            return;
+        }
+        let mut ping = tokio::time::interval(Duration::from_secs(20));
+        ping.tick().await;
+        loop {
+            tokio::select! {
+                out = rx.recv() => {
+                    let Some(f) = out else { break };
+                    if sink.send(Message::Binary(f.into())).await.is_err() {
+                        break;
+                    }
+                }
+                msg = tokio::time::timeout(Duration::from_secs(60), stream.next()) => match msg {
+                    Ok(Some(Ok(Message::Binary(b)))) => {
+                        if events.send(StreamEvent::Frame(b.to_vec())).await.is_err() {
+                            return;
+                        }
+                    }
+                    Ok(Some(Ok(Message::Ping(_) | Message::Pong(_)))) => {}
+                    _ => break,
+                },
+                _ = ping.tick() => {
+                    if sink.send(Message::Ping(Vec::new().into())).await.is_err() {
+                        break;
+                    }
+                }
+                r = want.changed() => {
+                    if r.is_err() || !*want.borrow() {
+                        let _ = sink.close().await;
+                        break;
+                    }
+                }
+            }
+        }
+        if events.send(StreamEvent::Down).await.is_err() {
+            return;
+        }
+        debug!("relay stream closed");
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

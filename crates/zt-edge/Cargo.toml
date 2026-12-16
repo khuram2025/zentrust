@@ -20,5 +20,9 @@ tracing-subscriber.workspace = true
 zt-stun.workspace = true
 zt-wire.workspace = true
 
+[dev-dependencies]
+ed25519-dalek.workspace = true
+rand.workspace = true
+
 [lints]
 workspace = true

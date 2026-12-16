@@ -135,6 +135,31 @@ the map key and refuses registrations without a valid, unexpired token, so
 only enrolled devices can register, and only for their own WireGuard key.
 Tokens come inside the network map and expire with it.
 
+### 7.1 Relay over TLS, for networks that block UDP
+
+Some networks let only TCP out (often only to port 443). A node that hears
+no STUN answer from the edge for 25 seconds opens a WebSocket to
+`/v1/relay` on the controller's device listener: the same TLS 1.3 connection
+as the control channel (pinned controller key, device certificate,
+post-quantum key exchange). Each binary message is one relay frame, exactly
+as over UDP: `RELAY_REGISTER`, `RELAY_FORWARD` and `RELAY_DELIVER`. The
+controller's embedded edge keeps one table for both, so a node on the stream
+and a node on UDP reach each other.
+
+On the stream the relay accepts a registration only for the WireGuard key of
+the device that authenticated the TLS connection (and still checks the relay
+token), at most one key per connection; the registration ends with the
+connection, and a device revoked while connected is disconnected within 30
+seconds. The node keeps sending STUN over UDP; once the edge answers again
+it closes the stream and registers over UDP. While on the stream, direct
+paths are still tried, so a network that blocks only the edge's port can
+still go direct. The node reports `relay_transport` (`udp` or `tcp`) in its
+status.
+
+Where networks allow only port 443, run the device listener there
+(`--device-listen 0.0.0.0:443`); the appliance firewall already opens 443.
+A stand-alone `zt-edge` serves UDP only.
+
 ## 8. Control plane
 
 ADR 0004 records the choices below.
@@ -417,3 +442,4 @@ development container, 15 December 2026 (Phase 1 build, same as Phase 0):
 | Random port per destination on both sides (symmetric) | relay | relay, 5/5 overlay pings |
 | Direct path blocked mid-session, then unblocked | relay, then direct | both transitions, 5/5 pings at each stage |
 | NAT A reconnects with a new public IP | direct at the new address | direct at the new address, 5/5 pings |
+| NAT A drops all UDP (16 December 2026) | relay over TLS, then UDP and direct when UDP returns | relay over TLS after 26 s, 5/5 pings; back on UDP 5 s after it returned, then direct, 5/5 pings |

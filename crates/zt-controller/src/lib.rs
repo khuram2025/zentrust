@@ -88,6 +88,9 @@ pub struct App {
     pub login_limit: ratelimit::Limiter<IpAddr>,
     pub enrol_limit: ratelimit::Limiter<IpAddr>,
     pub oidc: oidc::Cache,
+    /// The embedded edge's relay, also reachable as a WebSocket on the
+    /// device listener (`/v1/relay`) for devices whose network blocks UDP.
+    pub relay: Option<Arc<zt_edge::Relay>>,
 }
 
 /// A running controller.
@@ -194,6 +197,7 @@ pub async fn start(cfg: Config) -> Result<Running> {
         login_limit: ratelimit::Limiter::new(10, 10),
         enrol_limit: ratelimit::Limiter::new(20, 20),
         oidc: oidc::Cache::default(),
+        relay: edge.as_ref().map(|_| zt_edge::Relay::new(map_pub)),
     });
     let mut tasks = vec![
         tokio::spawn(hub::run(app.clone())),
@@ -205,9 +209,9 @@ pub async fn start(cfg: Config) -> Result<Running> {
         )),
         tokio::spawn(server::serve(admin_l, admin_tls, admin_router(app.clone()))),
     ];
-    if let Some(udp) = edge {
+    if let (Some(udp), Some(relay)) = (edge, app.relay.clone()) {
         tasks.push(tokio::spawn(async move {
-            if let Err(e) = zt_edge::serve_udp(udp, map_pub).await {
+            if let Err(e) = relay.serve_udp(udp).await {
                 tracing::error!(error = %e, "edge stopped");
             }
         }));

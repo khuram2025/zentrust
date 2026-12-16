@@ -29,6 +29,7 @@ pub fn router(app: Arc<App>) -> Router {
         .route("/v1/enrol", post(enrol))
         .route("/v1/enrol/poll", post(enrol_poll))
         .route("/v1/connect", get(connect))
+        .route("/v1/relay", get(relay_stream))
         .route("/v1/health", get(|| async { "ok" }))
         .route("/v1/updates/{sha}", get(download_update))
         .with_state(app)
@@ -453,6 +454,70 @@ async fn connect(
     Ok(ws
         .max_message_size(64 * 1024)
         .on_upgrade(move |socket| session(app, dev.id, socket)))
+}
+
+/// The relay over this TLS listener, for devices whose network blocks UDP:
+/// a WebSocket whose binary messages are relay frames (register, forward,
+/// deliver), exactly as on the UDP relay. Only an enrolled, not revoked
+/// device may connect, and it may register only its own WireGuard key.
+async fn relay_stream(
+    State(app): State<Arc<App>>,
+    Extension(PeerIdentity(identity)): Extension<PeerIdentity>,
+    ws: WebSocketUpgrade,
+) -> ApiResult<Response> {
+    let identity = identity.ok_or_else(|| ApiError::unauthorized("device certificate required"))?;
+    let dev = db::device_by_identity(&app.db, &identity)
+        .await?
+        .ok_or_else(|| ApiError::unauthorized("unknown device"))?;
+    if dev.state == "revoked" {
+        return Err(ApiError::forbidden("device revoked"));
+    }
+    let Some(relay) = app.relay.clone() else {
+        return Err(ApiError::not_found());
+    };
+    let (id, wg) = (dev.id, dev.wg());
+    Ok(ws
+        .max_message_size(4096)
+        .on_upgrade(move |socket| relay_session(app, relay, id, wg, socket)))
+}
+
+async fn relay_session(
+    app: Arc<App>,
+    relay: Arc<zt_edge::Relay>,
+    id: Uuid,
+    wg: zt_wire::Key32,
+    socket: WebSocket,
+) {
+    let (mut sink, mut stream) = socket.split();
+    let (mut client, mut rx) = relay.open_stream();
+    debug!(device = %id, "relay stream open");
+    let mut recheck = tokio::time::interval(Duration::from_secs(30));
+    recheck.tick().await;
+    loop {
+        tokio::select! {
+            out = rx.recv() => {
+                let Some(frame) = out else { break };
+                if sink.send(Message::Binary(frame.into())).await.is_err() {
+                    break;
+                }
+            }
+            msg = stream.next() => match msg {
+                Some(Ok(Message::Binary(b))) => relay.stream_frame(&mut client, &b, Some(&wg)).await,
+                Some(Ok(Message::Ping(_) | Message::Pong(_))) => {}
+                _ => break,
+            },
+            _ = recheck.tick() => {
+                // a device revoked while connected loses the relay too
+                match db::device(&app.db, id).await {
+                    Ok(Some(d)) if d.state != "revoked" => {}
+                    _ => break,
+                }
+            }
+        }
+    }
+    relay.close_stream(&client);
+    let _ = sink.close().await;
+    debug!(device = %id, "relay stream closed");
 }
 
 /// A release file, for enrolled devices only, and only while it is offered.
