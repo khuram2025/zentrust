@@ -11,6 +11,9 @@ on:
       run:
         description: CI run id with the packages
         required: true
+      windows_copies:
+        description: 'Windows job copies, as a JSON list (e.g. [1,2,3,4,5]) for a repeatability check'
+        default: '[1]'
   push:
     branches: [lab/mesh-check]
   pull_request:
@@ -24,7 +27,7 @@ permissions:
   actions: read
 
 concurrency:
-  group: mesh-${{ github.head_ref || github.ref }}
+  group: mesh-${{ github.event_name }}-${{ github.head_ref || github.ref }}
   cancel-in-progress: true
 
 env:
@@ -80,8 +83,12 @@ jobs:
             out/run/run.log
 
   windows:
-    name: Windows service with two Linux clients
+    name: Windows service with two Linux clients${{ inputs.windows_copies && format(' (copy {0})', matrix.copy) || '' }}
     runs-on: windows-2025
+    strategy:
+      fail-fast: false
+      matrix:
+        copy: ${{ fromJSON(inputs.windows_copies || '[1]') }}
     timeout-minutes: 60
     steps:
       - uses: actions/checkout@v4
@@ -143,7 +150,7 @@ jobs:
       - uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: mesh-check-windows
+          name: mesh-check-windows-${{ matrix.copy }}
           path: |
             out/results.json
             out/*.log
