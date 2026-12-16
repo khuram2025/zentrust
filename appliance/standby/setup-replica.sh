@@ -70,12 +70,14 @@ systemctl stop postgresql
 mv "$data" "$data.before-standby-$stamp"
 mv "$new" "$data"
 systemctl start postgresql
-for _ in $(seq 30); do
-  [[ $(runuser -u postgres -- psql -qtAX -c "SELECT status FROM pg_stat_wal_receiver" 2>/dev/null) == streaming ]] && break
-  sleep 1
-done
-[[ $(runuser -u postgres -- psql -qtAX -c "SELECT status FROM pg_stat_wal_receiver") == streaming ]] \
-  || { echo "the replica does not stream from $primary; see journalctl -u postgresql" >&2; exit 1; }
+# the replica answers once it has replayed the copy, then streams
+streaming() { [[ $(runuser -u postgres -- psql -qtAX -c "SELECT status FROM pg_stat_wal_receiver" 2>/dev/null) == streaming ]]; }
+for _ in $(seq 180); do streaming && break; sleep 1; done
+if ! streaming; then
+  echo "the replica does not stream from $primary after 3 minutes; the end of its log:" >&2
+  tail -n 25 "/var/log/postgresql/postgresql-$ver-main.log" >&2 || true
+  exit 1
+fi
 
 "$here/bind-service-address.sh" --address "$service"
 echo "restoring the controller's keys"
