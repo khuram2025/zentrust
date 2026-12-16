@@ -12,9 +12,10 @@ use std::os::windows::io::RawSocket;
 use std::ptr;
 use windows_sys::Win32::Foundation::NO_ERROR;
 use windows_sys::Win32::NetworkManagement::IpHelper::{
-    FreeMibTable, GetIpForwardTable2, GetIpInterfaceEntry, InitializeIpInterfaceEntry,
-    MIB_IPFORWARD_ROW2, MIB_IPFORWARD_TABLE2, MIB_IPINTERFACE_ROW,
+    ConvertInterfaceAliasToLuid, FreeMibTable, GetIpForwardTable2, GetIpInterfaceEntry,
+    InitializeIpInterfaceEntry, MIB_IPFORWARD_ROW2, MIB_IPFORWARD_TABLE2, MIB_IPINTERFACE_ROW,
 };
+use windows_sys::Win32::NetworkManagement::Ndis::NET_LUID_LH;
 use windows_sys::Win32::Networking::WinSock::{
     AF_INET, AF_INET6, IP_UNICAST_IF, IPPROTO_IP, IPPROTO_IPV6, IPV6_UNICAST_IF, SOCKET, setsockopt,
 };
@@ -133,4 +134,18 @@ pub fn set_unicast_interface(sock: RawSocket, v6: bool, if_index: u32) -> io::Re
     } else {
         Err(io::Error::last_os_error())
     }
+}
+
+/// The LUID of the interface named `alias` (such as `zt0`).
+pub fn interface_luid(alias: &str) -> io::Result<u64> {
+    let name: Vec<u16> = alias.encode_utf16().chain(std::iter::once(0)).collect();
+    let mut luid = NET_LUID_LH::default();
+    // SAFETY: name is NUL-terminated and outlives the call; luid is
+    // writable.
+    let rc = unsafe { ConvertInterfaceAliasToLuid(name.as_ptr(), &mut luid) };
+    if rc != NO_ERROR {
+        return Err(io::Error::from_raw_os_error(rc as i32));
+    }
+    // SAFETY: every bit pattern of the union is a valid u64.
+    Ok(unsafe { luid.Value })
 }

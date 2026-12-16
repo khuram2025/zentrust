@@ -9,7 +9,8 @@
 //! - [`dns`]: the resolver for device names inside the mesh.
 //! - [`bypass`]: keeps the node's own traffic off the tunnel when an exit
 //!   gateway carries the device's internet traffic.
-//! - [`lockdown`]: LAN lockdown and the kill switch (Linux).
+//! - [`lockdown`]: LAN lockdown and the kill switch (Linux), with
+//!   [`winlock`] doing the same on Windows through the filtering platform.
 //! - [`tray`]: what the Windows tray icon (`zt-tray`) shows.
 
 pub mod bypass;
@@ -25,5 +26,6 @@ pub mod portmap;
 pub mod posture;
 pub mod tray;
 pub mod updater;
+pub mod winlock;
 
 pub use node::{MeshState, NodeConfig, NodeHandle, PeerStatus, Status, Update};

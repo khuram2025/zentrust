@@ -282,11 +282,38 @@ fn set_service_args(args: &str) {
     assert!(ok, "reconfiguring the service: {out}");
 }
 
+/// The installed service's command line, without starting it.
+fn set_service_args_only(args: &str) {
+    let (ok, out) = powershell(&format!(
+        "Set-ItemProperty 'HKLM:\\SYSTEM\\CurrentControlSet\\Services\\ZenTrust' ImagePath '\"{}\" {args}'",
+        exe().display()
+    ));
+    assert!(ok, "reconfiguring the service: {out}");
+}
+
 /// The interface Windows would send to `ip` out of.
 fn route_alias(ip: &str) -> (bool, String) {
     powershell(&format!(
         "(Find-NetRoute -RemoteIPAddress {ip} | Select-Object -First 1).InterfaceAlias"
     ))
+}
+
+/// Whether the filtering platform refuses a TCP connection from this
+/// process (not zt-node.exe) to `dest`: the connect fails at once with
+/// WSAEACCES instead of connecting, being reset or timing out.
+async fn refused(dest: SocketAddr) -> bool {
+    let s = tokio::net::TcpSocket::new_v4().unwrap();
+    match tokio::time::timeout(Duration::from_secs(3), s.connect(dest)).await {
+        Ok(Err(e)) => e.raw_os_error() == Some(10013),
+        _ => false,
+    }
+}
+
+/// `zt-node lockdown <action>`, as an administrator.
+fn lockdown(action: &str) -> String {
+    let (ok, out) = run(exe().to_str().unwrap(), &["lockdown", action]);
+    assert!(ok, "zt-node lockdown {action}: {out}");
+    out
 }
 
 const TEST_USER: &str = "zt-e2e-user";
@@ -681,6 +708,102 @@ async fn installed_service_carries_traffic_through_wintun() {
         (ok && out.trim() != "zt0", out)
     })
     .await;
+    // 10. the kill switch and the LAN lockdown (filtering platform)
+    let (ok, out) = powershell(&format!(
+        "Set-ItemProperty 'HKLM:\\SYSTEM\\CurrentControlSet\\Services\\ZenTrust' ImagePath '\"{}\" --tpm software up --windows-service --lan-lockdown --kill-switch'; Start-Service ZenTrust",
+        exe.display()
+    ));
+    assert!(ok, "starting with the protections: {out}");
+    eventually("the service up with both protections", 90, || {
+        let (good, out) = up_with_gw(false)();
+        let (_, _, st) = node_status();
+        let on = st.is_some_and(|s| {
+            s.lockdown.contains(&"lan".to_string())
+                && s.lockdown.contains(&"kill-switch".to_string())
+        });
+        (good && on, out)
+    })
+    .await;
+    // the mesh, and the private network behind the gateway, still work
+    // through the tunnel
+    eventually("ping to the peer under the lockdown", 30, || {
+        run("ping", &["-n", "1", "-w", "2000", &target])
+    })
+    .await;
+    eventually("ping behind the gateway under the lockdown", 30, || {
+        run("ping", &["-n", "1", "-w", "2000", "10.77.0.9"])
+    })
+    .await;
+    // the local network is refused to other programs; the internet is not
+    let local: SocketAddr = "192.168.77.1:9".parse().unwrap();
+    assert!(
+        refused(local).await,
+        "the LAN lockdown let a program reach {local}"
+    );
+    let dest = public[0];
+    let c = tokio::time::timeout(
+        Duration::from_secs(10),
+        tokio::net::TcpStream::connect(dest),
+    )
+    .await;
+    assert!(
+        matches!(c, Ok(Ok(_))),
+        "the internet under the LAN lockdown: {c:?}"
+    );
+    let out = lockdown("status");
+    assert!(
+        out.contains("kill switch: on") && out.contains("LAN lockdown: on"),
+        "{out}"
+    );
+    // the client itself kept the controller and its peer
+    let (ok, out) = up_with_gw(false)();
+    assert!(ok, "{out}");
+
+    // with the service stopped, the mesh is refused rather than sent out of
+    // the physical network; the LAN lockdown went with the service
+    let (ok, out) = powershell("Stop-Service ZenTrust");
+    assert!(ok, "{out}");
+    let mesh = SocketAddr::from((gw_ip, 9));
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while !refused(mesh).await {
+        assert!(
+            Instant::now() < deadline,
+            "the kill switch let {mesh} through with the service stopped\n{}",
+            service_log()
+        );
+        sleep(Duration::from_millis(500)).await;
+    }
+    assert!(
+        !refused(local).await,
+        "the LAN lockdown outlived the service"
+    );
+    let out = lockdown("status");
+    assert!(
+        out.contains("kill switch: on") && out.contains("LAN lockdown: off"),
+        "{out}"
+    );
+    // `lockdown off` opens it; `lockdown restore` closes it again
+    let saved = std::fs::read(PathBuf::from(STATE).join(zt_node::lockdown::KILL_SWITCH_FILE))
+        .expect("the kill switch saved");
+    lockdown("off");
+    assert!(
+        !refused(mesh).await,
+        "the kill switch outlived `lockdown off`"
+    );
+    assert!(lockdown("status").contains("kill switch: off"));
+    std::fs::write(
+        PathBuf::from(STATE).join(zt_node::lockdown::KILL_SWITCH_FILE),
+        saved,
+    )
+    .unwrap();
+    assert!(lockdown("restore").contains("kill switch restored"));
+    assert!(
+        refused(mesh).await,
+        "`lockdown restore` did not close the mesh"
+    );
+    // left on: uninstalling must take the filters away (CI checks that)
+    set_service_args_only("--tpm software up --windows-service");
+
     remove_inbound();
     ctl.abort();
 }

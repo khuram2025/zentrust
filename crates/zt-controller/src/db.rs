@@ -82,7 +82,17 @@ pub async fn connect(url: &str) -> anyhow::Result<PgPool> {
         .acquire_timeout(std::time::Duration::from_secs(10))
         .connect(url)
         .await?;
-    MIGRATOR.run(&pool).await?;
+    if let Err(e) = MIGRATOR.run(&pool).await {
+        if let sqlx::migrate::MigrateError::VersionMissing(v) = e {
+            anyhow::bail!(
+                "the database has migration {v} from a newer controller, which this version \
+                 does not know: the package was downgraded without its database. Install the \
+                 newer package again, then go back with /usr/share/zentrust/appliance/rollback.sh, \
+                 which also restores the database dump taken before the upgrade"
+            );
+        }
+        return Err(e.into());
+    }
     Ok(pool)
 }
 
