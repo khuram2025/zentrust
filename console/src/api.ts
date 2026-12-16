@@ -31,7 +31,22 @@ export const api = {
   del: <T>(p: string) => call<T>("DELETE", p),
 };
 
-export type Role = "owner" | "network_admin" | "policy_admin" | "helpdesk" | "auditor";
+/** A built-in role (owner, network_admin, policy_admin, helpdesk, auditor) or a custom role's name. */
+export type Role = string;
+
+export const BUILT_IN_ROLES = ["owner", "network_admin", "policy_admin", "helpdesk", "auditor"];
+
+/** Permissions a custom role can include (every role can view; admins stays with owners). */
+export const GRANTABLE = ["devices", "setup_keys", "users", "groups", "rules"] as const;
+
+export interface AdminRole {
+  name: string;
+  description: string;
+  permissions: string[];
+  built_in: boolean;
+  users: number;
+  tokens: number;
+}
 
 export interface Me {
   id: string;
@@ -42,6 +57,8 @@ export interface Me {
   totp_enabled: boolean;
   password_reset: boolean;
   mfa_at: number | null;
+  /** What the role allows: view, devices, setup_keys, users, groups, rules, admins. */
+  permissions?: string[];
 }
 
 export interface Device {
@@ -370,17 +387,18 @@ export function when(t: number | null | undefined): string {
 }
 
 export function can(me: Me, what: "devices" | "keys" | "users" | "groups" | "rules" | "admins"): boolean {
+  const perm = what === "keys" ? "setup_keys" : what;
+  if (me.permissions) return me.permissions.includes(perm);
+  // a controller older than custom roles
   const r = me.role;
   if (!r) return false;
   if (r === "owner") return true;
-  const table: Record<Role, string[]> = {
-    owner: [],
-    network_admin: ["devices", "keys", "users", "groups"],
+  const table: Record<string, string[]> = {
+    network_admin: ["devices", "setup_keys", "users", "groups"],
     policy_admin: ["rules", "groups"],
     helpdesk: ["devices"],
-    auditor: [],
   };
-  return table[r].includes(what);
+  return (table[r] ?? []).includes(perm);
 }
 
 /** Request state as the user sees it: approved grants that ran out read as ended. */

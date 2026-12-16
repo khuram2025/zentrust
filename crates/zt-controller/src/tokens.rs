@@ -81,7 +81,7 @@ pub async fn session(app: &App, token: &str) -> ApiResult<Session> {
     }
     Ok(Session {
         user,
-        role: Role::parse(&role),
+        role: crate::roles::resolve(&app.db, Some(&role)).await?,
         token: Some(name),
     })
 }
@@ -137,9 +137,15 @@ async fn create(
     if !valid_display_name(&req.name) {
         return Err(ApiError::bad("name: 1 to 64 printable characters"));
     }
-    let role = Role::parse(&req.role).ok_or_else(|| {
-        ApiError::bad("role: owner, network_admin, policy_admin, helpdesk or auditor")
-    })?;
+    if crate::roles::resolve(&app.db, Some(&req.role))
+        .await?
+        .is_none()
+    {
+        return Err(ApiError::bad(
+            "role: owner, network_admin, policy_admin, helpdesk, auditor or a custom role",
+        ));
+    }
+    let role = req.role.as_str();
     if !(1..=MAX_DAYS).contains(&req.expires_in_days) {
         return Err(ApiError::bad(format!(
             "expires_in_days: 1 to {MAX_DAYS} (tokens must expire)"
@@ -156,7 +162,7 @@ async fn create(
     .bind(id)
     .bind(&req.name)
     .bind(auth::sha256(&raw))
-    .bind(role.as_str())
+    .bind(role)
     .bind(s.user.id)
     .bind(t)
     .bind(expires_at)
@@ -167,13 +173,13 @@ async fn create(
         &s.actor(),
         "token.create",
         &req.name,
-        json!({ "id": id, "role": role.as_str(), "expires_at": expires_at }),
+        json!({ "id": id, "role": role, "expires_at": expires_at }),
     )
     .await?;
     Ok(Json(json!({
         "id": id,
         "name": req.name,
-        "role": role.as_str(),
+        "role": role,
         "expires_at": expires_at,
         "token": format!("{PREFIX}{}", URL_SAFE_NO_PAD.encode(raw)),
     })))

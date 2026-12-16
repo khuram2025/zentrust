@@ -22,7 +22,8 @@ what was verified where (build only, simulated, or on real machines).
   view; each client enforces it with a stateful packet filter, so a peer that
   is not allowed cannot even send a packet into the tunnel.
 - Admin: users with Argon2id passwords and mandatory TOTP, roles (owner,
-  network admin, policy admin, helpdesk, auditor), lockout and rate limits,
+  network admin, policy admin, helpdesk, auditor, and custom roles an owner
+  defines, ADR 0013), lockout and rate limits,
   device approval and revocation, reusable or one-time setup keys, settings,
   and a hash-chained audit log that can be verified.
 - `zt-node` (Linux, Windows and macOS): enrols with a setup key or a user's password
@@ -132,8 +133,6 @@ Added after Phase 4:
 
 Planned but not built yet; see [the lab report](docs/lab/README.md#remaining):
 
-- Custom admin roles (the five fixed roles are done; OIDC and SAML sign-in,
-  SCIM provisioning and LDAP or Active Directory sync are done).
 - Exit gateways, LAN lockdown and the kill switch on macOS (done on Linux
   and Windows, including when the appliance requires them).
 - Mobile clients (deferred by decision until after the first release).

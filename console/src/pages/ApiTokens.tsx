@@ -1,8 +1,7 @@
 import { useState } from "react";
 import { api, ApiToken, when } from "../api";
 import { act, Badge, Err, Page, Secret, useLoad } from "../ui";
-
-const ROLES = ["auditor", "helpdesk", "policy_admin", "network_admin", "owner"];
+import { roleLabel, useRoleNames } from "./Roles";
 
 export default function ApiTokens({ canEdit }: { canEdit: boolean }) {
   const { data, error, reload } = useLoad(() => api.get<ApiToken[]>("/tokens"));
@@ -11,6 +10,7 @@ export default function ApiTokens({ canEdit }: { canEdit: boolean }) {
   const [nt, setNt] = useState({ name: "", role: "auditor", days: 30 });
   const run = act(setErr, reload);
   const now = Date.now() / 1000;
+  const ROLES = useRoleNames();
 
   return (
     <Page title="API tokens">
@@ -42,7 +42,7 @@ export default function ApiTokens({ canEdit }: { canEdit: boolean }) {
           <label>
             role{" "}
             <select value={nt.role} onChange={(e) => setNt({ ...nt, role: e.target.value })}>
-              {ROLES.map((r) => <option key={r} value={r}>{r}</option>)}
+              {ROLES.map((r) => <option key={r} value={r}>{roleLabel(r)}</option>)}
             </select>
           </label>
           <label>valid for <input type="number" min={1} max={365} value={nt.days} onChange={(e) => setNt({ ...nt, days: Number(e.target.value) })} /> days</label>

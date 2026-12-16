@@ -14,6 +14,7 @@ const SOURCES: &[(&str, &str)] = &[
     ("changes", include_str!("../src/changes.rs")),
     ("ldap", include_str!("../src/ldap.rs")),
     ("saml", include_str!("../src/saml.rs")),
+    ("roles", include_str!("../src/roles.rs")),
 ];
 
 const METHODS: &[&str] = &["get", "post", "put", "patch", "delete"];

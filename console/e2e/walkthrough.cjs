@@ -299,6 +299,23 @@ const PIN = process.env.PIN;
     await p.screenshot({path:S('19-ldap-users'), fullPage: true});
   }
 
+  // a custom administrator role
+  await nav('Users');
+  await p.fill('input[placeholder="role name, e.g. vpn-helpdesk"]', 'vpn-helpdesk');
+  await p.fill('input[placeholder="description"]', 'First-line support: devices and users');
+  await p.check('input[aria-label="new role devices"]');
+  await p.check('input[aria-label="new role users"]');
+  await p.click('button:has-text("Add role")');
+  await p.waitForSelector('input[aria-label="vpn-helpdesk devices"]:checked');
+  await p.click('input[aria-label="vpn-helpdesk setup_keys"]');
+  await p.waitForSelector('input[aria-label="vpn-helpdesk setup_keys"]:checked');
+  await p.selectOption('form.inline-form select', 'vpn-helpdesk');
+  await p.fill('input[placeholder="username"]', 'helen');
+  await p.click('button:has-text("Add user")');
+  await p.waitForSelector('text=Temporary password for helen');
+  await p.waitForSelector('tr:has-text("First-line support") td:has-text("1 user")');
+  await p.screenshot({path:S('20-admin-roles'), fullPage: true});
+
   // the only expected error is the 401 from /api/me before signing in
   const unexpected = errs.filter((e) => !e.includes('status of 401'));
   if (unexpected.length) throw new Error('console errors: ' + JSON.stringify(unexpected));

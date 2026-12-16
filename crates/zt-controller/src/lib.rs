@@ -29,6 +29,7 @@ pub mod metrics;
 pub mod oidc;
 pub mod policy;
 pub mod ratelimit;
+pub mod roles;
 pub mod saml;
 pub mod schedule;
 pub mod scim;
