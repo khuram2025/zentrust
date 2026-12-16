@@ -38,23 +38,17 @@ The guest checks the files again (`sha256sum -c`) before it changes anything.
 
 ## 3. Install (one interactive step, by the owner)
 
-**On the pilot PC, use the launcher** (`Install-ZenTrustLab.ps1`, kept in the
-staged 0.0.1 folder on the PC, not in this repository). It is no longer
-paused. It checks the VM identity, the rollback snapshot, the checksums and
-that no install has started, then runs the install step and the SSH
-confirmation below.
+**On the pilot PC, use the launcher**: `Start-ZenTrustLab.cmd`, next to
+`Install-ZenTrustLab.ps1` in the staged 0.0.1 folder on the PC (neither is
+in this repository). The `.cmd` runs the script with the PowerShell 7 runtime
+already on the PC. That runtime is not on the normal PATH, so do not type
+`pwsh` yourself. No PowerShell install or execution-policy change is needed.
+The launcher is no longer paused. It checks the VM identity, the rollback
+snapshot, the checksums and that no install has started, then runs the
+install step and the SSH confirmation below.
 
-```powershell
-pwsh -NoProfile -ExecutionPolicy Bypass -File <staged folder>\Install-ZenTrustLab.ps1 -CheckOnly
-pwsh -NoProfile -ExecutionPolicy Bypass -File <staged folder>\Install-ZenTrustLab.ps1
-```
-
-- Its header asks for **PowerShell 7** (`pwsh`) but also mentions Windows
-  PowerShell, and it does not enforce either (no `#Requires`). On 16 December
-  2026 PowerShell 7 was not installed on the pilot PC, and `-CheckOnly` had
-  passed in Windows PowerShell 5.1 (`powershell` instead of `pwsh`). Either
-  install PowerShell 7 first, or have the launcher's author confirm 5.1. The
-  install itself has not been run from either.
+- Its check-only mode passed on 16 December 2026: VM identity, rollback
+  snapshot and checksums. The install itself has not been run.
 - **Privileged authentication stays local.** The owner starts the launcher
   and types the guest's sudo password and the new console password in that
   window only. Nobody else runs this step. No password goes into chat, a
