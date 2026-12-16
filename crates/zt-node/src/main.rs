@@ -109,14 +109,14 @@ enum Cmd {
         /// While connected, refuse traffic to and from the local network
         /// (private, link-local and multicast addresses) outside the mesh.
         /// The mesh, DHCP, local DNS and public addresses keep working.
-        /// Linux only so far.
+        /// Linux and Windows.
         #[arg(long)]
         lan_lockdown: bool,
         /// Never let traffic for the mesh (or, with --exit-node, for the
         /// internet) leave outside the tunnel, even while the client is
         /// stopped, has crashed or the machine is booting. Stays on until
-        /// `zt-node lockdown off` or a start without this flag. Linux only
-        /// so far.
+        /// `zt-node lockdown off` or a start without this flag. Linux and
+        /// Windows.
         #[arg(long)]
         kill_switch: bool,
         /// Run under the Windows service control manager (set by the
@@ -126,7 +126,8 @@ enum Cmd {
     },
     /// Print the status the running node last wrote.
     Status,
-    /// The LAN lockdown and kill switch while no client runs (root).
+    /// The LAN lockdown and kill switch while no client runs (root or an
+    /// administrator).
     Lockdown {
         #[command(subcommand)]
         action: LockdownCmd,
@@ -139,7 +140,8 @@ enum Cmd {
 #[derive(Subcommand, Debug)]
 enum LockdownCmd {
     /// Re-apply the saved kill switch (zentrust-killswitch.service runs
-    /// this at boot, before the network comes up).
+    /// this at boot, before the network comes up; on Windows the filters
+    /// survive reboots by themselves).
     Restore,
     /// Remove the kill switch and the LAN lockdown.
     Off,
@@ -241,6 +243,13 @@ struct UpOpts {
     kill_switch: bool,
 }
 
+/// What the kill switch and LAN lockdown need from the system.
+const NEEDS: &str = if cfg!(windows) {
+    "needs an administrator and the Base Filtering Engine service"
+} else {
+    "needs ip, nft and CAP_NET_ADMIN"
+};
+
 async fn run_up(args: &Args, o: UpOpts, stop: impl std::future::Future<Output = ()>) -> Result<()> {
     let UpOpts {
         port,
@@ -259,8 +268,8 @@ async fn run_up(args: &Args, o: UpOpts, stop: impl std::future::Future<Output = 
     let enr = Enrolment::load(&args.state_dir)?;
     let overlay_net = enr.overlay_net;
     let keys = load_keys(&args.state_dir.join("node.key"), args.tpm.as_deref())?;
-    if (lan_lockdown || kill_switch) && !cfg!(target_os = "linux") {
-        anyhow::bail!("--lan-lockdown and --kill-switch are only supported on Linux so far");
+    if (lan_lockdown || kill_switch) && !cfg!(any(target_os = "linux", windows)) {
+        anyhow::bail!("--lan-lockdown and --kill-switch are only supported on Linux and Windows");
     }
     // The kill switch closes before anything else happens. It keeps the
     // networks saved by the last run until the first map says which
@@ -272,9 +281,7 @@ async fn run_up(args: &Args, o: UpOpts, stop: impl std::future::Future<Output = 
             saved.as_ref().map(|k| k.nets.clone()).unwrap_or_default();
         let k = lockdown::KillSwitch::new(overlay_net, &carried, exit_node.is_some());
         if !lockdown::apply(&state_dir, saved.as_ref(), &k) {
-            anyhow::bail!(
-                "could not set up the kill switch (needs ip and CAP_NET_ADMIN); not starting"
-            );
+            anyhow::bail!("could not set up the kill switch ({NEEDS}); not starting");
         }
         info!(nets = ?k.nets, exit = k.exit, "kill switch on");
         Some(k)
@@ -338,9 +345,7 @@ async fn run_up(args: &Args, o: UpOpts, stop: impl std::future::Future<Output = 
         let port = handle.status.borrow().local_addr.map_or(port, |a| a.port());
         if !lockdown::lan_on(tun_name, port) {
             handle.abort();
-            anyhow::bail!(
-                "could not set up the LAN lockdown (needs nft and CAP_NET_ADMIN); not starting"
-            );
+            anyhow::bail!("could not set up the LAN lockdown ({NEEDS}); not starting");
         }
     } else {
         // a client that died with the lockdown on left it behind

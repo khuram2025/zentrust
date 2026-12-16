@@ -243,7 +243,8 @@ jobs:
           # a higher-numbered copy, only to test upgrades below; never uploaded
           packaging\windows\build-msi.ps1 -Exe target\release\zt-node.exe -Version $env:NEXT_MSI_VERSION -Out zentrust-node-next.msi
       # The installed service enrols with a controller on the runner and
-      # carries ping, routes behind a gateway and split DNS through Wintun.
+      # carries ping, routes behind a gateway and split DNS through Wintun;
+      # then the exit gateway, the kill switch and the LAN lockdown.
       - name: Windows tunnel end to end (installed service)
         if: runner.os == 'Windows'
         shell: pwsh
@@ -259,6 +260,11 @@ jobs:
             Start-Process msiexec -Wait -ArgumentList @('/x','zentrust-node.msi','/qn')
             # the next step starts from a machine that was never enrolled
             Remove-Item -Recurse -Force 'C:\ProgramData\ZenTrust' -ErrorAction SilentlyContinue
+          }
+          # the test leaves the kill switch on; uninstalling must remove it
+          netsh wfp show filters file=wfp-after-uninstall.xml | Out-Null
+          if (Select-String -Path wfp-after-uninstall.xml -Pattern 'ZenTrust (kill switch|LAN lockdown)' -Quiet) {
+            throw 'uninstalling left kill switch or LAN lockdown filters behind'
           }
       - name: Windows installer and service smoke test
         if: runner.os == 'Windows'
