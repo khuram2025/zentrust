@@ -28,6 +28,9 @@
 #   lanmove    host A moves to another address on its LAN (a new DHCP
 #              lease): A notices within seconds, republishes its addresses
 #              and re-runs STUN, and traffic keeps flowing
+#   policylock the appliance requires LAN lockdown and the kill switch of A
+#              (settings selectors), A started without flags: A applies
+#              both from its map; when the settings drop them, A lifts both
 #   lockdown   A runs with --lan-lockdown --kill-switch: its LAN router is
 #              refused while the mesh and public addresses work; after A
 #              crashes, mesh addresses stay off the default route and the
@@ -36,7 +39,7 @@
 #
 # Needs root, iproute2, nftables, ping and a local PostgreSQL (portmap also
 # needs miniupnpd with the nftables backend). Usage:
-#   sudo lab/nat-lab.sh [cone|symmetric|failover|roam|udpblock|exit|portmap|lanmove|lockdown|all]
+#   sudo lab/nat-lab.sh [cone|symmetric|failover|roam|udpblock|exit|portmap|lanmove|lockdown|policylock|all]
 set -euo pipefail
 
 SCENARIO=${1:-all}
@@ -567,6 +570,48 @@ run_lockdown() {
   log "PASS lockdown"
 }
 
+# set_lockdown_settings <lan selectors JSON> <kill switch selectors JSON>
+set_lockdown_settings() {
+  runuser -u postgres -- psql -q -d zt_lab -c \
+    "INSERT INTO settings (key, value) VALUES ('general', jsonb_build_object('lockdown_lan', '$1'::jsonb, 'lockdown_kill_switch', '$2'::jsonb))
+     ON CONFLICT (key) DO UPDATE SET value = settings.value || EXCLUDED.value" >/dev/null
+}
+
+require_lockdown_of_a() {
+  [ "$1" = a ] || return 0
+  local id
+  id=$(runuser -u postgres -- psql -qtA -d zt_lab -c "SELECT id FROM devices WHERE name = 'a'")
+  set_lockdown_settings "[\"device:$id\"]" "[\"device:$id\"]"
+}
+
+lockdown_of() {
+  python3 -I -c 'import json,sys; print(",".join(json.load(open(sys.argv[1])).get("lockdown") or []) or "none")' "$1" 2>/dev/null || echo none
+}
+
+run_policylock() {
+  local dir="$OUT/policylock"; rm -rf "$dir"
+  log "== policylock: the appliance requires LAN lockdown and the kill switch of A"
+  topology cone cone
+  LAB_AFTER_ENROL=require_lockdown_of_a start_mesh "$dir" "--port-mapping auto"
+  wait_path "$dir" direct || die "no direct path (logs in $dir)"
+  local l=none
+  for _ in $(seq 30); do l=$(lockdown_of "$dir/a.json"); [ "$l" = lan,kill-switch ] && break; sleep 0.5; done
+  [ "$l" = lan,kill-switch ] || die "a does not apply the lockdown its map requires: [$l] (logs in $dir)"
+  [ "$(lockdown_of "$dir/b.json")" = none ] || die "b applies a lockdown nobody required"
+  lan_refused || die "a reached its LAN router although the appliance requires LAN lockdown"
+  [ -f "$dir/a/kill-switch.json" ] || die "a did not save the required kill switch"
+  overlay_ping || die "overlay ping failed under the required lockdown"
+  log "the appliance lifts the requirement (maps are rebuilt within a minute)"
+  set_lockdown_settings '[]' '[]'
+  for _ in $(seq 150); do l=$(lockdown_of "$dir/a.json"); [ "$l" = none ] && break; sleep 0.5; done
+  [ "$l" = none ] || die "a kept the lockdown after the appliance lifted it: [$l] (logs in $dir)"
+  sleep 1
+  lan_refused && die "a still refuses its LAN after the requirement was lifted"
+  [ -f "$dir/a/kill-switch.json" ] && die "a kept the kill switch after the requirement was lifted"
+  overlay_ping || die "overlay ping failed after the lockdown was lifted"
+  log "PASS policylock"
+}
+
 [ "$(id -u)" = 0 ] || die "run as root (network namespaces)"
 [ -x "$BIN/zt-node" ] && [ -x "$BIN/zt-controller" ] || die "build first: cargo build (looked in $BIN)"
 command -v psql >/dev/null || die "needs PostgreSQL running locally (apt install postgresql)"
@@ -581,7 +626,8 @@ case $SCENARIO in
   portmap) run_portmap ;;
   lanmove) run_lanmove ;;
   lockdown) run_lockdown ;;
-  all) run_cone; run_symmetric; run_failover; run_roam; run_udpblock; run_exit; run_portmap; run_lanmove; run_lockdown ;;
+  policylock) run_policylock ;;
+  all) run_cone; run_symmetric; run_failover; run_roam; run_udpblock; run_exit; run_portmap; run_lanmove; run_lockdown; run_policylock ;;
   *) die "unknown scenario $SCENARIO" ;;
 esac
 log "all requested scenarios passed"

@@ -193,6 +193,10 @@ pub struct NodeHandle {
     pub routes: watch::Receiver<Vec<Ipv4Net>>,
     /// Mesh DNS domain while the map has one.
     pub dns_domain: watch::Receiver<Option<String>>,
+    /// Lockdown the administrator requires, from the latest map: `None`
+    /// until the first map arrives, then what that map asks for (all
+    /// false when it asks for nothing).
+    pub map_lockdown: watch::Receiver<Option<zt_wire::control::Lockdown>>,
     /// True while UDP to the edge is blocked and the relay should be
     /// reached over a stream (TLS to the controller) instead.
     pub want_stream: watch::Receiver<bool>,
@@ -293,6 +297,7 @@ struct Runtime {
     status_tx: watch::Sender<Status>,
     routes_tx: watch::Sender<Vec<Ipv4Net>>,
     dns_tx: watch::Sender<Option<String>>,
+    lockdown_tx: watch::Sender<Option<zt_wire::control::Lockdown>>,
     /// Earliest time a grant in the current map ends (Unix seconds).
     next_grant_end: Option<u64>,
     /// The network lock state this device trusts.
@@ -354,6 +359,7 @@ pub async fn spawn(cfg: NodeConfig) -> Result<NodeHandle> {
     let (ctl_tx, ctl_rx) = mpsc::channel(16);
     let (routes_tx, routes_rx) = watch::channel(Vec::new());
     let (dns_tx, dns_rx) = watch::channel(None);
+    let (lockdown_tx, lockdown_rx) = watch::channel(None);
     let (want_stream_tx, want_stream_rx) = watch::channel(false);
     let (stream_ev_tx, stream_ev_rx) = mpsc::channel(1024);
 
@@ -385,6 +391,7 @@ pub async fn spawn(cfg: NodeConfig) -> Result<NodeHandle> {
         status_tx,
         routes_tx,
         dns_tx,
+        lockdown_tx,
         next_grant_end: None,
         lock,
         stream_tx: None,
@@ -402,6 +409,7 @@ pub async fn spawn(cfg: NodeConfig) -> Result<NodeHandle> {
         control: ctl_tx,
         routes: routes_rx,
         dns_domain: dns_rx,
+        map_lockdown: lockdown_rx,
         want_stream: want_stream_rx,
         stream: stream_ev_tx,
         task,
@@ -1139,6 +1147,12 @@ impl Runtime {
             *d = domain;
             changed
         });
+        let required = Some(map.lockdown.clone().unwrap_or_default());
+        self.lockdown_tx.send_if_modified(|l| {
+            let changed = *l != required;
+            *l = required;
+            changed
+        });
         info!(
             serial = map.serial,
             peers = self.peers.len(),
@@ -1196,6 +1210,22 @@ impl Runtime {
                 }
             }
         }
+    }
+
+    /// The protections in force: the binary's own (`cfg.lockdown`) and
+    /// those the map requires.
+    fn lockdown_status(&self) -> Vec<String> {
+        let map = self.map.as_ref().and_then(|m| m.lockdown.as_ref());
+        let mut out = Vec::new();
+        for (name, required) in [
+            ("lan", map.is_some_and(|l| l.lan)),
+            ("kill-switch", map.is_some_and(|l| l.kill_switch)),
+        ] {
+            if required || self.cfg.lockdown.iter().any(|l| l == name) {
+                out.push(name.to_string());
+            }
+        }
+        out
     }
 
     /// Notices a changed set of local interface addresses: publishes the new
@@ -1283,7 +1313,7 @@ impl Runtime {
                 }
                 .to_string()
             }),
-            lockdown: self.cfg.lockdown.clone(),
+            lockdown: self.lockdown_status(),
         };
         if let Some(path) = &self.cfg.status_file {
             write_status_file(path, &status);
