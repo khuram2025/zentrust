@@ -1,6 +1,9 @@
 //! TLS listeners that hand requests to axum routers.
 
 use axum::Router;
+use axum::response::IntoResponse;
+use http_body_util::{BodyExt, Limited};
+use hyper::StatusCode;
 use hyper_util::rt::{TokioExecutor, TokioIo};
 use std::net::SocketAddr;
 use std::sync::Arc;
@@ -19,8 +22,22 @@ pub struct PeerIdentity(pub Option<Key32>);
 #[derive(Clone, Copy, Debug)]
 pub struct RemoteAddr(pub SocketAddr);
 
+/// The most a request body may hold: axum's default extractor limit, which
+/// every handler already relies on.
+pub const MAX_BODY: usize = 2 * 1024 * 1024;
+
+/// How long a request body may take to arrive once its headers are in
+/// (the headers themselves have 15 s). Then the answer is 408.
+pub const BODY_TIMEOUT: Duration = Duration::from_secs(20);
+
 /// Accepts TLS connections on `listener` and serves `router` on each, with
 /// [`PeerIdentity`] and [`RemoteAddr`] in every request's extensions.
+///
+/// Every request body is read in full before the handler runs, also when
+/// the handler takes none. Otherwise a handler could answer before the body
+/// arrived, the connection would be closed with the body still unread, and
+/// the kernel would reset it, so a client may lose the answer (seen in the
+/// lab: Windows clients sending headers and body in separate TLS records).
 pub async fn serve(
     listener: TcpListener,
     tls: Arc<tokio_rustls::rustls::ServerConfig>,
@@ -62,7 +79,22 @@ pub async fn serve(
                 move |mut req: hyper::Request<hyper::body::Incoming>| {
                     req.extensions_mut().insert(PeerIdentity(identity));
                     req.extensions_mut().insert(RemoteAddr(remote));
-                    router.clone().oneshot(req.map(axum::body::Body::new))
+                    let router = router.clone();
+                    async move {
+                        let (parts, body) = req.into_parts();
+                        let read = Limited::new(body, MAX_BODY).collect();
+                        let body = match tokio::time::timeout(BODY_TIMEOUT, read).await {
+                            Ok(Ok(b)) => axum::body::Body::from(b.to_bytes()),
+                            Ok(Err(e)) if e.is::<http_body_util::LengthLimitError>() => {
+                                return Ok(StatusCode::PAYLOAD_TOO_LARGE.into_response());
+                            }
+                            Ok(Err(_)) => return Ok(StatusCode::BAD_REQUEST.into_response()),
+                            Err(_) => return Ok(StatusCode::REQUEST_TIMEOUT.into_response()),
+                        };
+                        router
+                            .oneshot(hyper::Request::from_parts(parts, body))
+                            .await
+                    }
                 },
             );
             let mut builder = hyper_util::server::conn::auto::Builder::new(TokioExecutor::new());
