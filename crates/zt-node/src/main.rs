@@ -469,7 +469,7 @@ async fn run_up(args: &Args, o: UpOpts, stop: impl std::future::Future<Output = 
                 let _ = tokio::task::spawn_blocking(move || {
                     lockdown::remove_fallbacks(&dir, &old);
                     // exit rules belong to this run's --exit-node, if any
-                    if old.exit && !exit {
+                    if cfg!(target_os = "linux") && old.exit && !exit {
                         os::set_exit("", false);
                     }
                 })
