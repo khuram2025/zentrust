@@ -146,4 +146,4 @@ jobs:
           name: mesh-check-windows
           path: |
             out/results.json
-            out/run.log
+            out/*.log

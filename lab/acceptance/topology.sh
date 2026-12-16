@@ -77,7 +77,8 @@ up() {
   local c side host
   for c in a b c; do
     case $c in a) side=a host=10.0.1.2 ;; c) side=a host=10.0.1.3 ;; b) side=b host=10.0.2.2 ;; esac
-    docker run -d --name "zt-$c" --hostname "lab-$c" --network none \
+    # --init: a PID 1 that reaps, so an exited client does not stay a zombie
+    docker run -d --init --name "zt-$c" --hostname "lab-$c" --network none \
       --cap-add NET_ADMIN --cap-add NET_RAW --device /dev/net/tun "$IMG" >/dev/null
     plug "$c" "$side" "$host"
   done

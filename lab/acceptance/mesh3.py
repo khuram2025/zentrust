@@ -189,6 +189,46 @@ def cut(x, y):
     return not A.pings(x, y, 1) and not tcp(x, y, size=1000)
 
 
+def running(n):
+    """A live zt-node process; one that exited but was not reaped is not."""
+    return A.client(n, "pgrep -r R,S,D -x zt-node", check=False).returncode == 0
+
+
+def controller_ready():
+    A.wait("controller answers", lambda: ctx["api"].call("GET", "/api/devices")[0] == 200, 120, 2)
+
+
+def settle():
+    """Puts the lab in its normal state before a step, so one failed step
+    does not fail the next ones. Returns what it had to repair."""
+    fixed = []
+    controller_ready()
+    for n in NAMES:
+        if not running(n):
+            fixed.append(f"client {n} was down")
+            A.start_node(n)
+        A.wait(f"{n} up", lambda n=n: A.status(n).get("state") == "up", 60)
+        if not all(transfer(n, "127.0.0.1", p, 1000) for p in (OPEN_PORT, SHUT_PORT)):
+            fixed.append(f"test server on {n} was down")
+            A.client(n, "pkill -x python3", check=False)
+            A.run(["docker", "exec", "-d", f"zt-{n}", "python3", "-c", SERVER])
+            A.wait(f"{n} listens", lambda n=n: all(transfer(n, "127.0.0.1", p, 1000) for p in (OPEN_PORT, SHUT_PORT)), 15)
+    if not all(peer(x, y) for x, y in PAIRS):
+        time.sleep(5)
+        if not all(peer(x, y) for x, y in PAIRS):
+            fixed.append("rules were missing")
+            mesh_rule()
+            A.wait("all peers visible", lambda: all(peer(x, y) for x, y in PAIRS), 60)
+    return fixed
+
+
+def mesh_rule():
+    api = ctx["api"]
+    for r in api.ok("GET", "/api/rules"):
+        api.ok("DELETE", f"/api/rules/{r['id']}")
+    api.ok("POST", "/api/rules", {"name": "lab mesh", "src": ["tag:lab"], "dst": ["tag:lab"], "ports": ["icmp", f"tcp:{OPEN_PORT}"]})
+
+
 # ---- steps ---------------------------------------------------------------------
 
 @step("rules: the three lab devices may ping each other and use TCP 5201")
@@ -279,8 +319,9 @@ def restarts():
     for n, sig in (("a", "TERM"), ("b", "TERM"), ("c", "TERM"), ("b", "KILL")):
         mine = [p for p in PAIRS if n in p]
         others = [p for p in PAIRS if n not in p]
-        A.client(n, f"pkill -{sig} -x zt-node; sleep 1; rm -f /var/lib/zentrust-node/status.json", check=False)
-        A.wait(f"{n} stopped", lambda: A.client(n, "pgrep -x zt-node", check=False).returncode != 0, 15)
+        A.client(n, f"pkill -{sig} -x zt-node", check=False)
+        t_exit = A.wait(f"{n} stopped", lambda: not running(n), 15, 0.2)
+        A.client(n, "rm -f /var/lib/zentrust-node/status.json")
         if any(A.pings(x, y, 1) for x, y in mine):
             raise RuntimeError(f"traffic with {n} while its client is stopped")
         prove_all(others)
@@ -289,7 +330,7 @@ def restarts():
         A.wait(f"{n} answers everyone", lambda: A.status(n).get("state") == "up" and all(A.pings(x, y, 1) for x, y in mine), 120)
         t_traffic = round(time.time() - t0, 1)
         wait_direct(PAIRS, 120)
-        out[f"{n} {sig}"] = f"traffic after {t_traffic} s, all direct after {round(time.time() - t0, 1)} s"
+        out[f"{n} {sig}"] = f"exited after {t_exit} s; traffic after {t_traffic} s, all direct after {round(time.time() - t0, 1)} s"
     prove_all()
     return out
 
@@ -303,7 +344,7 @@ def controller_outage():
         out = prove_all()
     finally:
         A.appliance("sudo systemctl start zentrust-controller")
-    A.wait("controller answers", lambda: ctx["api"].call("GET", "/api/devices")[0] == 200, 90, 2)
+        controller_ready()
     A.wait("all online again", lambda: sum(d["online"] for d in ctx["api"].ok("GET", "/api/devices") if d["id"] in A.DEV_ID.values()) == 3, 90, 2)
     wait_direct(PAIRS)
     return out
@@ -323,7 +364,7 @@ def policy_denial():
     if open_by_mistake:
         raise RuntimeError(f"the rule for a->b also opened {open_by_mistake}")
     api.ok("DELETE", f"/api/rules/{one_way}")
-    api.ok("POST", "/api/rules", {"name": "lab mesh", "src": ["tag:lab"], "dst": ["tag:lab"], "ports": ["icmp", f"tcp:{OPEN_PORT}"]})
+    mesh_rule()
     t3 = A.wait("the whole mesh is back", lambda: all(A.pings(x, y, 1) for x, y in PAIRS), 60, 1)
     wait_direct(PAIRS)
     prove_all()
@@ -352,7 +393,17 @@ def main():
     A.log_f = open(os.path.join(A.OUT, "run.log"), "w")
     needed = [A.check_appliance, A.mfa, A.policy_setup, rules, enrol_three]
     for s in needed + [shared_lan, full_mesh, port_denied, one_pair_relayed, restarts, controller_outage, policy_denial, revocation]:
-        if s()["result"] != "PASS" and s in needed:
+        fixed = []
+        if s not in needed:
+            try:
+                fixed = settle()
+            except Exception as e:  # noqa: BLE001
+                fixed = [f"could not restore the lab: {str(e)[:300]}"]
+        r = s()
+        if fixed:
+            r["lab_repaired_first"] = fixed
+            A.log(f"   before this step: {fixed}")
+        if r["result"] != "PASS" and s in needed:
             break  # nothing after this can work
     with open(os.path.join(A.OUT, "results.json"), "w") as f:
         json.dump(A.results, f, indent=2)

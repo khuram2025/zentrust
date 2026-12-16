@@ -51,6 +51,42 @@ def ps(script, check=True):
     return p.stdout.strip()
 
 
+PROCS = {}  # name -> (process, log file)
+
+
+def spawn(name, script):
+    """A long-running program in WSL, held by its own wsl.exe so it neither
+    dies with a finished session nor fails unseen; its output goes to a log."""
+    subprocess.run(["wsl", "-d", DISTRO, "-u", "root", "-e", "tee", f"/root/{name}.sh"], check=True,
+                   stdout=subprocess.DEVNULL, input=script.encode())
+    path = os.path.join(os.environ["ZT_LAB_OUT"], f"{name}.log")
+    with open(path, "ab") as f:
+        PROCS[name] = (subprocess.Popen(["wsl", "-d", DISTRO, "-u", "root", "-e", "bash", f"/root/{name}.sh"],
+                                        stdin=subprocess.DEVNULL, stdout=f, stderr=subprocess.STDOUT), path)
+
+
+def log_tail(name, size=450):
+    with open(PROCS[name][1], "rb") as f:
+        return f.read().decode(errors="replace").strip()[-size:]
+
+
+def spawned(name, ready, timeout):
+    """Waits until ready(); a program that exits fails at once, with its log."""
+    t0 = time.time()
+    while time.time() - t0 < timeout:
+        code = PROCS[name][0].poll()
+        if code is not None:
+            raise RuntimeError(f"{name} exited with {code}: {log_tail(name)}")
+        try:
+            if ready():
+                return
+        except OSError:
+            pass
+        time.sleep(1)
+    sockets = wsl("ss -Hltn | awk '{print $4}' | tr '\\n' ' '", check=False).stdout.strip()
+    raise RuntimeError(f"{name} runs but is not ready after {timeout} s; listening: {sockets}; log: {log_tail(name)}")
+
+
 keep = subprocess.Popen(["wsl", "-d", DISTRO, "-u", "root", "-e", "sleep", "infinity"])
 subprocess.run(["wsl", "-d", DISTRO, "-u", "root", "-e", "tee", "/root/run-stdin"], check=True, stdout=subprocess.DEVNULL,
                input=b'read -r n; s=$(head -c "$n"); eval "$s"\n')
@@ -64,6 +100,7 @@ os.environ["ZT_ADMIN_URL"] = f"https://{EDGE}:9443"
 os.environ["ZT_LAB_SECRETS"] = tmp
 os.environ["ZT_ADMIN_PASSWORD_FILE"] = os.path.join(tmp, "admin.pw")
 os.environ.setdefault("ZT_LAB_OUT", os.path.abspath("out"))
+os.makedirs(os.environ["ZT_LAB_OUT"], exist_ok=True)
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import acceptance as A  # noqa: E402
 
@@ -107,15 +144,16 @@ def is_relay(x, y):
 
 
 def start_linux(n):
-    wsl(f"setsid nohup ip netns exec {n} zt-node --state-dir /var/lib/zt-{n} --control-socket /run/zt-{n}.sock up --no-dns "
-        f"</dev/null >>/var/log/zt-{n}.log 2>&1 &")
+    spawn(f"node-{n}", f"exec ip netns exec {n} zt-node --state-dir /var/lib/zt-{n} --control-socket /run/zt-{n}.sock up --no-dns\n")
 
 
 def stop(n):
     if n == "win":
         ps("Stop-Service ZenTrust")
     else:
-        wsl(f"pkill -f 'state-dir /var/lib/zt-{n} ' || true; sleep 1; rm -f /var/lib/zt-{n}/status.json")
+        wsl(f"pkill -f 'state-dir /var/lib/zt-{n} ' || true")
+        PROCS[f"node-{n}"][0].wait(15)
+        wsl(f"rm -f /var/lib/zt-{n}/status.json")
 
 
 def start(n):
@@ -242,10 +280,9 @@ NFT
 
 
 def start_controller():
-    wsl(f"cd /; setsid nohup runuser -u zentrust -- env ZT_DATABASE_URL='{DB}' zt-controller serve --state-dir /var/lib/zentrust "
-        f"--name {EDGE} --device-listen 0.0.0.0:8443 --admin-listen 0.0.0.0:9443 --edge-listen 0.0.0.0:3478 --edge-public {EDGE}:3478 "
-        "</dev/null >>/var/log/zt-controller.log 2>&1 &")
-    A.wait("controller answers", lambda: A.Api().call("GET", "/api/oidc/info")[0] == 200, 60)
+    spawn("controller", f"cd /; exec runuser -u zentrust -- env ZT_DATABASE_URL='{DB}' zt-controller serve --state-dir /var/lib/zentrust "
+          f"--name {EDGE} --device-listen 0.0.0.0:8443 --admin-listen 0.0.0.0:9443 --edge-listen 0.0.0.0:3478 --edge-public {EDGE}:3478\n")
+    spawned("controller", lambda: A.Api().call("GET", "/api/oidc/info")[0] == 200, 90)
 
 
 @step("Windows service and Linux clients enrolled in one mesh")
@@ -266,7 +303,8 @@ def enrol():
     for d in api.ok("GET", "/api/devices"):
         A.DEV_ID[d["name"].removeprefix("mesh-")] = d["id"]
     for n in L_IP:
-        wsl(f"cat >/tmp/server.py; setsid nohup ip netns exec {n} python3 /tmp/server.py </dev/null >/dev/null 2>&1 &", SERVER.encode())
+        wsl("cat >/tmp/server.py", SERVER.encode())
+        spawn(f"server-{n}", f"exec ip netns exec {n} python3 /tmp/server.py\n")
     ctx["server"] = subprocess.Popen([sys.executable, "-c", SERVER])
 
 
@@ -374,6 +412,8 @@ def main():
             json.dump(A.results, f, indent=2)
         if "server" in ctx:
             ctx["server"].kill()
+        for p, _ in PROCS.values():
+            p.kill()
         keep.kill()
     failed = [r["step"] for r in A.results if r["result"] != "PASS"]
     A.log(f"done: {len(A.results) - len(failed)} passed, {len(failed)} failed {failed}")
