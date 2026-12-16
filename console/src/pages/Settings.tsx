@@ -1,9 +1,25 @@
 import { useEffect, useState } from "react";
-import { api, LdapConfig, OidcConfig, Settings as S, SiemConfig } from "../api";
+import { api, LdapConfig, OidcConfig, SamlConfig, Settings as S, SiemConfig } from "../api";
 import { LdapFields, LdapSync, newLdap } from "./Ldap";
 import { act, Err, isPending, Page, PendingNote, splitList, useLoad } from "../ui";
 
 const newSiem: SiemConfig = { host: "", port: 6514, tls: true, ca_pem: null };
+
+function newSaml(): SamlConfig {
+  return {
+    idp_entity_id: "",
+    idp_sso_url: "",
+    idp_certificate: "",
+    sp_entity_id: `${location.origin}/api/saml/metadata`,
+    acs_url: `${location.origin}/api/saml/acs`,
+    username_attribute: null,
+    display_name_attribute: null,
+    groups_attribute: null,
+    auto_create: false,
+    trust_idp_mfa: false,
+    label: "Sign in with SAML",
+  };
+}
 
 function newOidc(): OidcConfig {
   return {
@@ -42,6 +58,8 @@ export default function Settings({ canEdit }: { canEdit: boolean }) {
   const oidc = s.oidc;
   const setSiem = (p: Partial<SiemConfig>) => siem && set({ siem: { ...siem, ...p } });
   const setOidc = (p: Partial<OidcConfig>) => oidc && set({ oidc: { ...oidc, ...p } });
+  const saml = s.saml;
+  const setSaml = (p: Partial<SamlConfig>) => saml && set({ saml: { ...saml, ...p } });
   const ldap = s.ldap;
   const setLdap = (p: Partial<LdapConfig>) => ldap && set({ ldap: { ...ldap, ...p } });
   const off = !canEdit;
@@ -136,6 +154,51 @@ export default function Settings({ canEdit }: { canEdit: boolean }) {
               <label>
                 CA certificate of the provider, if it uses a private CA (PEM)
                 <textarea disabled={off} value={oidc.ca_pem ?? ""} onChange={(e) => setOidc({ ca_pem: e.target.value || null })} />
+              </label>
+            </>
+          )}
+        </fieldset>
+
+        <fieldset>
+          <legend>Single sign-on (SAML 2.0)</legend>
+          <label className="check">
+            <input type="checkbox" disabled={off} checked={!!saml} onChange={(e) => set({ saml: e.target.checked ? newSaml() : null })} />
+            Let people sign in to the console through a SAML identity provider (AD FS, Entra ID, Okta, Shibboleth and others)
+          </label>
+          {saml && (
+            <>
+              <p className="muted">
+                At the provider, register this console with the entity ID and ACS URL below (or give it <a href="/api/saml/metadata" target="_blank" rel="noreferrer">the metadata</a> once saved),
+                sign the assertion or the response with SHA-256, send a persistent NameID or an email address, and leave assertion encryption off.
+              </p>
+              <label>Console entity ID <input disabled={off} value={saml.sp_entity_id} onChange={(e) => setSaml({ sp_entity_id: e.target.value })} /></label>
+              <label>ACS URL <input disabled={off} value={saml.acs_url} onChange={(e) => setSaml({ acs_url: e.target.value })} /></label>
+              <label>Provider entity ID (issuer) <input disabled={off} value={saml.idp_entity_id} placeholder="https://sts.example.com/adfs/services/trust" onChange={(e) => setSaml({ idp_entity_id: e.target.value })} /></label>
+              <label>Provider single sign-on URL <input disabled={off} value={saml.idp_sso_url} placeholder="https://sts.example.com/adfs/ls/" onChange={(e) => setSaml({ idp_sso_url: e.target.value })} /></label>
+              <label>
+                Provider signing certificate (PEM; paste two during a rollover)
+                <textarea disabled={off} value={saml.idp_certificate} onChange={(e) => setSaml({ idp_certificate: e.target.value })} />
+              </label>
+              <label>
+                Attribute with the username (optional; blank uses the NameID)
+                <input disabled={off} value={saml.username_attribute ?? ""} placeholder="http://schemas.xmlsoap.org/ws/2005/05/identity/claims/upn" onChange={(e) => setSaml({ username_attribute: e.target.value || null })} />
+              </label>
+              <label>
+                Attribute with the display name (optional)
+                <input disabled={off} value={saml.display_name_attribute ?? ""} placeholder="displayName" onChange={(e) => setSaml({ display_name_attribute: e.target.value || null })} />
+              </label>
+              <label>
+                Attribute with group names (optional). Members are synced into ZenTrust groups with the same names.
+                <input disabled={off} value={saml.groups_attribute ?? ""} placeholder="http://schemas.microsoft.com/ws/2008/06/identity/claims/groups" onChange={(e) => setSaml({ groups_attribute: e.target.value || null })} />
+              </label>
+              <label>Button text <input disabled={off} value={saml.label} onChange={(e) => setSaml({ label: e.target.value })} /></label>
+              <label className="check">
+                <input type="checkbox" disabled={off} checked={saml.auto_create} onChange={(e) => setSaml({ auto_create: e.target.checked })} />
+                Create a ZenTrust user the first time someone signs in
+              </label>
+              <label className="check">
+                <input type="checkbox" disabled={off} checked={saml.trust_idp_mfa} onChange={(e) => setSaml({ trust_idp_mfa: e.target.checked })} />
+                The provider already enforces MFA: do not ask for the ZenTrust authenticator code after SAML sign-in
               </label>
             </>
           )}

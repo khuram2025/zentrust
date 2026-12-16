@@ -257,6 +257,54 @@ paths:
         - { name: error, in: query, schema: { type: string } }
       responses:
         "302": { description: "Back to the console, signed in" }
+  /api/saml/info:
+    get:
+      tags: [Sign-in]
+      summary: Whether SAML sign-in is set up, and its button label
+      security: []
+      x-zentrust-permission: public
+      responses:
+        "200": { description: SAML status, content: { application/json: { schema: { type: object } } } }
+  /api/saml/login:
+    get:
+      tags: [Sign-in]
+      summary: Redirect the browser to the SAML identity provider (HTTP-Redirect binding)
+      security: []
+      x-zentrust-permission: public
+      responses:
+        "302": { description: Redirect with SAMLRequest and RelayState }
+        "404": { description: SAML sign-in is off }
+  /api/saml/metadata:
+    get:
+      tags: [Sign-in]
+      summary: Service provider metadata to give the identity provider
+      security: []
+      x-zentrust-permission: public
+      responses:
+        "200": { description: SAML metadata, content: { application/samlmetadata+xml: { schema: { type: string } } } }
+        "404": { description: SAML sign-in is off }
+  /api/saml/acs:
+    post:
+      tags: [Sign-in]
+      summary: Assertion consumer service (HTTP-POST binding)
+      description: >-
+        The identity provider's page posts here from another site, so this is
+        the one state-changing endpoint without the X-ZenTrust header. It only
+        accepts a signed answer to a request this browser started in the last
+        ten minutes, once.
+      security: []
+      x-zentrust-permission: public
+      requestBody:
+        required: true
+        content:
+          application/x-www-form-urlencoded:
+            schema:
+              type: object
+              properties:
+                SAMLResponse: { type: string, description: Base64 of the signed Response }
+                RelayState: { type: string }
+      responses:
+        "303": { description: "Back to the console: signed in, or with ?sso_error=" }
   /api/me/devices:
     get:
       tags: [Self-service]
@@ -1330,6 +1378,22 @@ components:
             trust_idp_mfa: { type: boolean }
             ca_pem: { type: [string, "null"] }
             label: { type: string }
+        saml:
+          type: [object, "null"]
+          description: SAML 2.0 sign-in (ADR 0012)
+          required: [idp_entity_id, idp_sso_url, idp_certificate, sp_entity_id, acs_url]
+          properties:
+            idp_entity_id: { type: string }
+            idp_sso_url: { type: string, description: https URL for the HTTP-Redirect binding }
+            idp_certificate: { type: string, description: "PEM; several certificates during a rollover" }
+            sp_entity_id: { type: string }
+            acs_url: { type: string, description: "https://<console>/api/saml/acs" }
+            username_attribute: { type: [string, "null"], description: Null uses the NameID }
+            display_name_attribute: { type: [string, "null"] }
+            groups_attribute: { type: [string, "null"] }
+            auto_create: { type: boolean }
+            trust_idp_mfa: { type: boolean }
+            label: { type: string, default: Sign in with SAML }
         ldap:
           type: [object, "null"]
           description: One-way sync from LDAP or Active Directory (ADR 0011)

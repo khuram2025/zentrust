@@ -264,6 +264,7 @@ pub fn router(app: Arc<App>) -> Router {
         .route("/openapi.yaml", get(openapi))
         .merge(crate::admin_zt::routes())
         .merge(crate::oidc::routes())
+        .merge(crate::saml::routes())
         .merge(crate::webauthn::routes())
         .merge(crate::updates::admin_routes())
         .merge(crate::lock::admin_routes())
@@ -1464,6 +1465,9 @@ async fn put_settings(
         {
             o.client_secret = old.client_secret.clone();
         }
+    }
+    if let Some(sm) = &new.saml {
+        sm.validate().map_err(ApiError::bad)?;
     }
     if let Some(l) = &mut new.ldap {
         if l.bind_password.is_empty()

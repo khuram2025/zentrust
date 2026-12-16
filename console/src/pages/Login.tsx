@@ -9,9 +9,11 @@ export default function Login({ onSignedIn }: { onSignedIn: (m: Me) => void }) {
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
   const [sso, setSso] = useState<{ enabled: boolean; label?: string } | null>(null);
+  const [saml, setSaml] = useState<{ enabled: boolean; label?: string } | null>(null);
 
   useEffect(() => {
     api.get<{ enabled: boolean; label?: string }>("/oidc/info").then(setSso).catch(() => setSso(null));
+    api.get<{ enabled: boolean; label?: string }>("/saml/info").then(setSaml).catch(() => setSaml(null));
     // the identity provider sends people back here with ?sso_error=... when sign-in fails
     const q = new URLSearchParams(location.search);
     const e = q.get("sso_error");
@@ -68,6 +70,9 @@ export default function Login({ onSignedIn }: { onSignedIn: (m: Me) => void }) {
         <div className="or"><span>or</span></div>
         {sso?.enabled && (
           <a className="button secondary" href="/api/oidc/login">{sso.label || "Sign in with SSO"}</a>
+        )}
+        {saml?.enabled && (
+          <a className="button secondary" href="/api/saml/login">{saml.label || "Sign in with SAML"}</a>
         )}
         {"credentials" in navigator && window.PublicKeyCredential && (
           <button type="button" className="secondary" disabled={busy} onClick={withPasskey}>Sign in with a passkey</button>

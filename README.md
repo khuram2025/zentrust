@@ -135,8 +135,8 @@ Planned but not built yet; see [the lab report](docs/lab/README.md#remaining):
 - Router port mapping (UPnP, NAT-PMP, PCP) to get more direct paths.
 - Posture checks for screen lock, Secure Boot and TPM presence, Windows
   registry values, domain or MDM membership, device certificates.
-- SAML sign-in and custom admin roles (OIDC sign-in, SCIM provisioning and
-  LDAP or Active Directory sync are done).
+- Custom admin roles (OIDC and SAML sign-in, SCIM provisioning and LDAP or
+  Active Directory sync are done).
 - LAN lockdown, the kill switch and exit gateways on macOS clients (Linux
   and Windows have them, and the appliance can require the protections).
 - Mobile clients (deferred by decision until after the first release).

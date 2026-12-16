@@ -29,6 +29,7 @@ pub mod metrics;
 pub mod oidc;
 pub mod policy;
 pub mod ratelimit;
+pub mod saml;
 pub mod schedule;
 pub mod scim;
 pub mod server;
@@ -39,6 +40,7 @@ pub mod tokens;
 pub mod updates;
 pub mod util;
 pub mod webauthn;
+pub mod xmldsig;
 
 use anyhow::{Context, Result};
 use axum::Router;
@@ -93,6 +95,8 @@ pub struct App {
     pub login_limit: ratelimit::Limiter<IpAddr>,
     pub enrol_limit: ratelimit::Limiter<IpAddr>,
     pub oidc: oidc::Cache,
+    /// SAML sign-ins in progress.
+    pub saml: saml::Pending,
     /// The embedded edge's relay, also reachable as a WebSocket on the
     /// device listener (`/v1/relay`) for devices whose network blocks UDP.
     pub relay: Option<Arc<zt_edge::Relay>>,
@@ -123,7 +127,8 @@ const CSP: &str = "default-src 'self'; script-src 'self'; style-src 'self'; img-
 fn admin_router(app: Arc<App>) -> Router {
     let mut r = admin_api::router(app.clone())
         .merge(scim::router(app.clone()))
-        .merge(metrics::router(app.clone()));
+        .merge(metrics::router(app.clone()))
+        .merge(saml::acs_router(app.clone()));
     if let Some(dir) = &app.cfg.console_dir {
         let index = dir.join("index.html");
         r = r.fallback_service(ServeDir::new(dir).fallback(ServeFile::new(index)));
@@ -215,6 +220,7 @@ async fn start_inner(cfg: Config, bound_edge: Option<UdpSocket>) -> Result<Runni
         login_limit: ratelimit::Limiter::new(10, 10),
         enrol_limit: ratelimit::Limiter::new(20, 20),
         oidc: oidc::Cache::default(),
+        saml: saml::Pending::default(),
         relay: edge.as_ref().map(|_| zt_edge::Relay::new(map_pub)),
         metrics: metrics::Metrics::default(),
         ldap: ldap::SyncState::default(),

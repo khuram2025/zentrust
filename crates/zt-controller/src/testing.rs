@@ -191,6 +191,21 @@ pub async fn admin_raw(
     headers: &[(&str, &str)],
     body: String,
 ) -> (u16, Vec<u8>) {
+    let mut all = vec![("content-type", "application/json"), ("x-zentrust", "1")];
+    all.extend_from_slice(headers);
+    let (status, _, body) = admin_request(ctl, method, path, &all, body).await;
+    (status, body)
+}
+
+/// Sends exactly these headers (and Host) to the admin listener, as a
+/// browser on another site would. Returns status, headers and body.
+pub async fn admin_request(
+    ctl: &Running,
+    method: &str,
+    path: &str,
+    headers: &[(&str, &str)],
+    body: String,
+) -> (u16, hyper::HeaderMap, Vec<u8>) {
     use http_body_util::{BodyExt, Full};
     use hyper::body::Bytes;
     let pin = zt_tls::pin_of(&ctl.app.keys.admin_chain[0]).expect("pin");
@@ -214,9 +229,7 @@ pub async fn admin_raw(
     let mut req = hyper::Request::builder()
         .method(method)
         .uri(path)
-        .header("host", "localhost")
-        .header("content-type", "application/json")
-        .header("x-zentrust", "1");
+        .header("host", "localhost");
     for (k, v) in headers {
         req = req.header(*k, *v);
     }
@@ -225,6 +238,7 @@ pub async fn admin_raw(
         .await
         .expect("send");
     let status = res.status().as_u16();
+    let hs = res.headers().clone();
     let bytes = res.into_body().collect().await.expect("body").to_bytes();
-    (status, bytes.to_vec())
+    (status, hs, bytes.to_vec())
 }
