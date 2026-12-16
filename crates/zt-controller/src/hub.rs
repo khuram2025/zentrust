@@ -204,6 +204,11 @@ pub async fn recompute(app: &App) -> anyhow::Result<Option<i64>> {
     let offers = crate::updates::offered(&app.db).await?;
     let lock_chain = crate::lock::chain(&app.db).await?;
 
+    let lockdowns: HashMap<Uuid, zt_wire::control::Lockdown> = inputs
+        .devices
+        .iter()
+        .filter_map(|d| Some((d.id, policy::lockdown_for(&settings, d)?)))
+        .collect();
     let mut conns = app.hub.conns.lock().await;
     let mut gone = Vec::new();
     let candidates: HashMap<Uuid, Vec<SocketAddr>> = conns
@@ -309,6 +314,7 @@ pub async fn recompute(app: &App) -> anyhow::Result<Option<i64>> {
             dns,
             update,
             lock: lock_chain.clone(),
+            lockdown: lockdowns.get(id).cloned(),
         };
         let peer_ids: BTreeSet<Uuid> = map.peers.iter().map(|p| p.id).collect();
         let endpoints = ControllerMsg::Endpoints {
