@@ -6,8 +6,8 @@ name: autoinstall check
 # then appliance/install.sh installs the EXACT controller package of a CI
 # run (not rebuilt), and the appliance must come back after a reboot. Run it
 # from the Actions tab with a CI run id. A pull request that changes the
-# autoinstall file or this check runs it with the pinned 0.0.12 packages
-# (CI run 192).
+# autoinstall file or this check runs it with the 0.0.17 pilot packages
+# (CI run 217, the tested PR build).
 
 on:
   workflow_dispatch:
@@ -31,7 +31,7 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 120
     env:
-      PKG_RUN: ${{ github.event_name == 'workflow_dispatch' && inputs.run || '49831122655' }}
+      PKG_RUN: ${{ github.event_name == 'workflow_dispatch' && inputs.run || '49858371664' }}
     steps:
       - uses: actions/checkout@v4
         with:

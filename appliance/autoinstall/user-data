@@ -52,7 +52,31 @@ autoinstall:
     # Ubuntu 26.04 uses dracut, 24.04 initramfs-tools. Installing
     # clevis-initramfs on 26.04 would swap dracut for initramfs-tools without
     # the cryptsetup hook, and the disk would never unlock at boot.
+    # The installer logs every late command and copies its logs onto the
+    # installed system, so the passphrase must not appear in one: it is read
+    # from the installer's own copy of this file (where the installer redacts
+    # it from its logs) into a root-only file that is removed straight after.
     - |
+      set -e
+      umask 077
+      key=/target/root/.zt-disk-key
+      trap 'shred -u "$key" 2>/dev/null || rm -f "$key"' EXIT
+      python3 - "$key" <<'PY'
+      import sys, yaml
+      for p in ("/autoinstall.yaml", "/run/subiquity/autoinstall.yaml", "/var/lib/cloud/instance/user-data.txt", "/cdrom/autoinstall.yaml"):
+          try:
+              d = yaml.safe_load(open(p))
+          except (OSError, yaml.YAMLError):
+              continue
+          if not isinstance(d, dict):
+              continue
+          d = d.get("autoinstall", d)
+          pw = ((d.get("storage") or {}).get("layout") or {}).get("password")
+          if pw:
+              open(sys.argv[1], "w").write(pw)
+              sys.exit(0)
+      sys.exit("the storage passphrase was not found in the installer's autoinstall data")
+      PY
       curtin in-target --target=/target -- sh -c '
         set -e
         dev=$(blkid -t TYPE=crypto_LUKS -o device | head -1)
@@ -62,10 +86,11 @@ autoinstall:
           else
             DEBIAN_FRONTEND=noninteractive apt-get install -y clevis-initramfs cryptsetup-initramfs
           fi
-          printf %s "DISK_PASSPHRASE" | clevis luks bind -y -k - -d "$dev" tpm2 "{\"pcr_bank\":\"sha256\",\"pcr_ids\":\"7\"}"
+          clevis luks bind -y -k /root/.zt-disk-key -d "$dev" tpm2 "{\"pcr_bank\":\"sha256\",\"pcr_ids\":\"7\"}"
           if command -v dracut >/dev/null; then dracut -f --regenerate-all; else update-initramfs -u -k all; fi
         fi'
-    - curtin in-target --target=/target -- systemctl disable --now snapd.service snapd.socket || true
+    # snapd is not used on the appliance: masked, so nothing can start it
+    - curtin in-target --target=/target -- systemctl mask snapd.service snapd.socket snapd.seeded.service
     - curtin in-target --target=/target -- passwd -l root
     # Put the ZenTrust release (install.sh, appliance/ and the .deb) here, then
     # run install.sh after the first boot.

@@ -27,8 +27,9 @@ results=()
 record() { # step result detail
   results+=("$1|$2|$3")
   echo "   $2: $1 ${3:+($3)}"
+  write_results # kept current, so a run stopped from outside still shows how far it got
 }
-finish() {
+write_results() {
   {
     echo "| Step | Result | Detail |"
     echo "| --- | --- | --- |"
@@ -39,6 +40,9 @@ import json, sys
 rows = [dict(zip(("step", "result", "detail"), r.split("|", 2))) for r in sys.argv[2:]]
 json.dump(rows, open(sys.argv[1], "w"), indent=2)
 PY
+}
+finish() {
+  write_results
   pkill -f "qemu-system-x86_64 -name ztauto" 2>/dev/null || true
   # this run's throwaway secrets never leave the runner, not even in logs
   for v in "${diskpass:-}" "${adminpass:-}" "${hash:-}"; do
@@ -140,8 +144,18 @@ if [[ $rc != 0 ]]; then
 fi
 record "unattended install from the ISO" PASS "no input, ${mins} min"
 
-sshvm() { ssh -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o ConnectTimeout=10 -o LogLevel=ERROR -i "$secrets/key" -p 2224 ztadmin@127.0.0.1 "$@"; }
+# Every ssh call has a time limit (SSH_LIMIT s, default 300) and keepalives:
+# a VM that goes away without closing the connection (a reboot behind QEMU's
+# port forward) must not hold the job until GitHub cancels it.
+ssh_opts=(-o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o ConnectTimeout=10 -o LogLevel=ERROR
+          -o ServerAliveInterval=15 -o ServerAliveCountMax=4 -i "$secrets/key")
+sshvm() { timeout "${SSH_LIMIT:-300}" ssh "${ssh_opts[@]}" -p 2224 ztadmin@127.0.0.1 "$@"; }
 asroot() { sshvm "sudo -S -p '' bash -c $(printf %q "$1")" <"$secrets/admin.pw"; }
+# Like asroot, and the command reads $2 on its standard input, so a secret it
+# needs never appears in a command line (sudo logs those to the journal).
+asroot_in() {
+  { cat "$secrets/admin.pw"; echo; printf '%s' "$2"; } | sshvm "sudo -S -p '' bash -c $(printf %q "$1")"
+}
 wait_ssh() {
   local t
   t=$(date +%s)
@@ -172,9 +186,13 @@ else
 fi
 
 echo "== the hardening the autoinstall file promises"
-chk() { # name command expected
+chk() { # name command expected [stdin]
   local got
-  got=$(asroot "$2" 2>&1 | tr -s '[:space:]' ' ' | sed 's/ $//') || true
+  if [[ $# -gt 3 ]]; then
+    got=$(asroot_in "$2" "$4" 2>&1 | tr -s '[:space:]' ' ' | sed 's/ $//') || true
+  else
+    got=$(asroot "$2" 2>&1 | tr -s '[:space:]' ' ' | sed 's/ $//') || true
+  fi
   if [[ $got == *"$3"* ]]; then record "$1" PASS "$got"; else record "$1" FAIL "$got"; fi
 }
 chk "root file system on LUKS2" "lsblk -s -no TYPE \$(findmnt -no SOURCE /) | grep -c crypt; cryptsetup luksDump \$(blkid -t TYPE=crypto_LUKS -o device | head -1) | grep -m1 '^Version'" "1 Version: 2"
@@ -187,17 +205,17 @@ chk "minimal server with the appliance packages" "dpkg-query -W -f '\${db:Status
 chk "dracut kept, with the clevis unlock hook (26.04)" "dpkg-query -W -f '\${db:Status-Status} ' dracut clevis-dracut" "installed installed"
 chk "Ubuntu 26.04" ". /etc/os-release; echo \$VERSION_ID" "26.04"
 chk "the recovery passphrase is not stored in plain text on the system" \
-  "printf '%s' $(printf %q "$diskpass") >/run/zt-pass; l=\$(grep -rlF -f /run/zt-pass /etc /var/log /var/lib/cloud /root /home /opt 2>/dev/null); rm -f /run/zt-pass; echo \"files with it: \$(printf '%s' \"\$l\" | grep -c .)\"; printf '%s\\n' \"\$l\"" "files with it: 0"
+  "umask 077; cat >/run/zt-pass; l=\$(grep -rlF -f /run/zt-pass /etc /var/log /var/lib/cloud /root /home /opt 2>/dev/null); rm -f /run/zt-pass; echo \"files with it: \$(printf '%s' \"\$l\" | grep -c .)\"; printf '%s\\n' \"\$l\"" "files with it: 0" "$diskpass"
 
 echo "== ZenTrust installed with appliance/install.sh from the package"
 pkgroot=$(mktemp -d)
 dpkg-deb -x "$ctl" "$pkgroot"
 tar -C "$pkgroot/usr/share/zentrust" -czf "$work/appliance-files.tgz" appliance
 rm -rf "$pkgroot"
-scp -q -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o LogLevel=ERROR -i "$secrets/key" -P 2224 \
+timeout 300 scp -q "${ssh_opts[@]}" -P 2224 \
   "$ctl" "$work/appliance-files.tgz" ztadmin@127.0.0.1:/tmp/
 t0=$(date +%s)
-if asroot "cd /tmp && tar -xzf appliance-files.tgz && ./appliance/install.sh --name zentrust.lab --public-ip 10.0.2.15 --mgmt-net 10.0.2.0/24 --deb /tmp/$(basename "$ctl")" \
+if SSH_LIMIT=1500 asroot "cd /tmp && tar -xzf appliance-files.tgz && ./appliance/install.sh --name zentrust.lab --public-ip 10.0.2.15 --mgmt-net 10.0.2.0/24 --deb /tmp/$(basename "$ctl")" \
      >"$out/appliance-install.log" 2>&1; then
   record "appliance/install.sh on the autoinstalled system" PASS "$(( $(date +%s) - t0 )) s"
 else
@@ -213,8 +231,9 @@ appliance_checks() { # when
 appliance_checks "after install"
 
 echo "== reboot: everything must come back without anyone at the console"
-asroot "systemctl reboot" >/dev/null 2>&1 || true
-for _ in $(seq 30); do sshvm true 2>/dev/null || break; sleep 2; done
+# the reboot starts 3 s after the command returns, so ssh is not left waiting
+asroot "systemd-run --quiet --on-active=3 --unit=zt-lab-reboot systemctl reboot" >/dev/null 2>&1 || true
+for _ in $(seq 30); do SSH_LIMIT=15 sshvm true 2>/dev/null || break; sleep 2; done
 if s=$(wait_ssh); then
   record "second boot unlocks the disk with the TPM again" PASS "SSH after ${s} s"
 else
