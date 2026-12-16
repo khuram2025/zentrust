@@ -1,0 +1,86 @@
+# Coverage-guided fuzzing of every parser that reads untrusted bytes
+# (cargo-fuzz, libFuzzer). Not part of the main workspace: it needs a
+# nightly compiler. See README.md.
+[package]
+name = "zentrust-fuzz"
+version = "0.0.0"
+edition = "2024"
+publish = false
+license = "LicenseRef-ZenTrust-Proprietary"
+
+[package.metadata]
+cargo-fuzz = true
+
+[workspace]
+
+[dependencies]
+libfuzzer-sys = "0.4"
+base64 = "0.22"
+ed25519-dalek = "3"
+ring = "0.17"
+serde_json = "1"
+uuid = "1.29"
+zt-controller = { path = "../crates/zt-controller" }
+zt-node = { path = "../crates/zt-node" }
+zt-policy = { path = "../crates/zt-policy" }
+zt-stun = { path = "../crates/zt-stun" }
+zt-wire = { path = "../crates/zt-wire" }
+
+[profile.release]
+debug = 1
+
+[[bin]]
+name = "stun"
+path = "fuzz_targets/stun.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "wire_frames"
+path = "fuzz_targets/wire_frames.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "packet_filter"
+path = "fuzz_targets/packet_filter.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "dns"
+path = "fuzz_targets/dns.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "control_messages"
+path = "fuzz_targets/control_messages.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "webauthn"
+path = "fuzz_targets/webauthn.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "id_token"
+path = "fuzz_targets/id_token.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "policy_text"
+path = "fuzz_targets/policy_text.rs"
+test = false
+doc = false
+bench = false
