@@ -374,6 +374,74 @@ async fn single_sign_on_with_openid_connect() {
     assert_eq!(me.body["mfa_ok"], false);
     assert_eq!(call(&ctl, "/api/me/devices", Some(&s)).await.status, 403);
 
+    // dev is now linked to provider account u-1: someone else at the
+    // provider who carries the name dev (renamed, reused or self-chosen)
+    // does not become dev
+    *idp.claims.lock().unwrap() =
+        json!({ "aud": "zentrust", "sub": "u-evil", "preferred_username": "dev", "amr": ["mfa"] });
+    let (cookie, state) = begin(&ctl, &idp).await;
+    let r = call(
+        &ctl,
+        &format!("/api/oidc/callback?code=good-code&state={state}"),
+        Some(&cookie),
+    )
+    .await;
+    assert!(
+        r.location.contains("linked%20to%20a%20different%20account"),
+        "{}",
+        r.location
+    );
+    assert!(session_cookie(&r).is_none());
+    // while u-1 is still dev after the provider renames them
+    *idp.claims.lock().unwrap() = json!({ "aud": "zentrust", "sub": "u-1", "preferred_username": "dev.renamed", "amr": ["mfa"] });
+    let (cookie, state) = begin(&ctl, &idp).await;
+    let r = call(
+        &ctl,
+        &format!("/api/oidc/callback?code=good-code&state={state}"),
+        Some(&cookie),
+    )
+    .await;
+    let s = session_cookie(&r).expect("linked subject signs in");
+    assert_eq!(
+        call(&ctl, "/api/me", Some(&s)).await.body["username"],
+        "dev"
+    );
+    // an owner resetting dev's sign-in factors also drops the link, so a
+    // new provider account can claim the name once
+    let owner = zt_controller::create_user(&db, "boss", "correct horse 456", Some("owner"))
+        .await
+        .unwrap();
+    let owner_cookie = testing::session_cookie(&ctl.app, owner).await;
+    let dev_id: uuid::Uuid = sqlx::query_scalar("SELECT id FROM users WHERE username = 'dev'")
+        .fetch_one(&ctl.app.db)
+        .await
+        .unwrap();
+    let (st, e) = testing::admin_call(
+        &ctl,
+        "POST",
+        &format!("/api/users/{dev_id}/reset-mfa"),
+        Some(&owner_cookie),
+        Some(json!({})),
+    )
+    .await;
+    assert_eq!(st, 204, "{e}");
+    *idp.claims.lock().unwrap() =
+        json!({ "aud": "zentrust", "sub": "u-new", "preferred_username": "dev", "amr": ["mfa"] });
+    let (cookie, state) = begin(&ctl, &idp).await;
+    let r = call(
+        &ctl,
+        &format!("/api/oidc/callback?code=good-code&state={state}"),
+        Some(&cookie),
+    )
+    .await;
+    assert!(session_cookie(&r).is_some(), "{}", r.location);
+    let linked: Option<String> =
+        sqlx::query_scalar("SELECT oidc_subject FROM users WHERE username = 'dev'")
+            .fetch_one(&ctl.app.db)
+            .await
+            .unwrap();
+    assert_eq!(linked.as_deref(), Some("u-new"));
+
     // unknown users are refused unless auto-creation is on
     *idp.claims.lock().unwrap() = json!({ "aud": "zentrust", "sub": "u-2", "preferred_username": "newbie", "name": "New Bie", "amr": ["mfa"] });
     let (cookie, state) = begin(&ctl, &idp).await;
@@ -412,6 +480,6 @@ async fn single_sign_on_with_openid_connect() {
             .fetch_one(&ctl.app.db)
             .await
             .unwrap();
-    assert!(n >= 4, "{n}");
+    assert!(n >= 5, "{n}");
     ctl.abort();
 }
