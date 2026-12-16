@@ -50,9 +50,13 @@ working, and fail safe, while the controller is unreachable.
 - Clock skew on the device shifts when a grant ends by the size of the skew;
   devices are expected to use NTP. Grants are also bounded by the map's
   lifetime.
-- Posture cannot resist a user with root and a modified client (threat model
-  T27). The design leaves room for signed evidence later (TPM quotes, MDM
-  attestations) as extra check kinds.
+- Client posture cannot resist a user with root and a modified client
+  (threat model T27). Two kinds are therefore judged by the controller and
+  never sent to devices: `source_network` (the source address of the
+  device's control connection as the controller's socket sees it; behind a
+  proxy that is the proxy) and `external` (attributes an EDR or MDM server
+  reports at `POST /api/device-signals`, optionally no older than a set
+  age). Signed evidence (TPM quotes) can follow as further kinds.
 - A required check that a platform cannot run (for example disk encryption
   on an unknown Linux layout) fails; administrators limit such checks to
   platforms where they work.

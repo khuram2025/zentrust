@@ -938,3 +938,173 @@ async fn rules_that_need_recent_mfa() {
     assert!(inputs.rules.iter().all(|r| r.name != "jit"));
     ctl.abort();
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn health_the_controller_judges_itself() {
+    let Some(db) = testing::fresh_database().await else {
+        return;
+    };
+    let ctl = testing::controller(db.clone()).await;
+    let pool = ctl.app.db.clone();
+    zt_controller::create_user(&db, "owner", "correct horse 123", Some("owner"))
+        .await
+        .unwrap();
+    let (mut owner, _) = sign_in_with_new_totp(&ctl, "owner", "correct horse 123").await;
+
+    for bad in [
+        json!({ "name": "x", "spec": { "kind": "source_network", "networks": [] } }),
+        json!({ "name": "x", "spec": { "kind": "source_network", "networks": ["10.1.2.3/8"] } }),
+        json!({ "name": "x", "spec": { "kind": "source_network", "networks": ["office"] } }),
+        json!({ "name": "x", "spec": { "kind": "source_network" } }),
+        json!({ "name": "x", "spec": { "kind": "external", "attribute": "edr healthy" } }),
+        json!({ "name": "x", "spec": { "kind": "external", "attribute": "edr", "max_age_minutes": 0 } }),
+        json!({ "name": "x", "spec": { "kind": "external", "attribute": "edr", "extra": 1 } }),
+    ] {
+        assert_eq!(
+            owner.post("/api/posture-checks", bad.clone()).await.0,
+            400,
+            "{bad}"
+        );
+    }
+    for good in [
+        json!({ "name": "office", "spec": { "kind": "source_network", "networks": ["198.51.100.0/24", "2001:db8::/32"] } }),
+        json!({ "name": "edr", "spec": { "kind": "external", "attribute": "edr_healthy", "max_age_minutes": 60 }, "required": true }),
+    ] {
+        let (s, e) = owner.post("/api/posture-checks", good.clone()).await;
+        assert_eq!(s, 201, "{good}: {e}");
+    }
+
+    let mut ids = Vec::new();
+    for (n, name) in ["laptop", "kiosk", "kiosk"].into_iter().enumerate() {
+        let id = uuid::Uuid::new_v4();
+        sqlx::query(
+            "INSERT INTO devices (id, name, wg_key, disco_key, identity_key, overlay_ip, state, created_at, client_version)
+             VALUES ($1, $2, $3, $3, $4, $5, 'approved', 0, '0.0.1')",
+        )
+        .bind(id)
+        .bind(name)
+        .bind(vec![n as u8 + 1; 32])
+        .bind(vec![n as u8 + 10; 32])
+        .bind(0x6440_0010_i64 + n as i64)
+        .execute(&pool)
+        .await
+        .unwrap();
+        ids.push(id);
+    }
+    let laptop = ids[0];
+    let judge = || {
+        let db = pool.clone();
+        async move {
+            let snap = zt_controller::db::snapshot(&db).await.unwrap();
+            let dev = snap.devices[&laptop].clone();
+            // never sent to devices, whatever their version
+            assert!(zt_controller::policy::checks_for(&snap, &dev).is_empty());
+            let inputs = zt_controller::policy::build(
+                &snap,
+                300,
+                &Default::default(),
+                zt_controller::util::now(),
+            );
+            let d = inputs.devices.into_iter().find(|d| d.id == laptop).unwrap();
+            (d.posture_ok, inputs.quarantine.get(&laptop).cloned())
+        }
+    };
+    let (ok, q) = judge().await;
+    assert!(ok.is_empty(), "{ok:?}");
+    assert_eq!(q.as_deref(), Some("fails required posture: edr"));
+
+    // where it connects from, as the controller saw it
+    sqlx::query("UPDATE devices SET last_addr = '198.51.100.7' WHERE id = $1")
+        .bind(laptop)
+        .execute(&pool)
+        .await
+        .unwrap();
+    assert!(judge().await.0.contains("office"));
+    sqlx::query("UPDATE devices SET last_addr = '203.0.113.7' WHERE id = $1")
+        .bind(laptop)
+        .execute(&pool)
+        .await
+        .unwrap();
+    assert!(!judge().await.0.contains("office"));
+
+    // an EDR reports through the API
+    let (s, r) = owner
+        .post(
+            "/api/device-signals",
+            json!({ "source": "edr-server", "devices": [
+                { "device": "LAPTOP", "attributes": { "edr_healthy": true } },
+                { "device": "kiosk", "attributes": { "edr_healthy": true } },
+                { "device": "ghost", "attributes": { "edr_healthy": true } },
+                { "device": ids[1].to_string(), "attributes": { "edr_healthy": false } },
+            ] }),
+        )
+        .await;
+    assert_eq!(s, 200, "{r}");
+    assert_eq!(r["updated"], 2, "{r}");
+    assert_eq!(r["unknown"], json!(["ghost"]));
+    assert_eq!(r["ambiguous"], json!(["kiosk"]));
+    let (ok, q) = judge().await;
+    assert!(ok.contains("edr") && q.is_none(), "{ok:?} {q:?}");
+    let (_, devs) = owner.get("/api/devices").await;
+    let lap = devs
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|d| d["name"] == "laptop")
+        .unwrap();
+    assert_eq!(lap["signals"][0]["source"], "edr-server", "{lap}");
+    let sp = lap["server_posture"].as_array().unwrap();
+    assert!(
+        sp.iter().any(|r| r["name"] == "office"
+            && r["ok"] == false
+            && r["detail"].as_str().unwrap().contains("203.0.113.7")),
+        "{sp:?}"
+    );
+
+    // repeating a report changes nothing in the audit trail
+    for _ in 0..2 {
+        owner
+            .post(
+                "/api/device-signals",
+                json!({ "source": "edr-server", "devices": [{ "device": laptop.to_string(), "attributes": { "edr_healthy": true } }] }),
+            )
+            .await;
+    }
+    let (_, log) = owner.get("/api/audit?limit=200").await;
+    let n = log
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|e| e["action"] == "device.signals")
+        .count();
+    assert_eq!(n, 1, "{log}");
+
+    // stale and negative reports fail the check
+    sqlx::query("UPDATE device_signals SET at = at - 7200")
+        .execute(&pool)
+        .await
+        .unwrap();
+    assert!(!judge().await.0.contains("edr"));
+    owner
+        .post(
+            "/api/device-signals",
+            json!({ "source": "edr-server", "devices": [{ "device": "laptop", "attributes": { "edr_healthy": false } }] }),
+        )
+        .await;
+    let (ok, q) = judge().await;
+    assert!(!ok.contains("edr"));
+    assert!(q.is_some());
+
+    for bad in [
+        json!({ "source": "", "devices": [] }),
+        json!({ "source": "x", "devices": [{ "device": "laptop", "attributes": {} }] }),
+        json!({ "source": "x", "devices": [{ "device": "laptop", "attributes": { "a b": true } }] }),
+    ] {
+        assert_eq!(
+            owner.post("/api/device-signals", bad.clone()).await.0,
+            400,
+            "{bad}"
+        );
+    }
+    ctl.abort();
+}

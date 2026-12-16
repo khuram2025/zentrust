@@ -17,6 +17,7 @@
 //!   MFA grows too old. Devices without a user never satisfy it.
 
 use crate::db::{DeviceRow, PostureRow, Snapshot};
+use crate::signals::ServerCheck;
 use std::collections::{BTreeMap, BTreeSet};
 use uuid::Uuid;
 use zt_policy::{Device, Ipv4Net, Rule};
@@ -91,6 +92,10 @@ pub fn fresh_results(dev: &DeviceRow, interval: u64, now: i64) -> Vec<PostureRes
 
 /// Why a check that applies to the device cannot run there, if it cannot.
 pub fn cannot_run(c: &PostureRow, dev: &DeviceRow) -> Option<String> {
+    if ServerCheck::parse(&c.spec).is_some() {
+        // judged by the controller; every device can be judged
+        return None;
+    }
     match parse_kind(&c.spec) {
         // a check whose spec no longer parses cannot be run
         None => Some("check spec not understood".into()),
@@ -106,6 +111,23 @@ pub fn cannot_run(c: &PostureRow, dev: &DeviceRow) -> Option<String> {
         )),
         Some(_) => None,
     }
+}
+
+/// Results of the checks the controller judges itself, for display.
+pub fn server_results(snap: &Snapshot, dev: &DeviceRow, now: i64) -> Vec<PostureResult> {
+    snap.posture
+        .iter()
+        .filter(|c| applies(c, dev))
+        .filter_map(|c| {
+            let (ok, detail) =
+                ServerCheck::parse(&c.spec)?.judge(dev, snap.signals.get(&dev.id), now);
+            Some(PostureResult {
+                name: c.name.clone(),
+                ok,
+                detail,
+            })
+        })
+        .collect()
 }
 
 /// Checks the device passes, and required checks it fails (with why, when
@@ -125,7 +147,10 @@ fn posture_of(
             continue;
         }
         let why = cannot_run(c, dev);
-        let pass = why.is_none() && results.iter().any(|r| r.name == c.name && r.ok);
+        let pass = match ServerCheck::parse(&c.spec) {
+            Some(sc) => sc.judge(dev, snap.signals.get(&dev.id), now).0,
+            None => why.is_none() && results.iter().any(|r| r.name == c.name && r.ok),
+        };
         if pass {
             ok.insert(c.name.clone());
         } else if c.required {
@@ -371,6 +396,7 @@ mod tests {
             approved_routes: vec![],
             platform: String::new(),
             lock_sig: None,
+            last_addr: None,
         }
     }
 
@@ -382,6 +408,7 @@ mod tests {
             posture: checks,
             grants: vec![],
             mfa_at: BTreeMap::new(),
+            signals: BTreeMap::new(),
         }
     }
 

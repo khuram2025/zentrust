@@ -147,6 +147,43 @@ function DeviceDetail({ d, canEdit, canTag, onChange }: { d: Device; canEdit: bo
         </>
       )}
 
+      {d.server_posture.length > 0 && (
+        <>
+          <h3>Checked by the controller</h3>
+          <p className="muted small">These do not rely on what the device says about itself.</p>
+          <table className="compact">
+            <thead><tr><th>Check</th><th>Result</th><th>Found</th></tr></thead>
+            <tbody>
+              {d.server_posture.map((r) => (
+                <tr key={r.name}>
+                  <td>{r.name}</td>
+                  <td><Badge kind={r.ok ? "approved" : "revoked"}>{r.ok ? "pass" : "fail"}</Badge></td>
+                  <td className="small">{r.detail}</td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </>
+      )}
+      {d.signals.length > 0 && (
+        <>
+          <h3>Reported by other systems</h3>
+          <table className="compact">
+            <thead><tr><th>Attribute</th><th>Value</th><th>From</th><th>When</th></tr></thead>
+            <tbody>
+              {d.signals.map((sig) => (
+                <tr key={sig.attribute}>
+                  <td>{sig.attribute}</td>
+                  <td><Badge kind={sig.value ? "approved" : "revoked"}>{sig.value ? "true" : "false"}</Badge></td>
+                  <td>{sig.source}</td>
+                  <td className="small">{when(sig.at)}</td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </>
+      )}
+
       {(d.advertised_routes.length > 0 || d.approved_routes.length > 0) && (
         <>
           <h3>Networks behind this device</h3>

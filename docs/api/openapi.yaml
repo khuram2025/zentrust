@@ -590,6 +590,46 @@ paths:
       parameters: [{ $ref: "#/components/parameters/Id" }]
       responses:
         "204": { description: Deleted }
+  /api/device-signals:
+    post:
+      tags: [Posture]
+      summary: Report device attributes from an outside system (EDR, MDM)
+      description: >-
+        external posture checks judge devices by these reports, which the
+        device itself cannot forge. Devices are named by id or by a unique
+        name. Devices the controller does not know, or names that match
+        several devices, are listed back and skipped. Only changed values
+        are written to the audit trail, so systems may report on a timer.
+      x-zentrust-permission: devices
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [source, devices]
+              properties:
+                source: { type: string, examples: [crowdstrike, intune] }
+                devices:
+                  type: array
+                  maxItems: 5000
+                  items:
+                    type: object
+                    required: [device, attributes]
+                    properties:
+                      device: { type: string, description: Device id, or its exact name when unique }
+                      attributes: { type: object, additionalProperties: { type: boolean }, minProperties: 1, maxProperties: 32 }
+      responses:
+        "200":
+          description: Recorded
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  updated: { type: integer }
+                  unknown: { type: array, items: { type: string } }
+                  ambiguous: { type: array, items: { type: string } }
   /api/posture-checks:
     get:
       tags: [Posture]
@@ -921,6 +961,14 @@ components:
         quarantined_by_admin: { type: boolean }
         posture: { type: object, description: Latest result of each health check }
         posture_at: { type: [integer, "null"] }
+        server_posture:
+          type: array
+          description: Results of the checks the controller judges itself (source_network, external)
+          items: { type: object, properties: { name: { type: string }, ok: { type: boolean }, detail: { type: string } } }
+        signals:
+          type: array
+          description: What outside systems last reported about the device
+          items: { type: object, properties: { attribute: { type: string }, value: { type: boolean }, source: { type: string }, at: { type: integer } } }
         advertised_routes: { type: array, items: { type: string } }
         approved_routes: { type: array, items: { type: string } }
         dns_name: { type: [string, "null"] }
@@ -1027,6 +1075,19 @@ components:
                 key: { type: string, description: "Under HKLM, such as HKLM\\SOFTWARE\\Policies\\X" }
                 value: { type: string }
                 equals: { type: [string, "null"], description: Numbers compare by value; text without case }
+            - type: object
+              required: [kind, networks]
+              description: Judged by the controller from the source address of the device's control connection; never sent to devices
+              properties:
+                kind: { const: source_network }
+                networks: { type: array, minItems: 1, maxItems: 64, items: { type: string, examples: ["198.51.100.0/24", "2001:db8::/32"] } }
+            - type: object
+              required: [kind, attribute]
+              description: Judged by the controller from reports at /api/device-signals; never sent to devices
+              properties:
+                kind: { const: external }
+                attribute: { type: string, examples: [edr_healthy] }
+                max_age_minutes: { type: [integer, "null"], minimum: 1, maximum: 43200 }
     AccessRequest:
       type: object
       properties:
