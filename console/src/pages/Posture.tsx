@@ -1,6 +1,6 @@
 import { useState } from "react";
 import { api, CheckSpec, PostureCheck } from "../api";
-import { act, Badge, Err, Page, splitList, useLoad } from "../ui";
+import { act, Badge, Err, isPending, Page, PendingNote, splitList, useLoad } from "../ui";
 
 type Kind = CheckSpec["kind"];
 
@@ -168,7 +168,9 @@ export default function Posture({ canEdit }: { canEdit: boolean }) {
   const [err, setErr] = useState<string | null>(null);
   const [draft, setDraft] = useState<Draft | null>(null);
   const [editing, setEditing] = useState<string | null>(null);
-  const run = act(setErr, () => {
+  const [pending, setPending] = useState(false);
+  const run = act(setErr, (r) => {
+    setPending(isPending(r));
     setDraft(null);
     setEditing(null);
     reload();
@@ -184,6 +186,7 @@ export default function Posture({ canEdit }: { canEdit: boolean }) {
         again. Checks apply to the platforms you pick, or to all of them.
       </p>
       <Err msg={error ?? err} />
+      <PendingNote show={pending} />
       {draft && (
         <form className="card rule-editor" onSubmit={(e) => { e.preventDefault(); run(() => (editing ? api.put(`/posture-checks/${editing}`, body(draft)) : api.post("/posture-checks", body(draft)))); }}>
           <div className="grid2">

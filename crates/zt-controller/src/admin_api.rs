@@ -268,6 +268,7 @@ pub fn router(app: Arc<App>) -> Router {
         .merge(crate::updates::admin_routes())
         .merge(crate::lock::admin_routes())
         .merge(crate::tokens::routes())
+        .merge(crate::changes::routes())
         .layer(middleware::from_fn(guard))
         .with_state(app);
     Router::new().nest("/api", api)
@@ -827,6 +828,8 @@ struct UserView {
     created_at: i64,
     /// When the user last completed MFA.
     mfa_at: Option<i64>,
+    /// Managed by the directory (SCIM).
+    scim: bool,
 }
 
 async fn list_users(State(app): State<Arc<App>>, s: Session) -> ApiResult<Json<Vec<UserView>>> {
@@ -861,6 +864,7 @@ async fn list_users(State(app): State<Arc<App>>, s: Session) -> ApiResult<Json<V
                 locked: u.locked_until > t,
                 created_at: u.created_at,
                 mfa_at: u.mfa_at,
+                scim: u.scim,
             })
             .collect(),
     ))
@@ -1156,10 +1160,19 @@ struct Group {
     description: String,
 }
 
-async fn list_groups(State(app): State<Arc<App>>, s: Session) -> ApiResult<Json<Vec<Group>>> {
+#[derive(Serialize, sqlx::FromRow)]
+struct GroupView {
+    name: String,
+    description: String,
+    /// The directory's name for it, when SCIM manages it.
+    display_name: Option<String>,
+    scim: bool,
+}
+
+async fn list_groups(State(app): State<Arc<App>>, s: Session) -> ApiResult<Json<Vec<GroupView>>> {
     s.require(Perm::View)?;
     Ok(Json(
-        sqlx::query_as("SELECT name, description FROM groups ORDER BY name")
+        sqlx::query_as("SELECT name, description, display_name, scim FROM groups ORDER BY name")
             .fetch_all(&app.db)
             .await?,
     ))
@@ -1381,8 +1394,9 @@ async fn put_settings(
     State(app): State<Arc<App>>,
     s: Session,
     Json(new): Json<Settings>,
-) -> ApiResult<StatusCode> {
+) -> ApiResult<Response> {
     s.require(Perm::Admins)?;
+    let old = db::settings(&app.db).await?;
     if !(300..=7 * 24 * 3600).contains(&new.map_ttl_secs) {
         return Err(ApiError::bad(
             "map lifetime must be between 5 minutes and 7 days",
@@ -1415,10 +1429,27 @@ async fn put_settings(
     if let Some(o) = &mut new.oidc {
         o.validate().map_err(ApiError::bad)?;
         if o.client_secret.is_empty()
-            && let Some(old) = db::settings(&app.db).await?.oidc
+            && let Some(old) = &old.oidc
         {
-            o.client_secret = old.client_secret;
+            o.client_secret = old.client_secret.clone();
         }
+    }
+    if new.two_person_approval && !old.two_person_approval {
+        if crate::changes::approvers(&app).await? < 2 {
+            return Err(ApiError::bad(
+                "two-person approval needs at least two enabled owners or policy admins",
+            ));
+        }
+        if s.token.is_some() {
+            return Err(ApiError::forbidden(
+                "turn on two-person approval in a console session",
+            ));
+        }
+    }
+    // turning it off is itself a change a second administrator approves
+    let turn_off = old.two_person_approval && !new.two_person_approval;
+    if turn_off {
+        new.two_person_approval = true;
     }
     db::save_settings(&app.db, &new).await?;
     audit::record(&app.db, &s.actor(), "settings.update", "general", {
@@ -1430,7 +1461,18 @@ async fn put_settings(
     })
     .await?;
     app.hub.mark_dirty();
-    Ok(StatusCode::NO_CONTENT)
+    if turn_off {
+        let id = crate::changes::queue(&app, &s, crate::changes::Change::ApprovalOff).await?;
+        return Ok((
+            StatusCode::ACCEPTED,
+            Json(json!({
+                "pending": id,
+                "message": "turning off two-person approval waits for a second administrator; the other settings are saved",
+            })),
+        )
+            .into_response());
+    }
+    Ok(StatusCode::NO_CONTENT.into_response())
 }
 
 #[cfg(test)]

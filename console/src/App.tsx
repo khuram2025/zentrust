@@ -17,6 +17,7 @@ import MyAccess from "./pages/MyAccess";
 import Account from "./pages/Account";
 import Updates from "./pages/Updates";
 import NetworkLock from "./pages/NetworkLock";
+import Changes from "./pages/Changes";
 
 type PageId =
   | "overview"
@@ -25,6 +26,7 @@ type PageId =
   | "rules"
   | "posture"
   | "requests"
+  | "changes"
   | "keys"
   | "updates"
   | "lock"
@@ -42,6 +44,7 @@ const PAGES: { id: PageId; label: string; admin: boolean }[] = [
   { id: "rules", label: "Access rules", admin: true },
   { id: "posture", label: "Device health", admin: true },
   { id: "requests", label: "Access requests", admin: true },
+  { id: "changes", label: "Pending changes", admin: true },
   { id: "keys", label: "Setup keys", admin: true },
   { id: "updates", label: "Client updates", admin: true },
   { id: "lock", label: "Network lock", admin: true },
@@ -109,6 +112,7 @@ export default function App() {
         {page === "settings" && <Settings canEdit={can(me, "admins")} />}
         {page === "posture" && <Posture canEdit={can(me, "rules")} />}
         {page === "requests" && <Requests me={me} canDecide={can(me, "rules")} />}
+        {page === "changes" && <Changes me={me} canDecide={can(me, "rules")} />}
         {page === "mine" && <MyDevices />}
         {page === "access" && <MyAccess />}
         {page === "account" && <Account me={me} />}

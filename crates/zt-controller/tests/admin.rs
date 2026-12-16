@@ -1224,3 +1224,218 @@ async fn health_the_controller_judges_itself() {
     }
     ctl.abort();
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn two_person_approval_for_policy_changes() {
+    let Some(db) = testing::fresh_database().await else {
+        return;
+    };
+    let ctl = testing::controller(db.clone()).await;
+    let pool = ctl.app.db.clone();
+    zt_controller::create_user(&db, "owner", "correct horse 123", Some("owner"))
+        .await
+        .unwrap();
+    let (mut owner, _) = sign_in_with_new_totp(&ctl, "owner", "correct horse 123").await;
+    let (_, mut st) = owner.get("/api/settings").await;
+    st["two_person_approval"] = json!(true);
+    let (s, e) = owner
+        .call("PUT", "/api/settings", Some(st.clone()), true)
+        .await;
+    assert_eq!(s, 400, "one administrator cannot approve alone: {e}");
+
+    let (_, u) = owner
+        .post(
+            "/api/users",
+            json!({ "username": "alice", "role": "policy_admin" }),
+        )
+        .await;
+    let temp = u["temporary_password"].as_str().unwrap().to_string();
+    let mut alice = Client::new(&ctl);
+    alice
+        .post(
+            "/api/login",
+            json!({ "username": "alice", "password": temp }),
+        )
+        .await;
+    alice
+        .post(
+            "/api/me/password",
+            json!({ "current": temp, "new": "another phrase 77" }),
+        )
+        .await;
+    let (mut alice, _) = sign_in_with_new_totp(&ctl, "alice", "another phrase 77").await;
+    assert_eq!(
+        owner
+            .call("PUT", "/api/settings", Some(st.clone()), true)
+            .await
+            .0,
+        204
+    );
+
+    // a new rule waits for the second administrator
+    let rule = json!({ "name": "web", "src": ["*"], "dst": ["tag:web"], "ports": ["tcp:443"] });
+    let (s, p) = owner.post("/api/rules", rule.clone()).await;
+    assert_eq!(s, 202, "{p}");
+    let change = p["pending"].as_str().unwrap().to_string();
+    assert_eq!(owner.get("/api/rules").await.1, json!([]));
+    assert_eq!(
+        owner
+            .post(&format!("/api/changes/{change}/approve"), json!({}))
+            .await
+            .0,
+        403,
+        "nobody approves their own change"
+    );
+    let (_, list) = alice.get("/api/changes").await;
+    assert_eq!(list[0]["state"], "pending");
+    assert_eq!(list[0]["requested_by"], "owner");
+    assert_eq!(list[0]["change"]["op"], "rule_create");
+    let (s, r) = alice
+        .post(
+            &format!("/api/changes/{change}/approve"),
+            json!({ "note": "ok" }),
+        )
+        .await;
+    assert_eq!(s, 200, "{r}");
+    let (_, rules) = owner.get("/api/rules").await;
+    assert_eq!(rules[0]["name"], "web");
+    let rule_id = rules[0]["id"].as_str().unwrap().to_string();
+    assert_eq!(
+        alice
+            .post(&format!("/api/changes/{change}/approve"), json!({}))
+            .await
+            .0,
+        409,
+        "once only"
+    );
+
+    // a change to something that changed since fails
+    let mut edited = rule.clone();
+    edited["ports"] = json!(["tcp:443", "tcp:80"]);
+    let (s, p) = owner
+        .call("PUT", &format!("/api/rules/{rule_id}"), Some(edited), true)
+        .await;
+    assert_eq!(s, 202);
+    let update = p["pending"].as_str().unwrap().to_string();
+    let (s, p) = owner
+        .call("DELETE", &format!("/api/rules/{rule_id}"), None, true)
+        .await;
+    assert_eq!(s, 202);
+    let delete = p["pending"].as_str().unwrap().to_string();
+    assert_eq!(
+        alice
+            .post(&format!("/api/changes/{delete}/approve"), json!({}))
+            .await
+            .0,
+        200
+    );
+    assert_eq!(owner.get("/api/rules").await.1, json!([]));
+    let (s, e) = alice
+        .post(&format!("/api/changes/{update}/approve"), json!({}))
+        .await;
+    assert_eq!(s, 409, "{e}");
+    let (_, list) = alice.get("/api/changes").await;
+    let u = list
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|c| c["id"] == update.as_str())
+        .unwrap();
+    assert_eq!(u["state"], "failed", "{u}");
+    assert!(u["before"]["ports"].is_array(), "{u}");
+
+    // rejecting, withdrawing, expiry
+    let check = json!({ "name": "fw", "spec": { "kind": "firewall" } });
+    let (s, p) = alice.post("/api/posture-checks", check.clone()).await;
+    assert_eq!(s, 202);
+    let c1 = p["pending"].as_str().unwrap().to_string();
+    assert_eq!(
+        owner
+            .post(
+                &format!("/api/changes/{c1}/reject"),
+                json!({ "note": "not now" })
+            )
+            .await
+            .0,
+        204
+    );
+    let (_, p) = alice.post("/api/posture-checks", check.clone()).await;
+    let c2 = p["pending"].as_str().unwrap().to_string();
+    assert_eq!(
+        owner
+            .post(&format!("/api/changes/{c2}/cancel"), json!({}))
+            .await
+            .0,
+        403
+    );
+    assert_eq!(
+        alice
+            .post(&format!("/api/changes/{c2}/cancel"), json!({}))
+            .await
+            .0,
+        204
+    );
+    let (_, p) = alice.post("/api/posture-checks", check.clone()).await;
+    let c3 = p["pending"].as_str().unwrap().to_string();
+    sqlx::query(
+        "UPDATE change_requests SET created_at = created_at - 8 * 86400 WHERE id = $1::uuid",
+    )
+    .bind(&c3)
+    .execute(&pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        owner
+            .post(&format!("/api/changes/{c3}/approve"), json!({}))
+            .await
+            .0,
+        409
+    );
+    assert_eq!(owner.get("/api/posture-checks").await.1, json!([]));
+
+    // turning it off is itself a change
+    st["two_person_approval"] = json!(false);
+    let (s, p) = owner
+        .call("PUT", "/api/settings", Some(st.clone()), true)
+        .await;
+    assert_eq!(s, 202, "{p}");
+    assert_eq!(
+        owner.get("/api/settings").await.1["two_person_approval"],
+        true
+    );
+    let off = p["pending"].as_str().unwrap().to_string();
+    assert_eq!(
+        alice
+            .post(&format!("/api/changes/{off}/approve"), json!({}))
+            .await
+            .0,
+        200
+    );
+    assert_eq!(
+        owner.get("/api/settings").await.1["two_person_approval"],
+        false
+    );
+    assert_eq!(owner.post("/api/rules", rule).await.0, 200);
+
+    let (_, log) = owner.get("/api/audit?limit=200").await;
+    let entries = log.as_array().unwrap();
+    for a in [
+        "change.request",
+        "change.approve",
+        "change.reject",
+        "change.cancel",
+        "change.failed",
+    ] {
+        assert!(entries.iter().any(|e| e["action"] == a), "{a} missing");
+    }
+    assert!(
+        entries.iter().any(|e| e["action"] == "rule.create"
+            && e["actor"].as_str().unwrap().contains("approved by alice")),
+        "{log}"
+    );
+    assert_eq!(
+        owner.get("/api/audit/verify").await.1["broken_at"],
+        Value::Null
+    );
+    ctl.abort();
+}

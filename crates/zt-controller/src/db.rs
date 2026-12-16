@@ -79,6 +79,8 @@ pub struct UserRow {
     pub created_at: i64,
     /// When the user last completed MFA.
     pub mfa_at: Option<i64>,
+    /// Created or managed by the directory over SCIM.
+    pub scim: bool,
 }
 
 pub async fn connect(url: &str) -> anyhow::Result<PgPool> {
@@ -113,7 +115,7 @@ macro_rules! device_cols {
 #[macro_export]
 macro_rules! user_cols {
     () => {
-        "id, username, display_name, password_hash, password_reset, totp_secret, totp_pending, totp_last_step, admin_role, disabled, failed_logins, locked_until, created_at, mfa_at"
+        "id, username, display_name, password_hash, password_reset, totp_secret, totp_pending, totp_last_step, admin_role, disabled, failed_logins, locked_until, created_at, mfa_at, scim"
     };
 }
 
@@ -423,6 +425,8 @@ pub struct Settings {
     /// `https://zentrust.example.com:9443`. Passkeys are bound to its host
     /// name. Empty: the host each browser connects to.
     pub console_url: String,
+    /// Changes to rules and posture checks wait for a second administrator.
+    pub two_person_approval: bool,
     /// Devices that must block their local network while connected
     /// (selectors: `*`, `group:`, `tag:`, `user:`, `device:`).
     pub lockdown_lan: Vec<String>,
@@ -446,6 +450,7 @@ impl Default for Settings {
             siem: None,
             oidc: None,
             console_url: String::new(),
+            two_person_approval: false,
             lockdown_lan: Vec::new(),
             lockdown_kill_switch: Vec::new(),
         }

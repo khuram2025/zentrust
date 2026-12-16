@@ -16,6 +16,7 @@ pub mod admin_zt;
 pub mod audit;
 pub mod auth;
 pub mod backup;
+pub mod changes;
 pub mod db;
 pub mod device_api;
 pub mod error;
@@ -28,6 +29,7 @@ pub mod oidc;
 pub mod policy;
 pub mod ratelimit;
 pub mod schedule;
+pub mod scim;
 pub mod server;
 pub mod siem;
 pub mod signals;
@@ -117,7 +119,9 @@ impl Running {
 const CSP: &str = "default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; connect-src 'self'; font-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'; object-src 'none'";
 
 fn admin_router(app: Arc<App>) -> Router {
-    let mut r = admin_api::router(app.clone()).merge(metrics::router(app.clone()));
+    let mut r = admin_api::router(app.clone())
+        .merge(scim::router(app.clone()))
+        .merge(metrics::router(app.clone()));
     if let Some(dir) = &app.cfg.console_dir {
         let index = dir.join("index.html");
         r = r.fallback_service(ServeDir::new(dir).fallback(ServeFile::new(index)));
