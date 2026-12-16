@@ -132,11 +132,21 @@ Added after Phase 4:
 
 Planned but not built yet; see [the lab report](docs/lab/README.md#remaining):
 
-- Custom admin roles (the five fixed roles are done; OIDC and SAML sign-in,
-  SCIM provisioning and LDAP or Active Directory sync are done).
-- Exit gateways, LAN lockdown and the kill switch on macOS (done on Linux
-  and Windows, including when the appliance requires them).
-- Mobile clients (deferred by decision until after the first release).
+- Custom admin roles (the five fixed roles are done).
+
+Deferred by the owner on 2026-12-16 (not being worked on; the existing code
+stays):
+
+- macOS: exit gateways, LAN lockdown and the kill switch (done on Linux and
+  Windows, including when the appliance requires them).
+- Mobile clients.
+- Warm standby failover (`appliance/standby`): untested, do not rely on it.
+  Run a single appliance and restore from its encrypted backups.
+- The load test toward 2,000 devices.
+
+On hold, not for use (merged in 0.0.14 and 0.0.15, off unless configured,
+not tested beyond CI): LDAP or Active Directory sync and SAML sign-in. OIDC
+sign-in and SCIM provisioning are done.
 
 ## Layout
 

@@ -91,6 +91,12 @@ operating system and PostgreSQL themselves.
 
 ## Warm standby
 
+> Deferred by the owner on 2026-12-16: the warm standby is untested and must
+> not be relied on. Reading these scripts against a two-appliance setup found
+> problems that stop a standby from taking over (fixes parked in draft
+> PR #55). Run a single appliance and restore from its encrypted backups
+> (above) if it is lost.
+
 A standby appliance keeps a streaming replica of the primary's PostgreSQL and
 a copy of the controller's keys, with its controller stopped. keepalived
 moves the controller's service address to it when the primary stops
