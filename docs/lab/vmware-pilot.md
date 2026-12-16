@@ -247,6 +247,15 @@ How to read `PATH`:
 - `relay` between two VMs on the same bridged LAN is a fault. Run
   `zt-node netcheck` on both and keep its output, without addresses.
 
+`relay_transport` in `zt-node status` is a separate thing: how that client
+would reach the guest if it had to relay (`udp` on port 3478, or `tcp`, a
+TLS connection it opens when the guest's UDP answers stop). It says nothing
+about the path to a peer; `PATH` does. Expect `udp` on every client. If a
+client shows `tcp` while UDP 3478 to the guest is allowed, and the guest has
+more than one network address, the guest may be answering from a different
+address than the client asked (the shipped controller listens for UDP on
+every address). Note which client and report it; do not change the guest.
+
 The console does not show per-peer paths. The client is where to check
 them. On Windows, the tray icon also shows "N peers, M direct".
 
