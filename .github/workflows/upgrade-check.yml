@@ -2,11 +2,14 @@ name: upgrade check
 
 # The upgrade, compatibility and rollback run with the EXACT packages of two
 # earlier CI runs (not rebuilt): BASE, what is installed, and NEXT, what it
-# is upgraded to. Run it from the Actions tab with the two run ids; on a
-# pull request that changes the check itself it uses the defaults below
-# (BASE run 25, commit 0259d191, 0.0.1, the staged pilot build; NEXT run 37,
-# commit 931177a, 0.0.3). The Windows check knows both baseline generations:
-# 0.0.1 did not save the service arguments, 0.0.3 and later do.
+# is upgraded to. Run it from the Actions tab with the two run ids. A pull
+# request that changes the check itself runs both pairs below, so both
+# baseline generations stay covered:
+#   0.0.1 -> 0.0.3  BASE run 25 (0259d191, the staged pilot build),
+#                   NEXT run 37 (931177a)
+#   0.0.3 -> 0.0.4  BASE run 37, NEXT run 49 (948f63d)
+# 0.0.1 did not save the Windows service arguments and lacks the relay over
+# TLS and the 443 redirect; 0.0.3 and later have all three.
 
 on:
   workflow_dispatch:
@@ -28,15 +31,18 @@ permissions:
   contents: read
   actions: read
 
-env:
-  BASE_RUN: ${{ inputs.base_run || '49718865266' }}
-  NEXT_RUN: ${{ inputs.next_run || '49743259789' }}
-
 jobs:
   linux:
-    name: appliance and Linux clients (Ubuntu 26.04 VM)
+    name: appliance and Linux clients (Ubuntu 26.04 VM), ${{ matrix.pair.label }}
     runs-on: ubuntu-24.04
     timeout-minutes: 150
+    strategy:
+      fail-fast: false
+      matrix:
+        pair: ${{ fromJSON(github.event_name == 'workflow_dispatch' && format('[{{"base":"{0}","next":"{1}","label":"runs {0} to {1}"}}]', inputs.base_run, inputs.next_run) || '[{"base":"49718865266","next":"49743259789","label":"0.0.1 to 0.0.3"},{"base":"49743259789","next":"49757218896","label":"0.0.3 to 0.0.4"}]') }}
+    env:
+      BASE_RUN: ${{ matrix.pair.base }}
+      NEXT_RUN: ${{ matrix.pair.next }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -74,7 +80,7 @@ jobs:
       - uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: upgrade-check-linux
+          name: upgrade-check-linux-${{ matrix.pair.base }}-${{ matrix.pair.next }}
           path: |
             out/tested-files.txt
             out/run/results.json
@@ -82,9 +88,16 @@ jobs:
             out/run/run.log
 
   windows:
-    name: Windows client installer
+    name: Windows client installer, ${{ matrix.pair.label }}
     runs-on: windows-latest
     timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        pair: ${{ fromJSON(github.event_name == 'workflow_dispatch' && format('[{{"base":"{0}","next":"{1}","label":"runs {0} to {1}"}}]', inputs.base_run, inputs.next_run) || '[{"base":"49718865266","next":"49743259789","label":"0.0.1 to 0.0.3"},{"base":"49743259789","next":"49757218896","label":"0.0.3 to 0.0.4"}]') }}
+    env:
+      BASE_RUN: ${{ matrix.pair.base }}
+      NEXT_RUN: ${{ matrix.pair.next }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -107,5 +120,5 @@ jobs:
       - uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: upgrade-check-windows
+          name: upgrade-check-windows-${{ matrix.pair.base }}-${{ matrix.pair.next }}
           path: out
