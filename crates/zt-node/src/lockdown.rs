@@ -341,39 +341,82 @@ pub fn apply(state_dir: &Path, old: Option<&KillSwitch>, new: &KillSwitch) -> bo
     ok
 }
 
-/// Removes the fallback routes of `k` and the saved file, leaving exit
-/// routing alone (a running client may still use its exit gateway).
-pub fn remove_fallbacks(state_dir: &Path, k: &KillSwitch) {
-    if cfg!(windows) {
-        // the filters are one set; exit routing is separate there too
-        crate::winlock::kill_switch_off();
-    } else {
-        for c in k.route_commands(false) {
-            ip(&c, true);
+/// Deletes a route; one that is not there counts as deleted.
+fn ip_del(args: &[String]) -> bool {
+    match Command::new("ip")
+        .args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .output()
+    {
+        Ok(o) if o.status.success() => true,
+        // RTNETLINK answers: No such process
+        Ok(o) if String::from_utf8_lossy(&o.stderr).contains("No such process") => true,
+        Ok(o) => {
+            warn!(?args, error = %String::from_utf8_lossy(&o.stderr).trim(), "ip failed");
+            false
+        }
+        Err(e) => {
+            warn!(error = %e, "could not run ip");
+            false
         }
     }
-    let _ = std::fs::remove_file(KillSwitch::path(state_dir));
+}
+
+/// Removes the fallback routes of `k` and, once they are gone, the saved
+/// file, leaving exit routing alone (a running client may still use its
+/// exit gateway). Returns false if something could not be removed; the
+/// file then stays, so the next start tries again.
+pub fn remove_fallbacks(state_dir: &Path, k: &KillSwitch) -> bool {
+    let ok = if cfg!(windows) {
+        // the filters are one set; exit routing is separate there too
+        crate::winlock::kill_switch_off()
+    } else {
+        // every route is tried, even after one fails
+        k.route_commands(false)
+            .iter()
+            .filter(|c| !ip_del(c))
+            .count()
+            == 0
+    };
+    if ok {
+        let _ = std::fs::remove_file(KillSwitch::path(state_dir));
+    }
+    ok
 }
 
 /// Removes the kill switch saved in `state_dir`, if any: its fallback
-/// routes, the exit routing rules it kept, and the saved file.
-pub fn kill_switch_off(state_dir: &Path) {
+/// routes, the exit routing rules it kept, and the saved file. Returns
+/// false if something could not be removed.
+pub fn kill_switch_off(state_dir: &Path) -> bool {
     if cfg!(windows) {
-        if KillSwitch::load(state_dir).is_some() || crate::winlock::kill_switch_active() {
-            crate::winlock::kill_switch_off();
-            info!("kill switch off");
+        let ok = if KillSwitch::load(state_dir).is_some() || crate::winlock::kill_switch_active() {
+            let ok = crate::winlock::kill_switch_off();
+            if ok {
+                info!("kill switch off");
+            }
+            ok
+        } else {
+            true
+        };
+        if ok {
+            let _ = std::fs::remove_file(KillSwitch::path(state_dir));
         }
-        let _ = std::fs::remove_file(KillSwitch::path(state_dir));
-        return;
+        return ok;
     }
-    if let Some(k) = KillSwitch::load(state_dir) {
-        remove_fallbacks(state_dir, &k);
-        if k.exit {
-            crate::os::set_exit("", false);
-        }
+    let Some(k) = KillSwitch::load(state_dir) else {
+        return true;
+    };
+    let mut ok = remove_fallbacks(state_dir, &k);
+    if k.exit {
+        ok &= crate::os::set_exit("", false);
+    }
+    if ok {
         info!("kill switch off");
+        let _ = std::fs::remove_file(KillSwitch::path(state_dir));
     }
-    let _ = std::fs::remove_file(KillSwitch::path(state_dir));
+    ok
 }
 
 /// Re-applies a saved kill switch (at boot, before the network is up).
@@ -396,8 +439,8 @@ pub trait System {
     fn lan_off(&mut self) -> bool;
     /// Puts the kill switch `new` in place over `old`; false if it could not.
     fn kill_apply(&mut self, old: Option<&KillSwitch>, new: &KillSwitch) -> bool;
-    /// Removes the kill switch `old`.
-    fn kill_remove(&mut self, old: &KillSwitch);
+    /// Removes the kill switch `old`; false if it could not.
+    fn kill_remove(&mut self, old: &KillSwitch) -> bool;
 }
 
 /// The real system: nftables and routes on Linux, filters on Windows.
@@ -422,12 +465,13 @@ impl System for Os {
     fn kill_apply(&mut self, old: Option<&KillSwitch>, new: &KillSwitch) -> bool {
         apply(&self.state_dir, old, new)
     }
-    fn kill_remove(&mut self, old: &KillSwitch) {
-        remove_fallbacks(&self.state_dir, old);
+    fn kill_remove(&mut self, old: &KillSwitch) -> bool {
+        let mut ok = remove_fallbacks(&self.state_dir, old);
         // exit rules belong to this run's --exit-node, if any
         if cfg!(target_os = "linux") && old.exit && !self.exit {
-            crate::os::set_exit("", false);
+            ok &= crate::os::set_exit("", false);
         }
+        ok
     }
 }
 
@@ -518,11 +562,17 @@ impl Protections {
                 self.kill = Some(new);
             }
         } else if let Some(old) = self.kill.take() {
-            info!("kill switch no longer required");
-            sys.kill_remove(&old);
-            self.kill_ok = false;
+            if sys.kill_remove(&old) {
+                info!("kill switch no longer required: removed");
+                self.kill_ok = false;
+            } else {
+                // what is left may still block: report it and try again
+                warn!("the kill switch is no longer required, but it could not be removed");
+                self.kill = Some(old);
+                self.kill_ok = true;
+            }
         }
-        want_lan != self.lan || (want_kill && !self.kill_ok)
+        want_lan != self.lan || (want_kill && !self.kill_ok) || (!want_kill && self.kill.is_some())
     }
 
     /// The protections in force, as the status shows them.
@@ -626,6 +676,7 @@ mod tests {
         lan_failures: u32,
         lan_off_failures: u32,
         kill_failures: u32,
+        kill_remove_failures: u32,
         lan: bool,
         kill: Option<KillSwitch>,
         kill_applies: u32,
@@ -657,8 +708,13 @@ mod tests {
             self.kill = Some(new.clone());
             true
         }
-        fn kill_remove(&mut self, _old: &KillSwitch) {
+        fn kill_remove(&mut self, _old: &KillSwitch) -> bool {
+            if self.kill_remove_failures > 0 {
+                self.kill_remove_failures -= 1;
+                return false;
+            }
             self.kill = None;
+            true
         }
     }
 
@@ -760,5 +816,30 @@ mod tests {
         assert_eq!(p.in_force(), ["lan"], "still in place, so still reported");
         assert!(!p.step(&mut sys, &[], Some(&none)));
         assert!(p.in_force().is_empty());
+    }
+
+    #[test]
+    fn a_kill_switch_that_cannot_be_removed_is_still_reported_and_retried() {
+        let overlay = net("100.96.0.0/16");
+        let mut sys = Fake {
+            kill_remove_failures: 1,
+            ..Fake::default()
+        };
+        let mut p = Protections::new((false, false), overlay, false, false, None, false);
+        assert!(!p.step(&mut sys, &[], Some(&required(false, true))));
+        assert_eq!(p.in_force(), ["kill-switch"]);
+        let none = required(false, false);
+        assert!(
+            p.step(&mut sys, &[], Some(&none)),
+            "a failed removal is retried"
+        );
+        assert_eq!(
+            p.in_force(),
+            ["kill-switch"],
+            "still there, so still reported"
+        );
+        assert!(p.kill_set() && sys.kill.is_some());
+        assert!(!p.step(&mut sys, &[], Some(&none)));
+        assert!(p.in_force().is_empty() && !p.kill_set() && sys.kill.is_none());
     }
 }
