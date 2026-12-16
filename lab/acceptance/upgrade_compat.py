@@ -75,6 +75,8 @@ def install_node(n, where):
     # dpkg, as on a client without network access to a mirror; it takes
     # a downgrade with a warning
     A.client(n, "dpkg -i /tmp/zentrust-node.deb >/dev/null 2>&1 && rm -f /tmp/zentrust-node.deb")
+    # the old process's status file would read "up" before the new one starts
+    A.client(n, "pkill -x zt-node; sleep 0.5; rm -f /var/lib/zentrust-node/status.json", check=False)
     A.start_node(n)  # zentrust-node.service is restarted by the package on real systems
     A.wait(f"{n} up on {version}", lambda: A.status(n).get("state") == "up", 90)
     got = node_version(n)
@@ -186,10 +188,14 @@ def old_clients_new_controller():
 @step("compatibility: NEXT client a with BASE client b, direct and UDP relay", kind="simulated")
 def mixed_clients():
     old = node_version("a")
+    t0 = time.time()
     new = install_node("a", "next")
+    A.wait("a reaches b", lambda: A.pings("a", "b", 1), 60, 1)
+    back = round(time.time() - t0, 1)
     t = wait_direct("a", "b")
     both_ways("a", "b")
-    return {"a": f"{old} -> {new} (enrolment kept)", "b": node_version("b"), "direct_after_seconds": t, **relay_detour("a", "b")}
+    return {"a": f"{old} -> {new} (enrolment kept)", "b": node_version("b"), "restart_to_traffic_seconds": back,
+            "direct_after_seconds": t, **relay_detour("a", "b")}
 
 
 @step("relay over TLS: NAT A drops all UDP; NEXT client a relays through the controller", kind="simulated")
@@ -241,6 +247,8 @@ def dead_relay_connection():
     restrict("udp")
     try:
         A.wait("a and c on the relay over TLS", lambda: transport("a") == "tcp" and transport("c") == "tcp", 90)
+        A.wait("relay path a->b", lambda: A.path_to("a", "b").startswith("relay"), 45)
+        A.wait("a reaches b over the relay", lambda: A.pings("a", "b", 1), 30, 1)
         both_ways("a", "b")
         restrict("tcp")
         t0 = time.time()
@@ -281,6 +289,7 @@ def rollback_client():
     dev = A.status("a")
     old = node_version("a")
     got = install_node("a", "base")
+    A.wait("a reaches b", lambda: A.pings("a", "b", 1), 60, 1)
     after = A.status("a")
     if after.get("overlay_ip") != dev.get("overlay_ip") or after.get("wg_key") != dev.get("wg_key"):
         raise RuntimeError("client a lost its enrolment on the downgrade")
@@ -293,6 +302,7 @@ def rollback_client():
 def forward_again():
     got, secs = install_controller("next")
     vers = {n: install_node(n, "next") for n in ("a", "b", "c")}
+    A.wait("a reaches b", lambda: A.pings("a", "b", 1), 60, 1)
     wait_direct("a", "b", 90)
     both_ways("a", "b")
     return {"appliance": got, "clients": vers, "back_after_seconds": secs}

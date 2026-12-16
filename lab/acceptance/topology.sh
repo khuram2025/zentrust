@@ -97,7 +97,11 @@ restrict() {
   local rule
   case $1 in
     udp) rule='meta l4proto udp drop' ;;
-    https) rule='tcp dport != 443 tcp sport != 443 drop' ;;
+    # (not "tcp sport != 443 tcp dport != 443 drop": nft merges the two
+    # matches into one compare, which then drops port 443 as well)
+    https) rule='tcp dport 443 accept
+    tcp sport 443 accept
+    meta l4proto tcp drop' ;;
     tcp) rule='ip daddr 203.0.113.10 meta l4proto tcp drop
     ip saddr 203.0.113.10 meta l4proto tcp drop' ;;
     *) echo "restrict udp|https|tcp" >&2; exit 2 ;;
