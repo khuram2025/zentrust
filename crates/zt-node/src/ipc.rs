@@ -160,13 +160,32 @@ fn in_group(c: &tokio::net::unix::UCred, gid: u32) -> bool {
 pub async fn serve(path: &std::path::Path, status: watch::Receiver<Status>) -> Result<()> {
     use tokio::net::windows::named_pipe::ServerOptions;
     let name = path.as_os_str();
-    let mut server = zt_winsys::pipe::create(
-        ServerOptions::new()
-            .first_pipe_instance(true)
-            .reject_remote_clients(true),
-        name,
-    )
-    .with_context(|| format!("creating pipe {}", path.display()))?;
+    // Someone else may hold the name (a program that created it while the
+    // service was stopped): keep trying, so the pipe comes back once it goes.
+    let mut warned = false;
+    let mut server = loop {
+        match zt_winsys::pipe::create(
+            ServerOptions::new()
+                .first_pipe_instance(true)
+                .reject_remote_clients(true),
+            name,
+        ) {
+            Ok(s) => break s,
+            Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => {
+                if !warned {
+                    tracing::warn!(pipe = %path.display(), "another program holds the control pipe; retrying until it is free");
+                    warned = true;
+                }
+                tokio::time::sleep(Duration::from_secs(2)).await;
+            }
+            Err(e) => {
+                return Err(e).with_context(|| format!("creating pipe {}", path.display()));
+            }
+        }
+    };
+    if warned {
+        tracing::info!(pipe = %path.display(), "control pipe available again");
+    }
     loop {
         server.connect().await?;
         let client = server;
