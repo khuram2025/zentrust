@@ -371,12 +371,15 @@ pub fn lan_on(tun: &str) -> bool {
     }
 }
 
-/// Removes the LAN lockdown filters.
-pub fn lan_off() {
+/// Removes the LAN lockdown filters. Returns false if they could not be
+/// removed.
+pub fn lan_off() -> bool {
     #[cfg(windows)]
     if let Err(e) = replace(LAN_KEYS, &[], false) {
         tracing::warn!(error = %e, "could not remove the LAN lockdown filters");
+        return false;
     }
+    true
 }
 
 /// Whether the LAN lockdown filters are installed.

@@ -13,7 +13,9 @@ use std::time::Duration;
 use windows_service::service::{
     ServiceControl, ServiceControlAccept, ServiceExitCode, ServiceState, ServiceStatus, ServiceType,
 };
-use windows_service::service_control_handler::{self, ServiceControlHandlerResult};
+use windows_service::service_control_handler::{
+    self, ServiceControlHandlerResult, ServiceStatusHandle,
+};
 use windows_service::{define_windows_service, service_dispatcher};
 
 /// Resolves when the service manager asks the service to stop.
@@ -39,15 +41,54 @@ pub fn run(name: &'static str, body: Body) -> Result<(), Error> {
 
 define_windows_service!(ffi_service_main, service_main);
 
+/// How long a stop may take: the client finishes a change to routes, DNS
+/// or protections that is under way (up to a minute) before it exits, so
+/// whoever waits for the stop should not take it for a hung service.
+const STOP_WAIT: Duration = Duration::from_secs(90);
+
+fn report(
+    status: ServiceStatusHandle,
+    state: ServiceState,
+    accept: ServiceControlAccept,
+    code: ServiceExitCode,
+) {
+    let _ = status.set_service_status(ServiceStatus {
+        service_type: ServiceType::OWN_PROCESS,
+        current_state: state,
+        controls_accepted: accept,
+        exit_code: code,
+        checkpoint: u32::from(state == ServiceState::StopPending),
+        wait_hint: if state == ServiceState::StopPending {
+            STOP_WAIT
+        } else {
+            Duration::from_secs(15)
+        },
+        process_id: None,
+    });
+}
+
 fn service_main(_args: Vec<OsString>) {
     let Some((name, body)) = SERVICE.lock().unwrap_or_else(|p| p.into_inner()).take() else {
         return;
     };
     let (tx, rx) = tokio::sync::oneshot::channel();
     let tx = Mutex::new(Some(tx));
+    // the handler reports the stop as pending; it is registered before
+    // the handle exists, so the handle is handed over once it does
+    let handle = std::sync::Arc::new(Mutex::new(None));
+    let handle_in_handler = handle.clone();
     let handler = move |control| match control {
         ServiceControl::Stop | ServiceControl::Shutdown => {
             if let Some(tx) = tx.lock().unwrap_or_else(|p| p.into_inner()).take() {
+                // before the signal, so it can never follow "stopped"
+                if let Some(h) = *handle_in_handler.lock().unwrap_or_else(|p| p.into_inner()) {
+                    report(
+                        h,
+                        ServiceState::StopPending,
+                        ServiceControlAccept::empty(),
+                        ServiceExitCode::Win32(0),
+                    );
+                }
                 let _ = tx.send(());
             }
             ServiceControlHandlerResult::NoError
@@ -58,17 +99,8 @@ fn service_main(_args: Vec<OsString>) {
     let Ok(status) = service_control_handler::register(name, handler) else {
         return;
     };
-    let report = |state, accept, code| {
-        let _ = status.set_service_status(ServiceStatus {
-            service_type: ServiceType::OWN_PROCESS,
-            current_state: state,
-            controls_accepted: accept,
-            exit_code: code,
-            checkpoint: 0,
-            wait_hint: Duration::from_secs(15),
-            process_id: None,
-        });
-    };
+    *handle.lock().unwrap_or_else(|p| p.into_inner()) = Some(status);
+    let report = |state, accept, code| report(status, state, accept, code);
     report(
         ServiceState::Running,
         ServiceControlAccept::STOP | ServiceControlAccept::SHUTDOWN,
