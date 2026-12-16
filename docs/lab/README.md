@@ -185,6 +185,12 @@ On hold, not for use (owner, 2026-12-16): LDAP or Active Directory sync
 administrator configures them; no tests beyond CI. The pilot build 0.0.12
 has neither.
 
+0.0.17 (the owner's console theme) carries both, still off. Upgrades to it
+from 0.0.1 and from 0.0.12 were tested, with rollback. The owner kept the
+same password and authenticator through upgrade, rollback and forward again,
+and settings and access rules were unchanged. Files and results are in
+[results/2026-12-16-ci-artifacts-0.0.17.md](results/2026-12-16-ci-artifacts-0.0.17.md).
+
 Deferred by the owner on 2026-12-16 (not being worked on; the existing code
 stays):
 
