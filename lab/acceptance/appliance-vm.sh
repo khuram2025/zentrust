@@ -7,7 +7,7 @@
 #   lab/acceptance/appliance-vm.sh bare <dir>     (a fresh VM, nothing installed)
 #   lab/acceptance/appliance-vm.sh stop <dir>
 #
-# ZT_VM_APT_MIRROR (optional) points the VM's apt at another Ubuntu mirror,
+# ZT_LAB_APT_MIRROR (optional) points the VM's apt at another Ubuntu mirror,
 # such as the one the CI runner uses, so that a main archive mirror caught
 # mid-sync does not fail the lab.
 #
@@ -36,8 +36,8 @@ case $cmd in
     stop
     rm -rf tpm appliance.qcow2 seed.iso
     apt_cfg=""
-    if [[ -n ${ZT_VM_APT_MIRROR:-} ]]; then
-      apt_cfg=$(printf 'apt:\n  primary:\n    - arches: [default]\n      uri: %s\n  security:\n    - arches: [default]\n      uri: %s\n' "$ZT_VM_APT_MIRROR" "$ZT_VM_APT_MIRROR")
+    if [[ -n ${ZT_LAB_APT_MIRROR:-} ]]; then
+      apt_cfg=$(printf 'apt:\n  primary:\n    - arches: [default]\n      uri: %s\n  security:\n    - arches: [default]\n      uri: %s\n' "$ZT_LAB_APT_MIRROR" "$ZT_LAB_APT_MIRROR")
     fi
     qemu-img create -q -f qcow2 -F qcow2 -b ubuntu-26.04-server-cloudimg-amd64.img appliance.qcow2 20G
     cat >user-data <<UD
