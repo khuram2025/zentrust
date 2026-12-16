@@ -208,7 +208,29 @@ jobs:
       - run: rustup show active-toolchain || rustup toolchain install
       - uses: Swatinem/rust-cache@v2
       - run: cargo build --workspace --locked
-      - run: cargo test --workspace --locked --lib
+      # Code under cfg(windows) is invisible to the Linux clippy run.
+      - name: clippy (Windows)
+        if: runner.os == 'Windows'
+        run: cargo clippy --workspace --all-targets --locked -- -D warnings
+      # The runner image ships PostgreSQL as a disabled service (public
+      # default credentials), enough for the controller and mesh tests.
+      - name: PostgreSQL for the end-to-end tests (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $svc = Get-Service 'postgresql*' | Select-Object -First 1
+          Set-Service -Name $svc.Name -StartupType Manual
+          Start-Service -Name $svc.Name
+          & "$env:PGBIN\pg_isready.exe" -h localhost -t 60
+          if ($LASTEXITCODE -ne 0) { throw "PostgreSQL did not start" }
+          "ZT_TEST_DATABASE_URL=postgres://postgres:root@localhost:5432/postgres" | Out-File -Append $env:GITHUB_ENV
+          "ZT_REQUIRE_DB=1" | Out-File -Append $env:GITHUB_ENV
+      - name: tests (Windows, all of them)
+        if: runner.os == 'Windows'
+        run: cargo test --workspace --locked
+      - name: tests (macOS, unit)
+        if: runner.os != 'Windows'
+        run: cargo test --workspace --locked --lib
       - name: Windows installer (unsigned)
         if: runner.os == 'Windows'
         shell: pwsh
