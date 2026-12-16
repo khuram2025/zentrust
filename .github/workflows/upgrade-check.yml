@@ -8,6 +8,8 @@ name: upgrade check
 #   0.0.1 -> 0.0.3  BASE run 25 (0259d191, the staged pilot build),
 #                   NEXT run 37 (931177a)
 #   0.0.3 -> 0.0.4  BASE run 37, NEXT run 49 (948f63d)
+#   0.0.1 -> 0.0.4  BASE run 25, NEXT run 49 (the staged pilot build straight
+#                   to 0.0.4)
 # 0.0.1 did not save the Windows service arguments and lacks the relay over
 # TLS and the 443 redirect; 0.0.3 and later have all three.
 
@@ -39,7 +41,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        pair: ${{ fromJSON(github.event_name == 'workflow_dispatch' && format('[{{"base":"{0}","next":"{1}","label":"runs {0} to {1}"}}]', inputs.base_run, inputs.next_run) || '[{"base":"49718865266","next":"49743259789","label":"0.0.1 to 0.0.3"},{"base":"49743259789","next":"49757218896","label":"0.0.3 to 0.0.4"}]') }}
+        pair: ${{ fromJSON(github.event_name == 'workflow_dispatch' && format('[{{"base":"{0}","next":"{1}","label":"runs {0} to {1}"}}]', inputs.base_run, inputs.next_run) || '[{"base":"49718865266","next":"49743259789","label":"0.0.1 to 0.0.3"},{"base":"49743259789","next":"49757218896","label":"0.0.3 to 0.0.4"},{"base":"49718865266","next":"49757218896","label":"0.0.1 to 0.0.4"}]') }}
     env:
       BASE_RUN: ${{ matrix.pair.base }}
       NEXT_RUN: ${{ matrix.pair.next }}
@@ -94,7 +96,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        pair: ${{ fromJSON(github.event_name == 'workflow_dispatch' && format('[{{"base":"{0}","next":"{1}","label":"runs {0} to {1}"}}]', inputs.base_run, inputs.next_run) || '[{"base":"49718865266","next":"49743259789","label":"0.0.1 to 0.0.3"},{"base":"49743259789","next":"49757218896","label":"0.0.3 to 0.0.4"}]') }}
+        pair: ${{ fromJSON(github.event_name == 'workflow_dispatch' && format('[{{"base":"{0}","next":"{1}","label":"runs {0} to {1}"}}]', inputs.base_run, inputs.next_run) || '[{"base":"49718865266","next":"49743259789","label":"0.0.1 to 0.0.3"},{"base":"49743259789","next":"49757218896","label":"0.0.3 to 0.0.4"},{"base":"49718865266","next":"49757218896","label":"0.0.1 to 0.0.4"}]') }}
     env:
       BASE_RUN: ${{ matrix.pair.base }}
       NEXT_RUN: ${{ matrix.pair.next }}

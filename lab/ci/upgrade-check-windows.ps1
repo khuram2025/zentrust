@@ -44,6 +44,13 @@ $files = @(
 )
 $files | Set-Content "$Out\tested-files.txt"
 $files | ForEach-Object { Write-Host $_ }
+if ($env:GITHUB_ACTIONS) {
+  # the hashes as annotations, readable without downloading anything
+  foreach ($f in $files) {
+    $w = $f -split '\s+'
+    Write-Host "::notice title=sha256 $($w[0].ToLower()) $($w[2])::$($w[1])"
+  }
+}
 $results.Add('| Step | Result | Detail |')
 $results.Add('| --- | --- | --- |')
 
@@ -86,6 +93,8 @@ try {
     $saved = (Get-ItemProperty 'HKLM:\SOFTWARE\ZenTrust' -ErrorAction SilentlyContinue).ServiceArgs
     Check 'BASE saved its arguments: an upgrade without them keeps the no-TPM setting' ($rc -eq 0 -and (Wait-Running) -and ($a -match [regex]::Escape($noTpm)) -and ($a -notmatch '--tpm platform') -and $saved -eq $noTpm) "exit $rc; $a; saved '$saved'"
     Check 'client binary is NEXT after the upgrade without arguments' ((& 'C:\Program Files\ZenTrust\zt-node.exe' --version) -match [regex]::Escape($p.DisplayVersion)) $p.DisplayVersion
+  } elseif (-not $baseSaved -and ([version]$baseVersion -ge [version]'0.0.3')) {
+    Check 'BASE saved the arguments it was given' $false "BASE $baseVersion (0.0.3 and later save them) saved nothing"
   } elseif (-not $baseSaved) {
     # either the TPM default is installed, or the upgrade fails because the
     # service cannot start with it and BASE stays: both mean "pass them again"
