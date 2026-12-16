@@ -48,6 +48,9 @@ const TICK: Duration = Duration::from_millis(200);
 const STUN_EVERY: Duration = Duration::from_secs(10);
 const RELAY_REGISTER_EVERY: Duration = Duration::from_secs(10);
 const STATUS_EVERY: Duration = Duration::from_secs(1);
+/// How often the node looks for changed local interface addresses (a new
+/// Wi-Fi network, a cable plugged in, a VPN or DHCP renewal).
+const LOCAL_CHECK_EVERY: Duration = Duration::from_secs(3);
 /// No STUN answer from the edge for this long means UDP to it is blocked:
 /// relay over the controller's TLS listener instead (see [`StreamEvent`]).
 const UDP_SILENT: Duration = Duration::from_secs(25);
@@ -299,6 +302,8 @@ struct Runtime {
     want_stream: watch::Sender<bool>,
     /// When the edge last answered STUN (or the node started).
     udp_heard: Instant,
+    /// Local interface candidates as last published.
+    local_cands: Vec<SocketAddr>,
 }
 
 /// Starts a node and returns its handle.
@@ -329,7 +334,8 @@ pub async fn spawn(cfg: NodeConfig) -> Result<NodeHandle> {
     }
     let local_addr = sock.local_addr()?;
 
-    let (cand_tx, cand_rx) = watch::channel(local_candidates(&cfg, local_addr));
+    let first_local = local_candidates(&cfg, local_addr);
+    let (cand_tx, cand_rx) = watch::channel(first_local.clone());
     let (map_tx, map_rx) = watch::channel(None);
     let portmap = if cfg.relay_only {
         None
@@ -384,6 +390,7 @@ pub async fn spawn(cfg: NodeConfig) -> Result<NodeHandle> {
         stream_tx: None,
         want_stream: want_stream_tx,
         udp_heard: Instant::now(),
+        local_cands: first_local,
     };
     let task = tokio::spawn(rt.run(from_os_rx, ctl_rx, stream_ev_rx));
     info!(%local_addr, key = %wg_public.short(), "node started");
@@ -476,6 +483,7 @@ impl Runtime {
         let mut last_stun = start - STUN_EVERY;
         let mut last_register = start - RELAY_REGISTER_EVERY;
         let mut last_status = start - STATUS_EVERY;
+        let mut last_local = start;
         let mut mapped_rx = self.mapped_rx.take();
         loop {
             tokio::select! {
@@ -504,6 +512,10 @@ impl Runtime {
                 _ = tick.tick() => {
                     let now = Instant::now();
                     self.check_expiry();
+                    if now.duration_since(last_local) >= LOCAL_CHECK_EVERY {
+                        last_local = now;
+                        self.check_local_addresses();
+                    }
                     if let Some(edge) = self.edge() {
                         if self.stun_soon || now.duration_since(last_stun) >= STUN_EVERY {
                             self.stun_soon = false;
@@ -1186,11 +1198,29 @@ impl Runtime {
         }
     }
 
+    /// Notices a changed set of local interface addresses: publishes the new
+    /// candidates at once and asks STUN again, since the public address
+    /// usually changes with the network. Peers then probe the new
+    /// addresses; paths over the old ones expire on their own.
+    fn check_local_addresses(&mut self) {
+        let Ok(local) = self.sock.local_addr() else {
+            return;
+        };
+        let now_local = local_candidates(&self.cfg, local);
+        if now_local != self.local_cands {
+            info!(old = ?self.local_cands, new = ?now_local, "local addresses changed");
+            self.refresh_candidates();
+            self.stun_soon = true;
+            self.register_soon = true;
+        }
+    }
+
     fn refresh_candidates(&mut self) {
         let local = self.sock.local_addr().ok();
         let mut c = local
             .map(|l| local_candidates(&self.cfg, l))
             .unwrap_or_default();
+        self.local_cands = c.clone();
         if let Some(r) = self.reflexive
             && !c.contains(&r)
         {

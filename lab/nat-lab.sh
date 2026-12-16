@@ -25,6 +25,9 @@
 #              offers port mapping (miniupnpd): with each of PCP, NAT-PMP
 #              and UPnP, A maps a public port and the path goes direct
 #              where the symmetric scenario has to relay
+#   lanmove    host A moves to another address on its LAN (a new DHCP
+#              lease): A notices within seconds, republishes its addresses
+#              and re-runs STUN, and traffic keeps flowing
 #   lockdown   A runs with --lan-lockdown --kill-switch: its LAN router is
 #              refused while the mesh and public addresses work; after A
 #              crashes, mesh addresses stay off the default route and the
@@ -33,7 +36,7 @@
 #
 # Needs root, iproute2, nftables, ping and a local PostgreSQL (portmap also
 # needs miniupnpd with the nftables backend). Usage:
-#   sudo lab/nat-lab.sh [cone|symmetric|failover|roam|udpblock|exit|portmap|lockdown|all]
+#   sudo lab/nat-lab.sh [cone|symmetric|failover|roam|udpblock|exit|portmap|lanmove|lockdown|all]
 set -euo pipefail
 
 SCENARIO=${1:-all}
@@ -460,6 +463,36 @@ run_exit() {
   log "PASS exit"
 }
 
+run_lanmove() {
+  local dir="$OUT/lanmove"; rm -rf "$dir"
+  log "== lanmove: host A changes its LAN address mid-session"
+  topology cone cone
+  start_mesh "$dir"
+  wait_path "$dir" direct || die "no initial direct path (logs in $dir)"
+  overlay_ping || die "overlay ping failed before the move"
+  local before; before=$(path_of "$dir/b.json" a)
+  log "A moves 10.0.1.2 -> 10.0.1.3"
+  in_ns zt-hosta ip addr del 10.0.1.2/24 dev eth0
+  in_ns zt-hosta ip addr add 10.0.1.3/24 dev eth0
+  in_ns zt-hosta ip route replace default via 10.0.1.1
+  local t0=$SECONDS pa=""
+  for _ in $(seq 60); do
+    grep -q "local addresses changed" "$dir/a.log" && break
+    sleep 0.5
+  done
+  grep -q "local addresses changed" "$dir/a.log" || die "a did not notice its new LAN address (logs in $dir)"
+  log "a noticed the move in about $((SECONDS - t0))s"
+  # The router still holds A's old mapping toward B (B's traffic keeps it
+  # alive), so A's new flows get another public port: the pair may relay
+  # until that mapping times out. Traffic must keep flowing throughout.
+  local ok=""
+  for _ in 1 2 3 4 5; do overlay_ping && { ok=1; break; }; sleep 2; done
+  [ -n "$ok" ] || die "overlay ping failed after the move (logs in $dir)"
+  pa=$(path_of "$dir/b.json" a)
+  log "b->a [$before] -> [$pa], traffic flowing $((SECONDS - t0))s after the move"
+  log "PASS lanmove"
+}
+
 # kill_node <a|b> [signal]: stops every process in that host's namespace
 kill_node() {
   local p
@@ -532,8 +565,9 @@ case $SCENARIO in
   udpblock) run_udpblock ;;
   exit) run_exit ;;
   portmap) run_portmap ;;
+  lanmove) run_lanmove ;;
   lockdown) run_lockdown ;;
-  all) run_cone; run_symmetric; run_failover; run_roam; run_udpblock; run_exit; run_portmap; run_lockdown ;;
+  all) run_cone; run_symmetric; run_failover; run_roam; run_udpblock; run_exit; run_portmap; run_lanmove; run_lockdown ;;
   *) die "unknown scenario $SCENARIO" ;;
 esac
 log "all requested scenarios passed"
