@@ -355,7 +355,8 @@ def start_controller(edge_listen=None):
     edge they asked; after 25 s they relay over TLS instead. The finding step
     edge_on_every_address() shows that on purpose."""
     listen = edge_listen or EDGE
-    spawn("controller", f"cd /; exec runuser -u zentrust -- env ZT_DATABASE_URL='{DB}' zt-controller serve --state-dir /var/lib/zentrust "
+    # lab only: connection-level events too, so a dropped connection shows in the log
+    spawn("controller", f"cd /; exec runuser -u zentrust -- env RUST_LOG=info,zt_controller::server=debug ZT_DATABASE_URL='{DB}' zt-controller serve --state-dir /var/lib/zentrust "
           f"--name {EDGE} --device-listen 0.0.0.0:8443 --admin-listen 0.0.0.0:9443 --edge-listen {listen}:3478 --edge-public {EDGE}:3478\n")
     spawned("controller", lambda: A.Api().call("GET", "/api/oidc/info")[0] == 200, 90)
 
@@ -536,6 +537,22 @@ def revoke():
     return {"cut_after_seconds": t, **prove_all([("l1", "l2"), ("l2", "l1")])}
 
 
+def diagnose():
+    """After a failed step: is the controller the same process and still
+    answering, or did it end? Logged, never retried."""
+    out = {}
+    if "controller" in PROCS:
+        out["controller_process"] = "running" if PROCS["controller"][0].poll() is None else f"exited {PROCS['controller'][0].poll()}"
+        out["controller_log_tail"] = log_tail("controller", 2000)
+    out["pgrep"] = wsl("pgrep -a -x zt-controller || echo none", check=False).stdout.strip()
+    out["kernel"] = wsl("dmesg 2>/dev/null | grep -iE 'killed process|out of memory|segfault|zt-' | tail -5", check=False).stdout.strip()
+    try:
+        out["oidc_info_now"] = A.Api().call("GET", "/api/oidc/info")[0]
+    except OSError as e:
+        out["oidc_info_now"] = f"no answer: {e}"
+    A.log("   diagnosis: " + json.dumps(out, indent=1))
+
+
 def main():
     os.makedirs(A.OUT, exist_ok=True)
     A.log_f = open(os.path.join(A.OUT, "run.log"), "w", encoding="utf-8")
@@ -543,8 +560,11 @@ def main():
     try:
         for s in needed + [edge_udp, windows_firewall, full_mesh, port_denied, relay, restarts, policy,
                            edge_on_every_address, revoke]:
-            if s()["result"] != "PASS" and s in needed:
-                break
+            r = s()
+            if r["result"] != "PASS":
+                diagnose()
+                if s in needed:
+                    break
     finally:
         with open(os.path.join(A.OUT, "results.json"), "w") as f:
             json.dump(A.results, f, indent=2)
