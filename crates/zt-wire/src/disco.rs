@@ -228,6 +228,57 @@ impl DiscoKey {
 mod tests {
     use super::*;
 
+    /// Opened frames come from anyone holding a peer's key, so decoding
+    /// must refuse, never panic on, every truncation, extension and bit
+    /// flip of real messages and random bytes.
+    #[test]
+    fn decode_survives_malformed_messages() {
+        let mut seed = 0x9e37_79b9_7f4a_7c15u64;
+        let mut next = move || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+        let (_, init) = crate::pq::Initiator::start();
+        let valid = [
+            DiscoMsg::Ping { tx: [1; 12] },
+            DiscoMsg::Pong {
+                tx: [2; 12],
+                observed: "203.0.113.5:41641".parse().unwrap(),
+            },
+            DiscoMsg::Pong {
+                tx: [3; 12],
+                observed: "[2001:db8::1]:9".parse().unwrap(),
+            },
+            init,
+        ];
+        for m in &valid {
+            let b = m.encode();
+            assert_eq!(DiscoMsg::decode(&b).as_ref(), Some(m));
+            for n in 0..b.len() {
+                assert!(DiscoMsg::decode(&b[..n]).is_none(), "truncated to {n}");
+            }
+            let mut longer = b.clone();
+            longer.push(0);
+            assert!(DiscoMsg::decode(&longer).is_none(), "trailing byte");
+            for _ in 0..2000 {
+                let mut x = b.clone();
+                let i = (next() as usize) % x.len();
+                x[i] ^= 1 << (next() % 8);
+                let _ = DiscoMsg::decode(&x);
+            }
+        }
+        for _ in 0..20_000 {
+            let len = (next() % 64) as usize;
+            let mut b: Vec<u8> = (0..len).map(|_| next() as u8).collect();
+            if let Some(k) = b.first_mut() {
+                *k %= 6;
+            }
+            let _ = DiscoMsg::decode(&b);
+        }
+    }
+
     #[test]
     fn seal_open_round_trip() {
         let a = DiscoKey::generate();
