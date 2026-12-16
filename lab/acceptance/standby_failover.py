@@ -194,6 +194,7 @@ def pair():
                      "--password-file $S/replicator.pw --passphrase-file $S/primary.passphrase")
     took = round(time.time() - t0, 1)
     if r.returncode != 0:
+        A.log(f"setup-replica.sh output:\n{r.stdout[-6000:]}")
         raise RuntimeError(f"setup-replica.sh: {r.stdout[-800:]}")
     ctl = on("standby", "systemctl is-enabled zentrust-controller; systemctl is-active zentrust-controller", check=False).stdout.split()
     recv = replica_streams("standby", P_IP)

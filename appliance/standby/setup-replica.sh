@@ -74,8 +74,11 @@ systemctl start postgresql
 streaming() { [[ $(runuser -u postgres -- psql -qtAX -c "SELECT status FROM pg_stat_wal_receiver" 2>/dev/null) == streaming ]]; }
 for _ in $(seq 180); do streaming && break; sleep 1; done
 if ! streaming; then
-  echo "the replica does not stream from $primary after 3 minutes; the end of its log:" >&2
-  tail -n 25 "/var/log/postgresql/postgresql-$ver-main.log" >&2 || true
+  echo "the replica does not stream from $primary after 3 minutes" >&2
+  pg_lsclusters >&2 || true
+  echo "this copy: $("/usr/lib/postgresql/$ver/bin/pg_controldata" "$data" | grep -i 'system identifier')" >&2 || true
+  echo "the end of its log:" >&2
+  tail -n 40 "/var/log/postgresql/postgresql-$ver-main.log" >&2 || true
   exit 1
 fi
 
