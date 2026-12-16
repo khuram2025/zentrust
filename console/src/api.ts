@@ -90,11 +90,14 @@ export interface User {
   totp_enabled: boolean;
   locked: boolean;
   created_at: number;
+  scim: boolean;
 }
 
 export interface Group {
   name: string;
   description: string;
+  display_name: string | null;
+  scim: boolean;
 }
 
 export type Day = "mon" | "tue" | "wed" | "thu" | "fri" | "sat" | "sun";

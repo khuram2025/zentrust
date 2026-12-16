@@ -19,6 +19,10 @@ info:
     must send `X-ZenTrust: 1`, with cookies and tokens alike. Browsers
     cannot add this header across sites, which is the CSRF defence.
 
+    **Directory sync.** SCIM 2.0 for identity providers is served apart
+    from this API at `/scim/v2` and takes API tokens only; see
+    docs/operations/directory-sync.md.
+
     **Roles.** Each operation lists the permission it needs in
     `x-zentrust-permission`:
 
@@ -1038,13 +1042,16 @@ components:
         totp_enabled: { type: boolean }
         locked: { type: boolean, description: Locked after repeated failed sign-ins }
         mfa_at: { type: [integer, "null"], description: When the user last completed MFA (Unix seconds) }
+        scim: { type: boolean, readOnly: true, description: Provisioned by the identity provider over SCIM }
         created_at: { type: integer }
     Group:
       type: object
       required: [name]
       properties:
-        name: { type: string, pattern: "^[a-z0-9][a-z0-9_-]{0,62}$" }
+        name: { type: string, pattern: "^[A-Za-z0-9._-]{1,64}$" }
         description: { type: string }
+        display_name: { type: [string, "null"], readOnly: true, description: Name in the identity provider (directory groups only) }
+        scim: { type: boolean, readOnly: true, description: Provisioned by the identity provider over SCIM }
     Selector:
       type: string
       description: "`*`, `user:NAME`, `group:NAME`, `tag:NAME`, `device:NAME` or `net:CIDR` (`net:0.0.0.0/0` is the internet through an exit gateway)"

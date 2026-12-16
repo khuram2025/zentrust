@@ -828,6 +828,8 @@ struct UserView {
     created_at: i64,
     /// When the user last completed MFA.
     mfa_at: Option<i64>,
+    /// Managed by the directory (SCIM).
+    scim: bool,
 }
 
 async fn list_users(State(app): State<Arc<App>>, s: Session) -> ApiResult<Json<Vec<UserView>>> {
@@ -862,6 +864,7 @@ async fn list_users(State(app): State<Arc<App>>, s: Session) -> ApiResult<Json<V
                 locked: u.locked_until > t,
                 created_at: u.created_at,
                 mfa_at: u.mfa_at,
+                scim: u.scim,
             })
             .collect(),
     ))
@@ -1157,10 +1160,19 @@ struct Group {
     description: String,
 }
 
-async fn list_groups(State(app): State<Arc<App>>, s: Session) -> ApiResult<Json<Vec<Group>>> {
+#[derive(Serialize, sqlx::FromRow)]
+struct GroupView {
+    name: String,
+    description: String,
+    /// The directory's name for it, when SCIM manages it.
+    display_name: Option<String>,
+    scim: bool,
+}
+
+async fn list_groups(State(app): State<Arc<App>>, s: Session) -> ApiResult<Json<Vec<GroupView>>> {
     s.require(Perm::View)?;
     Ok(Json(
-        sqlx::query_as("SELECT name, description FROM groups ORDER BY name")
+        sqlx::query_as("SELECT name, description, display_name, scim FROM groups ORDER BY name")
             .fetch_all(&app.db)
             .await?,
     ))
