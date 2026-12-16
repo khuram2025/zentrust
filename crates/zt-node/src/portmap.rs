@@ -374,7 +374,11 @@ fn natpmp_request(port: u16, want: u16, lifetime: u32) -> [u8; 12] {
 }
 
 fn natpmp_result(b: &[u8]) -> Result<()> {
-    match u16::from_be_bytes([b[2], b[3]]) {
+    // callers check the length first; this parser stays total on its own
+    let Some(&[hi, lo]) = b.get(2..4) else {
+        bail!("short NAT-PMP answer");
+    };
+    match u16::from_be_bytes([hi, lo]) {
         0 => Ok(()),
         c => bail!("NAT-PMP result code {c}"),
     }
@@ -780,5 +784,76 @@ mod tests {
         assert!(usable(Ipv4Addr::new(192, 168, 0, 2))); // double NAT: still a candidate
         assert!(!usable(Ipv4Addr::new(100, 64, 1, 1)));
         assert!(!usable(Ipv4Addr::UNSPECIFIED));
+    }
+
+    /// Router answers come from any host on the local network, so every
+    /// parser must refuse, never panic on, malformed and hostile input.
+    #[test]
+    fn router_answers_survive_malformed_input() {
+        let mut seed = 0x2545_f491_4f6c_dd1du64;
+        let mut next = move || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+        let nonce = [7u8; 12];
+        for _ in 0..20_000 {
+            let len = (next() % 80) as usize;
+            let mut b: Vec<u8> = (0..len).map(|_| next() as u8).collect();
+            if b.len() >= 2 && next() % 2 == 0 {
+                b[0] = 2;
+                b[1] = 0x81;
+            }
+            let _ = pcp_response(&b, nonce, 41641);
+            let _ = natpmp_result(&b);
+        }
+        let xml = "<root><device><serviceList><service><serviceType>urn:schemas-upnp-org:service:WANIPConnection:1</serviceType><controlURL>/ctl/IPConn</controlURL></service></serviceList></device></root>";
+        let alphabet = [
+            '<',
+            '>',
+            '/',
+            ':',
+            ' ',
+            'a',
+            '\u{e9}',
+            '\u{1F600}',
+            '"',
+            '\n',
+        ];
+        for _ in 0..5_000 {
+            let mut t: Vec<char> = xml.chars().collect();
+            for _ in 0..(next() % 6) {
+                let i = (next() as usize) % t.len();
+                match next() % 3 {
+                    0 => {
+                        t.remove(i);
+                    }
+                    1 => t.insert(i, alphabet[(next() as usize) % alphabet.len()]),
+                    _ => t.truncate(i),
+                }
+                if t.is_empty() {
+                    break;
+                }
+            }
+            let t: String = t.into_iter().collect();
+            let _ = find_service(&t);
+            let _ = tag(&t, "controlURL");
+            let _ = header(&t, "location");
+            let _ = split_url(&t);
+        }
+        for url in [
+            "http://",
+            "http://:80/x",
+            "http://10.0.0.1:99999/",
+            "http://10.0.0.1:/",
+            "http://8.8.8.8/root.xml",
+            "http://[fe80::1]/x",
+            "http://10.0.0.1\u{e9}:80/",
+        ] {
+            assert!(split_url(url).is_none(), "{url}");
+        }
+        assert!(tag("<a>", "a").is_none());
+        assert!(tag("<a", "a").is_none());
     }
 }
