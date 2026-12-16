@@ -25,10 +25,15 @@
 #              offers port mapping (miniupnpd): with each of PCP, NAT-PMP
 #              and UPnP, A maps a public port and the path goes direct
 #              where the symmetric scenario has to relay
+#   lockdown   A runs with --lan-lockdown --kill-switch: its LAN router is
+#              refused while the mesh and public addresses work; after A
+#              crashes, mesh addresses stay off the default route and the
+#              LAN stays closed; a clean stop opens the LAN but keeps the
+#              kill switch; `lockdown restore` (boot) and `lockdown off` work
 #
 # Needs root, iproute2, nftables, ping and a local PostgreSQL (portmap also
 # needs miniupnpd with the nftables backend). Usage:
-#   sudo lab/nat-lab.sh [cone|symmetric|failover|roam|udpblock|exit|portmap|all]
+#   sudo lab/nat-lab.sh [cone|symmetric|failover|roam|udpblock|exit|portmap|lockdown|all]
 set -euo pipefail
 
 SCENARIO=${1:-all}
@@ -424,7 +429,7 @@ run_exit() {
     && die "A reaches 9.9.9.9 without the exit; the test would prove nothing"
   LAB_RULE="--name internet --src tag:lab --dst net:0.0.0.0/0 --ports any" \
     LAB_AFTER_ENROL=approve_exit \
-    start_mesh "$dir" "--exit-node b" "--advertise-route 0.0.0.0/0"
+    start_mesh "$dir" "--exit-node b --kill-switch" "--advertise-route 0.0.0.0/0"
   wait_path "$dir" direct || die "no direct path (logs in $dir)"
   local via=""
   for _ in $(seq 40); do
@@ -443,7 +448,76 @@ run_exit() {
   # private networks behind the exit stay closed
   in_ns zt-hosta ping -n -q -c 1 -W 1 10.0.2.1 >/dev/null 2>&1 \
     && die "a reached B's LAN router through the exit"
+  # A started with --kill-switch: when its client dies, internet traffic
+  # stops instead of falling back to A's own router
+  kill_node a
+  in_ns zt-hosta ip route get 9.9.9.9 >/dev/null 2>&1 \
+    && die "after a crash, internet traffic on a has a route outside the tunnel"
+  in_ns zt-hosta ip route get 203.0.113.10 mark 0x5a54 | grep -q "via 10.0.1.1" \
+    || die "the client's own traffic lost its route with the kill switch on"
+  in_ns zt-hosta "$BIN/zt-node" --state-dir "$dir/a" lockdown off >/dev/null
+  in_ns zt-hosta ip rule show | grep -q "lookup 5274" && die "exit routing rules left after lockdown off"
   log "PASS exit"
+}
+
+# kill_node <a|b> [signal]: stops every process in that host's namespace
+kill_node() {
+  local p
+  for p in $(ip netns pids "zt-host$1"); do kill "-${2:-KILL}" "$p" 2>/dev/null || true; done
+  for _ in $(seq 20); do [ -z "$(ip netns pids "zt-host$1")" ] && return 0; sleep 0.25; done
+  die "the node on $1 did not stop"
+}
+
+lan_refused() { ! in_ns zt-hosta ping -n -q -c 1 -W 1 10.0.1.1 >/dev/null 2>&1; }
+mesh_unrouted() { ! in_ns zt-hosta ip route get 100.64.0.2 >/dev/null 2>&1; }
+
+run_lockdown() {
+  local dir="$OUT/lockdown"; rm -rf "$dir"
+  log "== lockdown: A runs with --lan-lockdown --kill-switch"
+  topology cone cone
+  lan_refused && die "A cannot reach its LAN router even before the lockdown"
+  in_ns zt-hosta ip route get 100.64.0.2 | grep -q "via 10.0.1.1" \
+    || die "mesh addresses do not follow A's default route before the test"
+  start_mesh "$dir" "--lan-lockdown --kill-switch" "--port-mapping auto"
+  wait_path "$dir" direct || die "no direct path with the lockdown on (logs in $dir)"
+  overlay_ping || die "overlay ping failed with the lockdown on"
+  lan_refused || die "A reached its LAN router with the LAN lockdown on"
+  in_ns zt-hosta ping -n -q -c 1 -W 2 203.0.113.10 >/dev/null \
+    || die "a public address is unreachable with the LAN lockdown on"
+  python3 -I -c 'import json,sys; l=json.load(open(sys.argv[1])).get("lockdown"); sys.exit(l != ["lan", "kill-switch"])' \
+    "$dir/a.json" || die "a's status does not show the protections"
+
+  log "A's client crashes"
+  kill_node a
+  mesh_unrouted || die "after a crash, mesh addresses have a route outside the tunnel"
+  lan_refused || die "after a crash, the LAN lockdown was gone"
+
+  log "A restarts, then stops cleanly"
+  rm -f "$dir/a.json"
+  in_ns zt-hosta "$BIN/zt-node" --state-dir "$dir/a" up --status-file "$dir/a.json" \
+    --lan-lockdown --kill-switch >"$dir/a-restart.log" 2>&1 &
+  PIDS+=($!)
+  sleep 1
+  wait_path "$dir" direct 30 || die "no direct path after restarting under the kill switch (logs in $dir)"
+  # B may still hold the session of A's previous run until the new
+  # handshake completes, so allow a few seconds
+  local ok=""
+  for _ in 1 2 3 4; do overlay_ping && { ok=1; break; }; sleep 2; done
+  [ -n "$ok" ] || die "overlay ping failed after restarting under the kill switch"
+  kill_node a TERM
+  lan_refused && die "the LAN lockdown stayed after a clean stop"
+  mesh_unrouted || die "the kill switch went away on a clean stop"
+
+  log "boot: the kill switch comes back before the client starts"
+  in_ns zt-hosta ip route flush type unreachable
+  mesh_unrouted && die "the test could not remove the kill switch routes"
+  in_ns zt-hosta "$BIN/zt-node" --state-dir "$dir/a" lockdown restore | grep -q restored \
+    || die "lockdown restore did not restore the kill switch"
+  mesh_unrouted || die "the restored kill switch does not hold"
+  in_ns zt-hosta "$BIN/zt-node" --state-dir "$dir/a" lockdown off >/dev/null
+  mesh_unrouted && die "mesh addresses still unrouted after lockdown off"
+  [ -e "$dir/a/kill-switch.json" ] && die "lockdown off left the saved kill switch"
+  log "PASS lockdown"
 }
 
 [ "$(id -u)" = 0 ] || die "run as root (network namespaces)"
@@ -458,7 +532,8 @@ case $SCENARIO in
   udpblock) run_udpblock ;;
   exit) run_exit ;;
   portmap) run_portmap ;;
-  all) run_cone; run_symmetric; run_failover; run_roam; run_udpblock; run_exit; run_portmap ;;
+  lockdown) run_lockdown ;;
+  all) run_cone; run_symmetric; run_failover; run_roam; run_udpblock; run_exit; run_portmap; run_lockdown ;;
   *) die "unknown scenario $SCENARIO" ;;
 esac
 log "all requested scenarios passed"
