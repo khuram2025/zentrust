@@ -101,3 +101,31 @@ async fn backup_restores_on_a_new_controller() {
     assert!(again.unwrap_err().to_string().contains("not empty"));
     a.abort();
 }
+
+/// An older controller on a database that a newer one migrated refuses to
+/// start, and says how to go back (appliance/rollback.sh).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn older_controller_explains_a_newer_database() {
+    let Some(url) = testing::fresh_database().await else {
+        return;
+    };
+    let db = zt_controller::db::connect(&url).await.unwrap();
+    // a migration from a newer controller, unknown to this one
+    sqlx::query(
+        "INSERT INTO _sqlx_migrations (version, description, success, checksum, execution_time)
+         VALUES (99999999, 'newer controller', true, '\\x00', 0)",
+    )
+    .execute(&db)
+    .await
+    .unwrap();
+    db.close().await;
+    let err = zt_controller::db::connect(&url)
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(
+        err.contains("migration 99999999 from a newer controller"),
+        "{err}"
+    );
+    assert!(err.contains("rollback.sh"), "{err}");
+}
