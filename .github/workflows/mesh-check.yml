@@ -1,0 +1,149 @@
+name: mesh check
+
+# Three clients in a full mesh, with the EXACT packages of an earlier CI run
+# (not rebuilt): every pair, both directions, real traffic, and proof of
+# whether it went direct or over the relay. See lab/acceptance/mesh3.py
+# (Linux, separate networks) and mesh_windows.py (Windows with Linux).
+
+on:
+  workflow_dispatch:
+    inputs:
+      run:
+        description: CI run id with the packages
+        required: true
+  push:
+    branches: [lab/mesh-check]
+  pull_request:
+    paths:
+      - .github/workflows/mesh-check.yml
+      - lab/acceptance/mesh3.py
+      - lab/acceptance/mesh_windows.py
+
+permissions:
+  contents: read
+  actions: read
+
+concurrency:
+  group: mesh-${{ github.head_ref || github.ref }}
+  cancel-in-progress: true
+
+env:
+  # CI run 217: 0.0.17, the build verified for the pilot
+  RUN: ${{ inputs.run || '49858371664' }}
+  PINNED: >-
+    fa6a6cc41a76c677d20a9e32086db9f44df66f823b7e89dd3c95cfacb71b9300
+    136edd153654297f6d341b594db50687afb8c7f18751238734cb84c6f6a782b1
+    01dcd44ebdd6b3069213299befcf100ca52478f689b113945eb3f33b9d2bfd46
+
+jobs:
+  linux:
+    name: three Linux clients, three networks
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v4
+        with:
+          name: debian-packages
+          path: pkg
+          run-id: ${{ env.RUN }}
+          github-token: ${{ github.token }}
+      - name: the files under test
+        shell: bash
+        run: &files |
+          find pkg -type f \( -name '*.deb' -o -name '*.msi' \) -print0 | xargs -0 sha256sum | tr -d '\\*' >sums.txt
+          while read -r h f; do
+            echo "::notice title=${f##*/}::$h"
+            if [[ $RUN == 49858371664 && " $PINNED " != *"$h"* ]]; then echo "::error::$f is not the pinned 0.0.17 file"; exit 1; fi
+          done <sums.txt
+      - name: full mesh
+        run: sudo ZT_LAB_SCRIPT=mesh3.py lab/ci/upgrade-check.sh pkg pkg out
+      - name: results 1
+        if: always()
+        run: sudo python3 lab/ci/annotate.py out/run/results.json 0 9
+      - name: results 2
+        if: always()
+        run: |
+          sudo python3 lab/ci/annotate.py out/run/results.json 9 99
+          sudo cat out/run/results.md >>"$GITHUB_STEP_SUMMARY" || true
+          sudo chown -R "$(id -u)" out || true
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: mesh-check-linux
+          path: |
+            out/tested-files.txt
+            out/run/results.json
+            out/run/results.md
+            out/run/run.log
+
+  windows:
+    name: Windows service with two Linux clients
+    runs-on: windows-2025
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v4
+        with:
+          name: debian-packages
+          path: pkg
+          run-id: ${{ env.RUN }}
+          github-token: ${{ github.token }}
+      - uses: actions/download-artifact@v4
+        with:
+          name: zentrust-node-windows
+          path: pkg
+          run-id: ${{ env.RUN }}
+          github-token: ${{ github.token }}
+      - name: the files under test
+        shell: bash
+        run: *files
+      - name: WSL 2 with Ubuntu 24.04
+        shell: pwsh
+        env:
+          WSL_UTF8: '1'
+        run: |
+          wsl --set-default-version 2
+          for ($i = 1; $i -le 3; $i++) {
+            wsl --install -d Ubuntu-24.04 --no-launch
+            $kernel = wsl -d Ubuntu-24.04 -u root -- uname -r
+            if ($LASTEXITCODE -eq 0) { break }
+            Write-Host "attempt ${i}: $kernel"; wsl --update; Start-Sleep 10
+          }
+          if ($LASTEXITCODE -ne 0) { Write-Output "::error title=WSL::WSL 2 did not start: $kernel"; exit 1 }
+          Write-Output "::notice title=WSL kernel::$kernel"
+      - name: the client from the MSI
+        shell: pwsh
+        run: |
+          $msi = (Get-ChildItem pkg -Recurse -Filter zentrust-node.msi).FullName
+          $p = Start-Process msiexec -Wait -PassThru -ArgumentList @('/i', $msi, '/qn', '/l*v', 'msi.log', 'ZT_SERVICE_ARGS="--tpm software up --windows-service"')
+          if ($p.ExitCode -ne 0) { Get-Content msi.log -Tail 60; throw "install failed: $($p.ExitCode)" }
+      - name: full mesh
+        shell: pwsh
+        run: |
+          $env:ZT_LAB_OUT = "$PWD\out"
+          python lab\acceptance\mesh_windows.py Ubuntu-24.04 pkg
+          if ($LASTEXITCODE -ne 0) {
+            Get-Content C:\ProgramData\ZenTrust\node.log -Tail 60 -ErrorAction SilentlyContinue
+            exit 1
+          }
+      - name: results
+        if: always()
+        shell: pwsh
+        run: |
+          python lab\ci\annotate.py out\results.json 0 9
+      - name: results 2
+        if: always()
+        shell: pwsh
+        run: python lab\ci\annotate.py out\results.json 9 99
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: mesh-check-windows
+          path: |
+            out/results.json
+            out/run.log
