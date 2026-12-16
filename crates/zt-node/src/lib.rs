@@ -8,17 +8,21 @@
 //! - [`posture`]: posture checks the controller asks for.
 //! - [`dns`]: the resolver for device names inside the mesh.
 //! - [`lockdown`]: LAN lockdown and the kill switch (Linux).
+//! - [`report`]: readable status and peer tables for the CLI.
+//! - [`netcheck`]: connectivity diagnostics (`zt-node netcheck`).
 
 pub mod control;
 pub mod dns;
 pub mod ipc;
 pub mod keys;
 pub mod lockdown;
+pub mod netcheck;
 pub mod node;
 pub mod os;
 pub mod path;
 pub mod portmap;
 pub mod posture;
+pub mod report;
 pub mod updater;
 
 pub use node::{MeshState, NodeConfig, NodeHandle, PeerStatus, Status, Update};

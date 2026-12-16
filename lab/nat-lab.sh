@@ -200,6 +200,11 @@ run_cone() {
   start_mesh "$dir"
   wait_path "$dir" direct || die "no direct path through cone NATs (logs in $dir)"
   overlay_ping || die "overlay ping failed on direct path"
+  in_ns zt-hosta "$BIN/zt-node" --state-dir "$dir/a" --control-socket /nonexistent netcheck \
+    >"$dir/netcheck.txt" 2>/dev/null || die "netcheck failed on a: $(cat "$dir/netcheck.txt")"
+  grep -q "^controller  *ok .*pinned key" "$dir/netcheck.txt" \
+    && grep -q "^edge (UDP)  *ok .*keeps the local port" "$dir/netcheck.txt" \
+    || die "netcheck on a: $(cat "$dir/netcheck.txt")"
   log "PASS cone"
 }
 
@@ -283,6 +288,15 @@ run_portmap() {
       sleep 0.5
     done
     [[ $m == "$proto 11.0.0.11:"* ]] || die "no $proto mapping on router A: $m (logs in $dir)"
+    if [ "$proto" = pcp ]; then
+      in_ns zt-hosta "$BIN/zt-node" --state-dir "$dir/a" --control-socket /nonexistent netcheck \
+        >"$dir/netcheck.txt" 2>/dev/null || true
+      grep -q "NAT-PMP: router 10.0.1.1" "$dir/netcheck.txt" && grep -q "PCP: router 10.0.1.1" "$dir/netcheck.txt" \
+        && grep -q "UPnP: router 10.0.1.1" "$dir/netcheck.txt" \
+        || die "netcheck did not see router A's port mapping: $(cat "$dir/netcheck.txt")"
+      grep -q "^edge (UDP)  *warn .*changed local port" "$dir/netcheck.txt" \
+        || die "netcheck did not see the port-changing NAT: $(cat "$dir/netcheck.txt")"
+    fi
     log "router A maps $m"
     wait_path "$dir" direct 40 || die "no direct path with a $proto mapping (logs in $dir)"
     overlay_ping || die "overlay ping failed on the mapped direct path"

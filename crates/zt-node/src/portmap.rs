@@ -193,6 +193,68 @@ async fn unmap(m: &Mapping, port: u16, held: &Held) {
     }
 }
 
+// ---- probe (zt-node netcheck) -----------------------------------------------
+
+/// What the router offers, for `zt-node netcheck`. Asks without creating
+/// any mapping: NAT-PMP's public address request, a PCP ANNOUNCE and UPnP
+/// discovery. Each entry is the protocol and what it found, or why not.
+pub async fn probe() -> Vec<(&'static str, std::result::Result<String, String>)> {
+    let Some(gw) = default_gateway().await else {
+        let e = Err("no IPv4 default gateway".to_string());
+        return vec![("NAT-PMP", e.clone()), ("PCP", e.clone()), ("UPnP", e)];
+    };
+    let wait = Duration::from_millis(250);
+    let why = |e: anyhow::Error| {
+        let e = format!("{e:#}");
+        if e.contains("refused") || e.contains("no answer") {
+            format!("router {gw} does not offer it")
+        } else {
+            e
+        }
+    };
+    let natpmp = ask(gw, &[0, 0], wait, 3, |b| {
+        b.len() >= 12 && b[0] == 0 && b[1] == 128
+    })
+    .await
+    .map_err(why)
+    .and_then(|(b, _)| match u16::from_be_bytes([b[2], b[3]]) {
+        0 => Ok(format!(
+            "router {gw}, public address {}",
+            Ipv4Addr::new(b[8], b[9], b[10], b[11])
+        )),
+        code => Err(format!("router {gw} answered with error {code}")),
+    });
+    let pcp = async {
+        let probe = marked_udp().await.map_err(|e| e.to_string())?;
+        probe
+            .connect((gw, PCP_PORT))
+            .await
+            .map_err(|e| e.to_string())?;
+        let client = match probe.local_addr().map_err(|e| e.to_string())? {
+            SocketAddr::V4(a) => *a.ip(),
+            _ => return Err("not IPv4".to_string()),
+        };
+        // ANNOUNCE: version 2, opcode 0, lifetime 0, client address
+        let mut req = vec![2u8, 0, 0, 0, 0, 0, 0, 0];
+        req.extend_from_slice(&v4_mapped(client));
+        let (b, _) = ask(gw, &req, wait, 3, |b| {
+            b.len() >= 24 && b[0] == 2 && b[1] == 0x80
+        })
+        .await
+        .map_err(why)?;
+        match b[3] {
+            0 => Ok(format!("router {gw}")),
+            code => Err(format!("router {gw} answered with result code {code}")),
+        }
+    }
+    .await;
+    let upnp = discover()
+        .await
+        .map(|igd| format!("router {}, {}", igd.host, igd.service))
+        .map_err(|e| format!("{e:#}"));
+    vec![("NAT-PMP", natpmp), ("PCP", pcp), ("UPnP", upnp)]
+}
+
 // ---- default gateway --------------------------------------------------------
 
 /// The IPv4 default gateway, if there is one.
