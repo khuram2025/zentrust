@@ -287,3 +287,24 @@ apt purge zentrust-node`.
 - [ ] Three clients on 0.0.17 (section 5b): M1 to M6 on every pair, both ends
 - [ ] Results file written; no secrets or addresses in it
 - [ ] After the pilot: snapshot revert or clean removal decided
+
+## Console sign-in without MFA (0.0.20 and later, closed labs only)
+
+From 0.0.20, console MFA and the minimum password length are settings. Both
+stay as they were after an upgrade (MFA required, 12 characters). To switch
+them on the appliance, as root, run the following. Each command is audited.
+Passwords are typed at a hidden prompt, never on the command line.
+
+```
+ztc() { sudo -u zentrust env ZT_DATABASE_URL='postgres:///zentrust?host=/var/run/postgresql' zt-controller "$@"; }
+ztc set-min-password-length 8        # 8 to 128
+ztc set-console-mfa off              # users without an authenticator: password alone
+ztc set-password --username admin --remove-mfa   # new password; removes the authenticator and passkeys, ends sessions
+```
+
+With MFA off, anyone who learns a password controls what that user can, so
+use a password that is not used anywhere else. Admins see a banner while it
+is off. Turn it on again in Settings (or `ztc set-console-mfa on`): open
+password-only sessions stop at once, and their users set up an authenticator.
+A user who adds an authenticator on the account page enters its code at every
+sign-in, whatever the setting.

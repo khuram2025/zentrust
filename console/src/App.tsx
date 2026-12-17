@@ -88,7 +88,10 @@ export default function App() {
 
   if (me === undefined) return <div className="center">Loading…</div>;
   if (me === null) return <Login onSignedIn={setMe} />;
-  if (!me.mfa_ok || me.password_reset) return <Onboarding me={me} onDone={setMe} />;
+  // a second factor is needed when the console requires one, and always for
+  // a user who has an authenticator
+  const needsMfa = !me.mfa_ok && (me.mfa_required || me.totp_enabled);
+  if (needsMfa || me.password_reset) return <Onboarding me={me} onDone={setMe} />;
 
   const logout = async () => {
     await api.post("/logout").catch(() => {});
@@ -130,6 +133,11 @@ export default function App() {
         </button>
       </nav>
       <main>
+        {!me.mfa_required && me.role && (
+          <p className="banner warn" role="status">
+            Console sign-in does not require MFA. Anyone with a password can sign in with it alone. Turn MFA on in Settings before real use.
+          </p>
+        )}
         {page === "overview" && <Overview />}
         {page === "devices" && <Devices canEdit={can(me, "devices")} canTag={can(me, "keys")} />}
         {page === "users" && <Users me={me} />}

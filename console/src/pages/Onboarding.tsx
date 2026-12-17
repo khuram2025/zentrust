@@ -47,7 +47,7 @@ export default function Onboarding({ me, onDone }: { me: Me; onDone: (m: Me) => 
       <div className="center">
         <form className="card login" onSubmit={changePassword}>
           <h1>Choose a password</h1>
-          <p className="muted">Your administrator gave you a temporary password. Pick your own: at least 12 characters, not containing your username.</p>
+          <p className="muted">Your administrator gave you a temporary password. Pick your own: at least {me.min_password_length} characters, not containing your username.</p>
           <label>
             Temporary password
             <input type="password" autoComplete="current-password" value={current} onChange={(e) => setCurrent(e.target.value)} />
@@ -57,7 +57,7 @@ export default function Onboarding({ me, onDone }: { me: Me; onDone: (m: Me) => 
             <input type="password" autoComplete="new-password" value={next} onChange={(e) => setNext(e.target.value)} />
           </label>
           <Err msg={error} />
-          <button disabled={!current || next.length < 12}>Save password</button>
+          <button disabled={!current || next.length < me.min_password_length}>Save password</button>
         </form>
       </div>
     );

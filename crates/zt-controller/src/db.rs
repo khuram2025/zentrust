@@ -396,6 +396,8 @@ pub async fn touch_device(db: &PgPool, id: Uuid) {
         .await;
 }
 
+use crate::auth as auth_defaults;
+
 /// Settings with defaults.
 #[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 #[serde(default)]
@@ -404,6 +406,13 @@ pub struct Settings {
     pub require_device_approval: bool,
     /// Users must have TOTP before they can enrol a device.
     pub require_mfa_for_enrolment: bool,
+    /// Console sign-in needs a second factor (authenticator code, passkey
+    /// or MFA at the identity provider). When off, a user who has no
+    /// authenticator signs in with the password alone; a user who has one
+    /// still enters its code. On by default, so an upgrade changes nothing.
+    pub require_mfa_for_console: bool,
+    /// Shortest console password accepted (8 to 128).
+    pub min_password_length: usize,
     /// Network map lifetime. Devices that lose the controller keep working
     /// this long, then fail closed.
     pub map_ttl_secs: u64,
@@ -446,6 +455,8 @@ impl Default for Settings {
         Self {
             require_device_approval: false,
             require_mfa_for_enrolment: true,
+            require_mfa_for_console: true,
+            min_password_length: auth_defaults::MIN_PASSWORD_LEN,
             map_ttl_secs: 12 * 3600,
             session_idle_secs: 30 * 60,
             session_max_secs: 12 * 3600,

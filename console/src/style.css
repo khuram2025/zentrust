@@ -143,6 +143,7 @@ input[type="checkbox"]:focus-visible { outline: 2px solid #66a9ff; outline-offse
 .error, .ok { padding: 9px 12px; border-radius: 5px; margin: 8px 0; }
 .error { background: #fdeff1; color: #a3213c; }
 .ok { background: #e9f9ed; color: #16692e; }
+.banner.warn { padding: 9px 12px; border-radius: 5px; margin: 0 0 12px; background: #fff6e0; color: var(--warn); }
 .empty { padding: 50px 20px; text-align: center; color: var(--muted); }
 
 /* tables */

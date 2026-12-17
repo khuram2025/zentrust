@@ -239,6 +239,24 @@ export default function Settings({ canEdit }: { canEdit: boolean }) {
         </fieldset>
 
         <fieldset>
+          <legend>Console sign-in</legend>
+          <label className="check">
+            <input type="checkbox" disabled={off} checked={s.require_mfa_for_console} onChange={(e) => set({ require_mfa_for_console: e.target.checked })} />
+            Require MFA: an authenticator code, a passkey or MFA at the identity provider
+          </label>
+          {!s.require_mfa_for_console && (
+            <p className="muted small">
+              Off: users without an authenticator sign in with their password alone, so anyone who learns a password controls what that user can.
+              Users who have an authenticator still enter its code. When you turn it on, users without one set it up at their next request.
+            </p>
+          )}
+          <label>
+            Minimum password length
+            <input type="number" min={8} max={128} disabled={off} value={s.min_password_length} onChange={(e) => set({ min_password_length: Number(e.target.value) })} />
+          </label>
+        </fieldset>
+
+        <fieldset>
           <legend>Policy changes</legend>
           <label className="check">
             <input type="checkbox" disabled={off} checked={s.two_person_approval} onChange={(e) => set({ two_person_approval: e.target.checked })} />

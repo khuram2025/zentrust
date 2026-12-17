@@ -1560,3 +1560,179 @@ async fn the_body_is_read_before_the_answer() {
     );
     ctl.abort();
 }
+
+/// Console MFA as a setting (on by default): off lets a user without an
+/// authenticator sign in with the password alone, a user with one still
+/// needs its code, turning it on again stops password-only sessions at
+/// once, and the minimum password length can go down to 8.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn console_mfa_can_be_switched_off_and_on() {
+    let Some(db) = testing::fresh_database().await else {
+        return;
+    };
+    let ctl = testing::controller(db.clone()).await;
+    let owner = zt_controller::create_user(&db, "owner", "correct horse 123", Some("owner"))
+        .await
+        .unwrap();
+    let (_, _owner_secret) = sign_in_with_new_totp(&ctl, "owner", "correct horse 123").await;
+
+    // an upgrade keeps it on: stored settings from before have neither key
+    sqlx::query("INSERT INTO settings (key, value) VALUES ('general', '{\"dns_domain\": \"zt.internal\"}') ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value")
+        .execute(&ctl.app.db)
+        .await
+        .unwrap();
+    let st = zt_controller::db::settings(&ctl.app.db).await.unwrap();
+    assert!(st.require_mfa_for_console);
+    assert_eq!(st.min_password_length, 12);
+
+    // 8 characters only once the minimum is lowered, never below 8
+    let short = "Shrt@123";
+    let e = zt_controller::create_user(&db, "lab", short, Some("owner"))
+        .await
+        .unwrap_err();
+    assert!(e.to_string().contains("at least 12"), "{e}");
+    assert!(
+        zt_controller::cli_set_min_password_length(&db, 7)
+            .await
+            .is_err()
+    );
+    assert_eq!(
+        zt_controller::cli_set_min_password_length(&db, 8)
+            .await
+            .unwrap(),
+        12
+    );
+    let lab = zt_controller::create_user(&db, "lab", short, Some("owner"))
+        .await
+        .unwrap();
+
+    // MFA required (the default): the password alone is a partial session
+    let mut c = Client::new(&ctl);
+    let (s, me) = c
+        .post(
+            "/api/login",
+            json!({ "username": "lab", "password": short }),
+        )
+        .await;
+    assert_eq!(s, 200, "{me}");
+    assert_eq!(me["mfa_required"], true);
+    assert_eq!(me["min_password_length"], 8);
+    assert_eq!(c.get("/api/devices").await.0, 403);
+
+    // off: the same user is fully signed in with the password alone
+    assert!(
+        zt_controller::cli_set_console_mfa(&db, false)
+            .await
+            .unwrap()
+    );
+    let mut lab_c = Client::new(&ctl);
+    let (s, me) = lab_c
+        .post(
+            "/api/login",
+            json!({ "username": "lab", "password": short }),
+        )
+        .await;
+    assert_eq!(s, 200, "{me}");
+    assert_eq!(me["mfa_ok"], false, "no second factor was used");
+    assert_eq!(me["mfa_required"], false);
+    assert_eq!(lab_c.get("/api/devices").await.0, 200);
+    // the earlier partial session is now enough too
+    assert_eq!(c.get("/api/devices").await.0, 200);
+    // and no MFA was recorded for rules that need recent MFA
+    let mfa_at: Option<i64> = sqlx::query_scalar("SELECT mfa_at FROM users WHERE id = $1")
+        .bind(lab)
+        .fetch_one(&ctl.app.db)
+        .await
+        .unwrap();
+    assert_eq!(mfa_at, None);
+
+    // a user who has an authenticator still needs its code
+    let (s, _) = Client::new(&ctl)
+        .post(
+            "/api/login",
+            json!({ "username": "owner", "password": "correct horse 123" }),
+        )
+        .await;
+    assert_eq!(s, 401);
+    assert_eq!(
+        half_signed_in(&ctl, "owner")
+            .await
+            .get("/api/devices")
+            .await
+            .0,
+        403
+    );
+
+    // only in a console session: an owner's API token cannot change it
+    let token = testing::api_token(&ctl.app, owner, "owner").await;
+    let mut bot = Client::with_token(&ctl, token.trim_start_matches("Bearer "));
+    let (s, mut settings) = bot.get("/api/settings").await;
+    assert_eq!(s, 200);
+    settings["require_mfa_for_console"] = json!(true);
+    assert_eq!(
+        bot.call("PUT", "/api/settings", Some(settings.clone()), true)
+            .await
+            .0,
+        403
+    );
+    // a minimum below 8 is refused
+    let mut low = settings.clone();
+    low["require_mfa_for_console"] = json!(false);
+    low["min_password_length"] = json!(7);
+    assert_eq!(
+        lab_c.call("PUT", "/api/settings", Some(low), true).await.0,
+        400
+    );
+
+    // on again, from the console: open password-only sessions stop at once
+    // and can set up an authenticator
+    let (s, body) = lab_c
+        .call("PUT", "/api/settings", Some(settings), true)
+        .await;
+    assert!(s == 200 || s == 204, "{s} {body}");
+    assert_eq!(lab_c.get("/api/devices").await.0, 403);
+    let (s, me) = lab_c.get("/api/me").await;
+    assert_eq!((s, me["mfa_required"].clone()), (200, json!(true)));
+    assert_eq!(lab_c.post("/api/me/totp/begin", json!({})).await.0, 200);
+    let actions: Vec<String> = sqlx::query_scalar(
+        "SELECT action FROM audit_log WHERE action LIKE 'settings.%' ORDER BY seq",
+    )
+    .fetch_all(&ctl.app.db)
+    .await
+    .unwrap();
+    assert!(
+        actions
+            .iter()
+            .filter(|a| *a == "settings.console_mfa")
+            .count()
+            >= 2,
+        "{actions:?}"
+    );
+
+    // recovery from the command line: new password, authenticator removed,
+    // sessions ended
+    let mut owner_c = half_signed_in(&ctl, "owner").await;
+    zt_controller::cli_set_password(&db, "owner", "Recov@12", true)
+        .await
+        .unwrap();
+    assert_eq!(owner_c.get("/api/me").await.0, 401, "sessions end");
+    let mut o = Client::new(&ctl);
+    let (s, me) = o
+        .post(
+            "/api/login",
+            json!({ "username": "owner", "password": "Recov@12" }),
+        )
+        .await;
+    assert_eq!(s, 200, "{me}");
+    assert_eq!(me["totp_enabled"], false);
+    assert!(
+        zt_controller::cli_set_password(&db, "nobody", "Whatever@1", false)
+            .await
+            .is_err()
+    );
+    assert!(
+        zt_controller::cli_set_password(&db, "owner", "short", false)
+            .await
+            .is_err()
+    );
+}

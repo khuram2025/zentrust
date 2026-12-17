@@ -102,6 +102,17 @@ pub struct PartialSession {
     pub user: UserRow,
     pub token_hash: Vec<u8>,
     pub mfa_ok: bool,
+    /// The settings when the request came in.
+    pub settings: Settings,
+}
+
+impl PartialSession {
+    /// Whether this session still has to complete a second factor before it
+    /// counts as signed in: always when the console requires MFA, and for a
+    /// user who has an authenticator even when it does not.
+    pub fn needs_mfa(&self) -> bool {
+        !self.mfa_ok && (self.settings.require_mfa_for_console || self.user.totp_secret.is_some())
+    }
 }
 
 impl Session {
@@ -172,6 +183,7 @@ impl FromRequestParts<Arc<App>> for PartialSession {
             user,
             token_hash: hash,
             mfa_ok,
+            settings,
         })
     }
 }
@@ -197,8 +209,12 @@ impl FromRequestParts<Arc<App>> for Session {
             return crate::tokens::session(app, token).await;
         }
         let p = PartialSession::from_request_parts(parts, app).await?;
-        if !p.mfa_ok {
-            return Err(ApiError::forbidden("set up your authenticator app first"));
+        if p.needs_mfa() {
+            return Err(ApiError::forbidden(if p.user.totp_secret.is_some() {
+                "enter the code from your authenticator app first"
+            } else {
+                "set up your authenticator app first"
+            }));
         }
         if p.user.password_reset {
             return Err(ApiError::forbidden("change your password first"));
@@ -304,10 +320,16 @@ struct MeResp {
     password_reset: bool,
     /// When the user last completed MFA (Unix seconds).
     mfa_at: Option<i64>,
+    /// Whether console sign-in requires a second factor.
+    mfa_required: bool,
+    /// Shortest password the controller accepts.
+    min_password_length: usize,
 }
 
-fn me_of(u: &UserRow, mfa_ok: bool) -> MeResp {
+fn me_of(u: &UserRow, mfa_ok: bool, st: &Settings) -> MeResp {
     MeResp {
+        mfa_required: st.require_mfa_for_console,
+        min_password_length: st.min_password_length.max(auth::MIN_PASSWORD_FLOOR),
         id: u.id,
         username: u.username.clone(),
         display_name: u.display_name.clone(),
@@ -330,7 +352,8 @@ async fn login(
     let (user, mfa_ok) =
         check_password(&app, &req.username, &req.password, req.totp.as_deref()).await?;
     let cookie = start_session(&app, &user, mfa_ok, &remote.ip().to_string(), "password").await?;
-    let mut res = Json(me_of(&user, mfa_ok)).into_response();
+    let st = db::settings(&app.db).await?;
+    let mut res = Json(me_of(&user, mfa_ok, &st)).into_response();
     res.headers_mut().insert(
         header::SET_COOKIE,
         HeaderValue::from_str(&cookie).map_err(|_| ApiError::bad("cookie"))?,
@@ -394,7 +417,7 @@ async fn logout(State(app): State<Arc<App>>, s: PartialSession) -> ApiResult<Res
 }
 
 async fn me(s: PartialSession) -> Json<MeResp> {
-    Json(me_of(&s.user, s.mfa_ok))
+    Json(me_of(&s.user, s.mfa_ok, &s.settings))
 }
 
 #[derive(Deserialize)]
@@ -414,7 +437,9 @@ async fn change_password(
     if !auth::verify_password(s.user.password_hash.as_deref(), &req.current) {
         return Err(ApiError::unauthorized("current password is wrong"));
     }
-    if let Some(p) = auth::password_problem(&req.new, &s.user.username) {
+    if let Some(p) =
+        auth::password_problem(&req.new, &s.user.username, s.settings.min_password_length)
+    {
         return Err(ApiError::bad(p));
     }
     if req.new == req.current {
@@ -527,7 +552,7 @@ async fn totp_confirm(
     let user = db::user(&app.db, s.user.id)
         .await?
         .ok_or_else(ApiError::not_found)?;
-    Ok(Json(me_of(&user, true)))
+    Ok(Json(me_of(&user, true, &s.settings)))
 }
 
 /// Completes a sign-in that did not include MFA (SSO without MFA at the
@@ -585,7 +610,7 @@ async fn totp_verify(
         json!({ "from": remote.ip().to_string() }),
     )
     .await?;
-    Ok(Json(me_of(&s.user, true)))
+    Ok(Json(me_of(&s.user, true, &s.settings)))
 }
 
 // ---- devices ---------------------------------------------------------------
@@ -1452,6 +1477,17 @@ async fn put_settings(
     if !crate::util::valid_domain(&new.dns_domain) {
         return Err(ApiError::bad("the DNS domain is not a valid name"));
     }
+    if !(auth::MIN_PASSWORD_FLOOR..=128).contains(&new.min_password_length) {
+        return Err(ApiError::bad(
+            "the minimum password length must be 8 to 128",
+        ));
+    }
+    let console_mfa_changed = new.require_mfa_for_console != old.require_mfa_for_console;
+    if console_mfa_changed && s.token.is_some() {
+        return Err(ApiError::forbidden(
+            "change console MFA in a console session, not with an API token",
+        ));
+    }
     if let Some(siem) = &new.siem {
         siem.validate().map_err(ApiError::bad)?;
     }
@@ -1495,6 +1531,16 @@ async fn put_settings(
         new.two_person_approval = true;
     }
     db::save_settings(&app.db, &new).await?;
+    if console_mfa_changed {
+        audit::record(
+            &app.db,
+            &s.actor(),
+            "settings.console_mfa",
+            "general",
+            json!({ "required": new.require_mfa_for_console }),
+        )
+        .await?;
+    }
     audit::record(&app.db, &s.actor(), "settings.update", "general", {
         let mut v = serde_json::to_value(&new).unwrap_or_default();
         if let Some(o) = v.get_mut("oidc").and_then(|o| o.as_object_mut()) {

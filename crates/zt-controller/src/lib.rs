@@ -271,7 +271,8 @@ pub async fn create_user(
     role: Option<&str>,
 ) -> Result<uuid::Uuid> {
     let db = db::connect(database_url).await?;
-    if let Some(p) = auth::password_problem(password, username) {
+    let min = db::settings(&db).await?.min_password_length;
+    if let Some(p) = auth::password_problem(password, username, min) {
         anyhow::bail!("{p}");
     }
     let role = match role {
@@ -302,6 +303,100 @@ pub async fn create_user(
     )
     .await?;
     Ok(id)
+}
+
+/// Turns the console's MFA requirement on or off from the command line
+/// (root on the appliance). Returns the previous value.
+pub async fn cli_set_console_mfa(database_url: &str, required: bool) -> Result<bool> {
+    let db = db::connect(database_url).await?;
+    let mut st = db::settings(&db).await?;
+    let before = st.require_mfa_for_console;
+    st.require_mfa_for_console = required;
+    db::save_settings(&db, &st).await?;
+    audit::record(
+        &db,
+        &audit::Actor::System,
+        "settings.console_mfa",
+        "general",
+        serde_json::json!({ "required": required, "before": before, "via": "command line" }),
+    )
+    .await?;
+    Ok(before)
+}
+
+/// Sets the shortest console password accepted (8 to 128).
+pub async fn cli_set_min_password_length(database_url: &str, length: usize) -> Result<usize> {
+    anyhow::ensure!(
+        (auth::MIN_PASSWORD_FLOOR..=128).contains(&length),
+        "the minimum password length must be 8 to 128"
+    );
+    let db = db::connect(database_url).await?;
+    let mut st = db::settings(&db).await?;
+    let before = st.min_password_length;
+    st.min_password_length = length;
+    db::save_settings(&db, &st).await?;
+    audit::record(
+        &db,
+        &audit::Actor::System,
+        "settings.min_password_length",
+        "general",
+        serde_json::json!({ "length": length, "before": before, "via": "command line" }),
+    )
+    .await?;
+    Ok(before)
+}
+
+/// Sets an existing user's console password from the command line, for
+/// recovery. Unlocks the account and ends the user's sessions. With
+/// `remove_mfa`, also removes the user's authenticator, passkeys and single
+/// sign-on link, so they sign in again with the password (and set up a
+/// second factor again if the console requires one).
+pub async fn cli_set_password(
+    database_url: &str,
+    username: &str,
+    password: &str,
+    remove_mfa: bool,
+) -> Result<()> {
+    let db = db::connect(database_url).await?;
+    let min = db::settings(&db).await?.min_password_length;
+    if let Some(p) = auth::password_problem(password, username, min) {
+        anyhow::bail!("{p}");
+    }
+    let user = db::user_by_name(&db, username)
+        .await?
+        .with_context(|| format!("no user named {username}"))?;
+    let mut tx = db.begin().await?;
+    sqlx::query(
+        "UPDATE users SET password_hash = $2, password_reset = FALSE, failed_logins = 0, locked_until = 0 WHERE id = $1",
+    )
+    .bind(user.id)
+    .bind(auth::hash_password(password))
+    .execute(&mut *tx)
+    .await?;
+    if remove_mfa {
+        sqlx::query("UPDATE users SET totp_secret = NULL, totp_pending = NULL, totp_last_step = 0, oidc_issuer = NULL, oidc_subject = NULL WHERE id = $1")
+            .bind(user.id)
+            .execute(&mut *tx)
+            .await?;
+        sqlx::query("DELETE FROM passkeys WHERE user_id = $1")
+            .bind(user.id)
+            .execute(&mut *tx)
+            .await?;
+    }
+    sqlx::query("DELETE FROM sessions WHERE user_id = $1")
+        .bind(user.id)
+        .execute(&mut *tx)
+        .await?;
+    tx.commit().await?;
+    audit::record(
+        &db,
+        &audit::Actor::System,
+        "user.password_set",
+        username,
+        serde_json::json!({ "mfa_removed": remove_mfa, "via": "command line" }),
+    )
+    .await?;
+    Ok(())
 }
 
 /// Creates a setup key from the command line.

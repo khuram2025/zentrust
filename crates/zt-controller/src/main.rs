@@ -66,6 +66,27 @@ enum Cmd {
         #[arg(long)]
         role: Option<String>,
     },
+    /// Set an existing user's console password (recovery). Prompts for it
+    /// twice without echo, or reads one line from standard input when that
+    /// is not a terminal; never from the command line. Unlocks the account
+    /// and ends the user's sessions.
+    SetPassword {
+        #[arg(long)]
+        username: String,
+        /// Also remove the user's authenticator, passkeys and single sign-on
+        /// link.
+        #[arg(long)]
+        remove_mfa: bool,
+    },
+    /// Turn the console's MFA requirement on or off. When off, users without
+    /// an authenticator sign in with their password alone.
+    SetConsoleMfa {
+        /// on or off
+        #[arg(value_parser = ["on", "off"])]
+        state: String,
+    },
+    /// Set the shortest console password accepted (8 to 128; default 12).
+    SetMinPasswordLength { length: usize },
     /// Check the audit trail's hash chain.
     VerifyAudit,
     /// Write an encrypted backup of the database and the controller's keys.
@@ -354,6 +375,44 @@ async fn main() -> Result<()> {
                     .await
                     .context("creating user")?;
             println!("created user {username} ({id}); they set up TOTP at first sign-in");
+            Ok(())
+        }
+        Cmd::SetPassword {
+            username,
+            remove_mfa,
+        } => {
+            let pw = read_password()?;
+            zt_controller::cli_set_password(&args.database_url, &username, &pw, remove_mfa)
+                .await
+                .context("setting the password")?;
+            println!(
+                "password set for {username}; their sessions ended{}",
+                if remove_mfa {
+                    "; authenticator, passkeys and single sign-on link removed"
+                } else {
+                    ""
+                }
+            );
+            Ok(())
+        }
+        Cmd::SetConsoleMfa { state } => {
+            let on = state == "on";
+            let before = zt_controller::cli_set_console_mfa(&args.database_url, on).await?;
+            println!(
+                "console MFA {} (was {})",
+                if on {
+                    "required"
+                } else {
+                    "not required: users without an authenticator sign in with a password alone"
+                },
+                if before { "required" } else { "not required" }
+            );
+            Ok(())
+        }
+        Cmd::SetMinPasswordLength { length } => {
+            let before =
+                zt_controller::cli_set_min_password_length(&args.database_url, length).await?;
+            println!("minimum password length {length} (was {before})");
             Ok(())
         }
         Cmd::Pin {

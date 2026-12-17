@@ -15,10 +15,14 @@
 #   5. AppArmor profile in enforce mode, audit rules
 #   6. seals the controller's keys to the TPM when there is one
 #   7. starts the controller and, with --owner, creates the first owner
+#
+# Console sign-in requires MFA and 12-character passwords unless you add
+# --console-mfa off (users without an authenticator sign in with a password
+# alone; turn it on later in Settings) or --min-password-length N (8 to 128).
 set -euo pipefail
 
-name="" public_ip="" mgmt_net="" deb="" owner="" ssh_check=1
-usage() { sed -n '2,8p' "$0"; exit 2; }
+name="" public_ip="" mgmt_net="" deb="" owner="" ssh_check=1 console_mfa="" min_pw=
+usage() { sed -n '2,21p' "$0"; exit 2; }
 while [[ $# -gt 0 ]]; do
   case "$1" in
     --name) name=$2; shift 2 ;;
@@ -27,10 +31,14 @@ while [[ $# -gt 0 ]]; do
     --deb) deb=$2; shift 2 ;;
     --owner) owner=$2; shift 2 ;;
     --skip-ssh-key-check) ssh_check=0; shift ;;
+    --console-mfa) console_mfa=$2; shift 2 ;;
+    --min-password-length) min_pw=$2; shift 2 ;;
     *) usage ;;
   esac
 done
 [[ -n $name && -n $public_ip && -n $mgmt_net ]] || usage
+[[ -z $console_mfa || $console_mfa == on || $console_mfa == off ]] || { echo "--console-mfa takes on or off" >&2; exit 2; }
+[[ -z $min_pw || $min_pw =~ ^[0-9]+$ ]] || { echo "--min-password-length takes a number" >&2; exit 2; }
 [[ $EUID -eq 0 ]] || { echo "run as root" >&2; exit 1; }
 here=$(cd "$(dirname "$0")" && pwd)
 . /etc/os-release
@@ -182,8 +190,15 @@ env_value() { sed -n "s/^$1=//p" /etc/zentrust/controller.env | tail -1; }
 db_url=$(env_value ZT_DATABASE_URL)
 tpm_dev=$(env_value ZT_TPM)
 
+ztc() { sudo -u zentrust env ZT_DATABASE_URL="$db_url" zt-controller "$@"; }
+if [[ -n $min_pw ]]; then
+  ztc set-min-password-length "$min_pw"
+fi
+if [[ -n $console_mfa ]]; then
+  ztc set-console-mfa "$console_mfa"
+fi
 if [[ -n $owner ]]; then
-  sudo -u zentrust env ZT_DATABASE_URL="$db_url" zt-controller create-user --username "$owner" --role owner
+  ztc create-user --username "$owner" --role owner
 fi
 
 pin=$(sudo -u zentrust env ZT_TPM="$tpm_dev" zt-controller pin --state-dir /var/lib/zentrust --name "$name")
