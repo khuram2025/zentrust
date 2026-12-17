@@ -46,7 +46,7 @@ jobs:
       BASE_RUN: ${{ matrix.pair.base }}
       NEXT_RUN: ${{ matrix.pair.next }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           persist-credentials: false
       - name: lab helper unit tests
@@ -103,7 +103,7 @@ jobs:
       BASE_RUN: ${{ matrix.pair.base }}
       NEXT_RUN: ${{ matrix.pair.next }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           persist-credentials: false
       - uses: actions/download-artifact@v4
