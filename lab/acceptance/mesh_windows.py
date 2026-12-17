@@ -574,6 +574,12 @@ def edge_on_every_address():
         restart_controller()
     out["back_on_udp_seconds"] = A.wait("every client back on UDP", lambda: set(transports(*NAMES).values()) == {"udp"}, 90, 1)
     wait_direct()
+    # Once (run 49932816937) Windows went back to relay for both peers about
+    # 25 s after this restart, while they still saw it direct. Watch for it
+    # and report every dip with its time; the proof below stays strict.
+    out["after_restart"] = settled(need=40)
+    if out["after_restart"] != "stayed direct":
+        A.log("   Windows log after a dip:\n" + win_log_tail())
     prove_all(ONE)
     return out
 
@@ -588,6 +594,16 @@ def revoke():
     if reach:
         raise RuntimeError(f"revoked device still has {reach}")
     return {"cut_after_seconds": t, **prove_all([("l1", "l2"), ("l2", "l1")])}
+
+
+def win_log_tail(lines=60):
+    """The Windows service's own log (path changes are logged at info)."""
+    path = os.path.join(os.environ.get("ProgramData", r"C:\ProgramData"), "ZenTrust", "node.log")
+    try:
+        with open(path, "rb") as f:
+            return "\n".join(f.read().decode(errors="replace").splitlines()[-lines:])
+    except OSError as e:
+        return f"not readable: {e}"
 
 
 def diagnose():
@@ -605,13 +621,7 @@ def diagnose():
         out["oidc_info_now"] = f"no answer: {e}"
     out["console_sockets"] = wsl("ss -tnoi state all '( sport = :9443 )'", check=False).stdout.strip()[-1500:]
     # each client's own account of its paths (path changes are logged at info)
-    win_log = os.path.join(os.environ.get("ProgramData", r"C:\ProgramData"), "ZenTrust", "node.log")
-    try:
-        with open(win_log, "rb") as f:
-            lines = f.read().decode(errors="replace").splitlines()
-        out["win_node_log"] = "\n".join(lines[-60:])
-    except OSError as e:
-        out["win_node_log"] = f"not readable: {e}"
+    out["win_node_log"] = win_log_tail()
     for n in ("l1", "l2"):
         if f"node-{n}" in PROCS:
             out[f"{n}_node_log"] = log_tail(f"node-{n}", 3000)
