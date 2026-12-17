@@ -39,7 +39,7 @@ jobs:
           $h = (Get-FileHash zentrust-node.msi -Algorithm SHA256).Hash.ToLower()
           Write-Output "::notice title=sha256 zentrust-node.msi::$h"
           Write-Output "::notice title=commit::$env:GITHUB_SHA, version $version"
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: windows-repeat
           path: |

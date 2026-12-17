@@ -74,7 +74,7 @@ jobs:
           sudo python3 lab/ci/annotate.py out/run/results.json 9 99
           sudo cat out/run/results.md >>"$GITHUB_STEP_SUMMARY" || true
           sudo chown -R "$(id -u)" out || true
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         if: always()
         with:
           name: mesh-check-linux
@@ -149,7 +149,7 @@ jobs:
         if: always()
         shell: pwsh
         run: python lab\ci\annotate.py out\results.json 9 99
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         if: always()
         with:
           name: mesh-check-windows-${{ matrix.copy }}
