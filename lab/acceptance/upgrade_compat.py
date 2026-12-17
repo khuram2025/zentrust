@@ -186,32 +186,38 @@ def wait_direct(x, y, timeout=60):
     return A.wait(f"direct {x}<->{y}", lambda: A.path_to(x, y).startswith("direct") and A.path_to(y, x).startswith("direct"), timeout)
 
 
-def wait_relay_both(x, y, timeout=45):
-    """Wait until BOTH ends send to the other over the relay. Each end
-    chooses its own path, so until the slower one switches, its replies
-    still go to the blocked direct path and a ping fails although the
-    relay works. Returns the seconds until each end switched."""
+def wait_relay_both(x, y, timeout=45, every=1.0, path_to=None):
+    """Wait until BOTH ends send to the other over the relay, in the same
+    poll. Each end chooses its own path, so until the slower one switches,
+    its replies still go to the blocked direct path and a ping fails
+    although the relay works. Both ends are read on every poll: an end
+    that was on the relay once and went back to direct does not count.
+    Returns the seconds until both were on the relay in one poll, and
+    when each end was first seen there (timing only, never used to
+    decide)."""
+    path_to = path_to or A.path_to
     t0, seen = time.time(), {}
 
     def both():
-        for n, o in ((x, y), (y, x)):
-            if n not in seen and A.path_to(n, o).startswith("relay"):
-                seen[n] = round(time.time() - t0, 1)
-        return len(seen) == 2
+        now = {n: path_to(n, o).startswith("relay") for n, o in ((x, y), (y, x))}
+        for n, relayed in now.items():
+            if relayed:
+                seen.setdefault(n, round(time.time() - t0, 1))
+        return all(now.values())
 
-    A.wait(f"relay {x}<->{y} at both ends", both, timeout)
-    return seen
+    together = A.wait(f"relay {x}<->{y} at both ends", both, timeout, every)
+    return together, seen
 
 
 def relay_detour(x, y):
     A.topo("block-direct")
     try:
-        seen = wait_relay_both(x, y)
+        together, seen = wait_relay_both(x, y)
         both_ways(x, y)
     finally:
         A.topo("unblock-direct")
     t2 = wait_direct(x, y)
-    return {"relay_after_seconds": max(seen.values()), "relay_switch_seconds": seen,
+    return {"relay_after_seconds": together, "relay_first_seen_seconds": seen,
             "back_to_direct_seconds": t2}
 
 
