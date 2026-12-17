@@ -11,6 +11,8 @@
 # .debs. Their SHA-256 sums are written to <out-dir>/tested-files.txt.
 # Destructive for the machine it runs on: never run it on one you want to
 # keep.
+# ZT_LAB_SCRIPT runs another script of lab/acceptance on the same lab, such
+# as mesh3.py (with one set of packages as both BASE and NEXT).
 set -euo pipefail
 [[ $EUID -eq 0 ]] || { echo "run as root" >&2; exit 1; }
 base=$(realpath "${1:?base dir}") next=$(realpath "${2:?next dir}") out=$(realpath -m "${3:?out dir}")
@@ -82,7 +84,7 @@ rc=0
   ZT_APPLIANCE_SSH="ssh ${sshopts[*]} lab@127.0.0.1" ZT_APPLIANCE_KEY="$vm/labkey" ZT_APPLIANCE_PORT=2222 \
   ZT_ADMIN_PASSWORD_FILE="$secrets/admin.pw" ZT_LAB_SECRETS="$secrets" ZT_LAB_OUT="$out/run" \
   ZT_BASE_DIR="$(dirname "$base_ctl")" ZT_NEXT_DIR="$(dirname "$next_ctl")" \
-    python3 upgrade_compat.py
+    python3 "${ZT_LAB_SCRIPT:-upgrade_compat.py}"
 ) || rc=$?
 LAB_BRIDGE=brlab "$lab/appliance-vm.sh" stop "$vm" >/dev/null 2>&1 || true
 rm -rf "$secrets"

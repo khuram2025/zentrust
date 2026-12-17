@@ -16,8 +16,52 @@ pid_of() { docker inspect -f '{{.State.Pid}}' "zt-$1"; }
 
 down() {
   for c in a b c; do docker rm -f "zt-$c" >/dev/null 2>&1 || true; done
-  for n in zt-nata zt-natb; do ip netns del "$n" 2>/dev/null || true; done
-  for v in nata natb; do ip link del "$v" 2>/dev/null || true; done
+  for n in zt-nata zt-natb zt-natc; do ip netns del "$n" 2>/dev/null || true; done
+  for v in nata natb natc; do ip link del "$v" 2>/dev/null || true; done
+}
+
+# A home router: masquerades its LAN and drops unsolicited inbound packets.
+router() {
+  local side=$1 wan=$2 lan=$3
+  ip netns add "zt-nat$side"
+  in_ns "zt-nat$side" ip link set lo up
+  ip link add "nat$side" type veth peer name wan netns "zt-nat$side"
+  ip link set "nat$side" master "$BR" up
+  in_ns "zt-nat$side" ip addr add "$wan/24" dev wan
+  in_ns "zt-nat$side" ip link set wan up
+  in_ns "zt-nat$side" ip link add lanbr type bridge
+  in_ns "zt-nat$side" ip addr add "$lan.1/24" dev lanbr
+  in_ns "zt-nat$side" ip link set lanbr up
+  in_ns "zt-nat$side" sysctl -qw net.ipv4.ip_forward=1
+  in_ns "zt-nat$side" nft -f - <<NFT
+table ip nat {
+  chain postrouting { type nat hook postrouting priority srcnat; oifname "wan" masquerade; }
+}
+table inet filter {
+  chain input { type filter hook input priority filter; policy accept; iifname "wan" ct state new drop; }
+  chain forward { type filter hook forward priority filter; policy accept; iifname "wan" ct state new drop; }
+}
+NFT
+}
+
+# Plugs client container <name> into router <side>'s LAN as <address>.
+plug() {
+  local c=$1 side=$2 host=$3
+  ip link add "v$c" type veth peer name eth0 netns "/proc/$(pid_of "$c")/ns/net"
+  ip link set "v$c" netns "zt-nat$side"
+  in_ns "zt-nat$side" ip link set "v$c" master lanbr up
+  nsenter -t "$(pid_of "$c")" -n ip addr add "$host/24" dev eth0
+  nsenter -t "$(pid_of "$c")" -n ip link set eth0 up
+  nsenter -t "$(pid_of "$c")" -n ip link set lo up
+  nsenter -t "$(pid_of "$c")" -n ip route add default via "${host%.*}.1"
+}
+
+# Moves client c from NAT A's LAN to a router of its own: three clients on
+# three networks.
+third_nat() {
+  in_ns zt-nata ip link del vc
+  router c 203.0.113.13 10.0.3
+  plug c c 10.0.3.2
 }
 
 up() {
@@ -28,41 +72,15 @@ up() {
   cp "$deb" "$ctx/zentrust-node.deb"
   docker build -q --build-arg APT_MIRROR="${ZT_LAB_APT_MIRROR:-}" -t "$IMG" "$ctx" >/dev/null
   rm -rf "$ctx"
-  local side wan lan
-  for side in a b; do
-    if [ "$side" = a ]; then wan=203.0.113.11; lan=10.0.1; else wan=203.0.113.12; lan=10.0.2; fi
-    ip netns add "zt-nat$side"
-    in_ns "zt-nat$side" ip link set lo up
-    ip link add "nat$side" type veth peer name wan netns "zt-nat$side"
-    ip link set "nat$side" master "$BR" up
-    in_ns "zt-nat$side" ip addr add "$wan/24" dev wan
-    in_ns "zt-nat$side" ip link set wan up
-    in_ns "zt-nat$side" ip link add lanbr type bridge
-    in_ns "zt-nat$side" ip addr add "$lan.1/24" dev lanbr
-    in_ns "zt-nat$side" ip link set lanbr up
-    in_ns "zt-nat$side" sysctl -qw net.ipv4.ip_forward=1
-    in_ns "zt-nat$side" nft -f - <<NFT
-table ip nat {
-  chain postrouting { type nat hook postrouting priority srcnat; oifname "wan" masquerade; }
-}
-table inet filter {
-  chain input { type filter hook input priority filter; policy accept; iifname "wan" ct state new drop; }
-  chain forward { type filter hook forward priority filter; policy accept; iifname "wan" ct state new drop; }
-}
-NFT
-  done
-  local c host
+  router a 203.0.113.11 10.0.1
+  router b 203.0.113.12 10.0.2
+  local c side host
   for c in a b c; do
     case $c in a) side=a host=10.0.1.2 ;; c) side=a host=10.0.1.3 ;; b) side=b host=10.0.2.2 ;; esac
-    docker run -d --name "zt-$c" --hostname "lab-$c" --network none \
+    # --init: a PID 1 that reaps, so an exited client does not stay a zombie
+    docker run -d --init --name "zt-$c" --hostname "lab-$c" --network none \
       --cap-add NET_ADMIN --cap-add NET_RAW --device /dev/net/tun "$IMG" >/dev/null
-    ip link add "v$c" type veth peer name eth0 netns "/proc/$(pid_of "$c")/ns/net"
-    ip link set "v$c" netns "zt-nat$side"
-    in_ns "zt-nat$side" ip link set "v$c" master lanbr up
-    nsenter -t "$(pid_of "$c")" -n ip addr add "$host/24" dev eth0
-    nsenter -t "$(pid_of "$c")" -n ip link set eth0 up
-    nsenter -t "$(pid_of "$c")" -n ip link set lo up
-    nsenter -t "$(pid_of "$c")" -n ip route add default via "${host%.*}.1"
+    plug "$c" "$side" "$host"
   done
   echo "lab clients up"
 }
@@ -121,9 +139,10 @@ case ${1:-} in
   up) up "${2:?node .deb}" ;;
   down) down ;;
   roam) roam "${2:?new WAN address for NAT A}" ;;
+  third-nat) third_nat ;;
   block-direct) block_direct ;;
   unblock-direct) unblock_direct ;;
   restrict) restrict "${2:?udp|https|tcp}" ;;
   unrestrict) unrestrict "${2:?udp|https|tcp}" ;;
-  *) echo "usage: $0 up <node.deb> | down | roam <address> | block-direct | unblock-direct | restrict|unrestrict udp|https|tcp" >&2; exit 2 ;;
+  *) echo "usage: $0 up <node.deb> | down | roam <address> | third-nat | block-direct | unblock-direct | restrict|unrestrict udp|https|tcp" >&2; exit 2 ;;
 esac
