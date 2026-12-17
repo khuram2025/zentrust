@@ -2,6 +2,34 @@
 
 ## Windows
 
+### Downloading from Devices
+
+With a console role, open **Devices** and choose **Download Windows agent**.
+The x64 MSI includes the setup wizard, service, desktop manager and tray icon.
+The label shows the agent version, which can differ from the controller version.
+Hover over the button to see the expected SHA-256. Keep unsigned lab builds
+inside the test environment.
+
+An appliance administrator provisions this optional manual download under
+`installers/` in the controller state directory. Place `windows-x64.msi`
+and a matching `windows-x64.json` there, outside the public console directory.
+Limit access to the controller service account and administrators. The JSON
+object contains these fields.
+
+| Field | Value |
+| --- | --- |
+| `version` | Three numeric version components separated by dots |
+| `size` | File size in bytes, up to 64 MiB |
+| `sha256` | Hex SHA-256 from the trusted build record |
+| `lab_only` | Boolean. Set to true for an unsigned lab build |
+
+Verify the installer source and signing status before publishing it. At startup
+the controller checks the size, file header and hash, then keeps those verified
+bytes in memory. Restart the controller after replacing or withdrawing the files.
+If the files are absent or invalid, the download stays hidden. This manual
+download never offers a release to automatic updaters. Re-provision it after
+restoring a controller backup.
+
 ### Interactive setup and network access
 
 1. Run the MSI as a local administrator. Choose TPM protection on devices

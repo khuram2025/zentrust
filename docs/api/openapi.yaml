@@ -951,6 +951,34 @@ paths:
       parameters: [{ $ref: "#/components/parameters/Id" }]
       responses:
         "204": { description: Revoked }
+  /api/downloads/windows-x64:
+    get:
+      summary: Windows x64 installer details, or null when unavailable
+      x-zentrust-permission: view
+      responses:
+        "200":
+          description: Locally provisioned Windows installer metadata
+          content:
+            application/json:
+              schema:
+                type: [object, "null"]
+                required: [version, size, sha256, lab_only]
+                properties:
+                  version: { type: string }
+                  size: { type: integer, format: int64 }
+                  sha256: { type: string }
+                  lab_only: { type: boolean }
+  /api/downloads/windows-x64.msi:
+    get:
+      summary: Download the Windows x64 agent for manual installation
+      x-zentrust-permission: view
+      responses:
+        "200":
+          description: MSI attachment
+          content:
+            application/octet-stream:
+              schema: { type: string, format: binary }
+        "404": { description: No verified installer available }
   /api/updates:
     get:
       tags: [Updates]

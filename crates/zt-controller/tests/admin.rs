@@ -157,6 +157,13 @@ async fn sign_in_roles_and_audit() {
         .await
         .unwrap();
 
+    let mut anonymous = Client::new(&ctl);
+    for path in [
+        "/api/downloads/windows-x64",
+        "/api/downloads/windows-x64.msi",
+    ] {
+        assert_eq!(anonymous.get(path).await.0, 401);
+    }
     // wrong password, then the owner enrols TOTP
     let mut bad = Client::new(&ctl);
     assert_eq!(
@@ -170,6 +177,11 @@ async fn sign_in_roles_and_audit() {
     );
     let (mut owner, secret) = sign_in_with_new_totp(&ctl, "owner", "correct horse 123").await;
 
+    assert_eq!(
+        owner.get("/api/downloads/windows-x64").await,
+        (200, Value::Null)
+    );
+    assert_eq!(owner.get("/api/downloads/windows-x64.msi").await.0, 404);
     // the next sign-in needs the code, and a used code is refused
     let mut again = Client::new(&ctl);
     assert_eq!(

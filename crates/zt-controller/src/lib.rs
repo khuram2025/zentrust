@@ -22,6 +22,7 @@ pub mod device_api;
 pub mod error;
 pub mod httpc;
 pub mod hub;
+mod installer;
 pub mod keys;
 pub mod ldap;
 pub mod lock;
@@ -89,6 +90,7 @@ pub struct Config {
 
 /// Shared state.
 pub struct App {
+    pub(crate) windows_installer: Option<installer::Installer>,
     pub db: PgPool,
     pub keys: keys::Keys,
     pub cfg: Config,
@@ -214,6 +216,7 @@ async fn start_inner(cfg: Config, bound_edge: Option<UdpSocket>) -> Result<Runni
     info!(%device_addr, %admin_addr, edge = ?edge_addr, pin = %keys.pin, map_key = %map_pub, "controller listening");
 
     let app = Arc::new(App {
+        windows_installer: installer::Installer::load(&cfg.state_dir),
         db,
         keys,
         cfg,

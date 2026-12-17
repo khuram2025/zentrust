@@ -40,6 +40,30 @@ const HEALTH: [string, string, (d: Device) => boolean][] = [
   ["routes", "Routes waiting", (d) => d.advertised_routes.some((r) => !d.approved_routes.includes(r))],
 ];
 
+type Installer = { version: string; size: number; sha256: string; lab_only: boolean };
+
+function WindowsDownload() {
+  const { data, error } = useLoad(() => api.get<Installer | null>("/downloads/windows-x64"));
+  if (error) return <span className="small muted">Installer unavailable</span>;
+  if (!data) return null;
+  return (
+    <div className="agent-download">
+      <div className="small">
+        <div>Windows x64 · MSI {data.version} · {(data.size / 1048576).toFixed(1)} MiB</div>
+        {data.lab_only && <strong>Unsigned · Lab use only</strong>}
+      </div>
+      <a className="button" href="/api/downloads/windows-x64.msi" download
+        title={"SHA-256 " + data.sha256}>
+        <svg width="17" height="17" viewBox="0 0 20 20" fill="none" stroke="currentColor"
+          strokeWidth="1.65" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+          <path d="M10 2v10m-4-4 4 4 4-4M3 12v4a1 1 0 0 0 1 1h12a1 1 0 0 0 1-1v-4" />
+        </svg>
+        Download Windows agent
+      </a>
+    </div>
+  );
+}
+
 export default function Devices({ canEdit, canTag }: { canEdit: boolean; canTag: boolean }) {
   const { data, error, reload } = useLoad(() => api.get<Device[]>("/devices"));
   const [err, setErr] = useState<string | null>(null);
@@ -60,6 +84,7 @@ export default function Devices({ canEdit, canTag }: { canEdit: boolean; canTag:
   return (
     <Page
       title="Devices"
+      actions={<WindowsDownload />}
       filters={
         <>
           <Search label="Search devices" value={filter} onChange={setFilter} />

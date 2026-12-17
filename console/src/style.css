@@ -79,6 +79,11 @@ main { min-width: 0; position: relative; overflow: hidden; }
 .page > p.muted { max-width: 900px; }
 .page-head { display: flex; justify-content: space-between; align-items: center; gap: 12px; min-height: 54px; position: sticky; top: 0; z-index: 3; background: #fff; }
 .actions { display: flex; gap: 8px; }
+.agent-download { display: flex; gap: 4px 12px; flex-wrap: wrap; align-items: center; justify-content: flex-end; padding: 7px 0; }
+.agent-download .small { text-align: right; line-height: 16px; }
+.agent-download strong { color: var(--warn); font-weight: 500; }
+.agent-download a.button { color: #fff; background: var(--blue); border-color: var(--blue); font-weight: 500; }
+.agent-download a.button:hover { background: var(--blue-dark); border-color: var(--blue-dark); }
 .filters { width: 226px; flex: none; border-right: 1px solid var(--hair); background: #fefefe; padding: 13px 12px 40px; overflow-y: auto; scrollbar-width: none; }
 .search { display: flex; align-items: center; gap: 8px; height: 32px; padding: 0 9px; background: var(--field); border-radius: 4px; color: var(--muted); margin-bottom: 8px; }
 .search input { flex: 1; width: 100%; height: 30px; padding: 0; background: none; border: 0; outline: 0; }
