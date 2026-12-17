@@ -507,6 +507,14 @@ fn random_tx() -> [u8; 12] {
     tx
 }
 
+// A recently responsive relay may still have our registration when it
+// recovers. Keep it eligible for the redundant copy while waiting for
+// its next probe response. Never rank it above a fresh candidate.
+fn standby_rank(age: Duration, rtt: Duration) -> Option<(bool, Duration)> {
+    let stale = age >= MULTI_EDGE_PROBE + Duration::from_secs(2);
+    (age < Duration::from_secs(30)).then_some((stale, if stale { age } else { rtt }))
+}
+
 impl Runtime {
     async fn run(
         mut self,
@@ -672,7 +680,7 @@ impl Runtime {
     }
 
     // A relay can respond to STUN but be unable to deliver to this peer.
-    // Mirror one sealed frame to at most one other live, signed candidate.
+    // Mirror one sealed frame to at most one other recently responsive, signed candidate.
     // WireGuard's replay window admits one copy. No extra direct traffic,
     // stream frames, or relay registrations are sent through this path.
     async fn forward_relay(&mut self, frame: &[u8], primary: SocketAddr) {
@@ -686,7 +694,11 @@ impl Runtime {
                 .iter()
                 .take(16)
                 .filter(|&&e| e != primary)
-                .filter_map(|e| self.fresh_rtt(e, now).map(|rtt| (rtt, *e)))
+                .filter_map(|e| {
+                    let (at, rtt) = self.replies.get(e)?;
+                    let rank = standby_rank(now.saturating_duration_since(*at), *rtt)?;
+                    Some((rank, *e))
+                })
                 .min()
         });
         if let Some((_, addr)) = standby {
@@ -1496,6 +1508,15 @@ mod tests {
         assert!(is_overlay("100.127.255.254".parse().unwrap()));
         assert!(!is_overlay("100.128.0.1".parse().unwrap()));
         assert!(!is_overlay("10.0.0.1".parse().unwrap()));
+    }
+
+    #[test]
+    fn recovering_standby_remains_eligible_but_never_beats_a_live_relay() {
+        let live = standby_rank(Duration::from_secs(1), Duration::from_millis(14)).unwrap();
+        let fast = standby_rank(Duration::from_secs(1), Duration::from_millis(1)).unwrap();
+        let recovering = standby_rank(Duration::from_secs(20), Duration::ZERO).unwrap();
+        assert!(fast < live && live < recovering);
+        assert_eq!(standby_rank(Duration::from_secs(30), Duration::ZERO), None);
     }
 
     #[test]

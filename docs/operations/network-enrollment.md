@@ -30,6 +30,14 @@ Before advertising a relay, verify that every participating client and gateway c
 
 Test by withdrawing one relay at a time in a lab. Confirm that both peers select a reachable candidate, then send traffic in both directions and through each approved subnet. Record loss during the switch separately from delivery after convergence. Restore all relays and confirm that direct paths recover where available.
 
+From 0.0.32, a node with multiple signed relay candidates probes them every two seconds. With UDP relay transport it sends a second copy of a sealed frame to at most one other recently responsive endpoint. This can double bandwidth for relayed traffic. Direct connections and TLS streams send a single copy. WireGuard rejects duplicate data before delivering it to the local interface. The selected relay shown in status is the preferred path. A fresh backup takes priority over any recovering one, and an endpoint silent for 30 seconds becomes ineligible for backup traffic. If every UDP path stops responding, the node requests the TLS relay after about six seconds with multiple candidates. Expect an interruption during a transport change.
+
+### Verify an exit gateway on Windows
+
+Use an approved Linux gateway and select it by name with `--exit-node` on the Windows client. Keep management reachable over a more specific LAN route. Confirm that `zt-node status` shows the intended exit and that `Get-NetRoute` lists both IPv4 half-defaults and, on a dual-stack machine, both IPv6 half-defaults on the tunnel. IPv6 traffic is dropped inside the tunnel until IPv6 forwarding is supported. The physical default routes remain in place.
+
+Use isolated test destinations with a physical-interface firewall guard. Verify one allowed and one denied port, revoke the route approval and confirm that the exit destinations become unreachable while authorized peers stay reachable. Restore approval and repeat the tests. When the exit is deselected, check that all four temporary routes disappear before removing the test guard.
+
 ## Rollback
 
 Remove test rules and routes, cancel unused invitations, and withdraw the pool before removing a network. Verify endpoint route removal and the audit chain. Take a verified backup before changing controller versions. Migration 0017 adds network settings, address assignments and hashed invitations. Use the matching database backup and installer set for a full rollback.
