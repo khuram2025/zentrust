@@ -42,6 +42,52 @@ export default function Account({ me }: { me: Me }) {
         </tbody>
       </table>
       {data && data.length === 0 && <p className="muted">No passkeys yet.</p>}
+      {!me.totp_enabled && <AddAuthenticator required={me.mfa_required} />}
     </Page>
+  );
+}
+
+interface TotpStart {
+  secret: string;
+  uri: string;
+  qr_svg: string;
+}
+
+/** Lets a user who has no authenticator add one (when the console does not
+ * require MFA, nobody is made to). */
+function AddAuthenticator({ required }: { required: boolean }) {
+  const [start, setStart] = useState<TotpStart | null>(null);
+  const [code, setCode] = useState("");
+  const [err, setErr] = useState<string | null>(null);
+  const begin = act(setErr, () => {});
+  const qr = start ? `data:image/svg+xml;base64,${btoa(start.qr_svg)}` : null;
+  return (
+    <div className="card">
+      <h3>Authenticator app</h3>
+      <p className="muted small">
+        {required ? "Add an authenticator app as a second factor." : "MFA is not required on this console, but you can add an authenticator app. Once added, you enter its code at every sign-in."}
+      </p>
+      {!start && <button onClick={() => begin(async () => setStart(await api.post<TotpStart>("/me/totp/begin")))}>Set up an authenticator</button>}
+      {start && (
+        <form
+          onSubmit={(e) => {
+            e.preventDefault();
+            begin(async () => {
+              await api.post("/me/totp/confirm", { code });
+              location.reload();
+            });
+          }}
+        >
+          {qr && <img className="qr" src={qr} alt="QR code for your authenticator app" />}
+          <p className="muted small">Or enter this key by hand: <code className="copy">{start.secret}</code></p>
+          <label>
+            Code from the app
+            <input inputMode="numeric" autoComplete="one-time-code" maxLength={6} value={code} onChange={(e) => setCode(e.target.value.replace(/\D/g, ""))} />
+          </label>
+          <button disabled={code.length !== 6}>Confirm</button>
+        </form>
+      )}
+      <Err msg={err} />
+    </div>
   );
 }

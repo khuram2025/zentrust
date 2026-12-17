@@ -92,6 +92,24 @@ kept=$(sudo -u postgres psql -qtAc "SELECT datname FROM pg_database WHERE datnam
 sudo -u postgres dropdb "$kept"
 systemctl is-active --quiet zentrust-backup.timer || fail "the backup timer stopped"
 
+step "console MFA off and a recovered password, set by root's commands under AppArmor"
+ztc() { sudo -u zentrust env ZT_DATABASE_URL="$db_url" zt-controller "$@"; }
+api() { curl -sk --max-time 5 -o /dev/null -w '%{http_code}' -b /tmp/ci.cookies -c /tmp/ci.cookies -H 'X-ZenTrust: 1' -H 'content-type: application/json' "$@"; }
+ztc set-min-password-length 8 || fail "set-min-password-length"
+ztc set-console-mfa off || fail "set-console-mfa off"
+short="Ci@$(head -c 4 /dev/urandom | od -An -tx1 | tr -d ' \n' | head -c 5)"
+printf '%s\n' "$short" | ztc set-password --username ciadmin --remove-mfa || fail "set-password"
+rm -f /tmp/ci.cookies
+[[ $(api -X POST https://127.0.0.1:9443/api/login --data "{\"username\":\"ciadmin\",\"password\":\"$short\"}") == 200 ]] \
+  || fail "password-only sign-in was refused with console MFA off"
+[[ $(api https://127.0.0.1:9443/api/devices) == 200 ]] || fail "a password-only session could not use the console with MFA off"
+ztc set-console-mfa on || fail "set-console-mfa on"
+[[ $(api https://127.0.0.1:9443/api/devices) == 403 ]] || fail "turning console MFA on did not stop the password-only session"
+n_audit=$(sudo -u postgres psql -d zentrust -qtAc "SELECT count(*) FROM audit_log WHERE action IN ('settings.console_mfa','settings.min_password_length','user.password_set')")
+[[ $n_audit -ge 4 ]] || fail "the console access commands were not all audited ($n_audit)"
+ztc verify-audit >/dev/null || fail "the audit chain is broken"
+rm -f /tmp/ci.cookies
+
 step "no AppArmor denials for ZenTrust"
 n=$(denials)
 [[ $n == 0 ]] || { grep -h 'apparmor="DENIED"' /var/log/audit/audit.log | grep 'profile="zt-' | tail -20; fail "$n AppArmor denials"; }

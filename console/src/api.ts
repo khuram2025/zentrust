@@ -42,6 +42,9 @@ export interface Me {
   totp_enabled: boolean;
   password_reset: boolean;
   mfa_at: number | null;
+  /** Console sign-in needs a second factor. */
+  mfa_required: boolean;
+  min_password_length: number;
 }
 
 export interface Device {
@@ -302,6 +305,8 @@ export interface SamlConfig {
 export interface Settings {
   require_device_approval: boolean;
   require_mfa_for_enrolment: boolean;
+  require_mfa_for_console: boolean;
+  min_password_length: number;
   map_ttl_secs: number;
   session_idle_secs: number;
   session_max_secs: number;

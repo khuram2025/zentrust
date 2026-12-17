@@ -124,7 +124,7 @@ paths:
               required: [current, new]
               properties:
                 current: { type: string }
-                new: { type: string, minLength: 12 }
+                new: { type: string, minLength: 8, description: At least the controller's minimum password length (default 12, never below 8) }
       responses:
         "204": { description: Changed }
         "400": { $ref: "#/components/responses/Error" }
@@ -1088,6 +1088,8 @@ components:
         totp_enabled: { type: boolean }
         password_reset: { type: boolean }
         mfa_at: { type: [integer, "null"], description: When you last completed MFA (Unix seconds) }
+        mfa_required: { type: boolean, description: Whether console sign-in needs a second factor }
+        min_password_length: { type: integer, minimum: 8 }
     IdOnly:
       type: object
       properties:
@@ -1348,6 +1350,14 @@ components:
       properties:
         require_device_approval: { type: boolean, default: false }
         require_mfa_for_enrolment: { type: boolean, default: true }
+        require_mfa_for_console:
+          type: boolean
+          default: true
+          description: >-
+            Console sign-in needs a second factor. When false, users without an
+            authenticator sign in with the password alone; users with one still
+            enter its code. Changed only by an owner in a console session.
+        min_password_length: { type: integer, minimum: 8, maximum: 128, default: 12 }
         map_ttl_secs: { type: integer, default: 43200 }
         session_idle_secs: { type: integer, default: 1800 }
         session_max_secs: { type: integer, default: 43200 }

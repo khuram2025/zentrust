@@ -7,8 +7,11 @@ use sha1::Sha1;
 use sha2::{Digest, Sha256};
 use subtle_eq::ct_eq;
 
-/// Shortest password accepted.
+/// Shortest password accepted unless an owner lowers it
+/// (`Settings::min_password_length`).
 pub const MIN_PASSWORD_LEN: usize = 12;
+/// The lowest minimum an owner may set.
+pub const MIN_PASSWORD_FLOOR: usize = 8;
 /// TOTP period.
 pub const TOTP_STEP: i64 = 30;
 
@@ -44,16 +47,18 @@ pub fn verify_password(hash: Option<&str>, pw: &str) -> bool {
     argon2().verify_password(pw.as_bytes(), &parsed).is_ok() && real
 }
 
-/// Why a new password is refused, if it is.
-pub fn password_problem(pw: &str, username: &str) -> Option<&'static str> {
-    if pw.chars().count() < MIN_PASSWORD_LEN {
-        return Some("passwords need at least 12 characters");
+/// Why a new password is refused, if it is. `min` is the configured
+/// minimum length (never below [`MIN_PASSWORD_FLOOR`]).
+pub fn password_problem(pw: &str, username: &str, min: usize) -> Option<String> {
+    let min = min.max(MIN_PASSWORD_FLOOR);
+    if pw.chars().count() < min {
+        return Some(format!("passwords need at least {min} characters"));
     }
     if pw.len() > 1024 {
-        return Some("password too long");
+        return Some("password too long".into());
     }
     if pw.to_lowercase().contains(&username.to_lowercase()) {
-        return Some("the password must not contain the username");
+        return Some("the password must not contain the username".into());
     }
     None
 }
@@ -201,8 +206,12 @@ mod tests {
         assert!(verify_password(Some(&h), "correct horse battery"));
         assert!(!verify_password(Some(&h), "wrong"));
         assert!(!verify_password(None, "zentrust-dummy-password"));
-        assert!(password_problem("short", "a").is_some());
-        assert!(password_problem("alice-password-1", "alice").is_some());
-        assert!(password_problem("a long enough pass", "bob").is_none());
+        assert!(password_problem("short", "a", 12).is_some());
+        assert!(password_problem("alice-password-1", "alice", 12).is_some());
+        assert!(password_problem("a long enough pass", "bob", 12).is_none());
+        // an owner may lower the minimum, but never below 8
+        assert!(password_problem("Eight@12", "bob", 12).is_some());
+        assert!(password_problem("Eight@12", "bob", 8).is_none());
+        assert!(password_problem("Seven@1", "bob", 1).is_some());
     }
 }
