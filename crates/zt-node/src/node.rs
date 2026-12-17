@@ -190,6 +190,8 @@ pub struct NodeHandle {
     pub status: watch::Receiver<Status>,
     /// This node's candidate addresses, for the control client to publish.
     pub candidates: watch::Receiver<Vec<SocketAddr>>,
+    /// Latest authenticated path observations for the control stream.
+    pub links: watch::Receiver<Vec<zt_wire::control::LinkSample>>,
     /// Updates from the controller.
     pub control: mpsc::Sender<Update>,
     /// Networks outside the overlay that peers route for this device. The
@@ -301,6 +303,7 @@ struct Runtime {
     /// public address may have changed).
     stun_soon: bool,
     register_soon: bool,
+    links_tx: watch::Sender<Vec<zt_wire::control::LinkSample>>,
     cand_tx: watch::Sender<Vec<SocketAddr>>,
     status_tx: watch::Sender<Status>,
     routes_tx: watch::Sender<Vec<Ipv4Net>>,
@@ -350,6 +353,7 @@ pub async fn spawn(cfg: NodeConfig) -> Result<NodeHandle> {
     let local_addr = sock.local_addr()?;
 
     let first_local = local_candidates(&cfg, local_addr);
+    let (links_tx, links) = watch::channel(Vec::new());
     let (cand_tx, cand_rx) = watch::channel(first_local.clone());
     let (map_tx, map_rx) = watch::channel(None);
     let portmap = if cfg.relay_only {
@@ -398,6 +402,7 @@ pub async fn spawn(cfg: NodeConfig) -> Result<NodeHandle> {
         stun_tx: None,
         stun_soon: false,
         register_soon: false,
+        links_tx,
         cand_tx,
         status_tx,
         routes_tx,
@@ -418,6 +423,7 @@ pub async fn spawn(cfg: NodeConfig) -> Result<NodeHandle> {
         from_os: from_os_tx,
         to_os: to_os_rx,
         status: status_rx,
+        links,
         candidates: cand_rx,
         control: ctl_tx,
         routes: routes_rx,
@@ -1270,15 +1276,27 @@ impl Runtime {
     }
 
     fn publish_status(&mut self, now: Instant) {
+        let mut links = Vec::with_capacity(self.peers.len().min(1024));
         let mut peers: Vec<PeerStatus> = self
             .peers
             .values_mut()
             .map(|p| {
                 let (hs, tx, rx, _, _) = p.tunn.stats();
+                let path = p.path.path(now);
+                if links.len() < 1024 {
+                    links.push(zt_wire::control::LinkSample {
+                        peer: p.info.id,
+                        direct: matches!(path, Path::Direct(_)),
+                        rtt_us: p.path.selected_rtt().map(|v| v.as_micros() as u64),
+                        handshake_secs: hs.map(|d| d.as_secs()),
+                        tx: tx as u64,
+                        rx: rx as u64,
+                    });
+                }
                 PeerStatus {
                     name: p.info.name.clone(),
                     overlay_ip: p.info.overlay_ip,
-                    path: p.path.path(now).to_string(),
+                    path: path.to_string(),
                     handshake_age_secs: hs.map(|d| d.as_secs()),
                     tx_bytes: tx,
                     rx_bytes: rx,
@@ -1286,6 +1304,7 @@ impl Runtime {
                 }
             })
             .collect();
+        self.links_tx.send_replace(links);
         peers.sort_by(|a, b| a.name.cmp(&b.name));
         let status = Status {
             name: self.cfg.name.clone(),

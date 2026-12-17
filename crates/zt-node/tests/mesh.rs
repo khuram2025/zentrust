@@ -114,6 +114,7 @@ async fn join_opts(
         enr.clone(),
         keys.identity_secret,
         h.candidates.clone(),
+        h.links.clone(),
         h.control.clone(),
         None,
         routes,

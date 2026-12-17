@@ -601,10 +601,34 @@ pub struct EnrolResponse {
     pub map_key: Key32,
 }
 
+/// Live path observations. No LAN endpoints or packet contents are reported.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LinkSample {
+    /// Remote enrolled peer.
+    pub peer: Uuid,
+    /// Whether authenticated discovery currently selects a direct path.
+    pub direct: bool,
+    /// Discovery round trip for the chosen direct candidate.
+    pub rtt_us: Option<u64>,
+    /// Age of the last successful tunnel handshake.
+    pub handshake_secs: Option<u64>,
+    /// Tunnel transmit byte counter.
+    pub tx: u64,
+    /// Tunnel receive byte counter.
+    pub rx: u64,
+}
+
 /// Device to controller on the WebSocket.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum DeviceMsg {
+    /// Latest observed peer paths, only on controllers that request them.
+    Links { samples: Vec<LinkSample> },
+    /// Attributed response to an immediate health request.
+    Rechecked {
+        request: Uuid,
+        results: Vec<PostureResult>,
+    },
     /// First message.
     Hello {
         /// [`PROTOCOL_VERSION`].
@@ -650,6 +674,10 @@ pub struct PeerEndpoints {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum ControllerMsg {
+    /// This controller accepts path observations.
+    Observe,
+    /// Rerun the signed map's existing health checks now.
+    Recheck { request: Uuid },
     /// A new network map.
     Map {
         /// The signed map.

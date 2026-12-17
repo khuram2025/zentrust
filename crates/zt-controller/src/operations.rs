@@ -1,0 +1,361 @@
+//! Read-only policy previews, local question routing and targeted posture refresh.
+use crate::{
+    App,
+    admin_api::{Perm, Session},
+    admin_zt::{RuleBody, check_rule},
+    audit, db,
+    error::{ApiError, ApiResult},
+    policy,
+    util::now,
+};
+use axum::{
+    Json,
+    extract::{Path, State},
+};
+use serde::Deserialize;
+use serde_json::{Value, json};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    sync::Arc,
+};
+use uuid::Uuid;
+
+pub(crate) async fn recheck(
+    State(app): State<Arc<App>>,
+    s: Session,
+    Path(id): Path<Uuid>,
+) -> ApiResult<Json<Value>> {
+    s.require(Perm::Devices)?;
+    let snap = db::snapshot(&app.db).await?;
+    let d = snap.devices.get(&id).ok_or_else(ApiError::not_found)?;
+    if d.state != "approved"
+        || !zt_wire::update::compare_versions(&d.client_version, "0.0.29")
+            .is_some_and(|o| !o.is_lt())
+    {
+        return Err(ApiError::bad(
+            "Requires an approved agent running 0.0.29 or later",
+        ));
+    }
+    if policy::checks_for(&snap, d).is_empty() {
+        return Err(ApiError::bad(
+            "No applicable agent checks. Controller checks are evaluated automatically.",
+        ));
+    }
+    let request = app.hub.request_check(id).await.ok_or_else(|| {
+        ApiError::conflict("Agent offline, busy or recently checked. Try again shortly.")
+    })?;
+    let body = json!({"request":request,"device":d.name});
+    audit::record(
+        &app.db,
+        &s.actor(),
+        "device.recheck",
+        &id.to_string(),
+        body.clone(),
+    )
+    .await?;
+    Ok(Json(body))
+}
+
+#[derive(Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub(crate) enum Scenario {
+    Rule {
+        id: Option<Uuid>,
+        rule: Box<RuleBody>,
+    },
+    Toggle {
+        id: Uuid,
+    },
+    Quarantine {
+        device: Uuid,
+    },
+    Require {
+        name: String,
+    },
+}
+
+type Directions = BTreeMap<(Uuid, Uuid), Vec<zt_policy::Grant>>;
+fn directions(inputs: &policy::Inputs) -> Directions {
+    let mut out = BTreeMap::new();
+    for (from, v) in zt_policy::compile(&inputs.rules, &inputs.devices) {
+        for (to, a) in v.peers {
+            if !a.outbound.is_empty() {
+                out.insert((from, to), a.outbound);
+            }
+        }
+    }
+    out
+}
+
+pub(crate) async fn simulate(
+    State(app): State<Arc<App>>,
+    s: Session,
+    Json(scenario): Json<Scenario>,
+) -> ApiResult<Json<Value>> {
+    s.require(Perm::View)?;
+    let mut snap = db::snapshot(&app.db).await?;
+    let interval = db::settings(&app.db).await?.posture_interval_secs;
+    let online = app.hub.connected().await.into_iter().collect();
+    let t = now();
+    let before = policy::build(&snap, interval, &online, t);
+    let label = match scenario {
+        Scenario::Rule { id, mut rule } => {
+            s.require(Perm::Rules)?;
+            check_rule(&app.db, &mut rule).await?;
+            let mut body = json!(rule);
+            body["id"] = json!(id.unwrap_or_else(Uuid::new_v4));
+            let row: db::RuleRow =
+                serde_json::from_value(body).map_err(|_| ApiError::bad("Invalid draft"))?;
+            let name = row.name.clone();
+            if let Some(id) = id {
+                *snap
+                    .rules
+                    .iter_mut()
+                    .find(|r| r.id == id)
+                    .ok_or_else(ApiError::not_found)? = row;
+            } else {
+                snap.rules.push(row);
+            }
+            format!("Draft · {name}")
+        }
+        Scenario::Toggle { id } => {
+            let row = snap
+                .rules
+                .iter_mut()
+                .find(|r| r.id == id)
+                .ok_or_else(ApiError::not_found)?;
+            row.enabled = !row.enabled;
+            format!(
+                "{} {}",
+                if row.enabled { "Enable" } else { "Disable" },
+                row.name
+            )
+        }
+        Scenario::Quarantine { device } => {
+            let d = snap
+                .devices
+                .get_mut(&device)
+                .ok_or_else(ApiError::not_found)?;
+            d.quarantined = true;
+            d.quarantine_reason = "Simulated quarantine".into();
+            format!("Quarantine {}", d.name)
+        }
+        Scenario::Require { name } => {
+            let c = snap
+                .posture
+                .iter_mut()
+                .find(|c| c.name == name)
+                .ok_or_else(ApiError::not_found)?;
+            c.required = true;
+            format!("Require {name}")
+        }
+    };
+    let after = policy::build(&snap, interval, &online, t);
+    let a = directions(&before);
+    let b = directions(&after);
+    let mut affected = BTreeSet::new();
+    let mut changes = Vec::new();
+    let name = |id: &Uuid| {
+        snap.devices
+            .get(id)
+            .map(|d| d.name.as_str())
+            .unwrap_or("Unknown")
+    };
+    for key in a.keys().chain(b.keys()).collect::<BTreeSet<_>>() {
+        if a.get(key) != b.get(key) {
+            affected.extend([key.0, key.1]);
+            changes.push(json!({"from":name(&key.0),"to":name(&key.1),"before":a.get(key),"after":b.get(key)}));
+        }
+    }
+    let mut quarantine = Vec::new();
+    for id in snap.devices.keys() {
+        if before.quarantine.get(id) != after.quarantine.get(id) {
+            affected.insert(*id);
+            quarantine.push(json!({"name":name(id),"before":before.quarantine.get(id),"after":after.quarantine.get(id)}));
+        }
+    }
+    Ok(Json(
+        json!({"at":t,"label":label,"changes":changes,"quarantine":quarantine,
+        "affected":affected.iter().map(name).collect::<Vec<_>>(),"before":a.len(),"after":b.len()}),
+    ))
+}
+
+#[derive(Deserialize)]
+pub(crate) struct Question {
+    question: String,
+}
+
+// The model sees the question only. It cannot select a device, create policy
+// or invent facts. The UI derives recommendations from authorized live data.
+#[cfg(unix)]
+async fn classify(question: &str) -> Option<char> {
+    use http_body_util::{BodyExt, Full, Limited};
+    use hyper::{Request, body::Bytes};
+    use hyper_util::rt::TokioIo;
+    static SLOT: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(1);
+    let _permit = SLOT.try_acquire().ok()?;
+    let stream = tokio::net::UnixStream::connect("/run/zentrust-ai/model.sock")
+        .await
+        .ok()?;
+    let (mut client, connection) = hyper::client::conn::http1::handshake(TokioIo::new(stream))
+        .await
+        .ok()?;
+    tokio::spawn(connection);
+    let prompt = format!(
+        "Classify help desk questions by topic.\nQuestion: Why am I denied?\nTopic: access\nQuestion: Who has old apps?\nTopic: software\nQuestion: How fast is this route?\nTopic: connectivity\nQuestion: Has the endpoint passed its checks?\nTopic: health\nQuestion: Show recent events\nTopic: history\nQuestion: Preview a rule change\nTopic: simulation\nQuestion: What is the time?\nTopic: other\nQuestion: {question}\nTopic:"
+    );
+    let body = json!({"prompt":prompt,"n_predict":6,"temperature":0,
+        "grammar":r#"root ::= " " ("access" | "software" | "connectivity" | "health" | "history" | "simulation" | "other")"#,
+        "cache_prompt":false});
+    let req = Request::post("/completion")
+        .header("host", "localhost")
+        .header("connection", "close")
+        .header("content-type", "application/json")
+        .body(Full::new(Bytes::from(body.to_string())))
+        .ok()?;
+    let resp = client.send_request(req).await.ok()?;
+    if !resp.status().is_success() {
+        return None;
+    }
+    let raw = Limited::new(resp.into_body(), 32768)
+        .collect()
+        .await
+        .ok()?
+        .to_bytes();
+    let result: Value = serde_json::from_slice(&raw).ok()?;
+    match result["content"].as_str()?.trim() {
+        "access" => Some('A'),
+        "software" => Some('B'),
+        "connectivity" => Some('C'),
+        "health" => Some('D'),
+        "history" => Some('E'),
+        "simulation" => Some('F'),
+        "other" => Some('G'),
+        _ => None,
+    }
+}
+#[cfg(not(unix))]
+async fn classify(_: &str) -> Option<char> {
+    None
+}
+
+// Keep common administrator phrases reliable with or without the optional model.
+// The local model resolves other phrasing. Neither path produces executable text.
+fn topic(question: &str, inferred: Option<char>) -> char {
+    let question = question.to_lowercase();
+    let has = |terms: &[&str]| terms.iter().any(|term| question.contains(term));
+    if has(&[
+        "simulat",
+        "what if",
+        "what would",
+        "what happens",
+        "preview",
+        "impact",
+    ]) {
+        'F'
+    } else if has(&[
+        "unusual",
+        "recent",
+        "history",
+        "changed",
+        "activity",
+        "audit",
+        "events",
+        "who did",
+        "administrator do",
+    ]) {
+        'E'
+    } else if has(&[
+        "blocked",
+        "denied",
+        "access",
+        "quarantin",
+        "restore",
+        "cannot reach",
+        "can't reach",
+        "isolated",
+    ]) {
+        'A'
+    } else if has(&[
+        "software",
+        "application",
+        "apps",
+        "version",
+        "outdated",
+        "installed",
+        "update",
+        "patch",
+    ]) {
+        'B'
+    } else if has(&[
+        "latency",
+        "connect",
+        "relay",
+        "route",
+        "routing",
+        "path",
+        "round trip",
+        "speed",
+        "packet",
+        "delay",
+        "ping ",
+        "slow",
+    ]) {
+        'C'
+    } else if has(&[
+        "compliance",
+        "failing",
+        "health",
+        "compliant",
+        "defender",
+        "posture",
+        "checks",
+    ]) {
+        'D'
+    } else {
+        inferred.unwrap_or('G')
+    }
+}
+
+pub(crate) async fn ask(
+    State(_app): State<Arc<App>>,
+    s: Session,
+    Json(q): Json<Question>,
+) -> ApiResult<Json<Value>> {
+    s.require(Perm::View)?;
+    let question = q.question.trim();
+    if question.is_empty() || question.len() > 700 || question.contains("<|") {
+        return Err(ApiError::bad("Enter a short network question"));
+    }
+    let intent = tokio::time::timeout(std::time::Duration::from_secs(8), classify(question))
+        .await
+        .ok()
+        .flatten();
+    Ok(Json(
+        json!({"intent":topic(question,intent),"local":intent.is_some()}),
+    ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::topic;
+
+    #[test]
+    fn guided_and_model_topics() {
+        for (text, expected) in [
+            ("Why is access blocked?", 'A'),
+            ("Which software needs attention?", 'B'),
+            ("How is this peer connected?", 'C'),
+            ("Which devices are failing checks?", 'D'),
+            ("What changed recently?", 'E'),
+            ("What happens if I isolate this device?", 'F'),
+            ("How long does a packet take to get there?", 'C'),
+            ("What if I require this update?", 'F'),
+        ] {
+            assert_eq!(topic(text, None), expected);
+            assert_eq!(topic(text, Some('G')), expected);
+        }
+        assert_eq!(topic("Can they talk?", Some('C')), 'C');
+        assert_eq!(topic("Unknown question", None), 'G');
+    }
+}

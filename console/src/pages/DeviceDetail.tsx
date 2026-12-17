@@ -438,7 +438,7 @@ export default function DeviceDetail(props: DeviceProps & {canRule: boolean; err
           {Date.now()/1000 - inv.collected_at > 7200 && <strong className="dd-bad"> · Report overdue</strong>}
         </div>}
         {tab === "health" && <div className="dd-box">
-          <div className="dd-title"><h2>Health checks</h2><a href="/device-health">Manage checks</a></div>
+          <div className="dd-title"><h2>Health checks</h2><div className="row wrap"><a href={"/recovery?device="+d.id}>Remediation</a><a href="/device-health">Manage checks</a></div></div>
           <p className="muted">Last agent report · {stamp(d.posture_at)}</p>
           {editable && <div className="row wrap">{osCheck}{agentCheck}
             {win && <button className="link" onClick={() => navigate("software")}>Check installed software</button>}</div>}

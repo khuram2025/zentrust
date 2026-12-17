@@ -396,6 +396,7 @@ async fn run_up(args: &Args, o: UpOpts, stop: impl std::future::Future<Output = 
         enr,
         keys.identity_secret,
         handle.candidates.clone(),
+        handle.links.clone(),
         handle.control.clone(),
         Some(args.state_dir.join("map.json")),
         advertise_routes.clone(),

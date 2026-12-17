@@ -1,10 +1,14 @@
 import { useEffect, useState } from "react";
 import { api, when } from "../api";
 import "./security.css";
+import "./operations.css";
 
 export type Result = { name:string; source:string; required:boolean; ok:boolean|null; detail?:string };
 export type Grant = {net:string;ports:string[];until?:number};
+export type Sample={peer:string;direct:boolean;rtt_us:number|null;tx:number;rx:number;handshake_secs:number|null};
 export type Node = {
+ routes:string[];advertised:string[];
+ observation?:{at:number;links:Sample[];pending:[string,number]|null;completed:[string,number]|null}|null;
  id:string; name:string; os:string; state:string; ip:string; online:boolean; agent:string;
  tags:string[]; selectors:string[]|null; networks:Record<string,string>|null; quarantine:string|null;
  health:Result[]; reported:number|null;
@@ -12,7 +16,7 @@ export type Node = {
 };
 export type Snapshot={at:number;devices:Node[];interval:number};
 
-export function useSecurity(){
+export function useSecurity(period=8000){
  const [data,setData]=useState<Snapshot|null>(null);
  const [error,setError]=useState<string|null>(null);
  const [revision,setRevision]=useState(0);
@@ -28,9 +32,9 @@ export function useSecurity(){
      finally{busy=false;}
    }
    void refresh();
-   const poll=setInterval(()=>{if(!document.hidden)void refresh()},8000);
+   const poll=setInterval(()=>{if(!document.hidden)void refresh()},period);
    return ()=>{live=false;clearInterval(poll)};
- },[revision]);
+ },[revision,period]);
  return {data,error,reload:()=>setRevision(x=>x+1),devices:data?.devices??[]};
 }
 export function status(n:Node){

@@ -45,6 +45,9 @@ profile zt-controller /usr/bin/zt-controller flags=(enforce, attach_disconnected
   /usr/share/zentrust/console/ r,
   /usr/share/zentrust/console/** r,
 
+  # Optional local question classifier
+  /run/zentrust-ai/model.sock rw,
+
   # PostgreSQL over its local socket
   /{,var/}run/postgresql/.s.PGSQL.* rw,
 

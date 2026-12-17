@@ -58,12 +58,13 @@ pub(crate) async fn snapshot(State(app): State<Arc<App>>, s: Session) -> ApiResu
             (d.id, selectors)
         })
         .collect();
+    let observations = app.hub.observations().await;
     let devices = snap
         .devices
         .values()
         .map(|d| {
             json!({
-                "id":d.id,"name":d.name,"ip":d.ip().to_string(),"os":d.os,"state":d.state,
+                "id":d.id,"name":d.name,"observation":observations.get(&d.id),"routes":d.approved_routes,"advertised":d.advertised_routes,"ip":d.ip().to_string(),"os":d.os,"state":d.state,
                 "online":online.contains(&d.id),"agent":d.client_version,"tags":d.tags,
                 "selectors":matches.get(&d.id),"networks":snap.networks.get(&d.id),"quarantine":input.quarantine.get(&d.id),
                 "health":health(&snap,d,interval,t),"reported":d.posture_at,

@@ -5,6 +5,10 @@ import Login from "./pages/Login";
 import Onboarding from "./pages/Onboarding";
 import Overview from "./pages/Overview";
 import Networks from "./pages/Networks";
+import Topology from "./pages/Topology";
+import Assistant from "./pages/Assistant";
+import Simulator from "./pages/Simulator";
+import Recovery from "./pages/Recovery";
 import Matrix from "./pages/Matrix";
 import Devices from "./pages/Devices";
 import Users from "./pages/Users";
@@ -23,7 +27,7 @@ import NetworkLock from "./pages/NetworkLock";
 import Changes from "./pages/Changes";
 
 type PageId =
-  | "matrix"
+  | "matrix" | "topology" | "assistant" | "simulator" | "recovery"
   | "overview"
   | "networks"
   | "devices"
@@ -44,11 +48,15 @@ type PageId =
 
 const PAGES: { id: PageId; path: string; label: string; admin: boolean }[] = [
   { id: "overview", path: "/overview", label: "Security dashboard", admin: true },
+  { id: "topology",path:"/topology",label:"Live topology",admin:true },
+  { id: "assistant",path:"/security-assistant",label:"Security assistant",admin:true },
   { id: "matrix", path: "/firewall", label: "Firewall matrix", admin: true },
   { id: "networks", path: "/networks", label: "Networks", admin: true },
   { id: "devices", path: "/devices", label: "Devices", admin: true },
   { id: "users", path: "/users", label: "Users and groups", admin: true },
   { id: "rules", path: "/access-rules", label: "Access rules", admin: true },
+  { id: "simulator",path:"/simulator",label:"Policy simulator",admin:true },
+  { id: "recovery",path:"/recovery",label:"Remediation",admin:true },
   { id: "posture", path: "/device-health", label: "Health policies", admin: true },
   { id: "requests", path: "/access-requests", label: "Access requests", admin: true },
   { id: "changes", path: "/pending-changes", label: "Pending changes", admin: true },
@@ -175,6 +183,10 @@ function Console({ me, logout }: { me: Me; logout: () => void }) {
           </p>
         )}
         {page === "overview" && <Overview />}
+        {page === "topology" && <Topology/>}
+        {page === "assistant" && <Assistant/>}
+        {page === "simulator" && <Simulator canEdit={can(me,"rules")}/>}
+        {page === "recovery" && <Recovery canEdit={can(me,"devices")}/>}
         {page === "matrix" && <Matrix canEdit={can(me,"rules")} />}
         {page === "networks" && <Networks canEdit={can(me, "groups")} canRule={can(me, "rules")} />}
         {page === "devices" && <Devices canRule={can(me, "rules")} canEdit={can(me, "devices")} canTag={can(me, "keys")} />}

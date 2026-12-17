@@ -1232,6 +1232,49 @@ async fn health_the_controller_judges_itself() {
             .all(|e| e["target"] == "single"
                 && e["action"].as_str().unwrap().starts_with("posture."))
     );
+    // Simulation is read-only even for an owner. Unsupported agents cannot be rechecked.
+    let before_rules = owner.get("/api/rules").await.1;
+    let before_checks = owner.get("/api/posture-checks").await.1;
+    let preview = json!({"kind":"rule","rule":{"name":"preview only","src":["*"],"dst":["*"],"ports":["icmp"]}});
+    let (code, result) = owner.post("/api/security/simulate", preview).await;
+    assert_eq!(code, 200, "{result}");
+    assert!(result["changes"].is_array());
+    assert_eq!(
+        owner
+            .post(
+                "/api/security/simulate",
+                json!({"kind":"require","name":"office"})
+            )
+            .await
+            .0,
+        200
+    );
+    assert_eq!(
+        owner
+            .post(
+                "/api/security/simulate",
+                json!({"kind":"toggle","id":uuid::Uuid::new_v4()})
+            )
+            .await
+            .0,
+        404
+    );
+    assert_eq!(
+        owner
+            .post("/api/security/ask", json!({"question":""}))
+            .await
+            .0,
+        400
+    );
+    assert_eq!(
+        owner
+            .post(&format!("/api/security/recheck/{laptop}"), json!({}))
+            .await
+            .0,
+        400
+    );
+    assert_eq!(owner.get("/api/rules").await.1, before_rules);
+    assert_eq!(owner.get("/api/posture-checks").await.1, before_checks);
     let judge = || {
         let db = pool.clone();
         async move {

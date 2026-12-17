@@ -1110,6 +1110,48 @@ paths:
       parameters: [{ $ref: "#/components/parameters/Id" }]
       responses:
         "204": { description: Revoked }
+  /api/security/recheck/{id}:
+    parameters:
+      - { in: path, name: id, required: true, schema: { type: string, format: uuid } }
+    post:
+      tags: [Devices]
+      summary: Request an immediate signed-map health evaluation
+      x-zentrust-permission: devices
+      responses:
+        "200": { description: Queued request identifier }
+        "409": { description: Offline or busy }
+  /api/security/simulate:
+    post:
+      tags: [Audit and settings]
+      summary: Preview a rule draft, rule toggle, required check or quarantine without writes
+      x-zentrust-permission: view
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [kind]
+              properties:
+                kind: { type: string, enum: [rule, toggle, quarantine, require] }
+                rule: { type: object, description: Validated rule draft for policy administrators }
+                id: { type: string, format: uuid }
+                device: { type: string, format: uuid }
+                name: { type: string }
+      responses:
+        "200": { description: Directional changes and affected devices }
+  /api/security/ask:
+    post:
+      tags: [Audit and settings]
+      summary: Classify a security question with an optional local model
+      x-zentrust-permission: view
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { type: object, required: [question], properties: { question: { type: string } } }
+      responses:
+        "200": { description: Intent and classifier availability }
   /api/security:
     get:
       tags: [Audit and settings]

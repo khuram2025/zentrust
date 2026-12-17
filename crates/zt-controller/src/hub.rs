@@ -9,7 +9,7 @@
 use crate::App;
 use crate::policy;
 use sha2::{Digest, Sha256};
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::net::SocketAddr;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -22,7 +22,16 @@ use zt_wire::control::{
     ControllerMsg, DnsConfig, MapPeer, NetworkMap, PeerEndpoints, RelayToken, SignedMap,
 };
 
+#[derive(Default)]
+struct Observation {
+    at: i64,
+    samples: Vec<zt_wire::control::LinkSample>,
+    pending: Option<(Uuid, i64)>,
+    completed: Option<(Uuid, i64)>,
+}
+
 struct Conn {
+    observation: Observation,
     conn_id: u64,
     tx: mpsc::Sender<ControllerMsg>,
     candidates: Vec<SocketAddr>,
@@ -54,6 +63,70 @@ fn unix_now() -> u64 {
 }
 
 impl Hub {
+    pub(crate) async fn observe(
+        &self,
+        id: Uuid,
+        conn: u64,
+        mut samples: Vec<zt_wire::control::LinkSample>,
+    ) {
+        let mut all = self.conns.lock().await;
+        if let Some(c) = all
+            .get_mut(&id)
+            .filter(|c| c.conn_id == conn && c.content.is_some())
+        {
+            let now = crate::util::now();
+            if now - c.observation.at < 2 {
+                return;
+            }
+            let mut seen = BTreeSet::new();
+            samples.truncate(1024);
+            samples.retain(|s| c.peers.contains(&s.peer) && seen.insert(s.peer));
+            c.observation.samples = samples;
+            c.observation.at = now;
+        }
+    }
+
+    pub(crate) async fn observations(&self) -> BTreeMap<Uuid, serde_json::Value> {
+        let all = self.conns.lock().await;
+        all.iter().map(|(id,c)|{
+            let o=&c.observation;
+            let links=o.samples.iter().filter(|s|c.peers.contains(&s.peer)).collect::<Vec<_>>();
+            (*id,serde_json::json!({"at":o.at,"links":links,"pending":o.pending,"completed":o.completed}))
+        }).collect()
+    }
+
+    pub(crate) async fn request_check(&self, id: Uuid) -> Option<Uuid> {
+        let mut all = self.conns.lock().await;
+        let c = all.get_mut(&id)?;
+        let now = crate::util::now();
+        let o = &mut c.observation;
+        if c.content.is_none()
+            || o.pending.is_some_and(|(_, at)| now - at < 90)
+            || o.completed.is_some_and(|(_, at)| now - at < 10)
+        {
+            return None;
+        }
+        let request = Uuid::new_v4();
+        c.tx.try_send(ControllerMsg::Recheck { request }).ok()?;
+        o.pending = Some((request, now));
+        Some(request)
+    }
+
+    pub(crate) async fn expected(&self, id: Uuid, conn: u64, request: Uuid) -> bool {
+        self.conns.lock().await.get(&id).is_some_and(|c| {
+            c.conn_id == conn && c.observation.pending.is_some_and(|(r, _)| r == request)
+        })
+    }
+
+    pub(crate) async fn checked(&self, id: Uuid, conn: u64, request: Uuid) {
+        if let Some(c) = self.conns.lock().await.get_mut(&id).filter(|c| {
+            c.conn_id == conn && c.observation.pending.is_some_and(|(r, _)| r == request)
+        }) {
+            c.observation.pending = None;
+            c.observation.completed = Some((request, crate::util::now()));
+        }
+    }
+
     pub fn new() -> Self {
         // Serials start from the clock so they keep increasing across
         // controller restarts.
@@ -110,6 +183,7 @@ impl Hub {
                 peers: BTreeSet::new(),
                 content: None,
                 expires_at: 0,
+                observation: Observation::default(),
                 told_pending: false,
             },
         );

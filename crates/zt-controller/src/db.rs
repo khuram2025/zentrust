@@ -176,7 +176,7 @@ pub async fn user(db: &PgPool, id: Uuid) -> sqlx::Result<Option<UserRow>> {
 }
 
 /// A rule as stored.
-#[derive(Clone, Debug, sqlx::FromRow, serde::Serialize)]
+#[derive(Clone, Debug, sqlx::FromRow, serde::Serialize, serde::Deserialize)]
 pub struct RuleRow {
     pub id: Uuid,
     pub name: String,

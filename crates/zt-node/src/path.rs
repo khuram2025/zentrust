@@ -172,6 +172,11 @@ impl PathManager {
         }
     }
 
+    /// RTT of the selected trusted direct candidate, after path selection.
+    pub fn selected_rtt(&self) -> Option<Duration> {
+        self.cands.get(&self.best?)?.rtt
+    }
+
     /// Whether `addr` is a known candidate of this peer.
     pub fn knows(&self, addr: &SocketAddr) -> bool {
         self.cands.contains_key(addr)

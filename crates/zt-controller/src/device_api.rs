@@ -766,7 +766,7 @@ async fn record_addr(app: &App, id: Uuid, ip: std::net::IpAddr) -> sqlx::Result<
 async fn session(app: Arc<App>, id: Uuid, remote: std::net::IpAddr, socket: WebSocket) {
     let (mut sink, mut stream) = socket.split();
     let hello = tokio::time::timeout(Duration::from_secs(10), stream.next()).await;
-    let candidates = match hello {
+    let (candidates, modern) = match hello {
         Ok(Some(Ok(Message::Text(t)))) => match serde_json::from_str::<DeviceMsg>(&t) {
             Ok(DeviceMsg::Hello {
                 version,
@@ -783,7 +783,11 @@ async fn session(app: Arc<App>, id: Uuid, remote: std::net::IpAddr, socket: WebS
                 if let Err(e) = record_hello(&app, id, &client_version, &platform, &routes).await {
                     warn!(device = %id, error = %e, "could not record device details");
                 }
-                clean(candidates)
+                (
+                    clean(candidates),
+                    zt_wire::update::compare_versions(&client_version, "0.0.29")
+                        .is_some_and(|o| !o.is_lt()),
+                )
             }
             _ => {
                 let _ = sink.close().await;
@@ -793,6 +797,9 @@ async fn session(app: Arc<App>, id: Uuid, remote: std::net::IpAddr, socket: WebS
         _ => return,
     };
     let (tx, mut rx) = mpsc::channel::<ControllerMsg>(64);
+    if modern {
+        let _ = tx.try_send(ControllerMsg::Observe);
+    }
     let conn = app.hub.register(id, tx, candidates).await;
     db::touch_device(&app.db, id).await;
     let mut ping = tokio::time::interval(Duration::from_secs(25));
@@ -815,6 +822,18 @@ async fn session(app: Arc<App>, id: Uuid, remote: std::net::IpAddr, socket: WebS
                     Some(Ok(Message::Text(t))) => match serde_json::from_str::<DeviceMsg>(&t) {
                         Ok(DeviceMsg::Candidates { candidates }) => {
                             app.hub.update_candidates(id, clean(candidates)).await;
+                        }
+                        Ok(DeviceMsg::Links{samples})=>app.hub.observe(id,conn,samples).await,
+                        Ok(DeviceMsg::Rechecked{request,results})=>{
+                            if app.hub.expected(id,conn,request).await {
+                                let failed:Vec<String>=results.iter().take(64).filter(|r|!r.ok).map(|r|r.name.chars().take(64).collect()).collect();
+                                if record_posture(&app,id,results).await.is_ok(){
+                                    app.hub.checked(id,conn,request).await;
+                                    if let Err(e)=crate::audit::record(&app.db,&crate::audit::Actor::Device(id),"device.rechecked",&id.to_string(),serde_json::json!({"request":request,"failed":failed})).await{
+                                        warn!(error=%e,"could not audit recheck");
+                                    }
+                                }
+                            }
                         }
                         Ok(DeviceMsg::Posture { results }) => {
                             if let Err(e) = record_posture(&app, id, results).await {

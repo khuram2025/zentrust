@@ -1,3 +1,4 @@
+import { DraftPreview } from "./Simulator";
 import { useState } from "react";
 import { api, Day, DAYS, minutesText, PostureCheck, Rule, RuleBody, Window, when } from "../api";
 import { act, Badge, Err, isPending, Page, PendingNote, splitList, useLoad } from "../ui";
@@ -162,6 +163,7 @@ export default function Rules({ canEdit }: { canEdit: boolean }) {
           draft={draft}
           setDraft={setDraft}
           checks={checks.data ?? []}
+          ruleId={editing}
           editing={!!editing}
           onCancel={() => { setDraft(null); setEditing(null); }}
           onSave={() => run(() => (editing ? api.put(`/rules/${editing}`, toBody(draft)) : api.post("/rules", toBody(draft))))}
@@ -209,6 +211,7 @@ function RuleForm(props: {
   draft: Draft;
   setDraft: (d: Draft) => void;
   checks: PostureCheck[];
+  ruleId:string|null;
   editing: boolean;
   onSave: () => void;
   onCancel: () => void;
@@ -331,6 +334,7 @@ function RuleForm(props: {
         <button disabled={!ok}>{props.editing ? "Save rule" : "Add rule"}</button>
         <button type="button" className="ghost" onClick={props.onCancel}>Cancel</button>
       </div>
+      <DraftPreview scenario={{kind:"rule",rule:toBody(d),id:props.ruleId}} disabled={!ok}/>
     </form>
   );
 }

@@ -346,10 +346,12 @@ pub enum Stopped {
 /// Keeps the control channel up, forwarding verified updates to the
 /// runtime, until the device is revoked or the runtime stops. A cached map in
 /// `cache` is applied first if it is still valid.
+#[allow(clippy::too_many_arguments)]
 pub async fn run(
     enr: Enrolment,
     identity: [u8; 32],
     mut candidates: watch::Receiver<Vec<SocketAddr>>,
+    links: watch::Receiver<Vec<zt_wire::control::LinkSample>>,
     out: mpsc::Sender<Update>,
     cache: Option<PathBuf>,
     routes: Vec<Ipv4Net>,
@@ -385,6 +387,7 @@ pub async fn run(
             &enr,
             &identity,
             &mut candidates,
+            &links,
             &out,
             &cache,
             &mut last_serial,
@@ -468,6 +471,7 @@ async fn session(
     enr: &Enrolment,
     identity: &[u8; 32],
     candidates: &mut watch::Receiver<Vec<SocketAddr>>,
+    links: &watch::Receiver<Vec<zt_wire::control::LinkSample>>,
     out: &mpsc::Sender<Update>,
     cache: &Option<PathBuf>,
     last_serial: &mut Option<u64>,
@@ -499,6 +503,10 @@ async fn session(
     // The controller pings every 25 seconds. The deadline moves only when
     // something arrives, so other work in this loop (posture checks, new
     // candidates) cannot keep a dead connection looking alive.
+    let mut observe = false;
+    let mut requested = None;
+    let mut tick = tokio::time::interval(Duration::from_secs(5));
+    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let mut deadline = tokio::time::Instant::now() + CONTROL_IDLE;
     loop {
         tokio::select! {
@@ -542,6 +550,12 @@ async fn session(
                             }
                         }
                     }
+                    ControllerMsg::Observe => {observe=true; continue;}
+                    ControllerMsg::Recheck{request} => {
+                        requested=Some(request);
+                        posture.due=tokio::time::Instant::now();
+                        continue;
+                    }
                     ControllerMsg::Endpoints { peers } => Update::Endpoints(peers),
                     ControllerMsg::Pending => Update::Pending,
                     ControllerMsg::Revoked => {
@@ -556,7 +570,11 @@ async fn session(
                     return Ok(Stopped::RuntimeGone);
                 }
             }
-            _ = tokio::time::sleep_until(posture.due), if !posture.checks.is_empty() => {
+            _ = tick.tick(), if observe => {
+                let msg=DeviceMsg::Links{samples:links.borrow().clone()};
+                sink.send(Message::Text(serde_json::to_string(&msg)?.into())).await?;
+            }
+            _ = tokio::time::sleep_until(posture.due), if !posture.checks.is_empty() || requested.is_some() => {
                 let checks = posture.checks.clone();
                 let results = tokio::task::spawn_blocking(move || crate::posture::run_all(&checks))
                     .await
@@ -567,8 +585,13 @@ async fn session(
                 } else {
                     warn!(?failed, "posture checks fail");
                 }
-                posture.due = tokio::time::Instant::now() + posture.interval;
-                let msg = DeviceMsg::Posture { results };
+                // Recover promptly after a local fix without granting access until a pass.
+                let delay=if failed.is_empty() {posture.interval} else {posture.interval.min(Duration::from_secs(60))};
+                posture.due=tokio::time::Instant::now()+delay;
+                let msg=match requested.take(){
+                    Some(request)=>DeviceMsg::Rechecked{request,results},
+                    None=>DeviceMsg::Posture{results},
+                };
                 sink.send(Message::Text(serde_json::to_string(&msg)?.into())).await?;
             }
             changed = candidates.changed() => {
