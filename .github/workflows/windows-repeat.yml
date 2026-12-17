@@ -17,7 +17,7 @@ jobs:
     name: build the MSI and the test once
     runs-on: windows-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           persist-credentials: false
       - run: rustup show active-toolchain || rustup toolchain install
