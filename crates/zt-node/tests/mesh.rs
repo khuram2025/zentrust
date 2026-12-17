@@ -296,9 +296,20 @@ async fn relay_switches_when_only_the_other_edge_responds() {
     wait_path(&a, "right", "relay").await;
     eventually("primary delivers", async || reaches_node(&a, &mut b).await).await;
     assert_eq!(a.h.status.borrow().relay_selected, Some(primary));
+    let second_task = tokio::spawn(zt_edge::serve_udp(second, verifier));
+    // Both relays are live. A redundant datagram must arrive only once.
+    sleep(Duration::from_secs(5)).await;
+    assert!(reaches_node(&a, &mut b).await);
+    assert!(
+        timeout(Duration::from_millis(250), b.h.to_os.recv())
+            .await
+            .is_err()
+    );
     first_task.abort();
     let _ = first_task.await;
-    let second_task = tokio::spawn(zt_edge::serve_udp(second, verifier));
+    // No retry loop or wait for probes before sending the next packet.
+    assert!(reaches_node(&a, &mut b).await);
+    assert!(reaches_node(&b, &mut a).await);
     eventually("both use the responding relay", async || {
         [&a, &b]
             .iter()

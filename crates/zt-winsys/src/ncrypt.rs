@@ -79,6 +79,10 @@ impl Drop for RsaKey {
 impl RsaKey {
     /// Opens the machine key `name`, creating it if it does not exist.
     pub fn open_or_create(provider: Provider, name: &str) -> Result<Self, Error> {
+        Self::open_with_flags(provider, name, NCRYPT_MACHINE_KEY_FLAG | NCRYPT_SILENT_FLAG)
+    }
+
+    fn open_with_flags(provider: Provider, name: &str, flags: u32) -> Result<Self, Error> {
         let pname = match provider {
             Provider::Tpm => MS_PLATFORM_CRYPTO_PROVIDER,
             Provider::Software => MS_KEY_STORAGE_PROVIDER,
@@ -90,7 +94,6 @@ impl RsaKey {
         let prov = Prov(ph);
         let wname = wide(name);
         let mut kh: NCRYPT_KEY_HANDLE = 0;
-        let flags = NCRYPT_MACHINE_KEY_FLAG | NCRYPT_SILENT_FLAG;
         // SAFETY: valid provider handle, out pointer and NUL-terminated name that outlive the call.
         let hr = unsafe { NCryptOpenKey(prov.0, &mut kh, wname.as_ptr(), 0, flags) };
         if hr == 0 {
@@ -225,11 +228,22 @@ mod tests {
     #[test]
     fn software_key_round_trip() {
         let name = format!("ZenTrust test {}", std::process::id());
-        let k = RsaKey::open_or_create(Provider::Software, &name).unwrap();
+        // Local non-admin runs can explicitly select a per-user test key.
+        // CI and elevated lab runs exercise the production machine-key path.
+        let open = || {
+            if std::env::var_os("CI").is_none()
+                && std::env::var("ZT_TEST_USER_KEY").as_deref() == Ok("1")
+            {
+                RsaKey::open_with_flags(Provider::Software, &name, NCRYPT_SILENT_FLAG)
+            } else {
+                RsaKey::open_or_create(Provider::Software, &name)
+            }
+        };
+        let k = open().unwrap();
         let ct = k.encrypt(&[7u8; 32]).unwrap();
         assert_eq!(ct.len(), 256);
         drop(k);
-        let k = RsaKey::open_or_create(Provider::Software, &name).unwrap();
+        let k = open().unwrap();
         assert_eq!(k.decrypt(&ct).unwrap(), vec![7u8; 32]);
         let mut bad = ct.clone();
         bad[10] ^= 1;

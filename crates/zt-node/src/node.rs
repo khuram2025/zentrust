@@ -46,6 +46,8 @@ use zt_wire::{Datagram, Key32, classify, frame_kind, relay};
 pub const OVERLAY_MTU: u16 = 1280;
 const TICK: Duration = Duration::from_millis(200);
 const STUN_EVERY: Duration = Duration::from_secs(10);
+// Keep a warm second path when the signed map supplies multiple relays.
+const MULTI_EDGE_PROBE: Duration = Duration::from_secs(2);
 const RELAY_REGISTER_EVERY: Duration = Duration::from_secs(10);
 const STATUS_EVERY: Duration = Duration::from_secs(1);
 /// How often the node looks for changed local interface addresses (a new
@@ -554,7 +556,7 @@ impl Runtime {
                         self.check_local_addresses();
                     }
                     if let Some(edge) = self.edge() {
-                        if self.stun_soon || now.duration_since(last_stun) >= STUN_EVERY {
+                        if self.stun_soon || now.duration_since(last_stun) >= self.probe_interval() {
                             self.stun_soon = false;
                             last_stun = now;
                             let edges=self.edges();
@@ -572,7 +574,8 @@ impl Runtime {
                             }
                         }
                         // UDP to the edge silent: ask for the stream relay
-                        let silent = now.duration_since(self.udp_heard) >= UDP_SILENT;
+                        let timeout = UDP_SILENT.min(self.probe_interval() * 3);
+                        let silent = now.duration_since(self.udp_heard) >= timeout;
                         if *self.want_stream.borrow() != silent {
                             info!(udp_blocked = silent, "relay transport {}", if silent { "tcp" } else { "udp" });
                             self.want_stream.send_replace(silent);
@@ -644,21 +647,51 @@ impl Runtime {
             .as_ref()
             .is_some_and(|m| m.edges.iter().take(16).any(|e| *e == addr))
     }
+    fn probe_interval(&self) -> Duration {
+        if self.map.as_ref().is_some_and(|m| m.edges.len() > 1) {
+            MULTI_EDGE_PROBE
+        } else {
+            STUN_EVERY
+        }
+    }
+
+    fn fresh_rtt(&self, addr: &SocketAddr, now: Instant) -> Option<Duration> {
+        let (at, rtt) = self.replies.get(addr)?;
+        let max_age = self.probe_interval() + Duration::from_secs(2);
+        (now.saturating_duration_since(*at) < max_age).then_some(*rtt)
+    }
+
     fn edge(&self) -> Option<SocketAddr> {
         let now = Instant::now();
         let edges = &self.map.as_ref()?.edges;
         edges
             .iter()
             .take(16)
-            .min_by_key(|e| {
-                self.replies
-                    .get(e)
-                    .filter(|(at, _)| {
-                        now.saturating_duration_since(*at) < STUN_EVERY + Duration::from_secs(4)
-                    })
-                    .map_or(Duration::MAX, |(_, rtt)| *rtt)
-            })
+            .min_by_key(|e| self.fresh_rtt(e, now).unwrap_or(Duration::MAX))
             .copied()
+    }
+
+    // A relay can respond to STUN but be unable to deliver to this peer.
+    // Mirror one sealed frame to at most one other live, signed candidate.
+    // WireGuard's replay window admits one copy. No extra direct traffic,
+    // stream frames, or relay registrations are sent through this path.
+    async fn forward_relay(&mut self, frame: &[u8], primary: SocketAddr) {
+        self.send_relay(frame, primary).await;
+        if self.stream_tx.is_some() {
+            return;
+        }
+        let now = Instant::now();
+        let standby = self.map.as_ref().and_then(|m| {
+            m.edges
+                .iter()
+                .take(16)
+                .filter(|&&e| e != primary)
+                .filter_map(|e| self.fresh_rtt(e, now).map(|rtt| (rtt, *e)))
+                .min()
+        });
+        if let Some((_, addr)) = standby {
+            self.send_raw(frame, addr).await;
+        }
     }
 
     async fn send_stun(&mut self, edge: SocketAddr) {
@@ -680,7 +713,7 @@ impl Runtime {
             Path::Relay => {
                 if let Some(edge) = self.edge() {
                     let frame = relay::encode_forward(key, pkt.as_ref());
-                    self.send_relay(&frame, edge).await
+                    self.forward_relay(&frame, edge).await
                 }
             }
         }
@@ -701,13 +734,15 @@ impl Runtime {
                     && tx == expected
                 {
                     self.probes.remove(&from);
+                    if self.fresh_rtt(&from, now).is_none() {
+                        self.register_soon = true;
+                    }
                     self.replies
                         .insert(from, (now, now.saturating_duration_since(sent)));
                     self.udp_heard = now;
                     if self.edge() != Some(from) {
                         return;
                     }
-                    self.udp_heard = now;
                     if self.reflexive != Some(mapped) {
                         info!(%mapped, "reflexive address");
                         self.reflexive = Some(mapped);
@@ -813,7 +848,7 @@ impl Runtime {
             Path::Direct(addr) => self.send_raw(&sealed, addr).await,
             Path::Relay => {
                 if let Some(edge) = self.edge() {
-                    self.send_relay(&relay::encode_forward(key, &sealed), edge)
+                    self.forward_relay(&relay::encode_forward(key, &sealed), edge)
                         .await;
                 }
             }
