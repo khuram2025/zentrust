@@ -388,9 +388,14 @@ def enrol():
         A.OVERLAY[n] = status(n)["overlay_ip"]
     for d in api.ok("GET", "/api/devices"):
         A.DEV_ID[d["name"].removeprefix("mesh-")] = d["id"]
+    # written once: rewriting it while the first server still reads it
+    # left l1 with an empty program (no listener) in one run
+    wsl("cat >/tmp/server.py", SERVER.encode())
     for n in L_IP:
-        wsl("cat >/tmp/server.py", SERVER.encode())
         spawn(f"server-{n}", f"exec ip netns exec {n} python3 /tmp/server.py\n")
+    for n in L_IP:
+        A.wait(f"{n} listens on {OPEN_PORT} and {SHUT_PORT}", lambda n=n: all(
+            f":{p} " in wsl(f"ip netns exec {n} ss -Hltn 'sport = :{p}'", check=False).stdout + " " for p in (OPEN_PORT, SHUT_PORT)), 15, 0.5)
     ctx["server"] = subprocess.Popen([sys.executable, "-c", SERVER])
 
 
