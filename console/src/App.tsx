@@ -5,6 +5,7 @@ import Login from "./pages/Login";
 import Onboarding from "./pages/Onboarding";
 import Overview from "./pages/Overview";
 import Networks from "./pages/Networks";
+import Matrix from "./pages/Matrix";
 import Devices from "./pages/Devices";
 import Users from "./pages/Users";
 import Rules from "./pages/Rules";
@@ -22,6 +23,7 @@ import NetworkLock from "./pages/NetworkLock";
 import Changes from "./pages/Changes";
 
 type PageId =
+  | "matrix"
   | "overview"
   | "networks"
   | "devices"
@@ -41,19 +43,20 @@ type PageId =
   | "account";
 
 const PAGES: { id: PageId; path: string; label: string; admin: boolean }[] = [
-  { id: "overview", path: "/overview", label: "Overview", admin: true },
+  { id: "overview", path: "/overview", label: "Security dashboard", admin: true },
+  { id: "matrix", path: "/firewall", label: "Firewall matrix", admin: true },
   { id: "networks", path: "/networks", label: "Networks", admin: true },
   { id: "devices", path: "/devices", label: "Devices", admin: true },
   { id: "users", path: "/users", label: "Users and groups", admin: true },
   { id: "rules", path: "/access-rules", label: "Access rules", admin: true },
-  { id: "posture", path: "/device-health", label: "Device health", admin: true },
+  { id: "posture", path: "/device-health", label: "Health policies", admin: true },
   { id: "requests", path: "/access-requests", label: "Access requests", admin: true },
   { id: "changes", path: "/pending-changes", label: "Pending changes", admin: true },
   { id: "keys", path: "/setup-keys", label: "Setup keys", admin: true },
   { id: "updates", path: "/client-updates", label: "Client updates", admin: true },
   { id: "lock", path: "/network-lock", label: "Network lock", admin: true },
   { id: "tokens", path: "/api-tokens", label: "API tokens", admin: true },
-  { id: "audit", path: "/audit-trail", label: "Audit trail", admin: true },
+  { id: "audit", path: "/audit-trail", label: "Activity logs", admin: true },
   { id: "settings", path: "/settings", label: "Settings", admin: true },
   { id: "mine", path: "/my-devices", label: "My devices", admin: false },
   { id: "access", path: "/request-access", label: "Request access", admin: false },
@@ -172,6 +175,7 @@ function Console({ me, logout }: { me: Me; logout: () => void }) {
           </p>
         )}
         {page === "overview" && <Overview />}
+        {page === "matrix" && <Matrix canEdit={can(me,"rules")} />}
         {page === "networks" && <Networks canEdit={can(me, "groups")} canRule={can(me, "rules")} />}
         {page === "devices" && <Devices canRule={can(me, "rules")} canEdit={can(me, "devices")} canTag={can(me, "keys")} />}
         {page === "users" && <Users me={me} />}

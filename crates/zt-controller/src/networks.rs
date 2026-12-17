@@ -162,6 +162,17 @@ async fn remove(
             "Remove this network from its access rules first.",
         ));
     }
+    if sqlx::query_scalar::<_, bool>(
+        "SELECT EXISTS(SELECT 1 FROM posture_checks WHERE network_id=$1)",
+    )
+    .bind(&id)
+    .fetch_one(&mut *tx)
+    .await?
+    {
+        return Err(ApiError::conflict(
+            "Remove the network health checks first.",
+        ));
+    }
     if sqlx::query("DELETE FROM mesh_networks WHERE id=$1")
         .bind(&id)
         .execute(&mut *tx)

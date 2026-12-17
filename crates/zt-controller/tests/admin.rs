@@ -1211,6 +1211,27 @@ async fn health_the_controller_judges_itself() {
     let broad = json!({"name":"too-wide","src":["*"],"dst":["*"],"ports":["tcp:443"],"require_posture":["single"]});
     assert_eq!(owner.post("/api/rules", broad).await.0, 400);
     assert_eq!(owner.call("DELETE", path, None, true).await.0, 204);
+    let (code, snapshot) = owner.get("/api/security").await;
+    assert_eq!(code, 200);
+    assert!(
+        snapshot["devices"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|d| d["id"] == json!(laptop))
+    );
+    let (code, rows) = owner
+        .get("/api/audit?category=posture&search=single&since=0")
+        .await;
+    assert_eq!(code, 200);
+    let selected = rows.as_array().unwrap();
+    assert!(!selected.is_empty());
+    assert!(
+        selected
+            .iter()
+            .all(|e| e["target"] == "single"
+                && e["action"].as_str().unwrap().starts_with("posture."))
+    );
     let judge = || {
         let db = pool.clone();
         async move {

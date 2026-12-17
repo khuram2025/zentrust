@@ -48,7 +48,15 @@ pub fn platform_of(os: &str) -> &'static str {
     }
 }
 
-pub(crate) fn applies(check: &PostureRow, dev: &DeviceRow) -> bool {
+pub(crate) fn applies(snap: &Snapshot, check: &PostureRow, dev: &DeviceRow) -> bool {
+    check.network_id.as_ref().is_none_or(|id| {
+        snap.networks
+            .get(&dev.id)
+            .is_some_and(|m| m.contains_key(id))
+    }) && matches_platform(check, dev)
+}
+
+pub(crate) fn matches_platform(check: &PostureRow, dev: &DeviceRow) -> bool {
     check.device_id.is_none_or(|id| id == dev.id)
         && (check.platforms.is_empty() || check.platforms.iter().any(|p| p == platform_of(&dev.os)))
 }
@@ -72,7 +80,7 @@ pub fn client_runs(dev: &DeviceRow, kind: &CheckKind) -> bool {
 pub fn checks_for(snap: &Snapshot, dev: &DeviceRow) -> Vec<PostureCheck> {
     snap.posture
         .iter()
-        .filter(|c| applies(c, dev))
+        .filter(|c| applies(snap, c, dev))
         .filter_map(|c| {
             Some(PostureCheck {
                 name: c.name.clone(),
@@ -118,7 +126,7 @@ pub fn cannot_run(c: &PostureRow, dev: &DeviceRow) -> Option<String> {
 pub fn server_results(snap: &Snapshot, dev: &DeviceRow, now: i64) -> Vec<PostureResult> {
     snap.posture
         .iter()
-        .filter(|c| applies(c, dev))
+        .filter(|c| applies(snap, c, dev))
         .filter_map(|c| {
             let (ok, detail) =
                 ServerCheck::parse(&c.spec)?.judge(dev, snap.signals.get(&dev.id), now);
@@ -143,8 +151,8 @@ fn posture_of(
     let mut ok = BTreeSet::new();
     let mut failing_required = Vec::new();
     for c in &snap.posture {
-        if !applies(c, dev) {
-            if c.device_id.is_none() {
+        if !applies(snap, c, dev) {
+            if c.device_id.is_none() && c.network_id.is_none() {
                 ok.insert(c.name.clone());
             }
             continue;
@@ -484,6 +492,7 @@ mod tests {
 
     fn check(name: &str, spec: serde_json::Value, platforms: &[&str]) -> PostureRow {
         PostureRow {
+            network_id: None,
             device_id: None,
             name: name.into(),
             description: String::new(),
@@ -504,6 +513,24 @@ mod tests {
         dev.id = uuid::Uuid::new_v4();
         assert!(checks_for(&snap, &dev).is_empty());
         assert_eq!(posture_of(&snap, &dev, 300, 1000), Default::default());
+    }
+
+    #[test]
+    fn network_check_tracks_approved_members_only() {
+        let dev = device("windows x86_64", "0.0.28", serde_json::json!([]));
+        let mut c = check("av", serde_json::json!({"kind":"defender"}), &["windows"]);
+        c.network_id = Some("network".into());
+        let mut snap = snapshot(&dev, vec![c]);
+        assert!(checks_for(&snap, &dev).is_empty());
+        assert_eq!(posture_of(&snap, &dev, 3600, 1000), Default::default());
+        snap.networks
+            .entry(dev.id)
+            .or_default()
+            .insert("network".into(), "Test".into());
+        assert_eq!(checks_for(&snap, &dev).len(), 1);
+        assert_eq!(posture_of(&snap, &dev, 3600, 1000).1.len(), 1);
+        snap.networks.clear();
+        assert!(checks_for(&snap, &dev).is_empty());
     }
 
     #[test]

@@ -34,6 +34,7 @@ pub mod ratelimit;
 pub mod saml;
 pub mod schedule;
 pub mod scim;
+mod security;
 pub mod server;
 pub mod siem;
 pub mod signals;

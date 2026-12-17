@@ -370,5 +370,10 @@ pub async fn recompute(app: &App) -> anyhow::Result<Option<i64>> {
     for id in gone {
         conns.remove(&id);
     }
+    drop(conns);
+    // Logging must never hold the connection lock or delay map delivery.
+    if let Err(e) = crate::security::record(&app.db, &snap, &views, &inputs.quarantine).await {
+        warn!(error=%e,"could not record access changes");
+    }
     Ok(inputs.next_change)
 }

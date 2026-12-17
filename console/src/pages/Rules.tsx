@@ -123,8 +123,13 @@ export default function Rules({ canEdit }: { canEdit: boolean }) {
   const [err, setErr] = useState<string | null>(null);
   const [draft, setDraft] = useState<Draft | null>(() => {
     const params = new URLSearchParams(location.search);
+    const from = params.get("from"), to = params.get("to");
+    const valid = /^(network:[0-9a-f]{16}|device:[0-9a-f-]{36})$/;
+    if (canEdit && from && to && valid.test(from) && valid.test(to)) return {...empty,src:from,dst:to};
     const device = params.get("device");
     const check = params.get("check");
+    const group = params.get("network");
+    if(canEdit && group && /^[a-f0-9]{16}$/.test(group) && check && /^[a-zA-Z0-9._-]{1,64}$/.test(check)) return {...empty,src:"network:"+group,posture:[check]};
     if (canEdit && device && /^[0-9a-f-]{36}$/.test(device) && check && /^[a-zA-Z0-9._-]{1,64}$/.test(check)) {
       return {...empty, src: "device:" + device, posture: [check]};
     }
@@ -275,14 +280,14 @@ function RuleForm(props: {
           {checks.length > 0 && (
             <div className="row wrap">
               <span className="muted">Source device must pass:</span>
-              {checks.filter(c => !c.device_id || d.src.trim() === "device:" + c.device_id || d.posture.includes(c.name)).map((c) => (
+              {checks.filter(c => (!c.device_id && !c.network_id) || (c.device_id && d.src.trim() === "device:" + c.device_id) || (c.network_id && d.src.trim() === "network:" + c.network_id) || d.posture.includes(c.name)).map((c) => (
                 <label key={c.name} className="check">
                   <input
                     type="checkbox"
                     checked={d.posture.includes(c.name)}
                     onChange={(e) => set({ posture: e.target.checked ? [...d.posture, c.name] : d.posture.filter((x) => x !== c.name) })}
                   />{" "}
-                  {c.name}{c.device_id && " (device " + c.device_id.slice(0,8) + " only)"}
+                  {c.name}{c.network_id && " (network " + c.network_id + ")"}{c.device_id && " (device " + c.device_id.slice(0,8) + " only)"}
                 </label>
               ))}
             </div>

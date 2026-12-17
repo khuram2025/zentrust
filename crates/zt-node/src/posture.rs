@@ -175,6 +175,7 @@ fn run(kind: &CheckKind) -> (bool, String) {
             software_check(inventory().as_ref(), name, min.as_deref())
         }
         CheckKind::Firewall => firewall(),
+        CheckKind::Defender => defender(),
         CheckKind::DiskEncryption => disk_encryption(),
         CheckKind::Process { names } => process(names),
         CheckKind::File { path, sha256 } => file(path, sha256.as_deref()),
@@ -507,6 +508,26 @@ fn file(path: &str, sha256: Option<&str>) -> (bool, String) {
             }
         }
         Err(e) => (false, format!("cannot read {path}: {e}")),
+    }
+}
+
+fn defender() -> (bool, String) {
+    if !cfg!(windows) {
+        return (false, "Requires Windows".into());
+    }
+    let status = powershell(
+        "$ErrorActionPreference='Stop'; $m=Get-MpComputerStatus; if ($m.AMServiceEnabled -and $m.AntivirusEnabled -and $m.RealTimeProtectionEnabled) {'active'} else {'inactive'}",
+    );
+    match status.as_deref() {
+        Some("active") => (
+            true,
+            "Defender antivirus and real-time protection active".into(),
+        ),
+        Some("inactive") => (
+            false,
+            "Defender service, antivirus or real-time protection off".into(),
+        ),
+        _ => (false, "Defender status unavailable".into()),
     }
 }
 

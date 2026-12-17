@@ -128,7 +128,8 @@ function Detail({id, canEdit, canRule}: Permissions & {id: string}) {
         })}</tbody>
       </table> : <p className="muted">No devices or pending requests.</p>}
       <div className="network-heading"><h2>Network access</h2>
-        {canRule && <a href={"/access-rules?network=" + id}>Create a network rule</a>}
+        <a href={"/firewall?src=network:"+id+"&dst=network:"+id}>View firewall matrix</a>{" · "}
+        {canRule && <><a href={"/device-health?network="+id}>Network health policies</a>{" · "}<a href={"/access-rules?network=" + id}>Create a network rule</a></>}
       </div>
       <p>Use <code>{selector}</code> in a rule. To reach a subnet, approve its gateway route under <a href="/devices">Devices</a> and use the subnet CIDR as the destination. Open a device to check its effective access.</p>
       {related?.length ? <table><thead><tr><th>Rule</th><th>From</th><th>To</th><th>Ports</th><th>Health checks</th></tr></thead>

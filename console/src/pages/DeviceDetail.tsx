@@ -13,6 +13,7 @@ interface Grant {
 interface Health {
   name: string;
   scoped: boolean;
+  network_id?: string;
   source: string;
   required: boolean;
   ok: boolean | null;
@@ -443,10 +444,10 @@ export default function DeviceDetail(props: DeviceProps & {canRule: boolean; err
             {win && <button className="link" onClick={() => navigate("software")}>Check installed software</button>}</div>}
           {!checks.length && <p>No applicable checks reported.</p>}
           {checks.map(c => <div className="dd-health" key={c.name}>
-            <div><strong>{c.name}</strong><div className="muted">{c.source} · {c.scoped ? "This device" : "Shared"}{c.required && " · Required"}</div></div>
+            <div><strong>{c.name}</strong><div className="muted">{c.source} · {c.scoped ? "This device" : c.network_id ? (access.data?.networks?.[c.network_id] || "Network") : "Shared"}{c.required && " · Required"}</div></div>
             <div><Badge kind={c.ok == null ? "pending" : c.ok ? "approved" : "revoked"}>{c.ok == null ? "Awaiting report" : c.ok ? "Passed" : "Failed"}</Badge>
               <div>{c.detail}</div></div>
-            {editable && <a href={"/access-rules?device=" + d.id + "&check=" + encodeURIComponent(c.name)}>Create access rule</a>}
+            {editable && <a href={"/access-rules?" + (c.network_id ? "network="+c.network_id : "device="+d.id) + "&check=" + encodeURIComponent(c.name)}>Create access rule</a>}
           </div>)}
           <Signals d={d}/>
         </div>}

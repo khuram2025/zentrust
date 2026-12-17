@@ -1405,6 +1405,9 @@ async fn overview(State(app): State<Arc<App>>, s: Session) -> ApiResult<Json<ser
 
 #[derive(Deserialize)]
 struct AuditQuery {
+    search: Option<String>,
+    category: Option<String>,
+    since: Option<i64>,
     before: Option<i64>,
     limit: Option<i64>,
 }
@@ -1416,10 +1419,14 @@ async fn list_audit(
 ) -> ApiResult<Json<serde_json::Value>> {
     s.require(Perm::View)?;
     let rows: Vec<(i64, i64, String, String, String, serde_json::Value)> = sqlx::query_as(
-        "SELECT seq, at, actor, action, target, detail FROM audit_log WHERE seq < $1 ORDER BY seq DESC LIMIT $2",
+        "SELECT seq, at, actor, action, target, detail FROM audit_log WHERE seq < $1
+           AND ($3 = '' OR strpos(lower(concat_ws(' ',actor,action,target,detail::text)),lower($3::text))>0)
+           AND ($4 = '' OR split_part(action,'.',1) = ANY(string_to_array($4,',')))
+           AND at >= $5 ORDER BY seq DESC LIMIT $2",
     )
     .bind(q.before.unwrap_or(i64::MAX))
     .bind(q.limit.unwrap_or(100).clamp(1, 500))
+    .bind(q.search.unwrap_or_default()).bind(q.category.unwrap_or_default()).bind(q.since.unwrap_or(0))
     .fetch_all(&app.db)
     .await?;
     Ok(Json(json!(rows

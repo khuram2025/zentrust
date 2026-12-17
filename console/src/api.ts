@@ -193,6 +193,7 @@ export type CheckSpec =
   | { kind: "software"; name: string; min?: string | null }
   | { kind: "client_version"; min: string }
   | { kind: "os_version"; min_windows_build?: number | null; min_linux_kernel?: string | null; min_macos?: string | null }
+  | { kind: "defender" }
   | { kind: "firewall" }
   | { kind: "disk_encryption" }
   | { kind: "process"; names: string[] }
@@ -208,6 +209,7 @@ export type CheckSpec =
   | { kind: "external"; attribute: string; max_age_minutes?: number | null };
 
 export interface PostureCheck {
+  network_id?: string;
   device_id?: string;
   name: string;
   description: string;

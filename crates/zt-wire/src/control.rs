@@ -112,6 +112,8 @@ pub enum CheckKind {
     },
     /// The host firewall is on.
     Firewall,
+    /// Microsoft Defender antivirus and real-time protection are active.
+    Defender,
     /// The system disk is encrypted (BitLocker, LUKS, FileVault).
     DiskEncryption,
     /// At least one of these processes runs (an EDR agent, for example).
@@ -210,6 +212,7 @@ impl CheckKind {
     /// their maps and counts it as failed.
     pub fn min_client_version(&self) -> &'static str {
         match self {
+            CheckKind::Defender => "0.0.28",
             CheckKind::Software { .. } => "0.0.23",
             CheckKind::ClientVersion { .. }
             | CheckKind::OsVersion { .. }
@@ -234,6 +237,7 @@ impl CheckKind {
             CheckKind::ClientVersion { .. } => "client_version",
             CheckKind::OsVersion { .. } => "os_version",
             CheckKind::Firewall => "firewall",
+            CheckKind::Defender => "defender",
             CheckKind::DiskEncryption => "disk_encryption",
             CheckKind::Process { .. } => "process",
             CheckKind::File { .. } => "file",

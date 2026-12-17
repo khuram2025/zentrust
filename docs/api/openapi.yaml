@@ -1110,12 +1110,22 @@ paths:
       parameters: [{ $ref: "#/components/parameters/Id" }]
       responses:
         "204": { description: Revoked }
+  /api/security:
+    get:
+      tags: [Audit and settings]
+      summary: Current device health and directional mesh permissions
+      x-zentrust-permission: view
+      responses:
+        "200": { description: Snapshot of devices, applicable checks, memberships and compiled peer grants }
   /api/audit:
     get:
       tags: [Audit and settings]
       summary: Audit trail, newest first
       x-zentrust-permission: view
       parameters:
+        - { name: search, in: query, schema: { type: string } }
+        - { name: category, in: query, schema: { type: string }, description: Comma-separated action prefixes }
+        - { name: since, in: query, schema: { type: integer }, description: Earliest Unix time }
         - { name: before, in: query, schema: { type: integer }, description: Entries with a sequence number below this }
         - { name: limit, in: query, schema: { type: integer, maximum: 500 } }
       responses:
@@ -1348,6 +1358,7 @@ components:
       type: object
       required: [name, spec]
       properties:
+        network_id: { type: string, description: Immutable approved network membership scope. Mutually exclusive with device_id. Required checks quarantine the entire failing device. }
         device_id: { type: string, format: uuid, description: Optional immutable target. Only that device may satisfy this check. Rules requiring it must use that device as the sole source. }
         name: { type: string }
         description: { type: string }
@@ -1363,6 +1374,7 @@ components:
                 min_windows_build: { type: integer }
                 min_linux_kernel: { type: string }
                 min_macos: { type: string }
+            - { type: object, required: [kind], properties: { kind: { const: defender } } }
             - { type: object, required: [kind], properties: { kind: { const: firewall } } }
             - { type: object, required: [kind], properties: { kind: { const: disk_encryption } } }
             - { type: object, required: [kind, names], properties: { kind: { const: process }, names: { type: array, items: { type: string } } } }

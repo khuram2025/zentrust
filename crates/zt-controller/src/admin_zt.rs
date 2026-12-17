@@ -29,6 +29,7 @@ pub fn routes() -> Router<Arc<App>> {
     Router::new()
         .route("/rules", get(list_rules).post(create_rule))
         .route("/rules/{id}", put(update_rule).delete(delete_rule))
+        .route("/security", get(crate::security::snapshot))
         .route("/devices/{id}/access", get(device_access))
         .route("/devices/{id}/quarantine", post(quarantine))
         .route("/devices/{id}/release", post(release))
@@ -323,6 +324,13 @@ pub(crate) async fn check_rule(db: &sqlx::PgPool, r: &mut RuleBody) -> ApiResult
                 .iter()
                 .find(|c| &c.name == name)
                 .ok_or_else(|| ApiError::bad(format!("no posture check named {name:?}")))?;
+            if let Some(net) = &check.network_id
+                && r.src != [format!("network:{net}")]
+            {
+                return Err(ApiError::bad(format!(
+                    "use only network:{net} as source for {name}"
+                )));
+            }
             if let Some(id) = check.device_id
                 && r.src != [format!("device:{id}")]
             {
@@ -500,7 +508,7 @@ pub(crate) async fn rule_body(app: &App, id: Uuid) -> ApiResult<Option<RuleBody>
 /// A posture check as stored, if it exists.
 pub(crate) async fn check_row(pool: &sqlx::PgPool, name: &str) -> ApiResult<Option<PostureRow>> {
     Ok(sqlx::query_as(
-        "SELECT name, description, platforms, spec, required, device_id FROM posture_checks WHERE name = $1",
+        "SELECT name, description, platforms, spec, required, device_id, network_id FROM posture_checks WHERE name = $1",
     )
     .bind(name)
     .fetch_optional(pool)
@@ -517,17 +525,32 @@ pub(crate) async fn validate_check_update(
     if c.device_id.is_some() && c.device_id != current.device_id {
         return Err(ApiError::bad("cannot retarget a health check"));
     }
+    if c.network_id.is_some() && c.network_id != current.network_id {
+        return Err(ApiError::bad("cannot retarget a network check"));
+    }
+    c.network_id = current.network_id;
     c.device_id = current.device_id;
     validate_posture(pool, c).await
 }
 
 pub(crate) async fn validate_posture(pool: &sqlx::PgPool, check: &PostureRow) -> ApiResult<()> {
     check_posture(check)?;
+    if let Some(net) = &check.network_id
+        && (check.device_id.is_some()
+            || !sqlx::query_scalar::<_, bool>(
+                "SELECT EXISTS(SELECT 1 FROM mesh_networks WHERE id=$1)",
+            )
+            .bind(net)
+            .fetch_one(pool)
+            .await?)
+    {
+        return Err(ApiError::bad("choose one valid network or one device"));
+    }
     if let Some(id) = check.device_id {
         let target = db::device(pool, id)
             .await?
             .ok_or_else(ApiError::not_found)?;
-        if !policy::applies(check, &target) {
+        if !policy::matches_platform(check, &target) {
             return Err(ApiError::bad(
                 "check platform must match the selected device",
             ));
@@ -596,13 +619,13 @@ pub(crate) async fn persist_policy(db: &sqlx::PgPool, actor: &Actor, c: &Change)
             audit::record(db, actor, "rule.delete", &id.to_string(), json!({})).await?;
         }
         Change::CheckCreate { check: c } => {
-            sqlx::query("INSERT INTO posture_checks (name, description, platforms, spec, required, created_at, device_id) VALUES ($1, $2, $3, $4, $5, $6, $7)")
+            sqlx::query("INSERT INTO posture_checks (name, description, platforms, spec, required, created_at, device_id, network_id) VALUES ($1, $2, $3, $4, $5, $6, $7, $8)")
                 .bind(&c.name)
                 .bind(&c.description)
                 .bind(&c.platforms)
                 .bind(&c.spec)
                 .bind(c.required)
-                .bind(now()).bind(c.device_id)
+                .bind(now()).bind(c.device_id).bind(&c.network_id)
                 .execute(db)
                 .await?;
             audit::record(
@@ -615,13 +638,13 @@ pub(crate) async fn persist_policy(db: &sqlx::PgPool, actor: &Actor, c: &Change)
             .await?;
         }
         Change::CheckUpdate { check: c } => {
-            let n = sqlx::query("UPDATE posture_checks SET description = $2, platforms = $3, spec = $4, required = $5 WHERE name = $1 AND device_id IS NOT DISTINCT FROM $6")
+            let n = sqlx::query("UPDATE posture_checks SET description = $2, platforms = $3, spec = $4, required = $5 WHERE name = $1 AND device_id IS NOT DISTINCT FROM $6 AND network_id IS NOT DISTINCT FROM $7")
                 .bind(&c.name)
                 .bind(&c.description)
                 .bind(&c.platforms)
                 .bind(&c.spec)
                 .bind(c.required)
-                .bind(c.device_id)
+                .bind(c.device_id).bind(&c.network_id)
                 .execute(db)
                 .await?
                 .rows_affected();
@@ -686,17 +709,7 @@ async fn device_access(
         "networks": snap.networks.get(&id),
         "health": snap.devices.get(&id).map(|d| {
             let t = now();
-            let client = policy::fresh_results(d,settings.posture_interval_secs,t);
-            let server = policy::server_results(&snap,d,t);
-            snap.posture.iter().filter(|c| policy::applies(c,d)).map(|c| {
-                let remote = server.iter().find(|r| r.name == c.name);
-                let result = remote.or_else(|| client.iter().find(|r| r.name == c.name));
-                let why = policy::cannot_run(c,d);
-                json!({"name":c.name,"required":c.required,"scoped":c.device_id.is_some(),
-                    "source": if remote.is_some() { "Controller" } else { "Agent" },
-                    "ok": if why.is_some() { Some(false) } else { result.map(|r| r.ok) },
-                    "detail":why.as_deref().or_else(||result.map(|r| r.detail.as_str()))})
-            }).collect::<Vec<_>>()
+            crate::security::health(&snap,d,settings.posture_interval_secs,t)
         }),
         "posture_checks": snap.devices.get(&id).map(|d| policy::checks_for(&snap, d)),
     })))
@@ -1015,6 +1028,9 @@ fn check_client_kind(c: &PostureRow) -> ApiResult<CheckKind> {
                     return Err(ApiError::bad("give a provider name such as MS DM Server"));
                 }
             }
+        }
+        CheckKind::Defender if c.platforms != ["windows"] => {
+            return Err(ApiError::bad("Defender requires the Windows platform"));
         }
         CheckKind::Unsupported => {
             return Err(ApiError::bad("check spec: unknown kind"));
