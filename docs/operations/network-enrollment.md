@@ -26,6 +26,10 @@ On a Linux gateway, advertise an authorized prefix with `--advertise-route`. App
 
 Configure additional relays using repeated `--edge-public` values on the controller and run each edge with the controller's **public** map verification key. Agents register and probe up to sixteen signed candidates and select a responding endpoint by round-trip time. A direct path is preferred. If UDP fails, the existing TLS fallback uses the controller. Independent fault tolerance requires separate hosts and networks.
 
+Before advertising a relay, verify that every participating client and gateway can register with it. Check both the firewall and service-level address restrictions. On a multihomed host, verify that probe replies come from the advertised address and port. A client can select a responsive relay that cannot reach its peer. In that case, a healthy controller connection alone does not establish that the path works.
+
+Test by withdrawing one relay at a time in a lab. Confirm that both peers select a reachable candidate, then send traffic in both directions and through each approved subnet. Record loss during the switch separately from delivery after convergence. Restore all relays and confirm that direct paths recover where available.
+
 ## Rollback
 
 Remove test rules and routes, cancel unused invitations, and withdraw the pool before removing a network. Verify endpoint route removal and the audit chain. Take a verified backup before changing controller versions. Migration 0017 adds network settings, address assignments and hashed invitations. Use the matching database backup and installer set for a full rollback.
