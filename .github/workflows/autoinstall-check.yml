@@ -58,7 +58,7 @@ jobs:
             sudo cat out/results.md 2>/dev/null || echo "no results"
           } >> "$GITHUB_STEP_SUMMARY"
           sudo chown -R "$(id -u)" out 2>/dev/null || true
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         if: always()
         with:
           name: autoinstall-check-${{ env.PKG_RUN }}

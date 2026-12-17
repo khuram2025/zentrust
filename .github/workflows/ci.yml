@@ -87,7 +87,7 @@ jobs:
       - run: cargo build --workspace --locked
       - run: sudo lab/nat-lab.sh all
       - if: failure()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: nat-lab-logs
           path: lab/out/
@@ -160,7 +160,7 @@ jobs:
           npx playwright install --with-deps chromium
       - run: console/e2e/run.sh
       - if: failure()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: console-e2e-screenshots
           path: console/e2e-out/
@@ -203,7 +203,7 @@ jobs:
         run: |
           (cd dist && sha256sum -- *.deb > SHA256SUMS && cat SHA256SUMS)
           while read -r h f; do echo "::notice title=sha256 $f::$h"; done < dist/SHA256SUMS
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: debian-packages
           path: |
@@ -296,7 +296,7 @@ jobs:
         run: |
           (cd dist && sha256sum -- *.rpm > SHA256SUMS && cat SHA256SUMS)
           while read -r h f; do echo "::notice title=sha256 $f::$h"; done < dist/SHA256SUMS
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: rpm-packages
           path: |
@@ -438,7 +438,7 @@ jobs:
           Get-Content SHA256SUMS
           Write-Output "::notice title=sha256 zentrust-node.msi::$h"
       - if: runner.os == 'Windows'
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: zentrust-node-windows
           path: |
@@ -450,7 +450,7 @@ jobs:
           cargo build -p zt-node --release --locked
           packaging/macos/build-pkg.sh target/release/zt-node "$(cargo metadata --no-deps --format-version 1 | jq -r '.packages[] | select(.name=="zt-node") | .version')" zentrust-node.pkg
       - if: runner.os == 'macOS'
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: zentrust-node-macos
           path: zentrust-node.pkg
