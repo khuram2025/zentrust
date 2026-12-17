@@ -1,7 +1,23 @@
 import { DraftPreview } from "./Simulator";
 import { useState } from "react";
 import { api, Day, DAYS, minutesText, PostureCheck, Rule, RuleBody, Window, when } from "../api";
-import { act, Badge, Err, isPending, Page, PendingNote, splitList, useLoad } from "../ui";
+import { Search, Badge, Err, isPending, Page, PendingNote, splitList, useLoad } from "../ui";
+
+import { Icon } from "../icons";
+import { useParams } from "./security";
+import {
+  Chips,
+  ObjectField,
+  Objects,
+  Services,
+  RoutingTable,
+  coversRoute,
+  exitNet,
+  serviceName,
+  useObjects,
+  validNet,
+} from "./PolicyObjects";
+import "./policy.css";
 
 type Draft = {
   name: string;
@@ -67,7 +83,7 @@ function toBody(d: Draft): RuleBody {
     enabled: d.enabled,
     position: d.position,
     src: splitList(d.src),
-    dst: splitList(d.dst).map(v => /^\d+[.\d]*\/\d+$/.test(v) ? "net:" + v : v),
+    dst: splitList(d.dst).map((v) => (/^\d+[.\d]*\/\d+$/.test(v) ? "net:" + v : v)),
     ports: d.action === "isolate" ? ["any"] : splitList(d.ports),
     action: d.action,
     schedule: d.scheduled ? { tz: d.tz, windows: d.windows } : null,
@@ -118,225 +134,831 @@ function describeSchedule(r: Rule): string {
   return r.schedule.windows.map((w) => `${w.days.join(" ")} ${w.start}–${w.end}`).join("; ") + ` (${r.schedule.tz})`;
 }
 
-export default function Rules({ canEdit }: { canEdit: boolean }) {
-  const { data, error, reload } = useLoad(() => api.get<Rule[]>("/rules"));
-  const checks = useLoad(() => api.get<PostureCheck[]>("/posture-checks"));
-  const [err, setErr] = useState<string | null>(null);
-  const [draft, setDraft] = useState<Draft | null>(() => {
-    const params = new URLSearchParams(location.search);
-    const from = params.get("from"), to = params.get("to");
-    const valid = /^(network:[0-9a-f]{16}|device:[0-9a-f-]{36})$/;
-    if (canEdit && from && to && valid.test(from) && valid.test(to)) return {...empty,src:from,dst:to};
-    const device = params.get("device");
-    const check = params.get("check");
-    const group = params.get("network");
-    const route=params.get("route");
-    if(canEdit&&group&&/^[a-f0-9]{16}$/.test(group)&&route&&/^[0-9.]+\/[0-9]{1,2}$/.test(route))return {...empty,src:"network:"+group,dst:"net:"+route};
-    if(canEdit && group && /^[a-f0-9]{16}$/.test(group) && check && /^[a-zA-Z0-9._-]{1,64}$/.test(check)) return {...empty,src:"network:"+group,posture:[check]};
-    if (canEdit && device && /^[0-9a-f-]{36}$/.test(device) && check && /^[a-zA-Z0-9._-]{1,64}$/.test(check)) {
-      return {...empty, src: "device:" + device, posture: [check]};
-    }
-    const id = params.get("network");
-    if (!canEdit || !id || !/^[0-9a-f]{16}$/.test(id)) return null;
-    return {...empty, src: "network:" + id, dst: "network:" + id};
-  });
-  const [editing, setEditing] = useState<string | null>(null);
-  const [pending, setPending] = useState(false);
-  const run = act(setErr, (r) => {
-    setPending(isPending(r));
-    setDraft(null);
-    setEditing(null);
-    reload();
-  });
+function fromLink(params: URLSearchParams): Draft | null {
+  const from = params.get("from"),
+    to = params.get("to");
+  const valid = /^(network:[0-9a-f]{16}|device:[0-9a-f-]{36})$/;
+  const network = "network:" + params.get("network"),
+    device = "device:" + params.get("device");
+  const src = valid.test(network) ? network : valid.test(device) ? device : "";
+  const check = params.get("check"),
+    route = params.get("route");
+  if (from && to && valid.test(from) && valid.test(to)) return { ...empty, src: from, dst: to };
+  if (!from && to && valid.test(to)) return { ...empty, dst: to };
+  if (route && validNet(route)) return { ...empty, src, dst: "net:" + route };
+  if (src && check && /^[\w.-]{1,64}$/.test(check)) return { ...empty, src, posture: [check] };
+  if (valid.test(network)) return { ...empty, src, dst: network };
+  return params.get("new") === "1" ? empty : null;
+}
 
+function policyPath(dst: string[]) {
+  const nets = dst.filter((x) => x.startsWith("net:"));
+  if (!nets.length) return "Mesh";
+  if (nets.length !== dst.length || (nets.includes(exitNet) && nets.length > 1)) return "Mixed";
+  return nets.includes(exitNet) ? "Internet exit" : "Subnet";
+}
+
+export default function Rules({ canEdit }: { canEdit: boolean }) {
+  const rules = useLoad(() => api.get<Rule[]>("/rules"));
+  const objects = useObjects();
+  const checks = useLoad(() => api.get<PostureCheck[]>("/posture-checks"));
+  const { params, change } = useParams();
+  const [err, setErr] = useState<string | null>(null);
+  const [notice, say] = useState("");
+  const [pending, setPending] = useState(false);
+  const [saving, save] = useState(false);
+  const [q, query] = useState("");
+  const [status, filter] = useState("");
+  const [path, via] = useState("");
+  const [scope, limit] = useState("");
+  const editing = canEdit ? params.get("edit") : null;
+  const copying = canEdit ? params.get("copy") : null;
+  const selected = rules.data?.find((r) => r.id === (editing || copying));
+  const initial = selected
+    ? {
+        ...toDraft(selected),
+        ...(copying ? { name: ("Copy of " + selected.name).slice(0, 64), enabled: false } : {}),
+      }
+    : canEdit && !editing && !copying
+      ? fromLink(params)
+      : null;
+  const routing = params.get("tab") === "routing";
+  const reset = { edit: "", copy: "", new: "", from: "", to: "", device: "", check: "", network: "", route: "" };
+  function navigate(fields: Record<string, string>, replace = false) {
+    setErr(null);
+    say("");
+    setPending(false);
+    change({ ...reset, ...fields }, replace);
+    document.querySelector(".page")?.scrollTo(0, 0);
+  }
+  async function run(fn: () => Promise<unknown>, message: string) {
+    if (saving) return;
+    save(true);
+    setErr(null);
+    say("");
+    try {
+      const r = await fn();
+      if (initial) navigate({}, true);
+      setPending(isPending(r));
+      if (!isPending(r)) say(message);
+      rules.reload();
+    } catch (e) {
+      setErr((e as Error).message);
+    } finally {
+      save(false);
+    }
+  }
+  const visible = (rules.data ?? []).filter((r) => {
+    const keys = [...r.src, ...r.dst];
+    return (
+      (!scope || keys.includes("network:" + scope)) &&
+      (!path || policyPath(r.dst) === path) &&
+      (!status || r.status === status || r.action === status) &&
+      [r.name, ...keys, ...keys.map(objects.describe), ...r.ports, ...r.ports.map(serviceName), ...r.require_posture]
+        .join(" ")
+        .toLowerCase()
+        .includes(q.trim().toLowerCase())
+    );
+  });
+  const back = () => navigate({}, true);
   return (
-    <Page title="Access rules" actions={canEdit && !draft && <button onClick={() => { setEditing(null); setDraft(empty); }}>New rule</button>}>
-      <p className="muted">
-        Everything is denied unless a rule allows it. A rule lets its sources open connections to its destinations on the listed
-        ports; replies flow back automatically. Sources and destinations are <code>*</code>, <code>group:NAME</code>,{" "}
-        <code>network:ID</code>, <code>tag:NAME</code>, <code>user:ID</code> or <code>device:ID</code>; destinations may also be networks behind a gateway, such as{" "}
-        <code>10.20.0.0/16</code>. Ports are <code>any</code>, <code>icmp</code>, <code>tcp:22</code>, <code>tcp:8000-8100</code> or{" "}
-        <code>udp:53</code>. Isolation rules win over every allow rule. Changes reach devices within seconds.
-      </p>
-      <Err msg={error ?? err} />
-      <PendingNote show={pending} />
-      {canEdit && draft && (
-        <RuleForm
-          draft={draft}
-          setDraft={setDraft}
-          checks={checks.data ?? []}
-          ruleId={editing}
-          editing={!!editing}
-          onCancel={() => { setDraft(null); setEditing(null); }}
-          onSave={() => run(() => (editing ? api.put(`/rules/${editing}`, toBody(draft)) : api.post("/rules", toBody(draft))))}
-        />
-      )}
-      <table>
-        <thead><tr><th>Rule</th><th>From</th><th>To</th><th>Ports</th><th>Conditions</th><th /></tr></thead>
-        <tbody>
-          {(data ?? []).map((r) => (
-            <tr key={r.id} className={r.status === "disabled" || r.status === "ended" ? "disabled" : ""}>
-              <td>
-                {r.name} {r.action === "isolate" && <Badge kind="revoked">isolate</Badge>}{" "}
-                <Badge kind={STATUS[r.status][0]}>{STATUS[r.status][1]}</Badge>
-              </td>
-              <td>{r.src.map((s) => <Badge key={s} kind="sel">{s}</Badge>)}</td>
-              <td>{r.dst.map((s) => <Badge key={s} kind="sel">{s}</Badge>)}</td>
-              <td>{r.action === "isolate" ? "all traffic blocked" : r.ports.join(", ")}</td>
-              <td className="small">
-                {r.schedule && <div>{describeSchedule(r)}</div>}
-                {r.valid_from && <div>from {when(r.valid_from)}</div>}
-                {r.valid_until && <div>until {when(r.valid_until)}</div>}
-                {r.require_posture.length > 0 && <div>needs {r.require_posture.join(", ")}</div>}
-                {r.remediation && <div>reachable while quarantined</div>}
-                {r.requestable && <div>on request, up to {r.max_request_minutes} min</div>}
-                {r.mfa_max_age_minutes != null && <div>MFA within {minutesText(r.mfa_max_age_minutes)}</div>}
-              </td>
-              <td className="row-actions">
-                {canEdit && (
-                  <>
-                    <button className="ghost" onClick={() => { setEditing(r.id); setDraft(toDraft(r)); }}>Edit</button>
-                    <button className="danger" onClick={() => confirm(`Delete rule ${r.name}?`) && run(() => api.del(`/rules/${r.id}`))}>Delete</button>
-                  </>
+    <Page
+      title={initial ? (editing ? "Edit policy" : "New policy") : "Access rules"}
+      actions={
+        initial ? (
+          <button type="button" className="ghost" disabled={saving} onClick={back}>
+            {routing ? "Routing table" : "All policies"}
+          </button>
+        ) : (
+          canEdit && (
+            <button disabled={saving} onClick={() => navigate(scope ? { network: scope } : { new: "1" })}>
+              + Create policy
+            </button>
+          )
+        )
+      }
+    >
+      <div className="pf">
+        <Err msg={rules.error || objects.errors || checks.error} />
+        <PendingNote show={pending} />
+        {notice && (
+          <div role="status" className="ok">
+            {notice}
+          </div>
+        )}
+        {initial ? (
+          <RuleForm
+            key={params.toString()}
+            initial={initial}
+            objects={objects}
+            checks={checks.data ?? []}
+            ruleId={editing}
+            busy={saving}
+            error={err}
+            cancel={back}
+            submit={(body) =>
+              run(
+                () => (editing ? api.put("/rules/" + editing, body) : api.post("/rules", body)),
+                editing ? "Policy updated." : "Policy created.",
+              )
+            }
+          />
+        ) : editing || copying ? (
+          <div className="pf-empty">
+            {rules.data ? "Policy unavailable." : "Loading policy…"}{" "}
+            <button className="link" onClick={back}>
+              All policies
+            </button>
+          </div>
+        ) : (
+          <>
+            <Err msg={err} />
+            <nav className="net-tabs" aria-label="Policy views">
+              <button
+                className="ghost"
+                aria-current={!routing ? "page" : undefined}
+                onClick={() => navigate({ tab: "" })}
+              >
+                Firewall policies
+              </button>
+              <button
+                className="ghost"
+                aria-current={routing ? "page" : undefined}
+                onClick={() => navigate({ tab: "routing" })}
+              >
+                Routing table
+              </button>
+              <a href="/firewall">Firewall matrix ↗</a>
+              <a href="/simulator">Policy simulator ↗</a>
+            </nav>
+            {routing ? (
+              <RoutingTable objects={objects} rules={rules.data ?? []} canEdit={canEdit} />
+            ) : (
+              <>
+                <div className="pf-tools">
+                  <Search value={q} onChange={query} label="Search policies, devices or services" />
+                  <select aria-label="Filter network" value={scope} onChange={(e) => limit(e.target.value)}>
+                    <option value="">All networks</option>
+                    {objects.networks.map((n) => (
+                      <option key={n.id} value={n.id}>
+                        {n.name}
+                      </option>
+                    ))}
+                  </select>
+                  <select aria-label="Filter path" value={path} onChange={(e) => via(e.target.value)}>
+                    <option value="">All paths</option>
+                    {["Mesh", "Subnet", "Internet exit", "Mixed"].map((p) => (
+                      <option key={p}>{p}</option>
+                    ))}
+                  </select>
+                  <select
+                    aria-label="Filter action or status"
+                    value={status}
+                    onChange={(e) => filter(e.target.value)}
+                  >
+                    <option value="">Action &amp; status</option>
+                    <option value="allow">Allow</option>
+                    <option value="isolate">Isolate</option>
+                    {Object.entries(STATUS).map(([k, v]) => (
+                      <option key={k} value={k}>
+                        {v[1]}
+                      </option>
+                    ))}
+                  </select>
+                  <button
+                    className="ghost"
+                    onClick={() => {
+                      rules.reload();
+                      objects.refresh();
+                      checks.reload();
+                    }}
+                  >
+                    Refresh
+                  </button>
+                </div>
+                <div className="pf-info">
+                  <span>
+                    {visible.length} of {rules.data?.length ?? 0} policies
+                  </span>
+                  <span>Default deny · Isolation takes precedence over allow</span>
+                </div>
+                <div className="pf-table pf-policies">
+                  <table>
+                    <thead>
+                      <tr>
+                        <th>Policy</th>
+                        <th>Source</th>
+                        <th>Destination</th>
+                        <th>Service</th>
+                        <th>Schedule &amp; conditions</th>
+                        <th>Action</th>
+                        {canEdit && <th>Manage</th>}
+                      </tr>
+                    </thead>
+                    <tbody>
+                      {visible.map((r) => (
+                        <tr key={r.id}>
+                          <td>
+                            <strong>{r.name}</strong>
+                            <small>
+                              {policyPath(r.dst)} · Order {r.position}
+                            </small>
+                            <Badge kind={STATUS[r.status][0]}>{STATUS[r.status][1]}</Badge>
+                          </td>
+                          <td>
+                            <Chips values={r.src} objects={objects} />
+                          </td>
+                          <td>
+                            <Chips values={r.dst} objects={objects} />
+                          </td>
+                          <td>
+                            {r.ports.map((k) => (
+                              <div title={k} key={k}>
+                                {serviceName(k)}
+                              </div>
+                            ))}
+                          </td>
+                          <td>
+                            {r.schedule
+                              ? describeSchedule(r)
+                              : r.valid_from || r.valid_until
+                                ? "Fixed dates"
+                                : "Always"}
+                            {r.valid_from && <small>From {when(r.valid_from)}</small>}
+                            {r.valid_until && <small>Until {when(r.valid_until)}</small>}
+                            {!!r.require_posture.length && <small>Requires {r.require_posture.join(", ")}</small>}
+                            {r.remediation && <small>Remediation</small>}
+                            {r.requestable && <small>Request up to {r.max_request_minutes} min</small>}
+                            {r.mfa_max_age_minutes != null && (
+                              <small>MFA within {minutesText(r.mfa_max_age_minutes)}</small>
+                            )}
+                          </td>
+                          <td>
+                            <span className={"pf-state " + (r.action === "allow" ? "good" : "block")}>
+                              {r.action === "allow" ? "Allow" : "Isolate"}
+                            </span>
+                          </td>
+                          {canEdit && (
+                            <td>
+                              <div className="pf-manage">
+                                <button className="link" disabled={saving} onClick={() => navigate({ edit: r.id })}>
+                                  Edit
+                                </button>
+                                <button className="link" disabled={saving} onClick={() => navigate({ copy: r.id })}>
+                                  Clone
+                                </button>
+                                <button
+                                  className="link"
+                                  disabled={saving}
+                                  onClick={() =>
+                                    confirm("Delete policy “" + r.name + "”?") &&
+                                    run(() => api.del("/rules/" + r.id), "Policy deleted.")
+                                  }
+                                >
+                                  Delete
+                                </button>
+                              </div>
+                            </td>
+                          )}
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                </div>
+                {!visible.length && (
+                  <div className="pf-empty">{rules.data ? "No matching policies." : "Loading policies…"}</div>
                 )}
-              </td>
-            </tr>
-          ))}
-        </tbody>
-      </table>
-      {data && data.length === 0 && <p className="muted">No rules: no device can reach any other.</p>}
+              </>
+            )}
+          </>
+        )}
+      </div>
     </Page>
   );
 }
 
 function RuleForm(props: {
-  draft: Draft;
-  setDraft: (d: Draft) => void;
+  initial: Draft;
+  objects: Objects;
   checks: PostureCheck[];
-  ruleId:string|null;
-  editing: boolean;
-  onSave: () => void;
-  onCancel: () => void;
+  ruleId: string | null;
+  busy: boolean;
+  error: string | null;
+  cancel: () => void;
+  submit: (body: RuleBody) => void;
 }) {
-  const { draft: d, setDraft, checks } = props;
+  const { objects, checks } = props;
+  const [d, setDraft] = useState(props.initial);
+  const [path, via] = useState(policyPath(splitList(d.dst)));
+  const [savedMesh, rememberMesh] = useState("");
+  const [savedSubnet, rememberSubnet] = useState("");
+  const [times, toggleTimes] = useState(!!(d.scheduled || d.from || d.until));
   const set = (p: Partial<Draft>) => setDraft({ ...d, ...p });
   const isolate = d.action === "isolate";
-  const setWindow = (i: number, w: Partial<Window>) => set({ windows: d.windows.map((x, j) => (j === i ? { ...x, ...w } : x)) });
+  const body = toBody({ ...d, name: d.name.trim() });
+  const routed = body.dst.filter((v) => v.startsWith("net:")).map((v) => v.slice(4));
+  const mesh = body.dst.filter((v) => !v.startsWith("net:"));
+  const matched = objects.routes.filter((r) => routed.some((c) => coversRoute(c, r.cidr)));
+  const missing = routed.filter(
+    (c) => !matched.some((r) => r.state === "Ready" && coversRoute(c, r.cidr) && (c !== "0.0.0.0/0" || r.cidr === c)),
+  );
+  const goodScope = (c: PostureCheck) =>
+    (!c.device_id || d.src === "device:" + c.device_id) && (!c.network_id || d.src === "network:" + c.network_id);
+  const scoped = checks.filter((c) => goodScope(c) || d.posture.includes(c.name));
+  const unresolved = d.posture.filter((name) => !checks.some((c) => c.name === name));
+  const staleCheck = !isolate && d.posture.some((name) => !checks.some((c) => c.name === name && goodScope(c)));
+  const setWindow = (i: number, w: Partial<Window>) =>
+    set({ windows: d.windows.map((x, j) => (j === i ? { ...x, ...w } : x)) });
   const toggleDay = (i: number, day: Day) => {
     const w = d.windows[i];
     setWindow(i, { days: w.days.includes(day) ? w.days.filter((x) => x !== day) : [...w.days, day] });
   };
-  const mfaOk = !d.mfaFresh || (d.mfaHours * 60 >= 5 && d.mfaHours <= 720);
-  const ok = d.name && d.src && d.dst && (isolate || d.ports) && mfaOk;
+  const problem = !body.name
+    ? "Enter a policy name."
+    : !body.src.length
+      ? "Select a source."
+      : !body.dst.length
+        ? "Select a destination."
+        : body.src.length + body.dst.length > 256 || body.ports.length > 64
+          ? "Use at most 256 objects and 64 services."
+          : routed.some((v) => !validNet(v))
+            ? "Check the destination CIDR."
+            : isolate && routed.length
+              ? "Isolation requires mesh objects."
+              : !body.ports.length
+                ? "Choose at least one service."
+                : body.valid_from != null && body.valid_until != null && body.valid_until <= body.valid_from
+                  ? "End time must be after start time."
+                  : d.scheduled && (!d.tz.trim() || d.windows.some((w) => !w.days.length || !w.start || !w.end))
+                    ? "Set the time zone, days and hours."
+                    : staleCheck
+                      ? "Remove health checks that no longer match the source."
+                      : !isolate && d.mfaFresh && (d.mfaHours * 60 < 5 || d.mfaHours > 720)
+                        ? "MFA must be within 5 minutes to 30 days."
+                        : !isolate && d.requestable && (d.maxMinutes < 5 || d.maxMinutes > 10080)
+                          ? "Set the request duration from 5 to 10,080 minutes."
+                          : "";
+  const overview = (values: string[]) => values.map(objects.describe).join(", ") || "Select an object";
+  const advanced = d.posture.length + Number(d.mfaFresh) + Number(d.remediation) + Number(d.requestable);
+  const summary = d.scheduled ? "Weekly schedule" : d.from || d.until ? "Fixed dates" : "Always";
+  const net = body.src.find((s) => s.startsWith("network:"))?.slice(8);
+  const swapPath = (next: string) => {
+    if (next === path) return;
+    const subnets = routed
+      .filter((v) => v !== "0.0.0.0/0")
+      .map((v) => "net:" + v)
+      .join(", ");
+    if (path === "Mesh" || path === "Mixed") rememberMesh(mesh.join(", "));
+    if (path === "Subnet" || path === "Mixed") rememberSubnet(subnets);
+    via(next);
+    set({
+      dst:
+        next === "Internet exit"
+          ? exitNet
+          : next === "Mesh"
+            ? path === "Mixed"
+              ? mesh.join(", ")
+              : savedMesh
+            : path === "Mixed"
+              ? subnets
+              : savedSubnet,
+    });
+  };
   return (
-    <form className="card rule-editor" onSubmit={(e) => { e.preventDefault(); props.onSave(); }}>
-      <div className="grid2">
-        <label>Name <input value={d.name} placeholder="Engineers to databases" onChange={(e) => set({ name: e.target.value })} /></label>
-        <label>
-          Kind
-          <select value={d.action} onChange={(e) => set({ action: e.target.value as Draft["action"] })}>
-            <option value="allow">Allow traffic</option>
-            <option value="isolate">Isolate: block all traffic between these</option>
-          </select>
-        </label>
-        <label>From <input value={d.src} placeholder="group:eng" onChange={(e) => set({ src: e.target.value })} /></label>
-        <label>To <input value={d.dst} placeholder="tag:db, 10.20.0.0/16" onChange={(e) => set({ dst: e.target.value })} /></label>
-        {!isolate && <label>Ports <input value={d.ports} placeholder="tcp:5432, icmp" onChange={(e) => set({ ports: e.target.value })} /></label>}
-        <label>Order <input type="number" value={d.position} onChange={(e) => set({ position: Number(e.target.value) })} /></label>
-      </div>
-
-      <fieldset>
-        <legend>When</legend>
-        <div className="grid2">
-          <label>Starts <input type="datetime-local" value={d.from} onChange={(e) => set({ from: e.target.value })} /></label>
-          <label>Ends <input type="datetime-local" value={d.until} onChange={(e) => set({ until: e.target.value })} /></label>
-        </div>
-        <label className="check">
-          <input type="checkbox" checked={d.scheduled} onChange={(e) => set({ scheduled: e.target.checked })} /> Only during set hours
-        </label>
-        {d.scheduled && (
-          <div className="schedule">
-            <label>Time zone <input value={d.tz} placeholder="Asia/Riyadh" onChange={(e) => set({ tz: e.target.value })} /></label>
-            {d.windows.map((w, i) => (
-              <div className="window" key={i}>
-                {DAYS.map((day) => (
-                  <label key={day} className="check day">
-                    <input type="checkbox" checked={w.days.includes(day)} onChange={() => toggleDay(i, day)} /> {day}
-                  </label>
-                ))}
-                <input type="time" aria-label="opens" value={w.start} onChange={(e) => setWindow(i, { start: e.target.value })} />
-                <span>to</span>
-                <input aria-label="closes" value={w.end} placeholder="17:00 or 24:00" onChange={(e) => setWindow(i, { end: e.target.value })} />
-                {d.windows.length > 1 && (
-                  <button type="button" className="ghost" onClick={() => set({ windows: d.windows.filter((_, j) => j !== i) })}>Remove</button>
-                )}
-              </div>
-            ))}
-            <button type="button" className="ghost" onClick={() => set({ windows: [...d.windows, { days: ["sat"], start: "09:00", end: "13:00" }] })}>
-              Add hours
-            </button>
+    <form
+      className="pf-form"
+      onSubmit={(e) => {
+        e.preventDefault();
+        if (!problem && !props.busy) props.submit(body);
+      }}
+    >
+      <div className="pf-left">
+        <section className="pf-section">
+          <header>
+            <Icon name="rules" size={18} />
+            <h2>Policy details</h2>
+            <label className="check pf-enable">
+              <input type="checkbox" checked={d.enabled} onChange={(e) => set({ enabled: e.target.checked })} />
+              {d.enabled ? "Enabled" : "Disabled"}
+            </label>
+          </header>
+          <div className="pf-row">
+            <label htmlFor="pf-name">Name</label>
+            <input
+              id="pf-name"
+              maxLength={64}
+              value={d.name}
+              placeholder="e.g. IT support to Windows servers"
+              onChange={(e) => set({ name: e.target.value })}
+            />
           </div>
-        )}
-      </fieldset>
-
-      {!isolate && (
-        <fieldset>
-          <legend>Conditions</legend>
-          {checks.length > 0 && (
-            <div className="row wrap">
-              <span className="muted">Source device must pass:</span>
-              {checks.filter(c => (!c.device_id && !c.network_id) || (c.device_id && d.src.trim() === "device:" + c.device_id) || (c.network_id && d.src.trim() === "network:" + c.network_id) || d.posture.includes(c.name)).map((c) => (
-                <label key={c.name} className="check">
-                  <input
-                    type="checkbox"
-                    checked={d.posture.includes(c.name)}
-                    onChange={(e) => set({ posture: e.target.checked ? [...d.posture, c.name] : d.posture.filter((x) => x !== c.name) })}
-                  />{" "}
-                  {c.name}{c.network_id && " (network " + c.network_id + ")"}{c.device_id && " (device " + c.device_id.slice(0,8) + " only)"}
-                </label>
-              ))}
+          <div className="pf-row">
+            <span>Action</span>
+            <div>
+              <div className="pf-seg" role="group" aria-label="Policy action">
+                <button type="button" aria-pressed={!isolate} onClick={() => set({ action: "allow" })}>
+                  <i className="pf-dot" />
+                  Allow
+                </button>
+                <button
+                  className="pf-deny"
+                  type="button"
+                  disabled={path !== "Mesh"}
+                  aria-pressed={isolate}
+                  onClick={() => set({ action: "isolate" })}
+                >
+                  <i className="pf-dot" />
+                  Isolate
+                </button>
+              </div>
+              {path !== "Mesh" && <small>Isolation is available between mesh objects.</small>}
+              {isolate && <small>Blocks all services in both directions, including existing allow policies.</small>}
+            </div>
+          </div>
+        </section>
+        <section className="pf-section">
+          <header>
+            <Icon name="topology" size={18} />
+            <h2>Traffic path</h2>
+            {net && (
+              <a href={"/networks?id=" + net + "&tab=routing"} target="_blank" rel="noreferrer">
+                Network routing ↗
+              </a>
+            )}
+          </header>
+          <div className="pf-row">
+            <span>Route via</span>
+            <div>
+              <div className="pf-seg" role="group" aria-label="Route via">
+                {["Mesh", "Subnet", "Internet exit"].map((p) => (
+                  <button
+                    type="button"
+                    key={p}
+                    disabled={isolate && p !== "Mesh"}
+                    aria-pressed={path === p}
+                    onClick={() => swapPath(p)}
+                  >
+                    {p}
+                  </button>
+                ))}
+              </div>
+              {path === "Mixed" && (
+                <small>Mixed destinations. Choosing a single path replaces the other destination types.</small>
+              )}
+            </div>
+          </div>
+          <div className="pf-row">
+            <span>Source</span>
+            <ObjectField
+              label="Source"
+              values={body.src}
+              change={(v) => set({ src: v.join(", ") })}
+              objects={objects}
+            />
+          </div>
+          {(path === "Mesh" || path === "Mixed") && (
+            <div className="pf-row">
+              <span>Destination</span>
+              <ObjectField
+                label="Destination"
+                values={mesh}
+                change={(v) => set({ dst: [...v, ...routed.map((s) => "net:" + s)].join(", ") })}
+                objects={objects}
+              />
             </div>
           )}
-          <label className="check">
-            <input type="checkbox" checked={d.mfaFresh} onChange={(e) => set({ mfaFresh: e.target.checked })} /> Recent MFA: the
-            user must have signed in with MFA within a set time (devices without a user never match)
-          </label>
-          {d.mfaFresh && (
-            <label>
-              MFA within (hours)
-              <input
-                type="number"
-                min={0.25}
-                max={720}
-                step={0.25}
-                value={d.mfaHours}
-                onChange={(e) => set({ mfaHours: Number(e.target.value) })}
+          {(path === "Subnet" || path === "Mixed") && (
+            <div className="pf-row">
+              <span>Subnet</span>
+              <ObjectField
+                label="Subnet"
+                routed
+                values={routed.map((s) => "net:" + s)}
+                objects={objects}
+                change={(v) => set({ dst: [...mesh, ...v].join(", ") })}
               />
-            </label>
+            </div>
           )}
-          <label className="check">
-            <input type="checkbox" checked={d.remediation} onChange={(e) => set({ remediation: e.target.checked })} /> Keep this open for
-            quarantined devices (for patch and antivirus servers)
-          </label>
-          <label className="check">
-            <input type="checkbox" checked={d.requestable} onChange={(e) => set({ requestable: e.target.checked })} /> Just in time: users
-            in "From" ask for it, an administrator approves it, and it closes by itself
-          </label>
-          {d.requestable && (
-            <label>
-              Longest request (minutes)
-              <input type="number" min={5} value={d.maxMinutes} onChange={(e) => set({ maxMinutes: Number(e.target.value) })} />
-            </label>
+          {path === "Internet exit" && (
+            <div className="pf-row">
+              <span>Destination</span>
+              <div>
+                <strong>0.0.0.0/0</strong>
+                <small>
+                  Clients must select an approved exit gateway. This broad destination can also match other approved
+                  subnets.
+                </small>
+              </div>
+            </div>
           )}
-        </fieldset>
-      )}
-
-      <div className="row">
-        <label className="check"><input type="checkbox" checked={d.enabled} onChange={(e) => set({ enabled: e.target.checked })} /> enabled</label>
-        <button disabled={!ok}>{props.editing ? "Save rule" : "Add rule"}</button>
-        <button type="button" className="ghost" onClick={props.onCancel}>Cancel</button>
+          {path !== "Mesh" && (
+            <div className="pf-row">
+              <span>Gateway</span>
+              <div>
+                {matched.map((r) => (
+                  <div className="pf-gw" key={r.cidr + r.d.id}>
+                    <a href={"/devices?device=" + r.d.id + "&tab=settings"} target="_blank" rel="noreferrer">
+                      {r.d.name}
+                    </a>{" "}
+                    {r.cidr} <span className={"pf-state " + (r.state === "Ready" ? "good" : "")}>{r.state}</span>
+                  </div>
+                ))}
+                {!matched.length && (
+                  <small>{routed.length ? "No matching gateway" : "Select a subnet to find gateways."}</small>
+                )}
+                {!!missing.length && (
+                  <div className="pf-note">
+                    No ready gateway for {missing.join(", ")}. The policy can be saved in advance. Traffic requires an
+                    approved route and a reachable gateway.
+                  </div>
+                )}
+                <button type="button" className="link" onClick={objects.refresh}>
+                  Refresh gateways
+                </button>
+              </div>
+            </div>
+          )}
+          <div className="pf-row">
+            <span>Service</span>
+            {isolate ? (
+              <strong>All services blocked</strong>
+            ) : (
+              <Services values={body.ports} change={(v) => set({ ports: v.join(", ") })} />
+            )}
+          </div>
+        </section>
+        <section className="pf-section pf-more">
+          <details open={times} onToggle={(e) => toggleTimes(e.currentTarget.open)}>
+            <summary>
+              Schedule <span>{summary}</span>
+            </summary>
+            <div className="pf-extra">
+              <div className="grid2">
+                <label>
+                  Starts{" "}
+                  <input type="datetime-local" value={d.from} onChange={(e) => set({ from: e.target.value })} />
+                </label>
+                <label>
+                  Ends{" "}
+                  <input type="datetime-local" value={d.until} onChange={(e) => set({ until: e.target.value })} />
+                </label>
+              </div>
+              <label className="check">
+                <input type="checkbox" checked={d.scheduled} onChange={(e) => set({ scheduled: e.target.checked })} />{" "}
+                Only during set hours
+              </label>
+              {d.scheduled && (
+                <div className="schedule">
+                  <label>
+                    Time zone{" "}
+                    <input value={d.tz} placeholder="Asia/Riyadh" onChange={(e) => set({ tz: e.target.value })} />
+                  </label>
+                  {d.windows.map((w, i) => (
+                    <div className="window" key={i}>
+                      {DAYS.map((day) => (
+                        <label key={day} className="check day">
+                          <input type="checkbox" checked={w.days.includes(day)} onChange={() => toggleDay(i, day)} />{" "}
+                          {day}
+                        </label>
+                      ))}
+                      <input
+                        type="time"
+                        aria-label="opens"
+                        value={w.start}
+                        onChange={(e) => setWindow(i, { start: e.target.value })}
+                      />
+                      <span>to</span>
+                      <input
+                        aria-label="closes"
+                        value={w.end}
+                        placeholder="17:00 or 24:00"
+                        onChange={(e) => setWindow(i, { end: e.target.value })}
+                      />
+                      {d.windows.length > 1 && (
+                        <button
+                          type="button"
+                          className="ghost"
+                          onClick={() => set({ windows: d.windows.filter((_, j) => j !== i) })}
+                        >
+                          Remove
+                        </button>
+                      )}
+                    </div>
+                  ))}
+                  <button
+                    type="button"
+                    className="ghost"
+                    onClick={() => set({ windows: [...d.windows, { days: ["sat"], start: "09:00", end: "13:00" }] })}
+                  >
+                    Add hours
+                  </button>
+                </div>
+              )}
+            </div>
+          </details>
+          {!isolate && (
+            <details
+              open={
+                !!(
+                  props.initial.posture.length ||
+                  props.initial.requestable ||
+                  props.initial.remediation ||
+                  props.initial.mfaFresh
+                )
+              }
+            >
+              <summary>
+                Security conditions <span>{advanced ? advanced + " selected" : "Optional"}</span>
+              </summary>
+              <div className="pf-extra">
+                {unresolved.map((name) => (
+                  <label key={name} className="check">
+                    <input
+                      type="checkbox"
+                      checked
+                      onChange={() => set({ posture: d.posture.filter((v) => v !== name) })}
+                    />
+                    {name} (unavailable)
+                  </label>
+                ))}
+                {scoped.length > 0 && (
+                  <div className="row wrap">
+                    <span className="muted">Required source checks</span>
+                    {scoped.map((c) => (
+                      <label key={c.name} className="check">
+                        <input
+                          type="checkbox"
+                          checked={d.posture.includes(c.name)}
+                          onChange={(e) =>
+                            set({
+                              posture: e.target.checked
+                                ? [...d.posture, c.name]
+                                : d.posture.filter((x) => x !== c.name),
+                            })
+                          }
+                        />{" "}
+                        {c.name}
+                        {!goodScope(c) && " (source changed)"}
+                      </label>
+                    ))}
+                  </div>
+                )}
+                <label className="check">
+                  <input type="checkbox" checked={d.mfaFresh} onChange={(e) => set({ mfaFresh: e.target.checked })} />{" "}
+                  Require recent MFA for the source user
+                </label>
+                {d.mfaFresh && (
+                  <label>
+                    MFA within (hours)
+                    <input
+                      type="number"
+                      min={5 / 60}
+                      max={720}
+                      step="any"
+                      value={d.mfaHours}
+                      onChange={(e) => set({ mfaHours: Number(e.target.value) })}
+                    />
+                  </label>
+                )}
+                <label className="check">
+                  <input
+                    type="checkbox"
+                    checked={d.remediation}
+                    onChange={(e) => set({ remediation: e.target.checked })}
+                  />{" "}
+                  Keep this open for quarantined devices (for patch and antivirus servers)
+                </label>
+                <label className="check">
+                  <input
+                    type="checkbox"
+                    checked={d.requestable}
+                    onChange={(e) => set({ requestable: e.target.checked })}
+                  />{" "}
+                  Require an approved, time-limited access request
+                </label>
+                {d.requestable && (
+                  <label>
+                    Longest request (minutes)
+                    <input
+                      type="number"
+                      min={5}
+                      max={10080}
+                      value={d.maxMinutes}
+                      onChange={(e) => set({ maxMinutes: Number(e.target.value) })}
+                    />
+                  </label>
+                )}
+              </div>
+            </details>
+          )}
+          <details>
+            <summary>
+              Advanced <span>Order {d.position}</span>
+            </summary>
+            <div className="pf-extra">
+              <label>
+                Display order
+                <input
+                  type="number"
+                  min={-2147483648}
+                  max={2147483647}
+                  value={d.position}
+                  onChange={(e) => set({ position: Number(e.target.value) })}
+                />
+              </label>
+              <small>Order controls the list. Isolation takes precedence over every allow policy.</small>
+            </div>
+          </details>
+        </section>
       </div>
-      <DraftPreview scenario={{kind:"rule",rule:toBody(d),id:props.ruleId}} disabled={!ok}/>
+      <aside className="pf-side" aria-label="Policy summary">
+        <section className="pf-section">
+          <header>
+            <h2>Policy summary</h2>
+            <span className={"pf-state " + (!d.enabled ? "" : isolate ? "block" : "good")}>
+              {!d.enabled ? "Disabled" : isolate ? "Isolate" : "Allow"}
+            </span>
+          </header>
+          <div className="pf-flow">
+            <div>
+              <i>
+                <Icon name={objects.lookup.get(body.src[0])?.icon || "devices"} size={18} />
+              </i>
+              <small>Source</small>
+              <strong>{overview(body.src)}</strong>
+            </div>
+            <div className="pf-mid">
+              <i>
+                <Icon name="rules" size={16} />
+              </i>
+              <small>
+                {isolate
+                  ? "Blocked both ways"
+                  : path === "Mesh"
+                    ? "Mesh access"
+                    : path === "Subnet"
+                      ? "Subnet gateway"
+                      : path}
+              </small>
+              <strong>
+                {isolate ? "All services" : body.ports.map(serviceName).join(", ") || "Select a service"}
+              </strong>
+            </div>
+            <div>
+              <i>
+                <Icon
+                  name={routed.length ? "topology" : objects.lookup.get(body.dst[0])?.icon || "devices"}
+                  size={18}
+                />
+              </i>
+              <small>Destination</small>
+              <strong>{overview(body.dst)}</strong>
+            </div>
+          </div>
+          <div className="pf-meta">
+            <div>
+              <span>Schedule</span>
+              <strong>{summary}</strong>
+            </div>
+            {!isolate && (
+              <div>
+                <span>Conditions</span>
+                <strong>{advanced ? advanced + " selected" : "None"}</strong>
+              </div>
+            )}
+            {isolate ? (
+              <p>Isolation blocks all connections between the selected peers.</p>
+            ) : (
+              <p>Only sources can initiate these connections. Replies are automatic.</p>
+            )}
+            {(body.src.includes("*") ||
+              body.dst.includes("*") ||
+              (!isolate && body.ports.includes("any")) ||
+              (d.remediation && !isolate)) && (
+              <div className="pf-note">
+                Review this broad policy before saving.{" "}
+                {d.remediation && !isolate ? "It also applies to quarantined devices." : ""}
+              </div>
+            )}
+          </div>
+          <DraftPreview
+            scenario={{ kind: "rule", rule: body, id: props.ruleId }}
+            disabled={!!problem || props.busy}
+          />
+          <div className="pf-save">
+            <Err msg={props.error} />
+            {problem && <small aria-live="polite">{problem}</small>}
+            <div>
+              <button type="button" className="ghost" disabled={props.busy} onClick={props.cancel}>
+                Cancel
+              </button>
+              <button disabled={!!problem || props.busy}>
+                {props.busy ? "Saving…" : props.ruleId ? "Save changes" : "Create policy"}
+              </button>
+            </div>
+          </div>
+        </section>
+      </aside>
     </form>
   );
 }

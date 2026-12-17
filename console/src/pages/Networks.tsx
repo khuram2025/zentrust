@@ -82,6 +82,11 @@ function Detail({id, canEdit, canRule,canKeys}: Permissions & {id: string}) {
   const available = devices.data?.filter(d => d.state === "approved" && !data?.members.some(m => m.device_id === d.id));
   const approved = data?.members.filter(m => m.approved) ?? [];
   const online = new Set(devices.data?.filter(d => d.online).map(d => d.id));
+  const describe = (value:string) => {
+    if(value===selector)return data?.network.name??value;
+    if(value.startsWith("device:"))return devices.data?.find(d=>d.id===value.slice(7))?.name??value;
+    return value==="*"?"All devices":value.replace(/^net:/,"");
+  };
   const related = rules.data?.filter(r => r.src.includes(selector) || r.dst.includes(selector));
   return <Page title={data?.network.name ?? "Network"} actions={<>
     <a href="/networks">All networks</a>
@@ -145,11 +150,11 @@ function Detail({id, canEdit, canRule,canKeys}: Permissions & {id: string}) {
       {(tab==="overview"||tab==="access")&&<section className="sec-box">
       <div className="network-heading"><h2>Network access</h2>
         <a href={"/firewall?src=network:"+id+"&dst=network:"+id}>View firewall matrix</a>{" · "}
-        {canRule && <><a href={"/device-health?network="+id}>Network health policies</a>{" · "}<a href={"/access-rules?network=" + id}>Create a network rule</a></>}
+        {canRule && <><a href={"/device-health?network="+id}>Network health policies</a>{" · "}<a href={"/access-rules?network=" + id}>Create policy</a></>}
       </div>
-      <p>Use <code>{selector}</code> in a rule. To reach a subnet, approve its gateway route under <a href="/devices">Devices</a> and use the subnet CIDR as the destination. Open a device to check its effective access.</p>
+      <p>Choose mesh peers, a routed subnet or an internet exit in the policy editor. Review gateway availability in the <a href="/access-rules?tab=routing">routing table</a>.</p>
       {related?.length ? <div className="sec-scroll"><table><thead><tr><th>Rule</th><th>From</th><th>To</th><th>Ports</th><th>Health checks</th></tr></thead>
-        <tbody>{related.map(r => <tr key={r.id}><td>{r.name} · {r.enabled ? r.action : "Disabled"}</td><td>{r.src.join(", ")}</td><td>{r.dst.join(", ")}</td><td>{r.ports.join(", ")}</td><td>{r.require_posture?.join(", ") || "—"}</td></tr>)}</tbody>
+        <tbody>{related.map(r => <tr key={r.id}><td>{canRule?<a href={"/access-rules?edit="+r.id}>{r.name}</a>:r.name} · {r.enabled ? r.action : "Disabled"}</td><td>{r.src.map(describe).join(", ")}</td><td>{r.dst.map(describe).join(", ")}</td><td>{r.ports.join(", ")}</td><td>{r.require_posture?.join(", ") || "—"}</td></tr>)}</tbody>
       </table></div> : <p className="muted">No rules reference this network directly.</p>}
       </section>}
       </div>

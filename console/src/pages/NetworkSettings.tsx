@@ -86,7 +86,7 @@ export function Routing({config,devices,rules,id,canRule}:{config:Fabric;devices
     {routes.map(({d,net})=><tr key={d.id+net}><td>{net}{net==="0.0.0.0/0"&&" · Exit"}</td>
       <td><a href={"/devices?device="+d.id+"&tab=settings"}>{d.name}</a></td><td>{!d.advertised_routes.includes(net)?"Withdrawn":d.online?"Online":"Offline"}</td>
       <td>{d.approved_routes.includes(net)?"Approved":"Pending"}</td><td>{rules.filter(r=>r.enabled&&r.src.includes("network:"+id)&&r.dst.includes("net:"+net)).length} exact matches</td>
-      <td>{canRule&&<a href={"/access-rules?network="+id+"&route="+encodeURIComponent(net)}>Create rule</a>}</td>
+      <td>{canRule&&<a href={"/access-rules?network="+id+"&route="+encodeURIComponent(net)}>Create policy</a>}</td>
     </tr>)}
    </tbody></table></div>
    {!routes.length&&<p className="empty">No gateways have advertised routes. Use a Linux gateway to advertise a private subnet or an exit route.</p>}
