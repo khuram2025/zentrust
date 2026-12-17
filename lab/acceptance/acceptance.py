@@ -412,11 +412,14 @@ def posture():
 def relay():
     topo("block-direct")
     try:
-        t = wait("relay", lambda: path_to("a", "b").startswith("relay"), 40)
+        # both ends: until b switches too, b's replies go to the blocked direct path
+        t = wait("relay at both ends", lambda: path_to("a", "b").startswith("relay")
+                 and path_to("b", "a").startswith("relay"), 40)
         ok = pings("a", "b")
     finally:
         topo("unblock-direct")
-    t2 = wait("direct again", lambda: path_to("a", "b").startswith("direct"), 60)
+    t2 = wait("direct again", lambda: path_to("a", "b").startswith("direct")
+              and path_to("b", "a").startswith("direct"), 60)
     if not ok:
         raise RuntimeError("no traffic over the relay")
     return {"relay_after_seconds": t, "back_to_direct_seconds": t2}

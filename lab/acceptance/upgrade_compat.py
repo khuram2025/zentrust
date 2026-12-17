@@ -164,7 +164,11 @@ def transport(n):
 def both_ways(x, y):
     for src, dst in ((x, y), (y, x)):
         if not A.pings(src, dst):
-            raise RuntimeError(f"overlay ping {src}->{dst} failed; " + json.dumps(ping_detail(x, y)))
+            detail = json.dumps(ping_detail(x, y))
+            # the step's error is cut at 600 characters: the whole detail goes to the log
+            A.log(f"   overlay ping {src}->{dst} failed, detail: {detail}")
+            paths = {n: A.path_to(n, o) for n, o in ((x, y), (y, x))}
+            raise RuntimeError(f"overlay ping {src}->{dst} failed; paths {paths}; detail in the log")
 
 
 def ping_detail(x, y):
@@ -182,15 +186,39 @@ def wait_direct(x, y, timeout=60):
     return A.wait(f"direct {x}<->{y}", lambda: A.path_to(x, y).startswith("direct") and A.path_to(y, x).startswith("direct"), timeout)
 
 
+def wait_relay_both(x, y, timeout=45, every=1.0, path_to=None):
+    """Wait until BOTH ends send to the other over the relay, in the same
+    poll. Each end chooses its own path, so until the slower one switches,
+    its replies still go to the blocked direct path and a ping fails
+    although the relay works. Both ends are read on every poll: an end
+    that was on the relay once and went back to direct does not count.
+    Returns the seconds until both were on the relay in one poll, and
+    when each end was first seen there (timing only, never used to
+    decide)."""
+    path_to = path_to or A.path_to
+    t0, seen = time.time(), {}
+
+    def both():
+        now = {n: path_to(n, o).startswith("relay") for n, o in ((x, y), (y, x))}
+        for n, relayed in now.items():
+            if relayed:
+                seen.setdefault(n, round(time.time() - t0, 1))
+        return all(now.values())
+
+    together = A.wait(f"relay {x}<->{y} at both ends", both, timeout, every)
+    return together, seen
+
+
 def relay_detour(x, y):
     A.topo("block-direct")
     try:
-        t = A.wait(f"relay {x}->{y}", lambda: A.path_to(x, y).startswith("relay"), 45)
+        together, seen = wait_relay_both(x, y)
         both_ways(x, y)
     finally:
         A.topo("unblock-direct")
     t2 = wait_direct(x, y)
-    return {"relay_after_seconds": t, "back_to_direct_seconds": t2}
+    return {"relay_after_seconds": together, "relay_first_seen_seconds": seen,
+            "back_to_direct_seconds": t2}
 
 
 def restrict(what):
