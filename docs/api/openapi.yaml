@@ -667,7 +667,27 @@ paths:
       summary: Latest machine-wide Windows inventory or null
       x-zentrust-permission: view
       responses:
-        "200": { description: Success }
+        "200":
+          description: Agent-reported inventory at startup and hourly. Older clients may omit profile or publisher fields.
+          content:
+            application/json:
+              schema:
+                type: [object, "null"]
+                properties:
+                  os: { type: string }
+                  collected_at: { type: integer, description: Unix time of receipt }
+                  profile:
+                    type: object
+                    description: Hostname, Windows edition and architecture, build and revision, manufacturer, model, processor and logical processor count, memory and system drive sizes in bytes and last boot in Unix time.
+                  software:
+                    type: array
+                    items:
+                      type: object
+                      properties:
+                        name: { type: string }
+                        version: { type: string }
+                        publisher: { type: string }
+                        installed_on: { type: string, description: YYYY-MM-DD from Windows or empty }
   /api/groups:
     get:
       tags: [Users and groups]
@@ -1328,6 +1348,7 @@ components:
       type: object
       required: [name, spec]
       properties:
+        device_id: { type: string, format: uuid, description: Optional immutable target. Only that device may satisfy this check. Rules requiring it must use that device as the sole source. }
         name: { type: string }
         description: { type: string }
         platforms: { type: array, items: { type: string, enum: [linux, windows, macos] }, description: Empty means all }

@@ -318,9 +318,35 @@ pub(crate) async fn join(
 struct Software {
     name: String,
     version: String,
+    #[serde(default)]
+    publisher: String,
+    #[serde(default)]
+    installed_on: String,
 }
+
+#[derive(Default, Deserialize, Serialize)]
+#[serde(default)]
+struct Profile {
+    hostname: String,
+    caption: String,
+    architecture: String,
+    model: String,
+    manufacturer: String,
+    processor: String,
+    build: Option<u64>,
+    revision: Option<u64>,
+    processors: Option<u64>,
+    memory_total: Option<u64>,
+    memory_free: Option<u64>,
+    disk_total: Option<u64>,
+    disk_free: Option<u64>,
+    last_boot: Option<u64>,
+}
+
 #[derive(Deserialize)]
 pub(crate) struct Inventory {
+    #[serde(default)]
+    profile: Profile,
     os: String,
     software: Vec<Software>,
 }
@@ -331,18 +357,41 @@ pub(crate) async fn inventory(
 ) -> ApiResult<StatusCode> {
     let id = device(&app, peer).await?;
     let valid = |s: &str| s.len() <= 512 && !s.chars().any(char::is_control);
+    let p = &body.profile;
     if !valid(&body.os)
+        || [
+            &p.hostname,
+            &p.caption,
+            &p.architecture,
+            &p.model,
+            &p.manufacturer,
+            &p.processor,
+        ]
+        .into_iter()
+        .any(|v| !valid(v))
+        || [
+            p.build,
+            p.revision,
+            p.processors,
+            p.memory_total,
+            p.memory_free,
+            p.disk_total,
+            p.disk_free,
+            p.last_boot,
+        ]
+        .into_iter()
+        .flatten()
+        .any(|v| v > 9_007_199_254_740_991)
         || body.software.len() > 4096
-        || body
-            .software
-            .iter()
-            .any(|p| !valid(&p.name) || !valid(&p.version))
+        || body.software.iter().any(|p| {
+            !valid(&p.name) || !valid(&p.version) || !valid(&p.publisher) || !valid(&p.installed_on)
+        })
     {
         return Err(ApiError::bad("invalid inventory"));
     }
-    sqlx::query("INSERT INTO device_inventory(device_id,collected_at,os,software) VALUES($1,$2,$3,$4)
-      ON CONFLICT(device_id) DO UPDATE SET collected_at=excluded.collected_at,os=excluded.os,software=excluded.software")
-      .bind(id).bind(now()).bind(body.os).bind(json!(body.software)).execute(&app.db).await?;
+    sqlx::query("INSERT INTO device_inventory(device_id,collected_at,os,software,profile) VALUES($1,$2,$3,$4,$5)
+      ON CONFLICT(device_id) DO UPDATE SET collected_at=excluded.collected_at,os=excluded.os,software=excluded.software, profile=excluded.profile")
+      .bind(id).bind(now()).bind(body.os).bind(json!(body.software)).bind(json!(body.profile)).execute(&app.db).await?;
     Ok(StatusCode::NO_CONTENT)
 }
 async fn read_inventory(
@@ -351,6 +400,6 @@ async fn read_inventory(
     Path(id): Path<Uuid>,
 ) -> ApiResult<Json<Option<Value>>> {
     s.require(Perm::View)?;
-    Ok(Json(sqlx::query_scalar("SELECT jsonb_build_object('os',os,'software',software,'collected_at',collected_at) FROM device_inventory WHERE device_id=$1")
+    Ok(Json(sqlx::query_scalar("SELECT jsonb_build_object('os',os,'software',software,'profile',profile,'collected_at',collected_at) FROM device_inventory WHERE device_id=$1")
       .bind(id).fetch_optional(&app.db).await?))
 }

@@ -317,13 +317,19 @@ pub(crate) async fn check_rule(db: &sqlx::PgPool, r: &mut RuleBody) -> ApiResult
     r.require_posture.sort();
     r.require_posture.dedup();
     if !r.require_posture.is_empty() {
-        let known: BTreeSet<String> = db::posture_checks(db)
-            .await?
-            .into_iter()
-            .map(|c| c.name)
-            .collect();
-        if let Some(u) = r.require_posture.iter().find(|c| !known.contains(*c)) {
-            return Err(ApiError::bad(format!("no posture check named {u:?}")));
+        let checks = db::posture_checks(db).await?;
+        for name in &r.require_posture {
+            let check = checks
+                .iter()
+                .find(|c| &c.name == name)
+                .ok_or_else(|| ApiError::bad(format!("no posture check named {name:?}")))?;
+            if let Some(id) = check.device_id
+                && r.src != [format!("device:{id}")]
+            {
+                return Err(ApiError::bad(format!(
+                    "use only device:{id} as source for {name}"
+                )));
+            }
         }
     }
     Ok(())
@@ -492,13 +498,42 @@ pub(crate) async fn rule_body(app: &App, id: Uuid) -> ApiResult<Option<RuleBody>
 }
 
 /// A posture check as stored, if it exists.
-pub(crate) async fn check_row(app: &App, name: &str) -> ApiResult<Option<PostureRow>> {
+pub(crate) async fn check_row(pool: &sqlx::PgPool, name: &str) -> ApiResult<Option<PostureRow>> {
     Ok(sqlx::query_as(
-        "SELECT name, description, platforms, spec, required FROM posture_checks WHERE name = $1",
+        "SELECT name, description, platforms, spec, required, device_id FROM posture_checks WHERE name = $1",
     )
     .bind(name)
-    .fetch_optional(&app.db)
+    .fetch_optional(pool)
     .await?)
+}
+
+pub(crate) async fn validate_check_update(
+    pool: &sqlx::PgPool,
+    c: &mut PostureRow,
+) -> ApiResult<()> {
+    let current = check_row(pool, &c.name)
+        .await?
+        .ok_or_else(ApiError::not_found)?;
+    if c.device_id.is_some() && c.device_id != current.device_id {
+        return Err(ApiError::bad("cannot retarget a health check"));
+    }
+    c.device_id = current.device_id;
+    validate_posture(pool, c).await
+}
+
+pub(crate) async fn validate_posture(pool: &sqlx::PgPool, check: &PostureRow) -> ApiResult<()> {
+    check_posture(check)?;
+    if let Some(id) = check.device_id {
+        let target = db::device(pool, id)
+            .await?
+            .ok_or_else(ApiError::not_found)?;
+        if !policy::applies(check, &target) {
+            return Err(ApiError::bad(
+                "check platform must match the selected device",
+            ));
+        }
+    }
+    Ok(())
 }
 
 /// Checks a change again just before it is applied (things it depends on,
@@ -508,7 +543,9 @@ pub(crate) async fn recheck(app: &App, c: &mut Change) -> ApiResult<()> {
         Change::RuleCreate { rule, .. } | Change::RuleUpdate { rule, .. } => {
             check_rule(&app.db, rule).await
         }
-        Change::CheckCreate { check } | Change::CheckUpdate { check } => check_posture(check),
+        Change::CheckCreate { check } | Change::CheckUpdate { check } => {
+            validate_posture(&app.db, check).await
+        }
         Change::CheckDelete { name } => check_unused(app, name).await,
         Change::RuleDelete { .. } | Change::ApprovalOff => Ok(()),
     }
@@ -559,13 +596,13 @@ pub(crate) async fn persist_policy(db: &sqlx::PgPool, actor: &Actor, c: &Change)
             audit::record(db, actor, "rule.delete", &id.to_string(), json!({})).await?;
         }
         Change::CheckCreate { check: c } => {
-            sqlx::query("INSERT INTO posture_checks (name, description, platforms, spec, required, created_at) VALUES ($1, $2, $3, $4, $5, $6)")
+            sqlx::query("INSERT INTO posture_checks (name, description, platforms, spec, required, created_at, device_id) VALUES ($1, $2, $3, $4, $5, $6, $7)")
                 .bind(&c.name)
                 .bind(&c.description)
                 .bind(&c.platforms)
                 .bind(&c.spec)
                 .bind(c.required)
-                .bind(now())
+                .bind(now()).bind(c.device_id)
                 .execute(db)
                 .await?;
             audit::record(
@@ -578,12 +615,13 @@ pub(crate) async fn persist_policy(db: &sqlx::PgPool, actor: &Actor, c: &Change)
             .await?;
         }
         Change::CheckUpdate { check: c } => {
-            let n = sqlx::query("UPDATE posture_checks SET description = $2, platforms = $3, spec = $4, required = $5 WHERE name = $1")
+            let n = sqlx::query("UPDATE posture_checks SET description = $2, platforms = $3, spec = $4, required = $5 WHERE name = $1 AND device_id IS NOT DISTINCT FROM $6")
                 .bind(&c.name)
                 .bind(&c.description)
                 .bind(&c.platforms)
                 .bind(&c.spec)
                 .bind(c.required)
+                .bind(c.device_id)
                 .execute(db)
                 .await?
                 .rows_affected();
@@ -645,6 +683,21 @@ async fn device_access(
     Ok(Json(json!({
         "peers": peers,
         "quarantine": inputs.quarantine.get(&id),
+        "networks": snap.networks.get(&id),
+        "health": snap.devices.get(&id).map(|d| {
+            let t = now();
+            let client = policy::fresh_results(d,settings.posture_interval_secs,t);
+            let server = policy::server_results(&snap,d,t);
+            snap.posture.iter().filter(|c| policy::applies(c,d)).map(|c| {
+                let remote = server.iter().find(|r| r.name == c.name);
+                let result = remote.or_else(|| client.iter().find(|r| r.name == c.name));
+                let why = policy::cannot_run(c,d);
+                json!({"name":c.name,"required":c.required,"scoped":c.device_id.is_some(),
+                    "source": if remote.is_some() { "Controller" } else { "Agent" },
+                    "ok": if why.is_some() { Some(false) } else { result.map(|r| r.ok) },
+                    "detail":why.as_deref().or_else(||result.map(|r| r.detail.as_str()))})
+            }).collect::<Vec<_>>()
+        }),
         "posture_checks": snap.devices.get(&id).map(|d| policy::checks_for(&snap, d)),
     })))
 }
@@ -982,8 +1035,8 @@ async fn create_check(
     Json(c): Json<PostureRow>,
 ) -> ApiResult<Response> {
     s.require(Perm::Rules)?;
-    check_posture(&c)?;
-    if check_row(&app, &c.name).await?.is_some() {
+    validate_posture(&app.db, &c).await?;
+    if check_row(&app.db, &c.name).await?.is_some() {
         return Err(ApiError::conflict("a check with this name exists"));
     }
     changes::submit(&app, &s, Change::CheckCreate { check: c }, || {
@@ -1000,10 +1053,7 @@ async fn update_check(
 ) -> ApiResult<Response> {
     s.require(Perm::Rules)?;
     c.name = name;
-    check_posture(&c)?;
-    if check_row(&app, &c.name).await?.is_none() {
-        return Err(ApiError::not_found());
-    }
+    validate_check_update(&app.db, &mut c).await?;
     changes::submit(&app, &s, Change::CheckUpdate { check: c }, || {
         StatusCode::NO_CONTENT.into_response()
     })
@@ -1032,7 +1082,7 @@ async fn delete_check(
 ) -> ApiResult<Response> {
     s.require(Perm::Rules)?;
     check_unused(&app, &name).await?;
-    if check_row(&app, &name).await?.is_none() {
+    if check_row(&app.db, &name).await?.is_none() {
         return Err(ApiError::not_found());
     }
     changes::submit(&app, &s, Change::CheckDelete { name }, || {

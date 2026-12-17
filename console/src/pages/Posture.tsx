@@ -50,6 +50,7 @@ const ONLY_ON: Partial<Record<Kind, string[]>> = {
 interface Draft {
   name: string;
   description: string;
+  device_id?: string;
   platforms: string[];
   required: boolean;
   kind: Kind;
@@ -138,6 +139,7 @@ function toDraft(c: PostureCheck): Draft {
     ...empty,
     name: c.name,
     description: c.description,
+    device_id: c.device_id,
     platforms: c.platforms,
     required: c.required,
     kind: s.kind,
@@ -214,7 +216,7 @@ export default function Posture({ canEdit }: { canEdit: boolean }) {
     setEditing(null);
     reload();
   });
-  const body = (d: Draft): PostureCheck => ({ name: d.name, description: d.description, platforms: d.platforms, required: d.required, spec: spec(d) });
+  const body = (d: Draft): PostureCheck => ({ device_id: d.device_id, name: d.name, description: d.description, platforms: d.platforms, required: d.required, spec: spec(d) });
 
   return (
     <Page title="Device health" actions={canEdit && !draft && <button onClick={() => { setEditing(null); setDraft(empty); }}>New check</button>}>
@@ -222,7 +224,7 @@ export default function Posture({ canEdit }: { canEdit: boolean }) {
         Devices run most of these checks and report back every few minutes; the controller judges network and EDR or MDM checks itself, so
         a device cannot fake them. A rule can ask for checks before it lets a device in. A device that
         fails a <strong>required</strong> check is quarantined: it can only reach rules marked for quarantined devices until it passes
-        again. Checks apply to the platforms you pick, or to all of them.
+        again. Checks created from a device apply only to that device. Other checks apply to the platforms you pick.
       </p>
       <Err msg={error ?? err} />
       <PendingNote show={pending} />
@@ -343,7 +345,7 @@ export default function Posture({ canEdit }: { canEdit: boolean }) {
           </div>
           <label className="check">
             <input type="checkbox" checked={draft.required} onChange={(e) => setDraft({ ...draft, required: e.target.checked })} /> Required:
-            quarantine devices that fail it
+            {draft.device_id ? "quarantine only device " + draft.device_id + " if it fails" : "quarantine devices that fail it"}
           </label>
           <div className="row">
             <button disabled={!draft.name}>{editing ? "Save check" : "Add check"}</button>
@@ -362,7 +364,9 @@ export default function Posture({ canEdit }: { canEdit: boolean }) {
                 {c.description && <div className="muted small">{c.description}</div>}
               </td>
               <td>{describe(c.spec)}</td>
-              <td>{c.platforms.length ? c.platforms.join(", ") : "all"}</td>
+              <td>{c.platforms.length ? c.platforms.join(", ") : "all"}
+                {c.device_id && <div><a href={"/devices?device=" + c.device_id + "&tab=health"}>Device {c.device_id.slice(0,8)}</a></div>}
+              </td>
               <td className="row-actions">
                 {canEdit && (
                   <>

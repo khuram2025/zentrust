@@ -122,7 +122,13 @@ export default function Rules({ canEdit }: { canEdit: boolean }) {
   const checks = useLoad(() => api.get<PostureCheck[]>("/posture-checks"));
   const [err, setErr] = useState<string | null>(null);
   const [draft, setDraft] = useState<Draft | null>(() => {
-    const id = new URLSearchParams(location.search).get("network");
+    const params = new URLSearchParams(location.search);
+    const device = params.get("device");
+    const check = params.get("check");
+    if (canEdit && device && /^[0-9a-f-]{36}$/.test(device) && check && /^[a-zA-Z0-9._-]{1,64}$/.test(check)) {
+      return {...empty, src: "device:" + device, posture: [check]};
+    }
+    const id = params.get("network");
     if (!canEdit || !id || !/^[0-9a-f]{16}$/.test(id)) return null;
     return {...empty, src: "network:" + id, dst: "network:" + id};
   });
@@ -269,14 +275,14 @@ function RuleForm(props: {
           {checks.length > 0 && (
             <div className="row wrap">
               <span className="muted">Source device must pass:</span>
-              {checks.map((c) => (
+              {checks.filter(c => !c.device_id || d.src.trim() === "device:" + c.device_id || d.posture.includes(c.name)).map((c) => (
                 <label key={c.name} className="check">
                   <input
                     type="checkbox"
                     checked={d.posture.includes(c.name)}
                     onChange={(e) => set({ posture: e.target.checked ? [...d.posture, c.name] : d.posture.filter((x) => x !== c.name) })}
                   />{" "}
-                  {c.name}
+                  {c.name}{c.device_id && " (device " + c.device_id.slice(0,8) + " only)"}
                 </label>
               ))}
             </div>

@@ -1,0 +1,462 @@
+import { ReactNode, useEffect, useRef, useState } from "react";
+import { api, Device, PostureCheck, when } from "../api";
+import { act, Badge, Err, isPending, PendingNote, Search, splitList, useLoad } from "../ui";
+import { Icon } from "../icons";
+import "./device.css";
+
+interface Grant {
+  net: string;
+  ports: string[];
+  until?: number;
+}
+
+interface Health {
+  name: string;
+  scoped: boolean;
+  source: string;
+  required: boolean;
+  ok: boolean | null;
+  detail?: string;
+}
+
+interface Access {
+  health: Health[] | null;
+  networks: Record<string, string> | null;
+  peers: { id: string; name: string; ip: string; outbound: Grant[]; inbound: Grant[] }[];
+}
+
+/** One line per grant; the peer's own address is left out as it is implied. */
+function grants(gs: Grant[], peerIp: string): string {
+  if (gs.length === 0) return "—";
+  return gs
+    .map((g) => {
+      const where = g.net === `${peerIp}/32` ? "" : `${g.net}: `;
+      const until = g.until ? ` (until ${new Date(g.until * 1000).toLocaleTimeString()})` : "";
+      return `${where}${g.ports.join(", ")}${until}`;
+    })
+    .join("; ");
+}
+
+type DeviceProps = { d: Device; canEdit: boolean; canTag: boolean; onChange: () => void };
+
+function Settings({ d, canEdit, canTag, onChange }: DeviceProps) {
+  const [reason, setReason] = useState("");
+  const [name, setName] = useState(d.name);
+  const [tags, setTags] = useState(d.tags.join(", "));
+  const [err, setErr] = useState<string | null>(null);
+  const run = act(setErr, onChange);
+  return (
+    <div className="dd-settings">
+      {canEdit && (
+        <div className="row wrap">
+          <label>Name <input value={name} onChange={(e) => setName(e.target.value)} /></label>
+          {canTag && <label>Tags <input value={tags} onChange={(e) => setTags(e.target.value)} /></label>}
+          <button onClick={() => run(() => api.patch(`/devices/${d.id}`, { name, ...(canTag ? { tags: splitList(tags) } : {}) }))}>Save</button>
+        </div>
+      )}
+      <Err msg={err} />
+      <h3>Quarantine</h3>
+      {d.quarantine && (
+        <div className="row wrap">
+          <Badge kind="revoked">quarantined</Badge>
+          <span>{d.quarantine}</span>
+          {canEdit && d.quarantined_by_admin && <button onClick={() => run(() => api.post(`/devices/${d.id}/release`))}>Release</button>}
+          {!d.quarantined_by_admin && <span className="muted small">Lifts by itself once the device passes its required checks.</span>}
+        </div>
+      )}
+      {!d.quarantine && <p className="muted">Not quarantined.</p>}
+      {canEdit && !d.quarantined_by_admin && (
+        <div className="row wrap">
+          <input placeholder="reason, e.g. suspected malware" value={reason} onChange={(e) => setReason(e.target.value)} />
+          <button className="danger" onClick={() => run(() => api.post(`/devices/${d.id}/quarantine`, { reason }))}>Quarantine</button>
+          <span className="muted small">Only rules kept open for quarantined devices apply until you release it.</span>
+        </div>
+      )}
+
+    </div>
+  );
+}
+
+function Connections({ d, data, canTag, onChange }: DeviceProps & { data: Access }) {
+  const [routes, setRoutes] = useState<string[]>(d.approved_routes);
+  const [err, setErr] = useState<string | null>(null);
+  const run = act(setErr, onChange);
+  return (
+    <div className="dd-access">
+      <Err msg={err} />
+      <h3>Approved networks</h3>
+      {!Object.keys(data.networks ?? {}).length && <p>No approved memberships.</p>}
+      {Object.entries(data.networks ?? {}).map(([id, label]) =>
+        <p key={id}><a href={"/networks?id=" + id}>{label}</a> · <code>{id}</code></p>)}
+      {(d.advertised_routes.length > 0 || d.approved_routes.length > 0) && (
+        <>
+          <h3>Networks behind this device</h3>
+          <p className="muted small">The device offers to route these. Traffic flows only to approved networks that a rule allows.</p>
+          <div className="row wrap">
+            {[...new Set([...d.advertised_routes, ...d.approved_routes])].map((r) => (
+              <label key={r} className="check">
+                <input
+                  type="checkbox"
+                  disabled={!canTag}
+                  checked={routes.includes(r)}
+                  onChange={(e) => setRoutes(e.target.checked ? [...routes, r] : routes.filter((x) => x !== r))}
+                />{" "}
+                <code>{r}</code>
+                {!d.advertised_routes.includes(r) && <span className="muted small"> (no longer offered)</span>}
+              </label>
+            ))}
+            {canTag && <button onClick={() => run(() => api.put(`/devices/${d.id}/routes`, { approved: routes }))}>Save routes</button>}
+          </div>
+        </>
+      )}
+
+      <h3>What policy allows</h3>
+      {data && data.peers.length === 0 && <p className="muted">Nothing. No rule lets this device talk to any other.</p>}
+      {data && data.peers.length > 0 && (
+        <table className="compact">
+          <thead><tr><th>Peer</th><th>This device may open</th><th>Peer may open</th></tr></thead>
+          <tbody>
+            {data.peers.map((p) => (
+              <tr key={p.id}>
+                <td><a href={"/devices?device=" + p.id}>{p.name}</a> <code>{p.ip}</code></td>
+                <td>{grants(p.outbound, p.ip)}</td>
+                <td>{grants(p.inbound, d.ip)}</td>
+              </tr>
+            ))}
+          </tbody>
+        </table>
+      )}
+    </div>
+  );
+}
+
+function Signals({d}: {d: Device}) {
+  return <>
+      {d.signals.length > 0 && (
+        <>
+          <h3>Reported by other systems</h3>
+          <table className="compact">
+            <thead><tr><th>Attribute</th><th>Value</th><th>From</th><th>When</th></tr></thead>
+            <tbody>
+              {d.signals.map((sig) => (
+                <tr key={sig.attribute}>
+                  <td>{sig.attribute}</td>
+                  <td><Badge kind={sig.value ? "approved" : "revoked"}>{sig.value ? "true" : "false"}</Badge></td>
+                  <td>{sig.source}</td>
+                  <td className="small">{when(sig.at)}</td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </>
+      )}
+
+  </>;
+}
+
+type Software = { name: string; version: string; publisher?: string; installed_on?: string };
+interface Profile {
+  hostname?: string;
+  caption?: string;
+  architecture?: string;
+  build?: number;
+  revision?: number;
+  model?: string;
+  manufacturer?: string;
+  processor?: string;
+  processors?: number;
+  memory_total?: number;
+  memory_free?: number;
+  disk_total?: number;
+  disk_free?: number;
+  last_boot?: number;
+}
+type Inventory = { os: string; software: Software[]; profile?: Profile; collected_at: number };
+type Target = { kind: "client_version" | "os_version" | "software"; name: string; version: string };
+const dotted = /^\d{1,6}(\.\d{1,6}){0,3}$/;
+const stamp = (t?: number | null) => t ? new Date(t * 1000).toLocaleString() : "Not reported";
+
+function CheckDialog({ d, target, close, saved }: {
+  d: Device; target: Target; close: () => void; saved: (pending: boolean) => void;
+}) {
+  const dialog = useRef<HTMLDialogElement>(null);
+  const [min, setMin] = useState(dotted.test(target.version) ? target.version : "");
+  const [required, setRequired] = useState(false);
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const [name, setName] = useState(() => (target.name.toLowerCase().replace(/[^a-z0-9]+/g,"-").slice(0,48) + "-" + d.id.slice(0,8)));
+  const windows = target.kind === "os_version";
+  const app = target.kind === "software";
+  useEffect(() => {
+    const el = dialog.current!;
+    el.showModal();
+    return () => el.close();
+  }, []);
+  async function submit() {
+    if (busy) return;
+    setBusy(true);
+    setError(null);
+    const check: PostureCheck = {
+      device_id: d.id, name, required, description: target.name.slice(0,200),
+      platforms: app || windows ? ["windows"] : [],
+      spec: app ? { kind: "software", name: target.name, min: min || null }
+        : windows ? { kind: "os_version", min_windows_build: Number(min) }
+        : { kind: "client_version", min }
+    };
+    try {
+      saved(isPending(await api.post("/posture-checks", check)));
+    } catch (e) {
+      setError((e as Error).message);
+      setBusy(false);
+    }
+  }
+  return <dialog ref={dialog} className="dd-dialog" aria-labelledby="check-heading"
+    onCancel={e => { e.preventDefault(); if (!busy) close(); }}>
+    <form onSubmit={e => { e.preventDefault(); void submit(); }}>
+      <h2 id="check-heading">Create health check</h2>
+      <div className="dd-target"><Icon name="posture" size={24} />
+        <div><strong>{target.name}</strong><div>{target.version || "Version unknown"} · {d.name} only</div></div>
+      </div>
+      <label>Check name<input required maxLength={64} pattern="[a-zA-Z0-9._\-]+" value={name}
+        onChange={e => setName(e.target.value)} /></label>
+      <label>{windows ? "Minimum Windows build" : "Minimum version"}
+        <input required={!app} value={min} onChange={e => setMin(e.target.value)}
+          pattern={windows ? "[1-9][0-9]{0,5}" : dotted.source} placeholder={app ? "Any installed version" : "1.2.3"} />
+      </label>
+      {app && <div className="muted">Leave the version blank to check for installation only.</div>}
+      <label className="check"><input type="checkbox" checked={required} onChange={e => setRequired(e.target.checked)} />
+        Quarantine this device if the check fails</label>
+      <div className={required ? "dd-warning" : "muted"}>{required
+        ? "Access may stop immediately until the agent reports a pass."
+        : "This check reports health. Add it to an access rule to restrict connections."}</div>
+      <Err msg={error} />
+      <footer><button type="button" className="ghost" onClick={close} disabled={busy}>Cancel</button>
+        <button disabled={busy}>{busy ? "Saving…" : "Save check"}</button></footer>
+    </form>
+  </dialog>;
+}
+
+function Meter({title, total, free}: {title: string; total?: number; free?: number}) {
+  if (!total || free == null || free > total) return null;
+  const used = total - free;
+  const gb = (v: number) => (v / 1073741824).toFixed(1);
+  return <div className="dd-meter">
+    <div><strong>{title}</strong><span>{Math.round(100 * used / total)}%</span></div>
+    <progress aria-label={title} max={total} value={used} />
+    <div className="muted">{gb(used)} of {gb(total)} GiB used</div>
+  </div>;
+}
+
+function Facts({rows}: {rows: [string, ReactNode][]}) {
+  return <dl>{rows.map(([name, value]) => <div key={name}><dt>{name}</dt><dd>{value || "—"}</dd></div>)}</dl>;
+}
+
+function SoftwareTable({apps, create}: {apps: Software[]; create?: (target: Target) => void}) {
+  const [search,setSearch] = useState("");
+  const [order,setOrder] = useState<keyof Software>("name");
+  const [desc,setDesc] = useState(false);
+  const [page,setPage] = useState(0);
+  const size = 20;
+  const shown = apps.filter(a => [a.name,a.version,a.publisher,a.installed_on].join(" ").toLowerCase()
+    .includes(search.trim().toLowerCase())).sort((a,b) =>
+    (a[order] || "").localeCompare(b[order] || "",undefined,{numeric:true}) * (desc ? -1 : 1));
+  const offset = Math.min(page, Math.max(0,Math.ceil(shown.length/size)-1)) * size;
+  const cols: [keyof Software,string][] = [["name","Application"],["version","Version"],["publisher","Publisher"],["installed_on","Installed"]];
+  return <>
+    <div className="dd-title"><h2>Software inventory</h2>
+      <Search label="Search software" value={search} onChange={v => {setSearch(v); setPage(0);}} /></div>
+    <p className="muted">{shown.length} of {apps.length} machine-wide Windows applications</p>
+    <div className="dd-scroll"><table><thead><tr>
+      {cols.map(([key,title]) => <th key={key} aria-sort={order !== key ? "none" : desc ? "descending" : "ascending"}>
+        <button className="link" onClick={() => {setOrder(key); setDesc(order === key && !desc); setPage(0);}}>
+          {title}{order === key && (desc ? " ↓" : " ↑")}</button></th>)}
+      {create && <th>Health policy</th>}</tr></thead>
+      <tbody>{shown.slice(offset,offset+size).map(a => <tr key={JSON.stringify([a.name,a.version])}>
+        <td><strong>{a.name}</strong></td><td className="dd-version">{a.version || "Unknown"}</td>
+        <td>{a.publisher || "—"}</td><td>{a.installed_on || "—"}</td>
+        {create && <td><button className="link" onClick={() => create({...a,kind:"software"})}>Create check</button></td>}
+      </tr>)}</tbody>
+    </table></div>
+    {!shown.length && <p className="empty">{apps.length ? "No matching applications." : "No applications reported."}</p>}
+    {shown.length > size && <div className="dd-title">
+      <button className="ghost" disabled={!offset} onClick={() => setPage(offset/size-1)}>Previous</button>
+      {offset+1}–{Math.min(offset+size,shown.length)} of {shown.length}
+      <button className="ghost" disabled={offset+size >= shown.length} onClick={() => setPage(offset/size+1)}>Next</button>
+    </div>}
+  </>;
+}
+
+function Machine({windows}: {windows: boolean}) {
+  return <svg width="112" height="82" viewBox="0 0 112 82" aria-hidden="true">
+    <defs>
+      <linearGradient id="edge" x2="0" y2="1"><stop stopColor="#ecf1f5"/><stop offset="1" stopColor="#bac5d1"/></linearGradient>
+      <linearGradient id="screen" x2="1" y2="1"><stop stopColor="#7ec3ff"/><stop offset="1" stopColor="#1549ae"/></linearGradient>
+    </defs>
+    <ellipse cx="56" cy="75" rx="49" ry="3" fill="#e8ecf2"/>
+    <path d="M39 57h16l2 14h10v3H27v-3h10z" fill="url(#edge)"/>
+    <rect x="3" y="9" width="88" height="53" rx="4" fill="#3d4959"/>
+    <rect x="6" y="12" width="82" height="47" rx="2" fill="url(#screen)"/>
+    <path d="M6 51Q41 12 88 21V12H6Z" fill="#fff" opacity=".13"/>
+    {windows ? <path fill="white" d="M36 25h9v9h-9zm11 0h9v9h-9zM36 36h9v9h-9zm11 0h9v9h-9z"/> :
+      <path stroke="white" strokeWidth="2" fill="none" d="m35 29 6 6-6 6m9 0h12"/>}
+    <rect x="78" y="22" width="28" height="53" rx="4" fill="url(#edge)" stroke="#acb7c0"/>
+    {[27,38,49].map(y => <g key={y}><rect x="82" y={y} width="20" height="8" rx="1.5" fill="#445062"/>
+      <circle cx="98" cy={y+4} r="1.2" fill="#95efce"/></g>)}
+    <circle cx="92" cy="67" r="2.5" stroke="#738294" fill="#e3eaf3"/>
+  </svg>;
+}
+
+const tabs = [
+  ["overview","Overview","overview"],["software","Software","changes"],["health","Health","posture"],
+  ["access","Network access","networks"],["settings","Settings","settings"]
+];
+const getTab = () => tabs.find(([id]) => id === new URLSearchParams(location.search).get("tab"))?.[0] ?? "overview";
+
+export default function DeviceDetail(props: DeviceProps & {canRule: boolean; error: string | null}) {
+  const {d,canRule,onChange} = props;
+  const [tab,setTab] = useState(getTab);
+  const [target,setTarget] = useState<Target | null>(null);
+  const [pending,setPending] = useState(false);
+  const [notice,setNotice] = useState("");
+  const [copied,setCopied] = useState("");
+  const page = useRef<HTMLDivElement>(null);
+  const path = "/devices/" + d.id;
+  const inventory = useLoad(() => api.get<Inventory | null>(path + "/inventory"), [path]);
+  const access = useLoad(() => api.get<Access>(path + "/access"), [path,d.quarantine,d.approved_routes.join()]);
+  const link = (id: string) => "/devices?device=" + d.id + (id === "overview" ? "" : "&tab=" + id);
+  function navigate(id: string) {
+    if (tab !== id) history.pushState(null,"",link(id));
+    setTab(id);
+    if (page.current) page.current.scrollTop = 0;
+  }
+  function refresh() {
+    onChange();
+    inventory.reload();
+    access.reload();
+  }
+  useEffect(() => {
+    const update = () => setTab(getTab());
+    window.addEventListener("popstate",update);
+    return () => window.removeEventListener("popstate",update);
+  }, []);
+  useEffect(() => {
+    const id = window.setInterval(() => {
+      if (!document.hidden) {
+        onChange();
+        access.reload();
+        if (tab === "overview" || tab === "software") inventory.reload();
+      }
+    }, tab === "health" ? 8000 : 60000);
+    return () => window.clearInterval(id);
+  }, [onChange,access.reload,inventory.reload,tab]);
+  const inv = inventory.data;
+  const p = inv?.profile ?? {};
+  const win = /windows/i.test(d.os);
+  const checks = access.data?.health ?? [];
+  const passed = checks.filter(c => c.ok).length;
+  const failures = checks.filter(c => c.ok === false).length;
+  const networks = Object.values(access.data?.networks ?? {});
+  const editable = canRule && d.state === "approved";
+  const build = p.build ? [p.build,p.revision].filter(v => v != null).join(".") : undefined;
+  const os = p.caption || inv?.os || d.os;
+  const osCheck = editable && win && <button className="link" onClick={() => setTarget({
+    kind:"os_version",name:"Windows build",version:String(p.build || "")
+  })}>Check OS build</button>;
+  const agentCheck = editable && <button className="link" onClick={() => setTarget({
+    kind:"client_version",name:"ZenTrust agent",version:d.client_version
+  })}>Check agent version</button>;
+  return <div className="view"><div ref={page} className="page device-detail"><div className="dd-wrap">
+    <header className="dd-title dd-top">
+      <div><a href="/devices">Devices</a><span aria-hidden="true"> / </span><strong>{d.name}</strong></div>
+      <button className="ghost" onClick={() => {refresh();setNotice("Refreshing device data…");window.setTimeout(() => setNotice(""),1600);}}>
+        <svg width="15" height="15" viewBox="0 0 20 20" fill="none" stroke="currentColor" strokeWidth="1.6" aria-hidden="true">
+          <path d="M17 9a7 7 0 1 0-.8 4M17 3v6h-6"/></svg>Refresh</button>
+    </header>
+    <Err msg={props.error || inventory.error || access.error} />
+    {d.quarantine && <p className="dd-warning">Quarantined · {d.quarantine}</p>}
+    <div className="dd-grid">
+      <aside className="dd-box dd-profile">
+        <div className="dd-identity"><Machine windows={win} />
+          <h1>{d.name}</h1><div>{os}</div>
+          <div className="dd-status"><span className={d.online ? "dot on":"dot"} />{d.online ? "Online" : "Offline"}
+            <Badge kind={d.state}>{d.state}</Badge></div>
+        </div>
+        <Facts rows={[
+          ["Mesh IP",<code>{d.ip}</code>],["Mesh DNS",d.dns_name],["Agent",d.client_version],
+          ["Last seen",d.online ? "Now" : when(d.last_seen)],["Owner",d.user],["Tags",d.tags.join(", ")],
+          ["Networks",networks.join(", ")],["Enrolled",new Date(d.created_at*1000).toLocaleDateString()]
+        ]} />
+        <details><summary>Device ID</summary><code>{d.id}</code>
+          <button className="link" onClick={async () => {
+            try {await navigator.clipboard.writeText(d.id); setCopied("Copied");}
+            catch {setCopied("Select the ID to copy");}
+          }}>{copied || "Copy ID"}</button></details>
+      </aside>
+      <section className="dd-body">
+        <nav aria-label="Device sections">{tabs.map(([id,label,icon]) =>
+          <a key={id} href={link(id)} aria-current={tab === id ? "page" : undefined} onClick={e => {
+            if (!e.ctrlKey && !e.metaKey && !e.shiftKey && !e.altKey) {e.preventDefault(); navigate(id);}
+          }}><Icon name={icon} size={17} />{label}
+            {id === "software" && inv && <small>{inv.software.length}</small>}
+            {id === "health" && !!failures && <small className="dd-bad">{failures}</small>}
+          </a>)}</nav>
+        <PendingNote show={pending} />
+        {notice && <div role="status" className="dd-notice">{notice}</div>}
+        {tab === "overview" && <>
+          <div className="dd-box dd-summary">
+            {[
+              ["health","Health checks",checks.length ? passed + " of " + checks.length + " passed" : "No checks","posture"],
+              ["software","Applications",inv ? String(inv.software.length) : "No report","changes"],
+              ["access","Allowed peers",String(access.data?.peers.length ?? "—"),"networks"]
+            ].map(([id,title,value,icon]) => <button key={id} className="ghost" onClick={() => navigate(id)}>
+              <Icon name={icon} size={21}/><span>{title}<strong className={id === "health" && failures ? "dd-bad" : ""}>{value}</strong></span>
+            </button>)}
+          </div>
+          <div className="dd-box">
+            <div className="dd-title"><h2>Operating system</h2>{osCheck}</div>
+            <Facts rows={[
+              ["Edition",os],["Host name",p.hostname],["Architecture",p.architecture],
+              ...(win ? [["Windows build",build] as [string,ReactNode]] : []),
+              ["Last boot",stamp(p.last_boot)],["ZenTrust agent",<>{d.client_version || "Unknown"} {agentCheck}</>]
+            ]} />
+          </div>
+          {p.model || p.processor || p.memory_total || p.disk_total ? <div className="dd-box">
+            <h2>Hardware</h2>
+            <Facts rows={[["Manufacturer",p.manufacturer],["Model",p.model],["Processor",p.processor],["Logical processors",p.processors]]} />
+            <div className="dd-meters"><Meter title="Memory" total={p.memory_total} free={p.memory_free}/>
+              <Meter title="System drive" total={p.disk_total} free={p.disk_free}/></div>
+          </div> : <div className="dd-box">Hardware details require a Windows agent running 0.0.26 or later.</div>}
+        </>}
+        {tab === "software" && <div className="dd-box">
+          {inv ? <SoftwareTable apps={inv.software} create={editable && win ? setTarget : undefined}/> :
+            <><h2>Software inventory</h2><p>{win ? "No inventory reported yet. The Windows agent reports at startup and hourly." :
+              "Application inventory is currently available on Windows."}</p></>}
+        </div>}
+        {(tab === "overview" || tab === "software") && inv && <div className="dd-caption">
+          Inventory reported {stamp(inv.collected_at)} · Updated hourly
+          {Date.now()/1000 - inv.collected_at > 7200 && <strong className="dd-bad"> · Report overdue</strong>}
+        </div>}
+        {tab === "health" && <div className="dd-box">
+          <div className="dd-title"><h2>Health checks</h2><a href="/device-health">Manage checks</a></div>
+          <p className="muted">Last agent report · {stamp(d.posture_at)}</p>
+          {editable && <div className="row wrap">{osCheck}{agentCheck}
+            {win && <button className="link" onClick={() => navigate("software")}>Check installed software</button>}</div>}
+          {!checks.length && <p>No applicable checks reported.</p>}
+          {checks.map(c => <div className="dd-health" key={c.name}>
+            <div><strong>{c.name}</strong><div className="muted">{c.source} · {c.scoped ? "This device" : "Shared"}{c.required && " · Required"}</div></div>
+            <div><Badge kind={c.ok == null ? "pending" : c.ok ? "approved" : "revoked"}>{c.ok == null ? "Awaiting report" : c.ok ? "Passed" : "Failed"}</Badge>
+              <div>{c.detail}</div></div>
+            {editable && <a href={"/access-rules?device=" + d.id + "&check=" + encodeURIComponent(c.name)}>Create access rule</a>}
+          </div>)}
+          <Signals d={d}/>
+        </div>}
+        {tab === "access" && access.data && <div className="dd-box dd-scroll"><Connections {...props} data={access.data}/></div>}
+        {tab === "settings" && <div className="dd-box"><h2>Device settings</h2><Settings {...props}/></div>}
+      </section>
+    </div>
+    {target && <CheckDialog d={d} target={target} close={() => setTarget(null)} saved={isPending => {
+      setTarget(null);setPending(isPending);setNotice(isPending ? "" : "Check saved. Results refresh automatically.");
+      navigate("health");refresh();
+    }}/>}
+  </div></div></div>;
+}

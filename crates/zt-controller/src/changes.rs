@@ -91,10 +91,10 @@ async fn current(app: &App, c: &Change) -> ApiResult<Option<Value>> {
         Change::RuleUpdate { id, .. } | Change::RuleDelete { id } => admin_zt::rule_body(app, *id)
             .await?
             .map(|b| serde_json::to_value(b).unwrap_or_default()),
-        Change::CheckUpdate { check } => admin_zt::check_row(app, &check.name)
+        Change::CheckUpdate { check } => admin_zt::check_row(&app.db, &check.name)
             .await?
             .map(|r| serde_json::to_value(r).unwrap_or_default()),
-        Change::CheckDelete { name } => admin_zt::check_row(app, name)
+        Change::CheckDelete { name } => admin_zt::check_row(&app.db, name)
             .await?
             .map(|r| serde_json::to_value(r).unwrap_or_default()),
         Change::RuleCreate { .. } | Change::CheckCreate { .. } | Change::ApprovalOff => None,

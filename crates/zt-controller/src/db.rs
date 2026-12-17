@@ -250,6 +250,8 @@ pub async fn rules<'e, E: sqlx::PgExecutor<'e>>(db: E) -> sqlx::Result<Vec<RuleR
 /// A posture check as stored.
 #[derive(Clone, Debug, sqlx::FromRow, serde::Serialize, serde::Deserialize)]
 pub struct PostureRow {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub device_id: Option<Uuid>,
     pub name: String,
     #[serde(default)]
     pub description: String,
@@ -262,7 +264,7 @@ pub struct PostureRow {
 
 pub async fn posture_checks<'e, E: sqlx::PgExecutor<'e>>(db: E) -> sqlx::Result<Vec<PostureRow>> {
     sqlx::query_as(
-        "SELECT name, description, platforms, spec, required FROM posture_checks ORDER BY name",
+        "SELECT name, description, platforms, spec, required, device_id FROM posture_checks ORDER BY name",
     )
     .fetch_all(db)
     .await

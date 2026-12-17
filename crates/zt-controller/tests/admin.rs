@@ -1173,6 +1173,44 @@ async fn health_the_controller_judges_itself() {
         ids.push(id);
     }
     let laptop = ids[0];
+    // An explicit target survives edits, cannot be moved, and cannot gate a broad rule.
+    let mut scoped = json!({"name":"single","device_id":uuid::Uuid::new_v4(),"spec":{"kind":"client_version","min":"0.0.1"}});
+    let path = "/api/posture-checks/single";
+    assert_eq!(
+        owner.post("/api/posture-checks", scoped.clone()).await.0,
+        404
+    );
+    scoped["device_id"] = json!(laptop);
+    scoped["platforms"] = json!(["windows"]);
+    assert_eq!(
+        owner.post("/api/posture-checks", scoped.clone()).await.0,
+        400
+    );
+    scoped["platforms"] = json!([]);
+    assert_eq!(
+        owner.post("/api/posture-checks", scoped.clone()).await.0,
+        201
+    );
+    scoped["device_id"] = json!(ids[1]);
+    assert_eq!(
+        owner.call("PUT", path, Some(scoped.clone()), true).await.0,
+        400
+    );
+    scoped.as_object_mut().unwrap().remove("device_id");
+    assert_eq!(owner.call("PUT", path, Some(scoped), true).await.0, 204);
+    let checks = owner.get("/api/posture-checks").await.1;
+    assert_eq!(
+        checks
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|v| v["name"] == "single")
+            .unwrap()["device_id"],
+        json!(laptop)
+    );
+    let broad = json!({"name":"too-wide","src":["*"],"dst":["*"],"ports":["tcp:443"],"require_posture":["single"]});
+    assert_eq!(owner.post("/api/rules", broad).await.0, 400);
+    assert_eq!(owner.call("DELETE", path, None, true).await.0, 204);
     let judge = || {
         let db = pool.clone();
         async move {

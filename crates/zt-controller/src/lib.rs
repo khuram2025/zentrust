@@ -493,9 +493,8 @@ async fn cli_policy(database_url: &str, mut change: changes::Change) -> Result<(
     );
     let valid = match &mut change {
         Change::RuleCreate { rule, .. } => admin_zt::check_rule(&db, rule).await,
-        Change::CheckCreate { check } | Change::CheckUpdate { check } => {
-            admin_zt::check_posture(check)
-        }
+        Change::CheckCreate { check } => admin_zt::validate_posture(&db, check).await,
+        Change::CheckUpdate { check } => admin_zt::validate_check_update(&db, check).await,
         Change::RuleDelete { .. } => Ok(()),
         _ => anyhow::bail!("unsupported provisioning operation"),
     };

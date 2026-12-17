@@ -25,9 +25,34 @@ $ErrorActionPreference='Stop'
 [Console]::OutputEncoding=[System.Text.UTF8Encoding]::new($false)
 $paths='HKLM:\Software\Microsoft\Windows\CurrentVersion\Uninstall\*','HKLM:\Software\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall\*'
 $items=Get-ItemProperty -Path $paths -ErrorAction SilentlyContinue | Where-Object { $_.DisplayName -and !$_.SystemComponent } | Sort-Object DisplayName,DisplayVersion -Unique | Select-Object -First 4096
-$apps=@(foreach($a in $items){@{name=([string]$a.DisplayName -replace '\p{Cc}',' ').Trim();version=([string]$a.DisplayVersion -replace '\p{Cc}',' ').Trim()}})
+function Clean($v) {
+    $s=([string]$v -replace '\p{Cc}',' ').Trim()
+    if ([Text.Encoding]::UTF8.GetByteCount($s) -le 512) { return $s }
+    return ''
+}
+$apps=@(foreach($a in $items){
+    $date=[datetime]::MinValue
+    $installed=''
+    if ([datetime]::TryParseExact([string]$a.InstallDate,'yyyyMMdd',[cultureinfo]::InvariantCulture,[Globalization.DateTimeStyles]::None,[ref]$date)) {
+        $installed=$date.ToString('yyyy-MM-dd',[cultureinfo]::InvariantCulture)
+    }
+    $name=Clean $a.DisplayName
+    if ($name) { @{name=$name;version=Clean $a.DisplayVersion;publisher=Clean $a.Publisher;installed_on=$installed} }
+})
 $os=Get-CimInstance -ClassName Win32_OperatingSystem
-@{os=($os.Caption+' '+$os.Version);software=$apps} | ConvertTo-Json -Compress -Depth 4
+$system=Get-CimInstance Win32_ComputerSystem -ErrorAction SilentlyContinue
+$cpu=Get-CimInstance Win32_Processor -ErrorAction SilentlyContinue | Select-Object -First 1
+$disk=Get-CimInstance Win32_LogicalDisk -Filter "DeviceID='$($os.SystemDrive)'" -ErrorAction SilentlyContinue
+$profile=@{
+    hostname=Clean $os.CSName;caption=Clean $os.Caption;architecture=Clean $os.OSArchitecture
+    build=[int]$os.BuildNumber;revision=(Get-ItemPropertyValue 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion' UBR -ErrorAction SilentlyContinue)
+    model=Clean $system.Model;manufacturer=Clean $system.Manufacturer;processor=Clean $cpu.Name
+    processors=$system.NumberOfLogicalProcessors
+    memory_total=([long]$os.TotalVisibleMemorySize * 1024);memory_free=([long]$os.FreePhysicalMemory * 1024)
+    disk_total=$disk.Size;disk_free=$disk.FreeSpace
+    last_boot=([DateTimeOffset]$os.LastBootUpTime).ToUnixTimeSeconds()
+}
+@{os=($os.Caption+' '+$os.Version);software=$apps;profile=$profile} | ConvertTo-Json -Compress -Depth 4
 "#;
     let exe = std::path::PathBuf::from(std::env::var_os("SystemRoot")?)
         .join(r"System32\WindowsPowerShell\v1.0\powershell.exe");

@@ -208,6 +208,7 @@ export type CheckSpec =
   | { kind: "external"; attribute: string; max_age_minutes?: number | null };
 
 export interface PostureCheck {
+  device_id?: string;
   name: string;
   description: string;
   platforms: string[];

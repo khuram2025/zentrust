@@ -48,8 +48,9 @@ pub fn platform_of(os: &str) -> &'static str {
     }
 }
 
-fn applies(check: &PostureRow, dev: &DeviceRow) -> bool {
-    check.platforms.is_empty() || check.platforms.iter().any(|p| p == platform_of(&dev.os))
+pub(crate) fn applies(check: &PostureRow, dev: &DeviceRow) -> bool {
+    check.device_id.is_none_or(|id| id == dev.id)
+        && (check.platforms.is_empty() || check.platforms.iter().any(|p| p == platform_of(&dev.os)))
 }
 
 /// A check's spec, if this controller can hand it to a device.
@@ -143,7 +144,9 @@ fn posture_of(
     let mut failing_required = Vec::new();
     for c in &snap.posture {
         if !applies(c, dev) {
-            ok.insert(c.name.clone());
+            if c.device_id.is_none() {
+                ok.insert(c.name.clone());
+            }
             continue;
         }
         let why = cannot_run(c, dev);
@@ -481,12 +484,26 @@ mod tests {
 
     fn check(name: &str, spec: serde_json::Value, platforms: &[&str]) -> PostureRow {
         PostureRow {
+            device_id: None,
             name: name.into(),
             description: String::new(),
             platforms: platforms.iter().map(|p| p.to_string()).collect(),
             spec,
             required: true,
         }
+    }
+
+    #[test]
+    fn scoped_checks_neither_grant_access_nor_quarantine_other_devices() {
+        let mut dev = device("windows x86_64", "0.0.26", serde_json::json!([]));
+        let mut c = check("fw", serde_json::json!({"kind":"firewall"}), &["windows"]);
+        c.device_id = Some(dev.id);
+        let snap = snapshot(&dev, vec![c]);
+        assert_eq!(checks_for(&snap, &dev).len(), 1);
+        assert_eq!(posture_of(&snap, &dev, 300, 1000).1.len(), 1);
+        dev.id = uuid::Uuid::new_v4();
+        assert!(checks_for(&snap, &dev).is_empty());
+        assert_eq!(posture_of(&snap, &dev, 300, 1000), Default::default());
     }
 
     #[test]
