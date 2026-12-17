@@ -162,8 +162,20 @@ def transport(n):
 
 
 def both_ways(x, y):
-    if not A.pings(x, y) or not A.pings(y, x):
-        raise RuntimeError(f"overlay ping {x}<->{y} failed")
+    for src, dst in ((x, y), (y, x)):
+        if not A.pings(src, dst):
+            raise RuntimeError(f"overlay ping {src}->{dst} failed; " + json.dumps(ping_detail(x, y)))
+
+
+def ping_detail(x, y):
+    """Each end's own view when an overlay ping fails: its path to the
+    other, how it reaches the relay, its version and its last log lines."""
+    out = {}
+    for n, o in ((x, y), (y, x)):
+        log = A.client(n, "tail -n 12 /var/log/zt-node.log", check=False).stdout
+        out[n] = {"path": A.path_to(n, o), "relay_transport": transport(n), "version": node_version(n),
+                  "log": [l[-200:] for l in log.splitlines()]}
+    return out
 
 
 def wait_direct(x, y, timeout=60):
