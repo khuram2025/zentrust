@@ -257,6 +257,64 @@ async fn policy_decides_who_talks_and_on_what() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn relay_switches_when_only_the_other_edge_responds() {
+    let Some(database_url) = testing::fresh_database().await else {
+        return;
+    };
+    let first = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let second = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let primary = first.local_addr().unwrap();
+    let standby = second.local_addr().unwrap();
+    let ctl = zt_controller::start(zt_controller::Config {
+        database_url,
+        state_dir: testing::temp_dir("relay-switchover"),
+        device_listen: "127.0.0.1:0".parse().unwrap(),
+        admin_listen: "127.0.0.1:0".parse().unwrap(),
+        edge_listen: None,
+        edges: vec![primary, standby],
+        device_url: String::new(),
+        names: vec!["localhost".into()],
+        console_dir: None,
+        overlay_net: "100.64.0.0/10".parse().unwrap(),
+        tpm: None,
+        release_keys: vec![],
+    })
+    .await
+    .unwrap();
+    let verifier = zt_wire::control::public_key(&ctl.app.keys.map_key);
+    let first_task = tokio::spawn(zt_edge::serve_udp(first, verifier));
+    let key = testing::setup_key(&ctl.app, &["switchover"], true).await;
+    testing::add_rule(
+        &ctl.app,
+        &["tag:switchover"],
+        &["tag:switchover"],
+        &["icmp"],
+    )
+    .await;
+    let mut a = join(&ctl, "left", &key, true).await;
+    let mut b = join(&ctl, "right", &key, true).await;
+    wait_path(&a, "right", "relay").await;
+    eventually("primary delivers", async || reaches_node(&a, &mut b).await).await;
+    assert_eq!(a.h.status.borrow().relay_selected, Some(primary));
+    first_task.abort();
+    let _ = first_task.await;
+    let second_task = tokio::spawn(zt_edge::serve_udp(second, verifier));
+    eventually("both use the responding relay", async || {
+        [&a, &b]
+            .iter()
+            .all(|node| node.h.status.borrow().relay_selected == Some(standby))
+    })
+    .await;
+    eventually("standby delivers", async || reaches_node(&a, &mut b).await).await;
+    eventually("standby delivers replies", async || {
+        reaches_node(&b, &mut a).await
+    })
+    .await;
+    second_task.abort();
+    ctl.abort();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn relay_carries_traffic_when_direct_is_impossible() {
     logs();
     let Some(db) = testing::fresh_database().await else {
