@@ -164,7 +164,11 @@ def transport(n):
 def both_ways(x, y):
     for src, dst in ((x, y), (y, x)):
         if not A.pings(src, dst):
-            raise RuntimeError(f"overlay ping {src}->{dst} failed; " + json.dumps(ping_detail(x, y)))
+            detail = json.dumps(ping_detail(x, y))
+            # the step's error is cut at 600 characters: the whole detail goes to the log
+            A.log(f"   overlay ping {src}->{dst} failed, detail: {detail}")
+            paths = {n: A.path_to(n, o) for n, o in ((x, y), (y, x))}
+            raise RuntimeError(f"overlay ping {src}->{dst} failed; paths {paths}; detail in the log")
 
 
 def ping_detail(x, y):
@@ -182,15 +186,33 @@ def wait_direct(x, y, timeout=60):
     return A.wait(f"direct {x}<->{y}", lambda: A.path_to(x, y).startswith("direct") and A.path_to(y, x).startswith("direct"), timeout)
 
 
+def wait_relay_both(x, y, timeout=45):
+    """Wait until BOTH ends send to the other over the relay. Each end
+    chooses its own path, so until the slower one switches, its replies
+    still go to the blocked direct path and a ping fails although the
+    relay works. Returns the seconds until each end switched."""
+    t0, seen = time.time(), {}
+
+    def both():
+        for n, o in ((x, y), (y, x)):
+            if n not in seen and A.path_to(n, o).startswith("relay"):
+                seen[n] = round(time.time() - t0, 1)
+        return len(seen) == 2
+
+    A.wait(f"relay {x}<->{y} at both ends", both, timeout)
+    return seen
+
+
 def relay_detour(x, y):
     A.topo("block-direct")
     try:
-        t = A.wait(f"relay {x}->{y}", lambda: A.path_to(x, y).startswith("relay"), 45)
+        seen = wait_relay_both(x, y)
         both_ways(x, y)
     finally:
         A.topo("unblock-direct")
     t2 = wait_direct(x, y)
-    return {"relay_after_seconds": t, "back_to_direct_seconds": t2}
+    return {"relay_after_seconds": max(seen.values()), "relay_switch_seconds": seen,
+            "back_to_direct_seconds": t2}
 
 
 def restrict(what):

@@ -164,12 +164,18 @@ def start(n):
         start_linux(n)
 
 
+LAST_PING = {"out": ""}
+
+
 def ping(src, dst, count=1, size=32):
     ip = A.OVERLAY[dst]
     if src == "win":
         p = subprocess.run(["ping", "-n", str(count), "-l", str(size), "-w", "2000", ip], capture_output=True, text=True)
+        LAST_PING["out"] = p.stdout
         return p.stdout.count("TTL=")
-    p = wsl(f"ip netns exec {src} ping -n -q -c {count} -i 0.2 -s {size} -W 2 {ip}", check=False)
+    # -O reports each missing answer, so a loss shows which one it was
+    p = wsl(f"ip netns exec {src} ping -n -O -c {count} -i 0.2 -s {size} -W 2 {ip}", check=False)
+    LAST_PING["out"] = p.stdout
     return next((int(l.replace(",", "").split()[3]) for l in p.stdout.splitlines() if "packets transmitted" in l), 0)
 
 
@@ -221,10 +227,46 @@ def count_packets(n):
     wsl(f"{ns}nft delete table inet {table} 2>/dev/null; {ns}nft -f - <<'NFT'\n{text}NFT\n")
 
 
-def counters(n):
+def counters(n, what="bytes"):
     ns, table = ("", "meshwin") if n == "win" else (f"ip netns exec {n} ", "meshcount")
     out = json.loads(wsl(f"{ns}nft -j list counters table inet {table}").stdout)
-    return {c["counter"]["name"]: c["counter"]["bytes"] for c in out["nftables"] if "counter" in c}
+    return {c["counter"]["name"]: c["counter"][what] for c in out["nftables"] if "counter" in c}
+
+
+def answer_sequence(out):
+    """One character per ping in order: "R" answered, "x" missing, so a
+    loss shows where it was (the first ping, or in the middle)."""
+    seq = []
+    for l in out.splitlines():
+        l = l.strip()
+        if "TTL=" in l or " bytes from " in l:
+            seq.append("R")
+        elif l.startswith(("Reply from", "Request timed out", "General failure", "Destination host unreachable",
+                           "no answer yet for icmp_seq", "PING: transmit failed")):
+            seq.append("x")  # a Linux "no answer yet" may still be answered late
+    return "".join(seq)
+
+
+def ping_loss_detail(src, dst):
+    """Where a lost ping went: each end's packets per channel during the
+    pings (the counters were reset just before), each end's path, the
+    order of answers, the ping's own non-answer lines, then 100 more pings
+    as a measurement only (the pass rule stays all of COUNT) and the
+    Windows log."""
+    out = LAST_PING["out"]
+    lines = [l.strip() for l in out.splitlines() if l.strip()]
+    detail = {
+        "answers_in_order": answer_sequence(out),
+        "packets": {n: {k: v for k, v in counters(n, "packets").items() if v} for n in (src, dst)},
+        "paths": paths(),
+        "ping_lines": [l for l in lines if not ("TTL=" in l or " bytes from " in l)][-12:],
+    }
+    got = ping(src, dst, 100, SIZE)
+    detail["measurement_100_pings"] = {"answered": got, "answers_in_order": answer_sequence(LAST_PING["out"])}
+    detail["paths_after"] = paths()
+    if "win" in (src, dst):
+        detail["win_node_log"] = win_log_tail(30).splitlines()
+    return detail
 
 
 def prove(src, dst, expect="direct"):
@@ -238,9 +280,13 @@ def prove(src, dst, expect="direct"):
     want = is_direct if expect == "direct" else is_relay
     if not (want(src, dst) and want(dst, src)):
         raise RuntimeError(f"{src}->{dst}: wanted {expect} before the traffic; {paths()}")
+    for n in (src, dst):
+        count_packets(n)
     got = ping(src, dst, COUNT, SIZE)
     if got != COUNT:
-        raise RuntimeError(f"{src}->{dst}: {got} of {COUNT} pings answered; {paths()}")
+        detail = ping_loss_detail(src, dst)
+        A.log(f"   {src}->{dst}: {got} of {COUNT} pings answered; " + json.dumps(detail))
+        raise RuntimeError(f"{src}->{dst}: {got} of {COUNT} pings answered; {detail['paths']}")
     t_before = transports(src, dst)
     for n in (src, dst):
         count_packets(n)
@@ -498,6 +544,27 @@ def edge_udp():
     return {"relay_transports": t, "stun_answers_in_35_s": seen}
 
 
+def pings_during_transfer(bulk, probe, count=50):
+    """A measurement, not a pass rule: pings on one direct pair while a
+    2 MiB transfer runs over the relay on another pair from the same
+    Windows client. It shows whether relayed bulk traffic costs answers
+    on the direct path (job 154021898158 lost one ping right after the
+    relayed transfers). Each lost answer's position is reported."""
+    import threading
+    res = {}
+    t = threading.Thread(target=lambda: res.setdefault("transfer_ok", tcp(*bulk, size=BULK)))
+    t.start()
+    time.sleep(0.2)
+    got = ping(*probe, count, SIZE)
+    seq = answer_sequence(LAST_PING["out"])
+    t.join(120)
+    out = f"{got}/{count} answered, transfer {'ok' if res.get('transfer_ok') else 'FAILED'}"
+    if got != count:
+        out += f", order {seq}"
+        A.log(f"   measured loss during the relayed transfer: {out}; paths {paths()}")
+    return out
+
+
 @step("relay fallback for win<->l1 only, the others stay direct; then direct again")
 def relay():
     one = ONE
@@ -506,6 +573,7 @@ def relay():
     try:
         t = A.wait("win<->l1 on the relay", lambda: all(is_relay(x, y) for x, y in one), 90, 1)
         out = {"relay_after_seconds": t, **prove_all(one, "relay"), **prove_all(rest)}
+        out["measured_win_l2_pings_during_relay_transfer"] = pings_during_transfer(("win", "l1"), ("win", "l2"))
     finally:
         wsl("nft delete table inet meshblock")
     out["direct_again_seconds"] = wait_direct()
