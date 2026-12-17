@@ -38,23 +38,23 @@ type PageId =
   | "access"
   | "account";
 
-const PAGES: { id: PageId; label: string; admin: boolean }[] = [
-  { id: "overview", label: "Overview", admin: true },
-  { id: "devices", label: "Devices", admin: true },
-  { id: "users", label: "Users and groups", admin: true },
-  { id: "rules", label: "Access rules", admin: true },
-  { id: "posture", label: "Device health", admin: true },
-  { id: "requests", label: "Access requests", admin: true },
-  { id: "changes", label: "Pending changes", admin: true },
-  { id: "keys", label: "Setup keys", admin: true },
-  { id: "updates", label: "Client updates", admin: true },
-  { id: "lock", label: "Network lock", admin: true },
-  { id: "tokens", label: "API tokens", admin: true },
-  { id: "audit", label: "Audit trail", admin: true },
-  { id: "settings", label: "Settings", admin: true },
-  { id: "mine", label: "My devices", admin: false },
-  { id: "access", label: "Request access", admin: false },
-  { id: "account", label: "Sign-in and passkeys", admin: false },
+const PAGES: { id: PageId; path: string; label: string; admin: boolean }[] = [
+  { id: "overview", path: "/overview", label: "Overview", admin: true },
+  { id: "devices", path: "/devices", label: "Devices", admin: true },
+  { id: "users", path: "/users", label: "Users and groups", admin: true },
+  { id: "rules", path: "/access-rules", label: "Access rules", admin: true },
+  { id: "posture", path: "/device-health", label: "Device health", admin: true },
+  { id: "requests", path: "/access-requests", label: "Access requests", admin: true },
+  { id: "changes", path: "/pending-changes", label: "Pending changes", admin: true },
+  { id: "keys", path: "/setup-keys", label: "Setup keys", admin: true },
+  { id: "updates", path: "/client-updates", label: "Client updates", admin: true },
+  { id: "lock", path: "/network-lock", label: "Network lock", admin: true },
+  { id: "tokens", path: "/api-tokens", label: "API tokens", admin: true },
+  { id: "audit", path: "/audit-trail", label: "Audit trail", admin: true },
+  { id: "settings", path: "/settings", label: "Settings", admin: true },
+  { id: "mine", path: "/my-devices", label: "My devices", admin: false },
+  { id: "access", path: "/request-access", label: "Request access", admin: false },
+  { id: "account", path: "/account", label: "Sign-in and passkeys", admin: false },
 ];
 
 // where a thin line splits the rail: policy, then the appliance, then one's own things
@@ -68,9 +68,7 @@ function initials(name: string): string {
 }
 
 export default function App() {
-  const [wide, setWide] = useState(() => localStorage.getItem(WIDE) !== "0");
   const [me, setMe] = useState<Me | null | undefined>(undefined);
-  const [page, setPage] = useState<PageId>("overview");
 
   const refresh = () =>
     api
@@ -82,10 +80,6 @@ export default function App() {
     refresh();
   }, []);
 
-  useEffect(() => {
-    if (me && !me.role) setPage("mine");
-  }, [me]);
-
   if (me === undefined) return <div className="center">Loading…</div>;
   if (me === null) return <Login onSignedIn={setMe} />;
   // a second factor is needed when the console requires one, and always for
@@ -95,9 +89,36 @@ export default function App() {
 
   const logout = async () => {
     await api.post("/logout").catch(() => {});
+    window.history.replaceState(null, "", "/");
     setMe(null);
   };
+  return <Console me={me} logout={logout} />;
+}
+
+function Console({ me, logout }: { me: Me; logout: () => void }) {
+  const [wide, setWide] = useState(() => localStorage.getItem(WIDE) !== "0");
+  const [path, setPath] = useState(location.pathname);
   const visible = PAGES.filter((p) => (p.admin ? !!me.role : true));
+  // Match only routes available to this session, including on direct entry.
+  const active = visible.find((p) => p.path === path.replace(/\/+$/, "")) ?? visible[0];
+  const page = active.id;
+
+  useEffect(() => {
+    const followHistory = () => setPath(location.pathname);
+    window.addEventListener("popstate", followHistory);
+    return () => window.removeEventListener("popstate", followHistory);
+  }, []);
+
+  useEffect(() => {
+    // Normalize the root, unknown paths and unavailable pages without adding a Back step.
+    if (path !== active.path) {
+      window.history.replaceState(null, "", active.path);
+      setPath(active.path);
+    }
+    document.title = active.label + " · ZenTrust";
+    return () => { document.title = "ZenTrust"; };
+  }, [active, path]);
+
   const name = me.display_name || me.username;
   const toggle = () => {
     localStorage.setItem(WIDE, wide ? "0" : "1");
@@ -117,16 +138,24 @@ export default function App() {
       </header>
       <nav className="rail">
         {visible.map((p) => (
-          <button
+          <a
             key={p.id}
+            href={p.path}
             className={`nav${page === p.id ? " on" : ""}${SPLIT.includes(p.id) ? " split" : ""}`}
             aria-current={page === p.id ? "page" : undefined}
             title={wide ? undefined : p.label}
-            onClick={() => setPage(p.id)}
+            onClick={(event) => {
+              // Let the browser handle modified clicks and opening a new tab.
+              if (event.button !== 0 || event.ctrlKey || event.metaKey || event.shiftKey || event.altKey) return;
+              event.preventDefault();
+              if (page === p.id) return;
+              window.history.pushState(null, "", p.path);
+              setPath(p.path);
+            }}
           >
             <Icon name={p.id} />
             <span>{p.label}</span>
-          </button>
+          </a>
         ))}
         <button className="fold" aria-label={wide ? "Show icons only" : "Show names"} title={wide ? "Show icons only" : "Show names"} onClick={toggle}>
           <Icon name="collapse" size={16} />

@@ -56,17 +56,18 @@ code, .mono { font-family: ui-monospace, "SFMono-Regular", Consolas, monospace; 
   border-right: 1px solid var(--line); background: #fdfdfd; padding: 12px 6px; display: flex; flex-direction: column;
   gap: 2px; overflow: hidden auto; scrollbar-width: none;
 }
-button.nav {
+a.nav {
+  display: flex; align-items: center; text-decoration: none; border: 1px solid transparent; border-radius: 4px;
   flex: none; width: 100%; height: 36px; padding: 0 10px; justify-content: flex-start; gap: 11px;
-  background: none; border-color: transparent; color: var(--text); white-space: nowrap; overflow: hidden;
+  background: none; color: var(--text); white-space: nowrap; overflow: hidden;
 }
-button.nav .ic { color: #6f757d; }
-button.nav:hover, button.nav:hover .ic { background: none; color: var(--blue); }
-button.nav.on { background: var(--sel); color: var(--blue); font-weight: 500; }
-button.nav.on .ic { color: var(--blue); fill: #cfe3ff; }
-button.nav.split { margin-top: 17px; overflow: visible; position: relative; }
-button.nav.split::before { content: ""; position: absolute; left: 4px; right: 4px; top: -10px; border-top: 1px solid var(--line); }
-.shell:not(.wide) button.nav span { opacity: 0; }
+a.nav .ic { color: #6f757d; }
+a.nav:hover, a.nav:hover .ic { background: none; color: var(--blue); }
+a.nav.on { background: var(--sel); color: var(--blue); font-weight: 500; }
+a.nav.on .ic { color: var(--blue); fill: #cfe3ff; }
+a.nav.split { margin-top: 17px; overflow: visible; position: relative; }
+a.nav.split::before { content: ""; position: absolute; left: 4px; right: 4px; top: -10px; border-top: 1px solid var(--line); }
+.shell:not(.wide) a.nav span { opacity: 0; }
 button.fold { margin-top: auto; flex: none; width: 100%; background: none; border-color: transparent; color: var(--muted); }
 button.fold:hover { background: var(--field); }
 .shell:not(.wide) .fold .ic { transform: scaleX(-1); }
@@ -230,7 +231,7 @@ label.day { gap: 4px; text-transform: capitalize; }
 /* narrow windows: icons only, filters above the list */
 @media (max-width: 900px) {
   .shell, .shell.wide { --rail: 54px; }
-  .shell.wide button.nav span { opacity: 0; }
+  .shell.wide a.nav span { opacity: 0; }
   .fold, .top .where, .who > div { display: none; }
   .view { flex-direction: column; }
   .filters { width: 100%; max-height: 120px; border-right: 0; border-bottom: 1px solid var(--line); }

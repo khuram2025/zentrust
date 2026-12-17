@@ -23,7 +23,7 @@ const PIN = process.env.PIN;
   const cdp = await ctx.newCDPSession(p);
   await cdp.send('WebAuthn.enable');
   await cdp.send('WebAuthn.addVirtualAuthenticator', { options: { protocol: 'ctap2', transport: 'internal', hasResidentKey: true, hasUserVerification: true, isUserVerified: true, automaticPresenceSimulation: true } });
-  const nav = (t) => p.click(`button.nav:has-text("${t}")`);
+  const nav = (t) => p.click(`a.nav:has-text("${t}")`);
 
   await p.goto('https://localhost:9443/');
   await p.waitForSelector('text=Sign in to the controller');
@@ -36,7 +36,25 @@ const PIN = process.env.PIN;
   const secret = (await p.textContent('code.copy')).trim();
   await p.fill('input[autocomplete=one-time-code]', totp(secret));
   await p.click('button:has-text("Confirm")');
-  await p.waitForSelector('button.nav:has-text("Device health")');
+  await p.waitForSelector('a.nav:has-text("Device health")');
+
+  // Check the URL, selection and history against the controller's SPA fallback.
+  const expectRoute = async path => {
+    await p.waitForURL(url => url.pathname === path);
+    await p.waitForSelector(`a.nav[aria-current="page"][href="${path}"]`);
+  };
+  await expectRoute('/overview');
+  await nav('Devices');
+  await expectRoute('/devices');
+  await nav('Users and groups');
+  await expectRoute('/users');
+  await p.goBack();
+  await expectRoute('/devices');
+  await p.goForward();
+  await expectRoute('/users');
+  await p.reload();
+  await expectRoute('/users');
+  console.log('navigation and refresh ok');
 
   // health checks
   await nav('Device health');
@@ -174,7 +192,7 @@ const PIN = process.env.PIN;
   await p.waitForSelector('text=Sign in with SAML');
   await p.screenshot({path:S('09-login-sso')});
   await p.click('button:has-text("Sign in with a passkey")');
-  await p.waitForSelector('button.nav:has-text("Device health")');
+  await p.waitForSelector('a.nav:has-text("Device health")');
   console.log('passkey sign-in ok');
 
   // device enrolment by code
@@ -248,7 +266,7 @@ const PIN = process.env.PIN;
   const ok = await post(q, '/me/totp/confirm', { code: totp(t.body.secret) });
   if (ok.status !== 200) throw new Error('bob TOTP: ' + JSON.stringify(ok));
   await q.reload();
-  await q.waitForSelector('button.nav:has-text("Pending changes")');
+  await q.waitForSelector('a.nav:has-text("Pending changes")');
 
   await nav('Settings');
   await p.check('label:has-text("Two-person approval") input');
@@ -265,7 +283,7 @@ const PIN = process.env.PIN;
   if (await p.$('td:has-text("Printers for everyone")')) throw new Error('rule applied without approval');
   await nav('Pending changes');
   await p.waitForSelector('tr:has-text("New access rule") button:has-text("Withdraw")');
-  await q.click('button.nav:has-text("Pending changes")');
+  await q.click('a.nav:has-text("Pending changes")');
   await q.click('button.link:has-text("New access rule")');
   await q.waitForSelector('text=(nothing: this is new)');
   await q.screenshot({path:S('17-pending-change'), fullPage: true});
