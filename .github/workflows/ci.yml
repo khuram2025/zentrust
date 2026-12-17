@@ -242,6 +242,7 @@ jobs:
         run: |
           dotnet tool install --global wix --version 5.0.2
           wix extension add -g WixToolset.Firewall.wixext/5.0.2
+          wix extension add -g WixToolset.UI.wixext/5.0.2
           cargo test -p zt-node --locked --test windows_update --no-run
           $env:ZT_RELEASE_KEYS = 'GX9rI+FshTLGq8g4+s1ep4m+DHaykgM0A5v6iz02jWE='
           $env:CARGO_TARGET_DIR = 'target-upd'
@@ -348,6 +349,7 @@ jobs:
         run: |
           dotnet tool install --global wix --version 5.0.2
           wix extension add -g WixToolset.Firewall.wixext/5.0.2
+          wix extension add -g WixToolset.UI.wixext/5.0.2
           cargo build -p zt-node --release --locked
           $version = (cargo metadata --no-deps --format-version 1 | ConvertFrom-Json).packages | Where-Object name -eq 'zt-node' | Select-Object -ExpandProperty version
           packaging\windows\build-msi.ps1 -Exe target\release\zt-node.exe -Version $version -Out zentrust-node.msi

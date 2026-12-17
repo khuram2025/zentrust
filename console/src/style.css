@@ -238,3 +238,12 @@ label.day { gap: 4px; text-transform: capitalize; }
   .page { padding: 0 12px 40px; }
   .page table { min-width: 800px; }
 }
+
+.network-overview { display: flex; align-items: center; flex-wrap: wrap; gap: 12px 24px; }
+.network-overview code { font-size: 15px; letter-spacing: .04em; color: var(--ink); }
+.network-overview .muted { flex-basis: 100%; }
+.network-stats { margin-inline-start: auto; display: flex; gap: 18px; flex-wrap: wrap; }
+.network-stats span { color: var(--text); }
+.network-stats strong { color: var(--ink); font-size: 16px; margin-right: 4px; }
+.network-heading { display: flex; align-items: baseline; gap: 20px; flex-wrap: wrap; }
+.network-heading a { color: var(--link); font-weight: 500; }

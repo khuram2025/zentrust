@@ -287,6 +287,7 @@ pub struct Snapshot {
     pub mfa_at: BTreeMap<Uuid, i64>,
     /// What outside systems last reported about each device.
     pub signals: crate::signals::Signals,
+    pub networks: BTreeMap<Uuid, BTreeMap<String, String>>,
 }
 
 pub async fn snapshot(db: &PgPool) -> sqlx::Result<Snapshot> {
@@ -305,6 +306,10 @@ pub async fn snapshot(db: &PgPool) -> sqlx::Result<Snapshot> {
     let disabled: Vec<Uuid> = sqlx::query_scalar("SELECT id FROM users WHERE disabled")
         .fetch_all(&mut *tx)
         .await?;
+    let memberships: Vec<(Uuid, String,String)> =
+        sqlx::query_as("SELECT m.device_id,m.network_id,n.name FROM mesh_members m JOIN mesh_networks n ON n.id=m.network_id WHERE m.approved")
+            .fetch_all(&mut *tx)
+            .await?;
     let rules = rules(&mut *tx).await?;
     let posture = posture_checks(&mut *tx).await?;
     let grants: Vec<ActiveGrant> = sqlx::query_as(
@@ -335,12 +340,24 @@ pub async fn snapshot(db: &PgPool) -> sqlx::Result<Snapshot> {
     for (g, u) in members {
         groups_of.entry(u).or_default().insert(g);
     }
-    let devices = devices
+    let mut devices: BTreeMap<Uuid, DeviceRow> = devices
         .into_iter()
         // a disabled user's devices drop out of the mesh
         .filter(|d| !d.user_id.is_some_and(|u| disabled.contains(&u)))
         .map(|d| (d.id, d))
         .collect();
+    // This projection is local to the policy snapshot. Never persist
+    // membership as a tag that can be assigned via the tags API.
+    for dev in devices.values_mut() {
+        dev.tags.retain(|tag| !tag.starts_with("network:"));
+    }
+    let mut networks: BTreeMap<Uuid, BTreeMap<String, String>> = BTreeMap::new();
+    for (id, network, name) in memberships {
+        if let Some(dev) = devices.get_mut(&id) {
+            dev.tags.push(format!("network:{network}"));
+            networks.entry(id).or_default().insert(network, name);
+        }
+    }
     Ok(Snapshot {
         devices,
         groups_of,
@@ -349,6 +366,7 @@ pub async fn snapshot(db: &PgPool) -> sqlx::Result<Snapshot> {
         grants,
         mfa_at: mfa_at.into_iter().collect(),
         signals,
+        networks,
     })
 }
 

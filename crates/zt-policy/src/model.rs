@@ -19,6 +19,9 @@ pub enum Selector {
     Group(String),
     /// Devices carrying the tag (servers enrolled with a setup key).
     Tag(String),
+    /// Approved membership. The internal tag contains a colon, which cannot
+    /// occur in a tag supplied by a user or a setup key.
+    Network(String),
     /// Devices owned by the user.
     User(Uuid),
     /// One device.
@@ -34,6 +37,7 @@ impl Selector {
             Selector::Any => true,
             Selector::Group(g) => d.groups.contains(g),
             Selector::Tag(t) => d.tags.contains(t),
+            Selector::Network(id) => d.tags.contains(&format!("network:{id}")),
             Selector::User(u) => d.user == Some(*u),
             Selector::Device(id) => d.id == *id,
             // networks are reached through gateways, not matched as devices
@@ -48,6 +52,7 @@ impl fmt::Display for Selector {
             Selector::Any => f.write_str("*"),
             Selector::Group(g) => write!(f, "group:{g}"),
             Selector::Tag(t) => write!(f, "tag:{t}"),
+            Selector::Network(id) => write!(f, "network:{id}"),
             Selector::User(u) => write!(f, "user:{u}"),
             Selector::Device(d) => write!(f, "device:{d}"),
             Selector::Net(n) => write!(f, "net:{n}"),
@@ -68,9 +73,9 @@ impl FromStr for Selector {
         if s == "*" {
             return Ok(Selector::Any);
         }
-        let (kind, v) = s
-            .split_once(':')
-            .ok_or_else(|| format!("{s:?}: expected *, group:, tag:, user:, device: or net:"))?;
+        let (kind, v) = s.split_once(':').ok_or_else(|| {
+            format!("{s:?}: expected *, group:, tag:, network:, user:, device: or net:")
+        })?;
         let uuid = |v: &str| Uuid::parse_str(v).map_err(|_| format!("{s:?}: bad id"));
         match kind {
             "group" | "tag" if !valid_name(v) => Err(format!(
@@ -78,6 +83,10 @@ impl FromStr for Selector {
             )),
             "group" => Ok(Selector::Group(v.to_string())),
             "tag" => Ok(Selector::Tag(v.to_string())),
+            "network" if v.len() == 16 && v.bytes().all(|b| b.is_ascii_hexdigit()) => {
+                Ok(Selector::Network(v.to_ascii_lowercase()))
+            }
+            "network" => Err("network IDs have 16 hex digits".into()),
             "user" => Ok(Selector::User(uuid(v)?)),
             "device" => Ok(Selector::Device(uuid(v)?)),
             "net" => Ok(Selector::Net(v.parse().map_err(|e| format!("{s:?}: {e}"))?)),

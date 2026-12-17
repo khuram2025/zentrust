@@ -475,6 +475,7 @@ mod tests {
             grants: vec![],
             mfa_at: BTreeMap::new(),
             signals: BTreeMap::new(),
+            networks: BTreeMap::new(),
         }
     }
 

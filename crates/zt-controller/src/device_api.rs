@@ -27,6 +27,8 @@ use zt_wire::control::{
 pub fn router(app: Arc<App>) -> Router {
     Router::new()
         .route("/v1/enrol", post(enrol))
+        .route("/v1/networks/join", post(crate::networks::join))
+        .route("/v1/inventory", post(crate::networks::inventory))
         .route("/v1/enrol/poll", post(enrol_poll))
         .route("/v1/connect", get(connect))
         .route("/v1/relay", get(relay_stream))

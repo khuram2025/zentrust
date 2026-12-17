@@ -143,6 +143,9 @@ pub struct Status {
     pub state: MeshState,
     /// Overlay address from the map.
     pub overlay_ip: Option<Ipv4Addr>,
+    /// Memberships from the current controller-signed map.
+    #[serde(default)]
+    pub networks: std::collections::BTreeMap<String, String>,
     /// Serial of the map in use.
     pub map_serial: Option<u64>,
     /// When the map in use expires (Unix seconds).
@@ -1288,6 +1291,11 @@ impl Runtime {
             name: self.cfg.name.clone(),
             state: self.state,
             overlay_ip: self.map.as_ref().map(|m| m.overlay_ip),
+            networks: self
+                .map
+                .as_ref()
+                .map(|m| m.networks.clone())
+                .unwrap_or_default(),
             map_serial: self.map.as_ref().map(|m| m.serial),
             map_expires_at: self.map.as_ref().map(|m| m.expires_at),
             filtered_packets: self.filtered,

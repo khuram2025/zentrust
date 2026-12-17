@@ -31,6 +31,7 @@ mod win {
     use zt_node::tray::{Health, Summary, summarize};
     use zt_winsys::tray::{App, Item, Look, View};
 
+    const OPEN: u32 = 3;
     const COPY: u32 = 1;
     const QUIT: u32 = 2;
     /// No console window for the helper programs started from here.
@@ -74,6 +75,11 @@ mod win {
             let mut items: Vec<Item> = s.lines.into_iter().map(Item::Text).collect();
             items.push(Item::Separator);
             items.push(Item::Action {
+                id: OPEN,
+                text: "Manage networks…".into(),
+                enabled: true,
+            });
+            items.push(Item::Action {
                 id: COPY,
                 text: "Copy mesh address".into(),
                 enabled: s.mesh_ip.is_some(),
@@ -99,6 +105,15 @@ mod win {
                 COPY => {
                     if let Some(ip) = self.mesh_ip {
                         copy(&ip.to_string());
+                    }
+                    true
+                }
+                OPEN => {
+                    if let Ok(exe) = std::env::current_exe() {
+                        // ShellExecute via the Windows shell handles the UAC prompt.
+                        let _ = Command::new(r"C:\Windows\explorer.exe")
+                            .arg(exe.with_file_name("zt-desktop.exe"))
+                            .spawn();
                     }
                     true
                 }

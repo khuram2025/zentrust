@@ -484,6 +484,45 @@ async fn zero_trust_controls_over_the_api() {
     .await;
     let (mut dev, _) = sign_in_with_new_totp(&ctl, "dev", "another phrase 77").await;
 
+    let networks = "/api/networks";
+    assert_eq!(
+        dev.post(networks, json!({"name":"unauthorized"})).await.0,
+        403
+    );
+    let (code, net) = owner.post(networks, json!({"name":"Staging"})).await;
+    assert_eq!(code, 200, "{net}");
+    let id = net["id"].as_str().unwrap();
+    assert_eq!(id.len(), 16);
+    let item = format!("{networks}/{id}");
+    assert_eq!(owner.get(networks).await.1[0]["id"], id);
+    assert_eq!(
+        owner
+            .call("PUT", &item, Some(json!({"name":"Lab"})), true)
+            .await
+            .0,
+        204
+    );
+    let detail = owner.get(&item).await.1;
+    assert_eq!(detail["network"]["name"], "Lab");
+    assert_eq!(detail["members"], json!([]));
+    let r = json!({"name":"Peers","src":[format!("network:{id}")],"dst":[format!("network:{id}")],"ports":["icmp"]});
+    let (code, created) = owner.post("/api/rules", r.clone()).await;
+    assert!((200..300).contains(&code), "{created}");
+    assert_eq!(owner.call("DELETE", &item, None, true).await.0, 409);
+    let key = owner.get("/api/rules").await.1[0]["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    assert_eq!(
+        owner
+            .call("DELETE", &format!("/api/rules/{key}"), None, true)
+            .await
+            .0,
+        204
+    );
+    assert_eq!(owner.call("DELETE", &item, None, true).await.0, 204);
+    assert_eq!(owner.get(&item).await.0, 404);
+    assert_eq!(owner.post("/api/rules", r).await.0, 400);
     // posture checks are validated
     let (s, e) = owner
         .post(

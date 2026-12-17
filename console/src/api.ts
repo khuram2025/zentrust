@@ -190,6 +190,7 @@ export interface Rule extends RuleBody {
 }
 
 export type CheckSpec =
+  | { kind: "software"; name: string; min?: string | null }
   | { kind: "client_version"; min: string }
   | { kind: "os_version"; min_windows_build?: number | null; min_linux_kernel?: string | null; min_macos?: string | null }
   | { kind: "firewall" }

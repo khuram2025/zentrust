@@ -1,0 +1,141 @@
+import { useState } from "react";
+import { api, Device, Rule, when } from "../api";
+import { act, Badge, Err, Page, useLoad } from "../ui";
+
+type Network = { id: string; name: string; description: string; created_at: number };
+type Member = { device_id: string; requested_at: number; approved: boolean };
+type Permissions = { canEdit: boolean; canRule: boolean };
+
+export default function Networks(props: Permissions) {
+  const id = new URLSearchParams(location.search).get("id");
+  return id && /^[a-f0-9]{16}$/.test(id) ? <Detail id={id} {...props} /> : <List {...props} />;
+}
+
+function Editor({ network, cancel, saved }: {
+  network?: Network; cancel: () => void; saved: () => void;
+}) {
+  const [name, setName] = useState(network?.name ?? "");
+  const [description, setDescription] = useState(network?.description ?? "");
+  const [error, setError] = useState<string | null>(null);
+  const [busy, setBusy] = useState(false);
+  return <form className="card rule-editor" onSubmit={async e => {
+    e.preventDefault();
+    setBusy(true);
+    try {
+      const input = {name: name.trim(), description: description.trim()};
+      if (network) {
+        await api.put("/networks/" + network.id, input);
+        saved();
+      } else {
+        const created = await api.post<Network>("/networks", input);
+        location.assign("/networks?id=" + created.id);
+      }
+    } catch (e) { setError((e as Error).message); }
+    finally { setBusy(false); }
+  }}>
+    <div className="grid2">
+      <label>Network name<input required maxLength={64} value={name} placeholder="Engineering" onChange={e => setName(e.target.value)} /></label>
+      <label>Description<input maxLength={512} value={description} placeholder="Who needs access and why" onChange={e => setDescription(e.target.value)} /></label>
+    </div>
+    <Err msg={error} />
+    <div className="row">
+      <button disabled={!name.trim() || busy}>{network ? "Save changes" : "Create network"}</button>
+      <button type="button" className="ghost" onClick={cancel}>Cancel</button>
+    </div>
+  </form>;
+}
+
+function List({canEdit}: Permissions) {
+  const {data, error} = useLoad(() => api.get<Network[]>("/networks"));
+  const [create, setCreate] = useState(false);
+  return <Page title="Networks" actions={canEdit && !create && <button onClick={() => setCreate(true)}>New network</button>}>
+    <p className="muted">Group devices on the encrypted mesh. Approve join requests and choose which connections each network can make.</p>
+    {create && <Editor cancel={() => setCreate(false)} saved={() => setCreate(false)} />}
+    <Err msg={error} />
+    {data && (data.length ? <table>
+      <thead><tr><th>Network</th><th>Network ID</th><th>Description</th><th>Created</th></tr></thead>
+      <tbody>{data.map(n => <tr key={n.id}>
+        <td><a href={"/networks?id=" + n.id}>{n.name}</a></td>
+        <td><code>{n.id}</code></td><td>{n.description}</td><td>{when(n.created_at)}</td>
+      </tr>)}</tbody>
+    </table> : <div className="card">No networks yet. Creating one leaves existing device access unchanged.</div>)}
+  </Page>;
+}
+
+function Detail({id, canEdit, canRule}: Permissions & {id: string}) {
+  const path = "/networks/" + id;
+  const selector = "network:" + id;
+  const {data, error, reload} = useLoad(() => api.get<{network: Network; members: Member[]}>(path), [id]);
+  const devices = useLoad(() => api.get<Device[]>("/devices"));
+  const rules = useLoad(() => api.get<Rule[]>("/rules"));
+  const [editing, edit] = useState(false);
+  const [err, setErr] = useState<string | null>(null);
+  const [copied, setCopied] = useState(false);
+  const [choice, choose] = useState("");
+  const run = act(setErr, () => {choose(""); reload(); devices.reload();});
+  const approve = (device: string) => run(() => api.put(path + "/members/" + device, {}));
+  const available = devices.data?.filter(d => d.state === "approved" && !data?.members.some(m => m.device_id === d.id));
+  const approved = data?.members.filter(m => m.approved) ?? [];
+  const online = new Set(devices.data?.filter(d => d.online).map(d => d.id));
+  const related = rules.data?.filter(r => r.src.includes(selector) || r.dst.includes(selector));
+  return <Page title={data?.network.name ?? "Network"} actions={<>
+    <a href="/networks">All networks</a>
+    <button className="ghost" onClick={() => {reload(); devices.reload(); rules.reload();}}>Refresh</button>
+    {canEdit && data && <button onClick={() => edit(true)}>Edit network</button>}
+  </>}>
+    <Err msg={error ?? devices.error ?? rules.error ?? err} />
+    {data && <>
+      {editing && <Editor network={data.network} cancel={() => edit(false)} saved={() => {edit(false); reload();}} />}
+      <p>{data.network.description}</p>
+      <div className="card network-overview">
+        <div className="row wrap"><strong>Network ID</strong><code>{id}</code>
+          <button className="ghost" onClick={async () => {
+            try { await navigator.clipboard.writeText(id); setCopied(true); }
+            catch { setErr("Select the network ID and copy it manually."); }
+          }}>{copied ? "Copied" : "Copy ID"}</button>
+        </div>
+        <div className="network-stats">
+          <span><strong>{approved.filter(m => online.has(m.device_id)).length}</strong> Online</span>
+          <span><strong>{data.members.length - approved.length}</strong> Pending</span>
+          <span><strong>{related?.filter(r => r.enabled).length ?? 0}</strong> Active rules</span>
+        </div>
+        <div className="muted">Enter this ID in ZenTrust on an enrolled device. Membership requires approval. Existing access rules still apply.</div>
+      </div>
+      <h2>Members · {data.members.filter(m => m.approved).length} approved</h2>
+      {canEdit && !!available?.length && <div className="row wrap">
+        <select aria-label="Device to add" value={choice} onChange={e => choose(e.target.value)}>
+          <option value="">Select an enrolled device</option>
+          {available.map(d => <option key={d.id} value={d.id}>{d.name} · {d.ip}</option>)}
+        </select>
+        <button disabled={!choice} onClick={() => approve(choice)}>Add device</button>
+      </div>}
+      {data.members.length ? <table><thead><tr><th>Device</th><th>Mesh address</th><th>Membership</th><th>Device health</th><th>Requested</th><th /></tr></thead>
+        <tbody>{data.members.map(m => {
+          const d = devices.data?.find(d => d.id === m.device_id);
+          return <tr key={m.device_id}>
+            <td><a href={"/devices?device=" + m.device_id}>{d?.name ?? m.device_id}</a> {d && (d.online ? " · Online" : " · Offline")}</td>
+            <td>{d?.ip}</td><td><Badge kind={m.approved ? "approved" : "pending"}>{m.approved ? "Approved" : "Pending"}</Badge></td>
+            <td>{d?.quarantine ? <Badge kind="revoked">Quarantined</Badge> :
+              d?.posture?.length ? <span title={d.posture.map(p => p.name + " · " + p.detail).join("\n")}>
+                {d.posture.filter(p => p.ok).length} of {d.posture.length} passed
+              </span> : "Awaiting report"}</td>
+            <td>{when(m.requested_at)}</td>
+            <td className="row-actions">{canEdit && <>
+              {!m.approved && <button onClick={() => approve(m.device_id)}>Approve</button>}
+              <button className="ghost" onClick={() => confirm("Remove this membership or request?") && run(() => api.del(path + "/members/" + m.device_id))}>{m.approved ? "Remove" : "Reject"}</button>
+            </>}</td>
+          </tr>;
+        })}</tbody>
+      </table> : <p className="muted">No devices or pending requests.</p>}
+      <div className="network-heading"><h2>Network access</h2>
+        {canRule && <a href={"/access-rules?network=" + id}>Create a network rule</a>}
+      </div>
+      <p>Use <code>{selector}</code> in a rule. To reach a subnet, approve its gateway route under <a href="/devices">Devices</a> and use the subnet CIDR as the destination. Open a device to check its effective access.</p>
+      {related?.length ? <table><thead><tr><th>Rule</th><th>From</th><th>To</th><th>Ports</th><th>Health checks</th></tr></thead>
+        <tbody>{related.map(r => <tr key={r.id}><td>{r.name} · {r.enabled ? r.action : "Disabled"}</td><td>{r.src.join(", ")}</td><td>{r.dst.join(", ")}</td><td>{r.ports.join(", ")}</td><td>{r.require_posture?.join(", ") || "—"}</td></tr>)}</tbody>
+      </table> : <p className="muted">No rules reference this network directly.</p>}
+      {canEdit && <button style={{marginTop:32}} className="danger" onClick={() => confirm("Delete this network and all its memberships?") &&
+        act(setErr, () => location.assign("/networks"))(() => api.del(path))}>Delete network</button>}
+    </>}
+  </Page>;
+}

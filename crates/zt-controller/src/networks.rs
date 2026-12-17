@@ -1,0 +1,356 @@
+//! Logical networks on the controller's shared, globally unique overlay.
+use crate::{
+    App,
+    admin_api::{Perm, Session},
+    audit::{self, Actor},
+    db,
+    error::{ApiError, ApiResult},
+    server::PeerIdentity,
+    util::{now, valid_display_name},
+};
+use axum::{
+    Extension, Json, Router,
+    extract::{Path, State},
+    http::StatusCode,
+    routing::{get, put},
+};
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use std::sync::Arc;
+use uuid::Uuid;
+
+pub fn routes() -> Router<Arc<App>> {
+    Router::new()
+        .route("/networks", get(list).post(create))
+        .route("/networks/{id}", get(detail).put(update).delete(remove))
+        .route(
+            "/networks/{id}/members/{device}",
+            put(approve).delete(detach),
+        )
+        .route("/devices/{id}/inventory", get(read_inventory))
+}
+
+#[derive(Serialize, sqlx::FromRow)]
+struct Network {
+    id: String,
+    name: String,
+    description: String,
+    created_at: i64,
+}
+#[derive(Deserialize)]
+struct Input {
+    name: String,
+    #[serde(default)]
+    description: String,
+}
+impl Input {
+    fn validate(&self) -> ApiResult<()> {
+        if !valid_display_name(self.name.trim())
+            || self.description.len() > 512
+            || self.description.chars().any(char::is_control)
+        {
+            return Err(ApiError::bad(
+                "Use a name of 1–64 characters and a short description.",
+            ));
+        }
+        Ok(())
+    }
+}
+
+async fn list(State(app): State<Arc<App>>, s: Session) -> ApiResult<Json<Vec<Network>>> {
+    s.require(Perm::View)?;
+    Ok(Json(
+        sqlx::query_as(
+            "SELECT id,name,description,created_at FROM mesh_networks ORDER BY lower(name),id",
+        )
+        .fetch_all(&app.db)
+        .await?,
+    ))
+}
+
+async fn detail(
+    State(app): State<Arc<App>>,
+    s: Session,
+    Path(id): Path<String>,
+) -> ApiResult<Json<Value>> {
+    s.require(Perm::View)?;
+    let net: Network =
+        sqlx::query_as("SELECT id,name,description,created_at FROM mesh_networks WHERE id=$1")
+            .bind(&id)
+            .fetch_optional(&app.db)
+            .await?
+            .ok_or_else(ApiError::not_found)?;
+    let members:Vec<Value>=sqlx::query_scalar("SELECT jsonb_build_object('device_id',device_id,'approved',approved,'requested_at',requested_at) FROM mesh_members WHERE network_id=$1 ORDER BY requested_at").bind(&id).fetch_all(&app.db).await?;
+    Ok(Json(json!({"network":net,"members":members})))
+}
+
+async fn create(
+    State(app): State<Arc<App>>,
+    s: Session,
+    Json(input): Json<Input>,
+) -> ApiResult<Json<Network>> {
+    s.require(Perm::Groups)?;
+    Ok(Json(create_network(&app.db, &s.actor(), input).await?))
+}
+
+async fn create_network(db: &sqlx::PgPool, actor: &Actor, input: Input) -> ApiResult<Network> {
+    input.validate()?;
+    let id = format!("{:016x}", rand::random::<u64>());
+    let mut tx = db.begin().await?;
+    let net=sqlx::query_as("INSERT INTO mesh_networks(id,name,description,created_at) VALUES($1,$2,$3,$4) RETURNING id,name,description,created_at")
+      .bind(&id).bind(input.name.trim()).bind(input.description.trim()).bind(now()).fetch_one(&mut *tx).await?;
+    audit::append(
+        &mut tx,
+        actor,
+        "network.create",
+        &id,
+        json!({"name":input.name}),
+    )
+    .await?;
+    tx.commit().await?;
+    Ok(net)
+}
+
+async fn update(
+    State(app): State<Arc<App>>,
+    s: Session,
+    Path(id): Path<String>,
+    Json(input): Json<Input>,
+) -> ApiResult<StatusCode> {
+    s.require(Perm::Groups)?;
+    input.validate()?;
+    let mut tx = app.db.begin().await?;
+    if sqlx::query("UPDATE mesh_networks SET name=$2,description=$3 WHERE id=$1")
+        .bind(&id)
+        .bind(input.name.trim())
+        .bind(input.description.trim())
+        .execute(&mut *tx)
+        .await?
+        .rows_affected()
+        == 0
+    {
+        return Err(ApiError::not_found());
+    }
+    audit::append(
+        &mut tx,
+        &s.actor(),
+        "network.update",
+        &id,
+        json!({"name":input.name}),
+    )
+    .await?;
+    tx.commit().await?;
+    app.hub.mark_dirty();
+    Ok(StatusCode::NO_CONTENT)
+}
+
+async fn remove(
+    State(app): State<Arc<App>>,
+    s: Session,
+    Path(id): Path<String>,
+) -> ApiResult<StatusCode> {
+    s.require(Perm::Groups)?;
+    let mut tx = app.db.begin().await?;
+    if sqlx::query_scalar::<_, bool>(
+        "SELECT EXISTS (SELECT 1 FROM rules WHERE $1=ANY(src) OR $1=ANY(dst))",
+    )
+    .bind(format!("network:{id}"))
+    .fetch_one(&mut *tx)
+    .await?
+    {
+        return Err(ApiError::conflict(
+            "Remove this network from its access rules first.",
+        ));
+    }
+    if sqlx::query("DELETE FROM mesh_networks WHERE id=$1")
+        .bind(&id)
+        .execute(&mut *tx)
+        .await?
+        .rows_affected()
+        == 0
+    {
+        return Err(ApiError::not_found());
+    }
+    audit::append(&mut tx, &s.actor(), "network.delete", &id, json!({})).await?;
+    tx.commit().await?;
+    app.hub.mark_dirty();
+    Ok(StatusCode::NO_CONTENT)
+}
+
+async fn approve(
+    State(app): State<Arc<App>>,
+    s: Session,
+    Path((id, dev)): Path<(String, Uuid)>,
+) -> ApiResult<StatusCode> {
+    s.require(Perm::Groups)?;
+    approve_member(&app.db, &s.actor(), id, dev).await?;
+    app.hub.mark_dirty();
+    Ok(StatusCode::NO_CONTENT)
+}
+
+async fn approve_member(db: &sqlx::PgPool, actor: &Actor, id: String, dev: Uuid) -> ApiResult<()> {
+    let mut tx = db.begin().await?;
+    let rows=sqlx::query("INSERT INTO mesh_members(network_id,device_id,approved,requested_at)
+      SELECT n.id,d.id,true,$3 FROM mesh_networks n,devices d WHERE n.id=$1 AND d.id=$2 AND d.state='approved'
+      ON CONFLICT(network_id,device_id) DO UPDATE SET approved=true").bind(&id).bind(dev).bind(now()).execute(&mut *tx).await?.rows_affected();
+    if rows == 0 {
+        return Err(ApiError::bad(
+            "Select an existing network and an approved device.",
+        ));
+    }
+    audit::append(
+        &mut tx,
+        actor,
+        "network.approve",
+        &id,
+        json!({"device":dev}),
+    )
+    .await?;
+    tx.commit().await?;
+    Ok(())
+}
+
+/// Local provisioning uses the same validation and audit trail as the console.
+pub async fn cli_create(url: &str, name: String, description: String) -> anyhow::Result<String> {
+    let db = db::connect(url).await?;
+    create_network(&db, &Actor::System, Input { name, description })
+        .await
+        .map(|n| n.id)
+        .map_err(|e| anyhow::anyhow!(e.message))
+}
+
+pub async fn cli_approve(url: &str, network: String, device: Uuid) -> anyhow::Result<()> {
+    let db = db::connect(url).await?;
+    approve_member(&db, &Actor::System, network, device)
+        .await
+        .map_err(|e| anyhow::anyhow!(e.message))
+}
+
+async fn detach(
+    State(app): State<Arc<App>>,
+    s: Session,
+    Path((id, dev)): Path<(String, Uuid)>,
+) -> ApiResult<StatusCode> {
+    s.require(Perm::Groups)?;
+    let mut tx = app.db.begin().await?;
+    if sqlx::query("DELETE FROM mesh_members WHERE network_id=$1 AND device_id=$2")
+        .bind(&id)
+        .bind(dev)
+        .execute(&mut *tx)
+        .await?
+        .rows_affected()
+        == 0
+    {
+        return Err(ApiError::not_found());
+    }
+    audit::append(
+        &mut tx,
+        &s.actor(),
+        "network.detach",
+        &id,
+        json!({"device":dev}),
+    )
+    .await?;
+    tx.commit().await?;
+    app.hub.mark_dirty();
+    Ok(StatusCode::NO_CONTENT)
+}
+
+async fn device(app: &App, peer: PeerIdentity) -> ApiResult<Uuid> {
+    let identity = peer
+        .0
+        .ok_or_else(|| ApiError::unauthorized("device certificate required"))?;
+    let d = db::device_by_identity(&app.db, &identity)
+        .await?
+        .filter(|d| d.state == "approved")
+        .ok_or_else(|| ApiError::forbidden("approved device required"))?;
+    Ok(d.id)
+}
+
+#[derive(Deserialize)]
+pub(crate) struct Join {
+    network_id: String,
+}
+pub(crate) async fn join(
+    State(app): State<Arc<App>>,
+    Extension(peer): Extension<PeerIdentity>,
+    Json(input): Json<Join>,
+) -> ApiResult<Json<Value>> {
+    let dev = device(&app, peer).await?;
+    let id = input.network_id.trim().to_ascii_lowercase();
+    if id.len() != 16 || !id.bytes().all(|c| c.is_ascii_hexdigit()) {
+        return Err(ApiError::bad("Expected a 16-digit hexadecimal network ID."));
+    }
+    let mut tx = app.db.begin().await?;
+    let inserted = sqlx::query(
+        "INSERT INTO mesh_members(network_id,device_id,requested_at)
+        SELECT id,$2,$3 FROM mesh_networks WHERE id=$1 ON CONFLICT DO NOTHING",
+    )
+    .bind(&id)
+    .bind(dev)
+    .bind(now())
+    .execute(&mut *tx)
+    .await?
+    .rows_affected();
+    let approved: bool = sqlx::query_scalar(
+        "SELECT approved FROM mesh_members WHERE network_id=$1 AND device_id=$2",
+    )
+    .bind(&id)
+    .bind(dev)
+    .fetch_optional(&mut *tx)
+    .await?
+    .ok_or_else(ApiError::not_found)?;
+    if inserted > 0 {
+        audit::append(
+            &mut tx,
+            &Actor::Device(dev),
+            "network.request",
+            &id,
+            json!({}),
+        )
+        .await?;
+    }
+    tx.commit().await?;
+    Ok(Json(json!({"approved":approved})))
+}
+
+#[derive(Deserialize, Serialize)]
+struct Software {
+    name: String,
+    version: String,
+}
+#[derive(Deserialize)]
+pub(crate) struct Inventory {
+    os: String,
+    software: Vec<Software>,
+}
+pub(crate) async fn inventory(
+    State(app): State<Arc<App>>,
+    Extension(peer): Extension<PeerIdentity>,
+    Json(body): Json<Inventory>,
+) -> ApiResult<StatusCode> {
+    let id = device(&app, peer).await?;
+    let valid = |s: &str| s.len() <= 512 && !s.chars().any(char::is_control);
+    if !valid(&body.os)
+        || body.software.len() > 4096
+        || body
+            .software
+            .iter()
+            .any(|p| !valid(&p.name) || !valid(&p.version))
+    {
+        return Err(ApiError::bad("invalid inventory"));
+    }
+    sqlx::query("INSERT INTO device_inventory(device_id,collected_at,os,software) VALUES($1,$2,$3,$4)
+      ON CONFLICT(device_id) DO UPDATE SET collected_at=excluded.collected_at,os=excluded.os,software=excluded.software")
+      .bind(id).bind(now()).bind(body.os).bind(json!(body.software)).execute(&app.db).await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+async fn read_inventory(
+    State(app): State<Arc<App>>,
+    s: Session,
+    Path(id): Path<Uuid>,
+) -> ApiResult<Json<Option<Value>>> {
+    s.require(Perm::View)?;
+    Ok(Json(sqlx::query_scalar("SELECT jsonb_build_object('os',os,'software',software,'collected_at',collected_at) FROM device_inventory WHERE device_id=$1")
+      .bind(id).fetch_optional(&app.db).await?))
+}

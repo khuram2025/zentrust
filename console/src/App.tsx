@@ -4,6 +4,7 @@ import { Icon, Mark } from "./icons";
 import Login from "./pages/Login";
 import Onboarding from "./pages/Onboarding";
 import Overview from "./pages/Overview";
+import Networks from "./pages/Networks";
 import Devices from "./pages/Devices";
 import Users from "./pages/Users";
 import Rules from "./pages/Rules";
@@ -22,6 +23,7 @@ import Changes from "./pages/Changes";
 
 type PageId =
   | "overview"
+  | "networks"
   | "devices"
   | "users"
   | "rules"
@@ -40,6 +42,7 @@ type PageId =
 
 const PAGES: { id: PageId; path: string; label: string; admin: boolean }[] = [
   { id: "overview", path: "/overview", label: "Overview", admin: true },
+  { id: "networks", path: "/networks", label: "Networks", admin: true },
   { id: "devices", path: "/devices", label: "Devices", admin: true },
   { id: "users", path: "/users", label: "Users and groups", admin: true },
   { id: "rules", path: "/access-rules", label: "Access rules", admin: true },
@@ -147,6 +150,7 @@ function Console({ me, logout }: { me: Me; logout: () => void }) {
             onClick={(event) => {
               // Let the browser handle modified clicks and opening a new tab.
               if (event.button !== 0 || event.ctrlKey || event.metaKey || event.shiftKey || event.altKey) return;
+              if (page === p.id && location.search) return;
               event.preventDefault();
               if (page === p.id) return;
               window.history.pushState(null, "", p.path);
@@ -168,6 +172,7 @@ function Console({ me, logout }: { me: Me; logout: () => void }) {
           </p>
         )}
         {page === "overview" && <Overview />}
+        {page === "networks" && <Networks canEdit={can(me, "groups")} canRule={can(me, "rules")} />}
         {page === "devices" && <Devices canEdit={can(me, "devices")} canTag={can(me, "keys")} />}
         {page === "users" && <Users me={me} />}
         {page === "rules" && <Rules canEdit={can(me, "rules")} />}

@@ -5,6 +5,7 @@ import { act, Badge, Err, isPending, Page, PendingNote, splitList, useLoad } fro
 type Kind = CheckSpec["kind"];
 
 const KINDS: { kind: Kind; label: string }[] = [
+  { kind: "software", label: "Installed Windows application" },
   { kind: "client_version", label: "ZenTrust client version" },
   { kind: "os_version", label: "Operating system version" },
   { kind: "firewall", label: "Host firewall on" },
@@ -27,6 +28,7 @@ const SERVER_KINDS: Kind[] = ["source_network", "external"];
 
 /** The first client that runs a kind, for kinds older clients cannot run: they count as failed there. */
 const FIRST_CLIENT: Partial<Record<Kind, string>> = {
+  software: "0.0.23",
   screen_lock: "0.0.4",
   secure_boot: "0.0.4",
   tpm: "0.0.4",
@@ -38,6 +40,7 @@ const FIRST_CLIENT: Partial<Record<Kind, string>> = {
 
 /** Platforms a kind runs on, when it does not run everywhere. */
 const ONLY_ON: Partial<Record<Kind, string[]>> = {
+  software: ["windows"],
   secure_boot: ["windows", "linux"],
   tpm: ["windows", "linux"],
   registry: ["windows"],
@@ -100,6 +103,8 @@ const empty: Draft = {
 
 function spec(d: Draft): CheckSpec {
   switch (d.kind) {
+    case "software":
+      return {kind: "software", name: d.names.trim(), min: d.min.trim() || null};
     case "client_version":
       return { kind: d.kind, min: d.min };
     case "os_version":
@@ -136,11 +141,11 @@ function toDraft(c: PostureCheck): Draft {
     platforms: c.platforms,
     required: c.required,
     kind: s.kind,
-    min: s.kind === "client_version" ? s.min : "",
+    min: s.kind === "client_version" || s.kind === "software" ? s.min ?? "" : "",
     winBuild: s.kind === "os_version" && s.min_windows_build ? String(s.min_windows_build) : "",
     kernel: s.kind === "os_version" ? s.min_linux_kernel ?? "" : "",
     macos: s.kind === "os_version" ? s.min_macos ?? "" : "",
-    names: s.kind === "process" ? s.names.join(", ") : "",
+    names: s.kind === "software" ? s.name : s.kind === "process" ? s.names.join(", ") : "",
     path: s.kind === "file" ? s.path : "",
     sha256: s.kind === "file" ? s.sha256 ?? "" : "",
     idle: s.kind === "screen_lock" && s.max_idle_minutes ? String(s.max_idle_minutes) : "",
@@ -160,6 +165,8 @@ function toDraft(c: PostureCheck): Draft {
 
 function describe(s: CheckSpec): string {
   switch (s.kind) {
+    case "software":
+      return s.name + (s.min ? " " + s.min + " or newer" : " installed");
     case "client_version":
       return `client ${s.min} or newer`;
     case "os_version":
@@ -247,6 +254,10 @@ export default function Posture({ canEdit }: { canEdit: boolean }) {
                 <label>Lowest macOS version <input value={draft.macos} placeholder="14.5" onChange={(e) => setDraft({ ...draft, macos: e.target.value })} /></label>
               </>
             )}
+            {draft.kind === "software" && <>
+              <label>Exact name from device inventory<input required value={draft.names} placeholder="ZenTrust" onChange={e => setDraft({...draft, names:e.target.value})} /></label>
+              <label>Minimum version (optional)<input value={draft.min} placeholder="0.0.23" onChange={e => setDraft({...draft, min:e.target.value})} /></label>
+            </>}
             {draft.kind === "process" && <label>Process names <input value={draft.names} placeholder="falcon-sensor, MsMpEng.exe" onChange={(e) => setDraft({ ...draft, names: e.target.value })} /></label>}
             {draft.kind === "file" && (
               <>

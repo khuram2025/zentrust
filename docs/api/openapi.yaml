@@ -589,6 +589,85 @@ paths:
       parameters: [{ $ref: "#/components/parameters/Id" }]
       responses:
         "204": { description: Reset }
+  /api/networks:
+    get:
+      tags: [Networks]
+      summary: List networks
+      x-zentrust-permission: view
+      responses:
+        "200": { description: Success }
+    post:
+      tags: [Networks]
+      summary: Create a network
+      x-zentrust-permission: groups
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [name]
+              properties:
+                name: { type: string, maxLength: 64 }
+                description: { type: string, maxLength: 512 }
+      responses:
+        "200": { description: Success }
+  /api/networks/{id}:
+    parameters:
+      - { in: path, name: id, required: true, schema: { type: string } }
+    get:
+      tags: [Networks]
+      summary: Read a network and its members
+      x-zentrust-permission: view
+      responses:
+        "200": { description: Success }
+    put:
+      tags: [Networks]
+      summary: Rename or describe a network
+      x-zentrust-permission: groups
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [name]
+              properties:
+                name: { type: string, maxLength: 64 }
+                description: { type: string, maxLength: 512 }
+      responses:
+        "204": { description: Success }
+    delete:
+      tags: [Networks]
+      summary: Delete an unreferenced network
+      x-zentrust-permission: groups
+      responses:
+        "204": { description: Success }
+  /api/networks/{id}/members/{device}:
+    parameters:
+      - { in: path, name: id, required: true, schema: { type: string } }
+      - { in: path, name: device, required: true, schema: { type: string, format: uuid } }
+    put:
+      tags: [Networks]
+      summary: Approve a request or add an enrolled device
+      x-zentrust-permission: groups
+      responses:
+        "204": { description: Success }
+    delete:
+      tags: [Networks]
+      summary: Reject a request or remove a member
+      x-zentrust-permission: groups
+      responses:
+        "204": { description: Success }
+  /api/devices/{id}/inventory:
+    parameters:
+      - { in: path, name: id, required: true, schema: { type: string } }
+    get:
+      tags: [Networks]
+      summary: Latest machine-wide Windows inventory or null
+      x-zentrust-permission: view
+      responses:
+        "200": { description: Success }
   /api/groups:
     get:
       tags: [Users and groups]

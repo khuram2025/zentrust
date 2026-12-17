@@ -6,6 +6,7 @@ use std::collections::BTreeSet;
 const SOURCES: &[(&str, &str)] = &[
     ("admin_api", include_str!("../src/admin_api.rs")),
     ("admin_zt", include_str!("../src/admin_zt.rs")),
+    ("networks", include_str!("../src/networks.rs")),
     ("oidc", include_str!("../src/oidc.rs")),
     ("webauthn", include_str!("../src/webauthn.rs")),
     ("updates", include_str!("../src/updates.rs")),

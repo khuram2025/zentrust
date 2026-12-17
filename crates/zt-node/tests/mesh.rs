@@ -17,6 +17,7 @@ use zt_node::{MeshState, Update};
 use zt_wire::control::EnrolMethod;
 
 struct TestNode {
+    identity: [u8; 32],
     h: NodeHandle,
     enr: Enrolment,
 }
@@ -118,7 +119,11 @@ async fn join_opts(
         routes,
         updater,
     ));
-    TestNode { h, enr }
+    TestNode {
+        h,
+        enr,
+        identity: keys.identity_secret,
+    }
 }
 
 /// An ICMP echo request from `src` to `dst`.
@@ -448,6 +453,7 @@ async fn expired_map_fails_closed() {
             now + 2,
         ),
         posture: vec![],
+        networks: Default::default(),
         posture_interval_secs: 300,
         dns: None,
         update: None,
@@ -508,6 +514,7 @@ async fn required_lockdown_is_reported_only_once_in_force() {
             now + 300,
         ),
         posture: vec![],
+        networks: Default::default(),
         posture_interval_secs: 300,
         dns: None,
         update: None,
@@ -728,7 +735,19 @@ async fn gateway_reaches_networks_behind_it() {
     let ctl = testing::controller(db).await;
     let ck = testing::setup_key(&ctl.app, &["client"], true).await;
     let gk = testing::setup_key(&ctl.app, &["gw"], true).await;
-    testing::add_rule(&ctl.app, &["tag:client"], &["net:10.9.0.0/24"], &["icmp"]).await;
+    let id = "f0123456789abcde";
+    sql(
+        &ctl,
+        &format!("INSERT INTO mesh_networks(id,name,created_at) VALUES ('{id}','Lab',0)"),
+    )
+    .await;
+    testing::add_rule(
+        &ctl.app,
+        &["network:f0123456789abcde"],
+        &["net:10.9.0.0/24"],
+        &["icmp"],
+    )
+    .await;
     let lan: zt_policy::Ipv4Net = "10.9.0.0/24".parse().unwrap();
     let mut a = join(&ctl, "a", &ck, false).await;
     let mut gw = join_with(&ctl, "gw", &gk, false, vec![lan]).await;
@@ -739,13 +758,42 @@ async fn gateway_reaches_networks_behind_it() {
         a.h.status.borrow().peers.is_empty(),
         "route not approved yet"
     );
+    assert!(control::join_network(&a.enr, &[9; 32], id).await.is_err());
+    assert!(
+        !control::join_network(&a.enr, &a.identity, id)
+            .await
+            .unwrap()
+    );
     let gw_id = gw.enr.device_id;
     sql(
         &ctl,
         &format!("UPDATE devices SET approved_routes = '{{10.9.0.0/24}}' WHERE id = '{gw_id}'"),
     )
     .await;
+    sleep(Duration::from_secs(1)).await;
+    assert!(
+        a.h.status.borrow().peers.is_empty(),
+        "pending member must not receive routes"
+    );
+    sql(
+        &ctl,
+        &format!(
+            "UPDATE mesh_members SET approved=true WHERE network_id='{id}' AND device_id='{}'",
+            a.enr.device_id
+        ),
+    )
+    .await;
+    assert!(
+        control::join_network(&a.enr, &a.identity, id)
+            .await
+            .unwrap()
+    );
     wait_path(&a, "gw", "direct").await;
+    wait_status(&a.h, "membership displayed", |s| {
+        s.networks.get(id).is_some_and(|v| v == "Lab")
+    })
+    .await;
+    assert!(gw.h.status.borrow().networks.is_empty());
     assert_eq!(
         *a.h.routes.borrow(),
         vec![lan],

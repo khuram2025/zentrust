@@ -150,6 +150,67 @@ pub(crate) async fn tls_connect(
     Ok(tls)
 }
 
+/// Request membership using the enrolled device identity, never the network ID alone.
+pub async fn join_network(enr: &Enrolment, identity: &[u8; 32], network: &str) -> Result<bool> {
+    let body = serde_json::to_vec(&serde_json::json!({"network_id":network}))?;
+    let (status, bytes) = post_json(
+        &enr.controller,
+        &enr.pin,
+        identity,
+        "/v1/networks/join",
+        body,
+    )
+    .await?;
+    if status != 200 {
+        bail!("{}", error_of(status, &bytes))
+    }
+    Ok(serde_json::from_slice::<serde_json::Value>(&bytes)?["approved"] == true)
+}
+
+/// Report machine software independently so inventory cannot delay control traffic.
+#[cfg(windows)]
+pub async fn report_inventory(enr: Enrolment, identity: [u8; 32]) {
+    // MSI starts the service before publishing its own uninstall record.
+    let mut first = true;
+    loop {
+        let mut installing = false;
+        let ok =
+            if let Ok(Some(data)) = tokio::task::spawn_blocking(crate::posture::inventory).await {
+                installing = first
+                    && !data["software"].as_array().is_some_and(|apps| {
+                        apps.iter().any(|a| {
+                            a["name"] == "ZenTrust" && a["version"] == env!("CARGO_PKG_VERSION")
+                        })
+                    });
+                let report = post_json(
+                    &enr.controller,
+                    &enr.pin,
+                    &identity,
+                    "/v1/inventory",
+                    data.to_string().into_bytes(),
+                );
+                matches!(
+                    tokio::time::timeout(Duration::from_secs(30), report).await,
+                    Ok(Ok((204, _)))
+                )
+            } else {
+                false
+            };
+        if !ok {
+            warn!("inventory report unavailable, retrying in five minutes");
+        }
+        first = false;
+        tokio::time::sleep(Duration::from_secs(if installing {
+            30
+        } else if ok {
+            3600
+        } else {
+            300
+        }))
+        .await;
+    }
+}
+
 async fn post_json(
     url: &str,
     pin: &str,

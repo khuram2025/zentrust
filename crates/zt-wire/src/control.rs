@@ -188,6 +188,16 @@ pub enum CheckKind {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         provider: Option<String>,
     },
+    /// Machine-wide Windows software, matched by display name.
+    Software {
+        /// Distinct from the outer PostureCheck name in flattened maps.
+        /// The admin API stores standalone specs with the field name "name".
+        #[serde(rename = "product", alias = "name")]
+        name: String,
+        /// Optional dotted minimum version.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        min: Option<String>,
+    },
     /// A kind this build does not know, from a newer controller. It cannot
     /// pass. Administrators cannot create it.
     #[serde(other)]
@@ -200,6 +210,7 @@ impl CheckKind {
     /// their maps and counts it as failed.
     pub fn min_client_version(&self) -> &'static str {
         match self {
+            CheckKind::Software { .. } => "0.0.23",
             CheckKind::ClientVersion { .. }
             | CheckKind::OsVersion { .. }
             | CheckKind::Firewall
@@ -219,6 +230,7 @@ impl CheckKind {
     /// The kind's name, as in the `kind` field.
     pub fn name(&self) -> &'static str {
         match self {
+            CheckKind::Software { .. } => "software",
             CheckKind::ClientVersion { .. } => "client_version",
             CheckKind::OsVersion { .. } => "os_version",
             CheckKind::Firewall => "firewall",
@@ -322,6 +334,9 @@ pub struct NetworkMap {
     pub edges: Vec<SocketAddr>,
     /// Lets the device register with the relay.
     pub relay_token: RelayToken,
+    /// Approved membership names by ID, scoped to this recipient.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub networks: std::collections::BTreeMap<String, String>,
     /// Posture checks to run and report.
     #[serde(default)]
     pub posture: Vec<PostureCheck>,
@@ -720,6 +735,7 @@ mod tests {
                     names: vec!["falcon-sensor".into()],
                 },
             }],
+            networks: Default::default(),
             posture_interval_secs: 300,
             dns: None,
             update: None,
@@ -821,6 +837,26 @@ mod tests {
         assert_eq!(serde_json::from_str::<EnrolRequest>(&s).unwrap(), b);
         let m = serde_json::to_string(&ControllerMsg::Pending).unwrap();
         assert_eq!(m, r#"{"type":"pending"}"#);
+    }
+
+    #[test]
+    fn software_check_keeps_both_names_in_a_signed_map() {
+        let kind: CheckKind = serde_json::from_value(
+            serde_json::json!({"kind":"software","name":"Example App","min":"1.0"}),
+        )
+        .unwrap();
+        let check = PostureCheck {
+            name: "app-installed".into(),
+            kind,
+        };
+        let encoded = serde_json::to_vec(&check).unwrap();
+        assert_eq!(
+            serde_json::from_slice::<PostureCheck>(&encoded).unwrap(),
+            check
+        );
+        let wire: serde_json::Value = serde_json::from_slice(&encoded).unwrap();
+        assert_eq!(wire["name"], "app-installed");
+        assert_eq!(wire["product"], "Example App");
     }
 
     #[test]

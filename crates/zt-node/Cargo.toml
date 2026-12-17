@@ -8,6 +8,11 @@ license.workspace = true
 publish.workspace = true
 
 [[bin]]
+name = "zt-desktop"
+path = "src/bin/zt-desktop.rs"
+test = false
+
+[[bin]]
 name = "zt-node"
 path = "src/main.rs"
 
@@ -64,6 +69,7 @@ rcgen.workspace = true
 sqlx.workspace = true
 
 [target.'cfg(windows)'.dependencies]
+native-windows-gui = { version = "1.0.13", default-features = false, features = ["textbox", "animation-timer", "high-dpi"] }
 zt-winsys.workspace = true
 
 [lints]

@@ -44,7 +44,7 @@ export default function Devices({ canEdit, canTag }: { canEdit: boolean; canTag:
   const { data, error, reload } = useLoad(() => api.get<Device[]>("/devices"));
   const [err, setErr] = useState<string | null>(null);
   const [filter, setFilter] = useState("");
-  const [open, setOpen] = useState<string | null>(null);
+  const [open, setOpen] = useState<string | null>(() => new URLSearchParams(location.search).get("device"));
   const [picked, setPicked] = useState<Record<string, string[]>>({});
   const run = act(setErr, reload);
   const close = useCallback(() => setOpen(null), []);
@@ -124,6 +124,8 @@ export default function Devices({ canEdit, canTag }: { canEdit: boolean; canTag:
 }
 
 function DeviceDetail({ d, canEdit, canTag, onChange }: { d: Device; canEdit: boolean; canTag: boolean; onChange: () => void }) {
+  const inventory = useLoad(() => api.get<{os: string; software: {name: string; version: string}[]; collected_at: number} | null>("/devices/" + d.id + "/inventory"), [d.id]);
+  const [search, setSearch] = useState("");
   const { data } = useLoad(() => api.get<Access>(`/devices/${d.id}/access`), [d.id, d.quarantine, d.approved_routes.join()]);
   const [reason, setReason] = useState("");
   const [routes, setRoutes] = useState<string[]>(d.approved_routes);
@@ -164,6 +166,24 @@ function DeviceDetail({ d, canEdit, canTag, onChange }: { d: Device; canEdit: bo
         </div>
       )}
 
+      {d.os.toLowerCase().includes("windows") && <>
+      <h3>Windows inventory</h3>
+      <Err msg={inventory.error} />
+      {inventory.data ? <>
+        <p>{inventory.data.os}</p>
+        <p className="muted small">Reported {when(inventory.data.collected_at)} · Updated hourly</p>
+        <details>
+          <summary>{inventory.data.software.length} machine-wide applications</summary>
+          <input aria-label="Search software" placeholder="Find an application" value={search} onChange={e => setSearch(e.target.value)} />
+          <div style={{maxHeight: 260, overflow: "auto"}}>
+            <table><thead><tr><th>Application</th><th>Version</th></tr></thead>
+              <tbody>{inventory.data.software.filter(a => a.name.toLowerCase().includes(search.toLowerCase())).map((a,i) =>
+                <tr key={i}><td>{a.name}</td><td>{a.version || "Unknown"}</td></tr>)}</tbody>
+            </table>
+          </div>
+        </details>
+      </> : <p className="muted">No Windows inventory reported.</p>}
+      </>}
       <h3>Health checks</h3>
       {!d.posture || d.posture.length === 0 ? (
         <p className="muted">No results yet.</p>

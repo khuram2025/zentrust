@@ -58,6 +58,9 @@ enum Cmd {
         /// Enrol a server with a setup key.
         #[arg(long, conflicts_with = "user")]
         setup_key: Option<String>,
+        /// Read a one-time key from the input stream instead of the command line.
+        #[arg(long,conflicts_with_all=["setup_key","user"])]
+        setup_key_stdin: bool,
         /// Enrol as this user (prompts for password and code). Without
         /// --setup-key or --user, the device shows a code to enter in the
         /// console, where you can sign in with SSO or a passkey.
@@ -67,6 +70,8 @@ enum Cmd {
         #[arg(long)]
         name: Option<String>,
     },
+    /// Request network membership from the enrolled controller.
+    Join { network_id: String },
     /// Join the mesh.
     Up {
         /// Local UDP port (0 picks one).
@@ -284,6 +289,8 @@ async fn run_up(args: &Args, o: UpOpts, stop: impl std::future::Future<Output = 
     let enr = Enrolment::load(&args.state_dir)?;
     let overlay_net = enr.overlay_net;
     let keys = load_keys(&args.state_dir.join("node.key"), args.tpm.as_deref())?;
+    #[cfg(windows)]
+    tokio::spawn(control::report_inventory(enr.clone(), keys.identity_secret));
     if (lan_lockdown || kill_switch) && !cfg!(any(target_os = "linux", windows)) {
         anyhow::bail!("--lan-lockdown and --kill-switch are only supported on Linux and Windows");
     }
@@ -675,6 +682,7 @@ async fn cli(args: Args) -> Result<()> {
             controller,
             pin,
             setup_key,
+            setup_key_stdin,
             user,
             name,
         } => {
@@ -690,7 +698,14 @@ async fn cli(args: Args) -> Result<()> {
                 use std::os::unix::fs::PermissionsExt;
                 std::fs::set_permissions(&args.state_dir, std::fs::Permissions::from_mode(0o700))?;
             }
-            let auth = match (setup_key, user) {
+            let input_key = if *setup_key_stdin {
+                let mut line = String::new();
+                std::io::stdin().lock().read_line(&mut line)?;
+                Some(line.trim().to_owned())
+            } else {
+                None
+            };
+            let auth = match (input_key.as_ref().or(setup_key.as_ref()), user) {
                 (Some(k), None) => EnrolMethod::SetupKey { key: k.clone() },
                 (None, Some(u)) => {
                     let password = rpassword::prompt_password(format!("Password for {u}: "))?;
@@ -803,6 +818,20 @@ async fn cli(args: Args) -> Result<()> {
                 env!("CARGO_PKG_VERSION"),
             )?;
             println!("installed {} {}", m.product, m.version);
+            Ok(())
+        }
+        Cmd::Join { network_id } => {
+            let enr = Enrolment::load(&args.state_dir)?;
+            let keys = load_keys(&args.state_dir.join("node.key"), args.tpm.as_deref())?;
+            let approved = control::join_network(&enr, &keys.identity_secret, network_id).await?;
+            println!(
+                "{}",
+                if approved {
+                    "Already a member"
+                } else {
+                    "Request sent. Waiting for administrator approval."
+                }
+            );
             Ok(())
         }
         Cmd::Status { text } => {

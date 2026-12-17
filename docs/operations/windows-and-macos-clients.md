@@ -2,6 +2,54 @@
 
 ## Windows
 
+### Interactive setup and network access
+
+1. Run the MSI as a local administrator. Choose TPM protection on devices
+   with a working TPM. For machines without one, choose Windows software
+   protection. Keep the same key provider on upgrades and reinstalls.
+2. Open **ZenTrust** from Start. Enter the device API address, the controller
+   key pin verified with your administrator, a unique device name and a
+   single-use setup key. Alternatively, use the browser enrollment below.
+   A network ID cannot enroll a new computer by itself.
+3. In **Networks**, create a network and copy its 16-digit hexadecimal ID.
+   On the enrolled computer, enter the ID in **Join a network** and select
+   **Request access**. The equivalent command for software keys is
+   `zt-node --tpm software join <network-id>`. Under **Networks**, approve
+   or reject the request. A network manager can also add an approved device.
+4. Select **Create a network rule**. The source and destination will both
+   use `network:<network-id>` for access between members. Grant only the
+   protocol and ports needed. To require an application, define a Windows
+   check under **Device health** using its exact display name and optionally
+   a minimum numeric version. Attach that check to the rule. Platform-specific
+   checks apply only to devices on that platform. Use a Windows-only membership
+   list if access must be limited to managed Windows machines.
+5. Open a member under **Devices** to verify its health results, inventory,
+   allowed peers and ports. In Windows, use the tray or `zt-node peers` to
+   distinguish a direct connection from a relay. A direct connection depends
+   on UDP reachability. Windows Firewall must also permit the intended traffic.
+
+Networks use a shared overlay address space. Membership is a policy selector.
+Existing rules still apply, including broad grants. Removing a membership
+withdraws its grants. Remove all rule references before deleting a network.
+
+For a routed destination, advertise the subnet on a Linux gateway using
+`--advertise-route <CIDR>`, approve the route under **Devices**, then create
+a rule from the network to `net:<CIDR>`. Verify OS forwarding, firewall
+isolation and the return path. Recheck Linux forwarding after withdrawing
+the last route. Keep the overlay and destination address ranges distinct.
+
+Inventory covers the Windows OS and machine-wide applications listed under
+the native and 32-bit Windows uninstall registry keys. Per-user installs and
+portable programs can be absent. Inventory reports arrive at startup and
+hourly. Configured health checks follow the controller interval. Connected
+devices receive signed policy updates and run changed checks immediately.
+These reports come from the device and cannot prove a compromised host is safe.
+
+Use **Installed apps** to remove ZenTrust. The protected identity directory
+remains so reinstalling can reuse it. Revoke retired devices in the console.
+
+### Command-line setup
+
 1. Install `zentrust-node.msi` (as an administrator). It installs
    `C:\Program Files\ZenTrust\zt-node.exe`, the Wintun driver and the
    `ZenTrust` service, and creates `C:\ProgramData\ZenTrust` readable by
@@ -20,10 +68,11 @@
    and can copy the device's mesh address. It only reads the status and
    needs no administrator. `zt-tray --print` prints the same summary.
 
-Keys are sealed to the TPM by default. On a machine without a TPM, install
-with the service arguments changed and enrol without `--tpm`:
+Keys are sealed to the TPM by default. On a machine without a TPM, select
+the software provider for both installation and enrollment.
 
-    msiexec /i zentrust-node.msi ZT_SERVICE_ARGS="up --windows-service"
+    msiexec /i zentrust-node.msi ZT_SERVICE_ARGS="--tpm software up --windows-service"
+    zt-node --tpm software enrol --controller https://zentrust.example.com:8443 --pin sha256/...
 
 Logs: `C:\ProgramData\ZenTrust\node.log`. Mass deployment: the MSI is
 silent-install friendly (`/qn`) for Intune, SCCM or Group Policy.

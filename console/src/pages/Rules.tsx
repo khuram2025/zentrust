@@ -66,7 +66,7 @@ function toBody(d: Draft): RuleBody {
     enabled: d.enabled,
     position: d.position,
     src: splitList(d.src),
-    dst: splitList(d.dst),
+    dst: splitList(d.dst).map(v => /^\d+[.\d]*\/\d+$/.test(v) ? "net:" + v : v),
     ports: d.action === "isolate" ? ["any"] : splitList(d.ports),
     action: d.action,
     schedule: d.scheduled ? { tz: d.tz, windows: d.windows } : null,
@@ -121,7 +121,11 @@ export default function Rules({ canEdit }: { canEdit: boolean }) {
   const { data, error, reload } = useLoad(() => api.get<Rule[]>("/rules"));
   const checks = useLoad(() => api.get<PostureCheck[]>("/posture-checks"));
   const [err, setErr] = useState<string | null>(null);
-  const [draft, setDraft] = useState<Draft | null>(null);
+  const [draft, setDraft] = useState<Draft | null>(() => {
+    const id = new URLSearchParams(location.search).get("network");
+    if (!canEdit || !id || !/^[0-9a-f]{16}$/.test(id)) return null;
+    return {...empty, src: "network:" + id, dst: "network:" + id};
+  });
   const [editing, setEditing] = useState<string | null>(null);
   const [pending, setPending] = useState(false);
   const run = act(setErr, (r) => {
@@ -136,7 +140,7 @@ export default function Rules({ canEdit }: { canEdit: boolean }) {
       <p className="muted">
         Everything is denied unless a rule allows it. A rule lets its sources open connections to its destinations on the listed
         ports; replies flow back automatically. Sources and destinations are <code>*</code>, <code>group:NAME</code>,{" "}
-        <code>tag:NAME</code>, <code>user:ID</code> or <code>device:ID</code>; destinations may also be networks behind a gateway, such as{" "}
+        <code>network:ID</code>, <code>tag:NAME</code>, <code>user:ID</code> or <code>device:ID</code>; destinations may also be networks behind a gateway, such as{" "}
         <code>10.20.0.0/16</code>. Ports are <code>any</code>, <code>icmp</code>, <code>tcp:22</code>, <code>tcp:8000-8100</code> or{" "}
         <code>udp:53</code>. Isolation rules win over every allow rule. Changes reach devices within seconds.
       </p>

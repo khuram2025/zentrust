@@ -26,6 +26,7 @@ pub mod keys;
 pub mod ldap;
 pub mod lock;
 pub mod metrics;
+pub mod networks;
 pub mod oidc;
 pub mod policy;
 pub mod ratelimit;
@@ -454,41 +455,49 @@ pub async fn cli_add_rule(
     src: Vec<String>,
     dst: Vec<String>,
     ports: Vec<String>,
+    require_posture: Vec<String>,
 ) -> Result<uuid::Uuid> {
-    anyhow::ensure!(util::valid_display_name(name), "bad name");
-    anyhow::ensure!(
-        !src.is_empty() && !dst.is_empty() && !ports.is_empty(),
-        "a rule needs sources, destinations and ports"
-    );
-    for s in src.iter().chain(&dst) {
-        s.parse::<zt_policy::Selector>()
-            .map_err(|e| anyhow::anyhow!(e))?;
-    }
-    for p in &ports {
-        p.parse::<zt_policy::Port>()
-            .map_err(|e| anyhow::anyhow!(e))?;
-    }
-    let db = db::connect(database_url).await?;
     let id = uuid::Uuid::new_v4();
-    let t = util::now();
-    sqlx::query(
-        "INSERT INTO rules (id, name, src, dst, ports, created_at, updated_at) VALUES ($1, $2, $3, $4, $5, $6, $6)",
-    )
-    .bind(id)
-    .bind(name)
-    .bind(&src)
-    .bind(&dst)
-    .bind(&ports)
-    .bind(t)
-    .execute(&db)
-    .await?;
-    audit::record(
-        &db,
-        &audit::Actor::System,
-        "rule.create",
-        &id.to_string(),
-        serde_json::json!({ "name": name, "src": src, "dst": dst, "ports": ports, "via": "command line" }),
-    )
-    .await?;
+    let rule = serde_json::from_value(
+        serde_json::json!({"name":name,"src":src,"dst":dst,"ports":ports,"require_posture":require_posture}),
+    )?;
+    cli_policy(database_url, changes::Change::RuleCreate { id, rule }).await?;
     Ok(id)
+}
+
+pub async fn cli_add_check(database_url: &str, check: db::PostureRow, update: bool) -> Result<()> {
+    cli_policy(
+        database_url,
+        if update {
+            changes::Change::CheckUpdate { check }
+        } else {
+            changes::Change::CheckCreate { check }
+        },
+    )
+    .await
+}
+
+pub async fn cli_remove_rule(database_url: &str, id: uuid::Uuid) -> Result<()> {
+    cli_policy(database_url, changes::Change::RuleDelete { id }).await
+}
+
+async fn cli_policy(database_url: &str, mut change: changes::Change) -> Result<()> {
+    use changes::Change;
+    let db = db::connect(database_url).await?;
+    anyhow::ensure!(
+        !db::settings(&db).await?.two_person_approval,
+        "Two-person approval is enabled. Submit the change through the console."
+    );
+    let valid = match &mut change {
+        Change::RuleCreate { rule, .. } => admin_zt::check_rule(&db, rule).await,
+        Change::CheckCreate { check } | Change::CheckUpdate { check } => {
+            admin_zt::check_posture(check)
+        }
+        Change::RuleDelete { .. } => Ok(()),
+        _ => anyhow::bail!("unsupported provisioning operation"),
+    };
+    valid.map_err(|e| anyhow::anyhow!(e.message))?;
+    admin_zt::persist_policy(&db, &audit::Actor::System, &change)
+        .await
+        .map_err(|e| anyhow::anyhow!(e.message))
 }

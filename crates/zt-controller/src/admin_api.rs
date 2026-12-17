@@ -279,6 +279,7 @@ pub fn router(app: Arc<App>) -> Router {
         .route("/settings", get(get_settings).put(put_settings))
         .route("/openapi.yaml", get(openapi))
         .merge(crate::admin_zt::routes())
+        .merge(crate::networks::routes())
         .merge(crate::oidc::routes())
         .merge(crate::saml::routes())
         .merge(crate::webauthn::routes())

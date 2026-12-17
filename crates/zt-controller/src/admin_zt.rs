@@ -231,7 +231,7 @@ pub struct RuleBody {
     mfa_max_age_minutes: Option<i32>,
 }
 
-pub(crate) async fn check_rule(app: &App, r: &mut RuleBody) -> ApiResult<()> {
+pub(crate) async fn check_rule(db: &sqlx::PgPool, r: &mut RuleBody) -> ApiResult<()> {
     if !valid_display_name(&r.name) {
         return Err(ApiError::bad("rule names are 1 to 64 printable characters"));
     }
@@ -260,6 +260,20 @@ pub(crate) async fn check_rule(app: &App, r: &mut RuleBody) -> ApiResult<()> {
     }
     if r.src.len() + r.dst.len() > 256 || r.ports.len() > 64 {
         return Err(ApiError::bad("too many selectors or ports"));
+    }
+    for selector in r.src.iter_mut().chain(r.dst.iter_mut()) {
+        if let Ok(Selector::Network(id)) = selector.parse() {
+            if !sqlx::query_scalar::<_, bool>(
+                "SELECT EXISTS(SELECT 1 FROM mesh_networks WHERE id=$1)",
+            )
+            .bind(&id)
+            .fetch_one(db)
+            .await?
+            {
+                return Err(ApiError::bad("unknown network ID"));
+            }
+            *selector = format!("network:{id}");
+        }
     }
     for s in &r.src {
         if matches!(
@@ -303,7 +317,7 @@ pub(crate) async fn check_rule(app: &App, r: &mut RuleBody) -> ApiResult<()> {
     r.require_posture.sort();
     r.require_posture.dedup();
     if !r.require_posture.is_empty() {
-        let known: BTreeSet<String> = db::posture_checks(&app.db)
+        let known: BTreeSet<String> = db::posture_checks(db)
             .await?
             .into_iter()
             .map(|c| c.name)
@@ -383,7 +397,7 @@ async fn list_rules(State(app): State<Arc<App>>, s: Session) -> ApiResult<Json<V
     ))
 }
 
-async fn write_rule(app: &App, id: Uuid, r: &RuleBody, create: bool) -> ApiResult<bool> {
+async fn write_rule(db: &sqlx::PgPool, id: Uuid, r: &RuleBody, create: bool) -> ApiResult<bool> {
     let schedule = r
         .schedule
         .as_ref()
@@ -412,7 +426,7 @@ async fn write_rule(app: &App, id: Uuid, r: &RuleBody, create: bool) -> ApiResul
         .bind(r.max_request_minutes)
         .bind(now())
         .bind(r.mfa_max_age_minutes)
-        .execute(&app.db)
+        .execute(db)
         .await?
         .rows_affected();
     Ok(n > 0)
@@ -424,7 +438,7 @@ async fn create_rule(
     Json(mut r): Json<RuleBody>,
 ) -> ApiResult<Response> {
     s.require(Perm::Rules)?;
-    check_rule(&app, &mut r).await?;
+    check_rule(&app.db, &mut r).await?;
     let id = Uuid::new_v4();
     changes::submit(&app, &s, Change::RuleCreate { id, rule: r }, || {
         Json(json!({ "id": id })).into_response()
@@ -439,7 +453,7 @@ async fn update_rule(
     Json(mut r): Json<RuleBody>,
 ) -> ApiResult<Response> {
     s.require(Perm::Rules)?;
-    check_rule(&app, &mut r).await?;
+    check_rule(&app.db, &mut r).await?;
     if rule_body(&app, id).await?.is_none() {
         return Err(ApiError::not_found());
     }
@@ -492,7 +506,7 @@ pub(crate) async fn check_row(app: &App, name: &str) -> ApiResult<Option<Posture
 pub(crate) async fn recheck(app: &App, c: &mut Change) -> ApiResult<()> {
     match c {
         Change::RuleCreate { rule, .. } | Change::RuleUpdate { rule, .. } => {
-            check_rule(app, rule).await
+            check_rule(&app.db, rule).await
         }
         Change::CheckCreate { check } | Change::CheckUpdate { check } => check_posture(check),
         Change::CheckDelete { name } => check_unused(app, name).await,
@@ -502,11 +516,17 @@ pub(crate) async fn recheck(app: &App, c: &mut Change) -> ApiResult<()> {
 
 /// Applies a rule or posture check change and records it.
 pub(crate) async fn apply_policy_change(app: &App, actor: &Actor, c: &Change) -> ApiResult<()> {
+    persist_policy(&app.db, actor, c).await?;
+    app.hub.mark_dirty();
+    Ok(())
+}
+
+pub(crate) async fn persist_policy(db: &sqlx::PgPool, actor: &Actor, c: &Change) -> ApiResult<()> {
     match c {
         Change::RuleCreate { id, rule } => {
-            write_rule(app, *id, rule, true).await?;
+            write_rule(db, *id, rule, true).await?;
             audit::record(
-                &app.db,
+                db,
                 actor,
                 "rule.create",
                 &id.to_string(),
@@ -515,11 +535,11 @@ pub(crate) async fn apply_policy_change(app: &App, actor: &Actor, c: &Change) ->
             .await?;
         }
         Change::RuleUpdate { id, rule } => {
-            if !write_rule(app, *id, rule, false).await? {
+            if !write_rule(db, *id, rule, false).await? {
                 return Err(ApiError::not_found());
             }
             audit::record(
-                &app.db,
+                db,
                 actor,
                 "rule.update",
                 &id.to_string(),
@@ -530,13 +550,13 @@ pub(crate) async fn apply_policy_change(app: &App, actor: &Actor, c: &Change) ->
         Change::RuleDelete { id } => {
             let n = sqlx::query("DELETE FROM rules WHERE id = $1")
                 .bind(id)
-                .execute(&app.db)
+                .execute(db)
                 .await?
                 .rows_affected();
             if n == 0 {
                 return Err(ApiError::not_found());
             }
-            audit::record(&app.db, actor, "rule.delete", &id.to_string(), json!({})).await?;
+            audit::record(db, actor, "rule.delete", &id.to_string(), json!({})).await?;
         }
         Change::CheckCreate { check: c } => {
             sqlx::query("INSERT INTO posture_checks (name, description, platforms, spec, required, created_at) VALUES ($1, $2, $3, $4, $5, $6)")
@@ -546,10 +566,10 @@ pub(crate) async fn apply_policy_change(app: &App, actor: &Actor, c: &Change) ->
                 .bind(&c.spec)
                 .bind(c.required)
                 .bind(now())
-                .execute(&app.db)
+                .execute(db)
                 .await?;
             audit::record(
-                &app.db,
+                db,
                 actor,
                 "posture.create",
                 &c.name,
@@ -564,14 +584,14 @@ pub(crate) async fn apply_policy_change(app: &App, actor: &Actor, c: &Change) ->
                 .bind(&c.platforms)
                 .bind(&c.spec)
                 .bind(c.required)
-                .execute(&app.db)
+                .execute(db)
                 .await?
                 .rows_affected();
             if n == 0 {
                 return Err(ApiError::not_found());
             }
             audit::record(
-                &app.db,
+                db,
                 actor,
                 "posture.update",
                 &c.name,
@@ -582,17 +602,17 @@ pub(crate) async fn apply_policy_change(app: &App, actor: &Actor, c: &Change) ->
         Change::CheckDelete { name } => {
             let n = sqlx::query("DELETE FROM posture_checks WHERE name = $1")
                 .bind(name)
-                .execute(&app.db)
+                .execute(db)
                 .await?
                 .rows_affected();
             if n == 0 {
                 return Err(ApiError::not_found());
             }
-            audit::record(&app.db, actor, "posture.delete", name, json!({})).await?;
+            audit::record(db, actor, "posture.delete", name, json!({})).await?;
         }
         Change::ApprovalOff => return Err(ApiError::bad("not a policy change")),
     }
-    app.hub.mark_dirty();
+
     Ok(())
 }
 
@@ -806,6 +826,18 @@ fn check_client_kind(c: &PostureRow) -> ApiResult<CheckKind> {
             }
             if min_macos.as_deref().is_some_and(|k| !dotted(k)) {
                 return Err(ApiError::bad("macOS versions look like 14.5"));
+            }
+        }
+        CheckKind::Software { name, min } => {
+            if c.platforms != ["windows"]
+                || name.trim().is_empty()
+                || name.len() > 256
+                || name.chars().any(char::is_control)
+                || min.as_ref().is_some_and(|v| !dotted(v))
+            {
+                return Err(ApiError::bad(
+                    "Choose Windows, an exact product name and an optional numeric minimum version.",
+                ));
             }
         }
         CheckKind::Process { names } => {
