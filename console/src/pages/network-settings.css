@@ -1,0 +1,12 @@
+.net-tabs { display:flex; gap:18px; align-items:stretch; overflow:auto; margin:0 0 20px; border-bottom:1px solid var(--line) }
+.net-tabs .ghost,.net-tabs a { font:inherit; color:#5f6b7b; border:0; background:transparent; border-radius:0; padding:10px 2px; white-space:nowrap; height:auto; text-decoration:none }
+.net-tabs .ghost[aria-current=page],.net-tabs a:hover { color:var(--blue); box-shadow:inset 0 -2px var(--blue) }
+.net-config { display:flex; flex-direction:column; gap:14px; line-height:1.55; min-width:0 }
+.net-config .row:has(input) {align-items:flex-end}
+.net-config p { max-width:84ch }
+.net-config progress { width:min(100%,480px); height:8px; accent-color:var(--blue) }
+.net-id { background:#f4f8fc; border-radius:8px; display:flex; flex-wrap:wrap; gap:14px; align-items:center; padding:10px 14px; width:fit-content }
+.net-id code { font-size:15px; letter-spacing:.8px }
+.sec .network-overview {margin:0}
+.sec .network-stats { flex-wrap:wrap }
+.sec .network-heading {margin-top:0}

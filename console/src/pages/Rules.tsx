@@ -130,6 +130,8 @@ export default function Rules({ canEdit }: { canEdit: boolean }) {
     const device = params.get("device");
     const check = params.get("check");
     const group = params.get("network");
+    const route=params.get("route");
+    if(canEdit&&group&&/^[a-f0-9]{16}$/.test(group)&&route&&/^[0-9.]+\/[0-9]{1,2}$/.test(route))return {...empty,src:"network:"+group,dst:"net:"+route};
     if(canEdit && group && /^[a-f0-9]{16}$/.test(group) && check && /^[a-zA-Z0-9._-]{1,64}$/.test(check)) return {...empty,src:"network:"+group,posture:[check]};
     if (canEdit && device && /^[0-9a-f-]{36}$/.test(device) && check && /^[a-zA-Z0-9._-]{1,64}$/.test(check)) {
       return {...empty, src: "device:" + device, posture: [check]};

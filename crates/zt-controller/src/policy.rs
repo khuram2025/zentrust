@@ -487,6 +487,7 @@ mod tests {
             mfa_at: BTreeMap::new(),
             signals: BTreeMap::new(),
             networks: BTreeMap::new(),
+            adapters: Default::default(),
         }
     }
 

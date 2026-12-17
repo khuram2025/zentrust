@@ -188,7 +188,7 @@ function Console({ me, logout }: { me: Me; logout: () => void }) {
         {page === "simulator" && <Simulator canEdit={can(me,"rules")}/>}
         {page === "recovery" && <Recovery canEdit={can(me,"devices")}/>}
         {page === "matrix" && <Matrix canEdit={can(me,"rules")} />}
-        {page === "networks" && <Networks canEdit={can(me, "groups")} canRule={can(me, "rules")} />}
+        {page === "networks" && <Networks canKeys={can(me,"keys")} canEdit={can(me, "groups")} canRule={can(me, "rules")} />}
         {page === "devices" && <Devices canRule={can(me, "rules")} canEdit={can(me, "devices")} canTag={can(me, "keys")} />}
         {page === "users" && <Users me={me} />}
         {page === "rules" && <Rules canEdit={can(me, "rules")} />}

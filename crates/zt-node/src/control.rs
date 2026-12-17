@@ -152,7 +152,35 @@ pub(crate) async fn tls_connect(
 
 /// Request membership using the enrolled device identity, never the network ID alone.
 pub async fn join_network(enr: &Enrolment, identity: &[u8; 32], network: &str) -> Result<bool> {
-    let body = serde_json::to_vec(&serde_json::json!({"network_id":network}))?;
+    redeem(enr, identity, network, None).await
+}
+
+/// Resolve only through trusted device listeners installed by the organization.
+/// Nothing in a user-supplied ID or invitation can change the destination or pin.
+pub async fn resolve(identity: &[u8; 32], network: &str) -> Result<(String, String)> {
+    let directory = option_env!("ZT_NETWORK_DIRECTORY").unwrap_or("[]");
+    let entries: Vec<(String, String)> = serde_json::from_str(directory)?;
+    for (url, pin) in entries.into_iter().take(16) {
+        let payload = serde_json::to_vec(&serde_json::json!({"network_id":network}))?;
+        let request = post_json(&url, &pin, identity, "/v1/discover", payload);
+        if let Ok(Ok((200, raw))) = tokio::time::timeout(Duration::from_secs(6), request).await
+            && serde_json::from_slice::<serde_json::Value>(&raw)?["network_id"] == network
+        {
+            return Ok((url, pin));
+        }
+    }
+    bail!("No trusted controller accepted this network ID. Check discovery settings.")
+}
+
+/// Submit an optional single-use invitation to the already pinned controller.
+pub async fn redeem(
+    enr: &Enrolment,
+    identity: &[u8; 32],
+    network: &str,
+    invitation: Option<&str>,
+) -> Result<bool> {
+    let body =
+        serde_json::to_vec(&serde_json::json!({"network_id":network,"invitation":invitation}))?;
     let (status, bytes) = post_json(
         &enr.controller,
         &enr.pin,

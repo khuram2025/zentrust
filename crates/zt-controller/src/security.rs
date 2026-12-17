@@ -38,7 +38,7 @@ pub(crate) async fn snapshot(State(app): State<Arc<App>>, s: Session) -> ApiResu
     let online: BTreeSet<Uuid> = app.hub.connected().await.into_iter().collect();
     let t = now();
     let input = policy::build(&snap, interval, &online, t);
-    let views = zt_policy::compile(&input.rules, &input.devices);
+    let views = crate::fabric::views(&snap, &input);
     let matches: BTreeMap<_, _> = input
         .devices
         .iter()

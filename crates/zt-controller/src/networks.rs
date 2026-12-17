@@ -27,6 +27,14 @@ pub fn routes() -> Router<Arc<App>> {
             "/networks/{id}/members/{device}",
             put(approve).delete(detach),
         )
+        .route(
+            "/networks/{id}/fabric",
+            get(crate::fabric::read).put(crate::fabric::configure),
+        )
+        .route(
+            "/networks/{id}/invitations",
+            axum::routing::post(crate::fabric::invite).delete(crate::fabric::cancel),
+        )
         .route("/devices/{id}/inventory", get(read_inventory))
 }
 
@@ -201,6 +209,7 @@ async fn approve(
 
 async fn approve_member(db: &sqlx::PgPool, actor: &Actor, id: String, dev: Uuid) -> ApiResult<()> {
     let mut tx = db.begin().await?;
+    crate::fabric::lock(&mut tx, &id).await?;
     let rows=sqlx::query("INSERT INTO mesh_members(network_id,device_id,approved,requested_at)
       SELECT n.id,d.id,true,$3 FROM mesh_networks n,devices d WHERE n.id=$1 AND d.id=$2 AND d.state='approved'
       ON CONFLICT(network_id,device_id) DO UPDATE SET approved=true").bind(&id).bind(dev).bind(now()).execute(&mut *tx).await?.rows_affected();
@@ -209,6 +218,7 @@ async fn approve_member(db: &sqlx::PgPool, actor: &Actor, id: String, dev: Uuid)
             "Select an existing network and an approved device.",
         ));
     }
+    crate::fabric::allocate(&mut tx, &id).await?;
     audit::append(
         &mut tx,
         actor,
@@ -280,7 +290,8 @@ async fn device(app: &App, peer: PeerIdentity) -> ApiResult<Uuid> {
 
 #[derive(Deserialize)]
 pub(crate) struct Join {
-    network_id: String,
+    pub network_id: String,
+    pub invitation: Option<String>,
 }
 pub(crate) async fn join(
     State(app): State<Arc<App>>,
@@ -292,36 +303,8 @@ pub(crate) async fn join(
     if id.len() != 16 || !id.bytes().all(|c| c.is_ascii_hexdigit()) {
         return Err(ApiError::bad("Expected a 16-digit hexadecimal network ID."));
     }
-    let mut tx = app.db.begin().await?;
-    let inserted = sqlx::query(
-        "INSERT INTO mesh_members(network_id,device_id,requested_at)
-        SELECT id,$2,$3 FROM mesh_networks WHERE id=$1 ON CONFLICT DO NOTHING",
-    )
-    .bind(&id)
-    .bind(dev)
-    .bind(now())
-    .execute(&mut *tx)
-    .await?
-    .rows_affected();
-    let approved: bool = sqlx::query_scalar(
-        "SELECT approved FROM mesh_members WHERE network_id=$1 AND device_id=$2",
-    )
-    .bind(&id)
-    .bind(dev)
-    .fetch_optional(&mut *tx)
-    .await?
-    .ok_or_else(ApiError::not_found)?;
-    if inserted > 0 {
-        audit::append(
-            &mut tx,
-            &Actor::Device(dev),
-            "network.request",
-            &id,
-            json!({}),
-        )
-        .await?;
-    }
-    tx.commit().await?;
+    let approved =
+        crate::fabric::request(&app, &id, dev, input.invitation.as_deref(), false).await?;
     Ok(Json(json!({"approved":approved})))
 }
 

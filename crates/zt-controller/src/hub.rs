@@ -17,7 +17,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tokio::sync::{Mutex, Notify, mpsc};
 use tracing::{debug, info, warn};
 use uuid::Uuid;
-use zt_policy::{Ipv4Net, compile};
+use zt_policy::Ipv4Net;
 use zt_wire::control::{
     ControllerMsg, DnsConfig, MapPeer, NetworkMap, PeerEndpoints, RelayToken, SignedMap,
 };
@@ -280,7 +280,7 @@ pub async fn recompute(app: &App) -> anyhow::Result<Option<i64>> {
     let now = unix_now();
     let online: BTreeSet<Uuid> = app.hub.conns.lock().await.keys().copied().collect();
     let inputs = policy::build(&snap, settings.posture_interval_secs, &online, now as i64);
-    let views = compile(&inputs.rules, &inputs.devices);
+    let views = crate::fabric::views(&snap, &inputs);
     let by_admin = inputs
         .quarantine
         .keys()
@@ -340,6 +340,20 @@ pub async fn recompute(app: &App) -> anyhow::Result<Option<i64>> {
             };
             let mut allowed_ips = vec![Ipv4Net::host(p.ip())];
             allowed_ips.extend(acc.routed_nets(p.ip()));
+            // One-way grants also need an authenticated source for replies.
+            if let Some(local) = snap.adapters.get(id)
+                && let Some(remote) = snap.adapters.get(pid)
+            {
+                for (network, (ip, _)) in remote {
+                    if let Some((ours, _)) = local.get(network)
+                        && acc.inbound.iter().any(|g| g.net == Ipv4Net::host(*ours))
+                    {
+                        allowed_ips.push(Ipv4Net::host(*ip));
+                    }
+                }
+            }
+            allowed_ips.sort();
+            allowed_ips.dedup();
             peers.push(MapPeer {
                 id: p.id,
                 name: p.name.clone(),
@@ -377,6 +391,7 @@ pub async fn recompute(app: &App) -> anyhow::Result<Option<i64>> {
                     dev.ip(),
                     &app.cfg.edges,
                     snap.networks.get(id),
+                    snap.adapters.get(id),
                     &posture,
                     settings.posture_interval_secs,
                     &dns,
@@ -404,6 +419,7 @@ pub async fn recompute(app: &App) -> anyhow::Result<Option<i64>> {
             peers,
             edges: app.cfg.edges.clone(),
             relay_token: RelayToken::issue(&app.keys.map_key, &dev.wg(), expires_at),
+            adapters: snap.adapters.get(id).cloned().unwrap_or_default(),
             networks: snap.networks.get(id).cloned().unwrap_or_default(),
             posture,
             posture_interval_secs: settings.posture_interval_secs,

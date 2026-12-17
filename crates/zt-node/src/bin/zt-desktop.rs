@@ -91,15 +91,19 @@ mod desktop {
             }
             Action::Join(id) => {
                 anyhow::ensure!(
-                    id.len() == 16 && id.bytes().all(|b| b.is_ascii_hexdigit()),
-                    "The network ID must contain 16 hexadecimal characters."
+                    !id.is_empty() && id.len() <= 128,
+                    "Enter a network ID or invitation."
                 );
-                cmd.args(["join", &id.to_ascii_lowercase()]).output()?
+                let mut child = cmd.arg("connect").stdin(Stdio::piped()).spawn()?;
+                if let Some(mut input) = child.stdin.take() {
+                    writeln!(input, "{id}")?;
+                }
+                child.wait_with_output()?
             }
         };
         anyhow::ensure!(
             output.status.success(),
-            "Check the controller, device approval and details, then retry."
+            "Check the network ID, discovery settings or invitation expiry and try again."
         );
         Ok(String::from_utf8_lossy(&output.stdout).trim().to_owned())
     }
@@ -168,13 +172,13 @@ mod desktop {
                 22,
                 None,
             )?,
-            label("Device enrollment", 26, 171, 260, 28, Some(&bold))?,
-            label("Controller address", 26, 205, 270, 22, None)?,
-            label("Device name", 331, 205, 274, 22, None)?,
-            label("Controller key pin   ·   sha256/…", 26, 266, 560, 22, None)?,
-            label("One-time setup key", 26, 326, 350, 22, None)?,
-            label("Join a network", 26, 395, 315, 28, Some(&bold))?,
-            label("Network ID   ·   16 characters", 26, 428, 390, 22, None)?,
+            label("Advanced enrollment", 26, 272, 260, 28, Some(&bold))?,
+            label("Controller address", 26, 306, 270, 22, None)?,
+            label("Device name", 331, 306, 274, 22, None)?,
+            label("Controller key pin   ·   sha256/…", 26, 367, 560, 22, None)?,
+            label("One-time setup key", 26, 427, 350, 22, None)?,
+            label("Join a network", 26, 165, 315, 28, Some(&bold))?,
+            label("Network ID or private invitation", 26, 196, 390, 22, None)?,
             label(
                 "The controller must approve your membership before network rules apply.",
                 26,
@@ -193,33 +197,33 @@ mod desktop {
             .flags(ui::TextBoxFlags::VISIBLE | ui::TextBoxFlags::VSCROLL)
             .text("Checking service…")
             .build(&mut detail)?;
-        let url = input(26, 228, 282, "https://", false)?;
+        let url = input(26, 329, 282, "https://", false)?;
         let name = input(
             331,
-            228,
+            329,
             283,
             &std::env::var("COMPUTERNAME").unwrap_or_default(),
             false,
         )?;
-        let pin = input(26, 289, 588, "", false)?;
-        let key = input(26, 349, 387, "", true)?;
-        let id = input(26, 451, 387, "", false)?;
+        let pin = input(26, 390, 588, "", false)?;
+        let key = input(26, 450, 387, "", true)?;
+        let id = input(26, 220, 387, "", false)?;
         let mut enrol = ui::Button::default();
         let mut join = ui::Button::default();
         ui::Button::builder()
             .parent(&win)
-            .position((426, 347))
+            .position((426, 448))
             .size((188, 33))
             .text("Enroll device")
             .build(&mut enrol)?;
         ui::Button::builder()
             .parent(&win)
-            .position((426, 449))
+            .position((426, 218))
             .size((188, 33))
             .text("Request access")
             .build(&mut join)?;
         let message = label("", 26, 490, 590, 39, None)?;
-        let account = label("", 26, 340, 588, 45, None)?;
+        let account = label("", 26, 310, 588, 45, None)?;
         let mut timer = ui::AnimationTimer::default();
         ui::AnimationTimer::builder()
             .parent(&win)
@@ -249,7 +253,11 @@ mod desktop {
             enrol.set_visible(!enrolled);
             account.set_visible(enrolled);
             if enrolled {
-                detail.set_size(588, 265);
+                detail.set_size(588, 245);
+                labels[7].set_position(26, 365);
+                labels[8].set_position(26, 396);
+                id.set_position(26, 420);
+                join.set_position(426, 418);
                 if let Ok(saved) =
                     zt_node::control::Enrolment::load(Path::new(r"C:\ProgramData\ZenTrust"))
                 {
@@ -262,8 +270,8 @@ mod desktop {
             } else {
                 "Enroll device"
             });
-            id.set_enabled(ready && enrolled);
-            join.set_enabled(ready && enrolled);
+            id.set_enabled(ready);
+            join.set_enabled(ready);
         };
         // Controls stay on their owning UI thread.
         update(true, &detail, &url, &name, &pin, &key, &id, &enrol, &join);
@@ -292,10 +300,18 @@ mod desktop {
                     let mut lines = zt_node::tray::summarize(Ok(&s)).lines;
                     lines.push(format!("\r\nNETWORKS    /    {}", s.networks.len()));
                     for (id, name) in &s.networks {
-                        lines.push(format!("{name}    ·    {id}"));
+                        let ip = s
+                            .adapters
+                            .get(id)
+                            .map(|(a, _)| format!("    ·    {a}"))
+                            .unwrap_or_default();
+                        lines.push(format!("{name}    ·    {id}{ip}"));
                     }
                     if s.networks.is_empty() {
                         lines.push("No approved memberships yet.".into());
+                    }
+                    if let Some(addr) = s.relay_selected {
+                        lines.push(format!("Relay    ·    {addr}"));
                     }
                     lines.push(format!("\r\nPEER CONNECTIONS    /    {}", s.peers.len()));
                     if s.peers.is_empty() {
@@ -311,7 +327,7 @@ mod desktop {
                 } else if Path::new(ENROLMENT).exists() {
                     "Waiting for the ZenTrust service…".into()
                 } else {
-                    "Set up this device\r\nEnter the controller details and one-time key supplied by your administrator.".into()
+                    "Set up this device\r\nPaste your network ID or invitation. ZenTrust will find and verify your controller.".into()
                 };
                 if tx.send(text).is_err() {
                     break;
@@ -347,7 +363,11 @@ mod desktop {
                         key.set_text("");
                         a
                     } else if handle == join.handle {
-                        Action::Join(id.text().trim().into())
+                        {
+                            let value = id.text().trim().to_owned();
+                            id.set_text("");
+                            Action::Join(value)
+                        }
                     } else {
                         return;
                     };

@@ -72,6 +72,8 @@ enum Cmd {
     },
     /// Request network membership from the enrolled controller.
     Join { network_id: String },
+    /// Join with an ID or a private invitation read from standard input.
+    Connect,
     /// Join the mesh.
     Up {
         /// Local UDP port (0 picks one).
@@ -270,6 +272,71 @@ const NEEDS: &str = if cfg!(windows) {
 } else {
     "needs ip, nft and CAP_NET_ADMIN"
 };
+
+struct NetworkPort {
+    lease: (std::net::Ipv4Addr, zt_policy::Ipv4Net),
+    device: Arc<tun_rs::AsyncDevice>,
+    reader: tokio::task::JoinHandle<()>,
+}
+impl Drop for NetworkPort {
+    fn drop(&mut self) {
+        self.reader.abort();
+    }
+}
+impl NetworkPort {
+    async fn open(
+        id: &str,
+        lease: (std::net::Ipv4Addr, zt_policy::Ipv4Net),
+        uplink: tokio::sync::mpsc::Sender<Vec<u8>>,
+    ) -> Result<Self> {
+        let (addr, net) = lease;
+        anyhow::ensure!(
+            net.contains(addr)
+                && addr.is_private()
+                && (16..=29).contains(&net.prefix_len())
+                && id.len() == 16
+                && id.bytes().all(|v| v.is_ascii_hexdigit()),
+            "invalid lease"
+        );
+        let name = format!("zt-{}", &id[..12]);
+        let device=tokio::task::spawn_blocking(move||->Result<_>{
+            #[cfg(windows)]
+            {
+                use std::os::windows::process::CommandExt;
+                let check=std::process::Command::new(r"C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe")
+                    .args(["-NoProfile","-NonInteractive","-Command","$ErrorActionPreference='Stop';Get-NetRoute -AddressFamily IPv4 -PolicyStore ActiveStore | Select-Object -ExpandProperty DestinationPrefix"])
+                    .creation_flags(0x08000000).output()?;
+                anyhow::ensure!(check.status.success(),"cannot check connected networks");
+                for route in String::from_utf8_lossy(&check.stdout).lines().filter_map(|s|s.trim().parse::<zt_policy::Ipv4Net>().ok()){
+                    anyhow::ensure!(route.prefix_len()==0||!net.overlaps(&route),"local route conflict with {route}");
+                }
+            }
+            Ok(tun_rs::DeviceBuilder::new().name(&name).ipv4(addr,net.prefix_len(),None).mtu(OVERLAY_MTU).build_async()?)
+        }).await??;
+        let device = Arc::new(device);
+        let input = device.clone();
+        let reader = tokio::spawn(async move {
+            let mut buf = vec![0u8; 65536];
+            while let Ok(n) = input.recv(&mut buf).await {
+                if n < 20
+                    || buf[0] >> 4 != 4
+                    || buf[12..16] != addr.octets()
+                    || !net.contains(std::net::Ipv4Addr::new(buf[16], buf[17], buf[18], buf[19]))
+                {
+                    continue;
+                }
+                if uplink.send(buf[..n].to_vec()).await.is_err() {
+                    break;
+                }
+            }
+        });
+        Ok(Self {
+            lease,
+            device,
+            reader,
+        })
+    }
+}
 
 async fn run_up(args: &Args, o: UpOpts, stop: impl std::future::Future<Output = ()>) -> Result<()> {
     let UpOpts {
@@ -516,9 +583,43 @@ async fn run_up(args: &Args, o: UpOpts, stop: impl std::future::Future<Output = 
         }
     });
     let writer = dev.clone();
+    let mut snapshots = handle.status.clone();
+    let uplink = handle.from_os.clone();
     tokio::spawn(async move {
-        while let Some(pkt) = handle.to_os.recv().await {
-            if let Err(e) = writer.send(&pkt).await {
+        // Keep ownership of each Wintun device only during its signed lease.
+        let mut ports = std::collections::BTreeMap::<String, NetworkPort>::new();
+        let mut retry = std::time::Instant::now();
+        let mut last = std::collections::BTreeMap::new();
+        loop {
+            let pkt = tokio::select! {
+                changed=snapshots.changed()=>{
+                    if changed.is_err(){break;}
+                    let current=snapshots.borrow_and_update().adapters.clone();
+                    if last!=current||std::time::Instant::now()>=retry&&ports.len()!=current.len(){
+                        ports.retain(|id,p|current.get(id)==Some(&p.lease)&&!p.reader.is_finished());
+                        for (id,lease) in &current {
+                            if ports.contains_key(id){continue}
+                            match NetworkPort::open(id,*lease,uplink.clone()).await {
+                                Ok(port)=>{ports.insert(id.clone(),port);}
+                                Err(e)=>warn!(network=%id,error=%e,"virtual network adapter unavailable"),
+                            }
+                        }
+                        last=current;
+                        retry=std::time::Instant::now()+std::time::Duration::from_secs(30);
+                    }
+                    continue
+                }
+                r=handle.to_os.recv()=>match r{Some(v)=>v,None=>break},
+            };
+            let Some(dst) = pkt.get(16..20) else { continue };
+            let ip = std::net::Ipv4Addr::new(dst[0], dst[1], dst[2], dst[3]);
+            let output = if let Some((id, _)) = last.iter().find(|(_, v)| v.0 == ip) {
+                let Some(port) = ports.get(id) else { continue };
+                &port.device
+            } else {
+                &writer
+            };
+            if let Err(e) = output.send(&pkt).await {
                 warn!(error = %e, "TUN write failed");
             }
         }
@@ -819,6 +920,70 @@ async fn cli(args: Args) -> Result<()> {
                 env!("CARGO_PKG_VERSION"),
             )?;
             println!("installed {} {}", m.product, m.version);
+            Ok(())
+        }
+        Cmd::Connect => {
+            let mut line = String::new();
+            std::io::stdin().lock().read_line(&mut line)?;
+            let raw = line
+                .trim()
+                .strip_prefix("zentrust://join/")
+                .unwrap_or(line.trim());
+            let (id, invitation) = raw
+                .split_once('#')
+                .map_or((raw, None), |(id, t)| (id, Some(t.to_owned())));
+            anyhow::ensure!(
+                id.len() == 16
+                    && id.bytes().all(|b| b.is_ascii_hexdigit())
+                    && invitation
+                        .as_ref()
+                        .is_none_or(|t| t.len() == 64 && t.bytes().all(|b| b.is_ascii_hexdigit())),
+                "Check the network ID or invitation."
+            );
+            let network_id = id.to_ascii_lowercase();
+            std::fs::create_dir_all(&args.state_dir)?;
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                std::fs::set_permissions(&args.state_dir, std::fs::Permissions::from_mode(0o700))?;
+            }
+            let keys = load_keys(&args.state_dir.join("node.key"), args.tpm.as_deref())?;
+            if args.state_dir.join("enrolment.json").exists() {
+                let enr = Enrolment::load(&args.state_dir)?;
+                let approved = control::redeem(
+                    &enr,
+                    &keys.identity_secret,
+                    &network_id,
+                    invitation.as_deref(),
+                )
+                .await?;
+                println!(
+                    "{}",
+                    if approved {
+                        "Membership approved. Syncing network policy."
+                    } else {
+                        "Request sent. Waiting for network approval."
+                    }
+                );
+            } else {
+                let (url, pin) = control::resolve(&keys.identity_secret, &network_id).await?;
+                let auth = EnrolMethod::Network {
+                    network_id,
+                    invitation,
+                };
+                let enr = control::enrol(
+                    &url,
+                    &pin,
+                    &keys,
+                    &hostname(),
+                    &os_description(),
+                    auth,
+                    |_| {},
+                )
+                .await?;
+                enr.save(&args.state_dir)?;
+                println!("Controller verified. Waiting for device approval.");
+            }
             Ok(())
         }
         Cmd::Join { network_id } => {

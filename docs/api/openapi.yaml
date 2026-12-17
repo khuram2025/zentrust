@@ -643,6 +643,47 @@ paths:
       x-zentrust-permission: groups
       responses:
         "204": { description: Success }
+  /api/networks/{id}/fabric:
+    parameters:
+      - { in: path, name: id, required: true, schema: { type: string } }
+    get:
+      tags: [Networks]
+      summary: Read assigned addresses, admission settings and relay candidates
+      x-zentrust-permission: view
+      responses:
+        "200": { description: Network configuration }
+    put:
+      tags: [Networks]
+      summary: Set a non-overlapping private address pool and enrollment policy
+      x-zentrust-permission: groups
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [pool, auto_join, discoverable]
+              properties:
+                pool: { type: string }
+                auto_join: { type: boolean }
+                discoverable: { type: boolean }
+      responses:
+        "204": { description: Saved with group and rule permissions }
+  /api/networks/{id}/invitations:
+    parameters:
+      - { in: path, name: id, required: true, schema: { type: string } }
+    post:
+      tags: [Networks]
+      summary: Issue a single-use invitation valid for 15 minutes
+      x-zentrust-permission: groups
+      responses:
+        "200": { description: Invitation shown once to a setup key and group administrator }
+    delete:
+      tags: [Networks]
+      summary: Cancel all unused invitations in this network
+      x-zentrust-permission: groups
+      responses:
+        "204": { description: Cancelled }
   /api/networks/{id}/members/{device}:
     parameters:
       - { in: path, name: id, required: true, schema: { type: string } }

@@ -20,6 +20,7 @@ pub mod changes;
 pub mod db;
 pub mod device_api;
 pub mod error;
+pub mod fabric;
 pub mod httpc;
 pub mod hub;
 mod installer;

@@ -2,3 +2,5 @@
 crates/zt-controller/migrations/*.sql text eol=lf
 # 0014 shipped with a CRLF on the last line. Preserve the original bytes.
 crates/zt-controller/migrations/0014_networks.sql -text whitespace=cr-at-eol
+# Preserve the original 0017 SQLx checksum, including its closing blank line.
+crates/zt-controller/migrations/0017_fabric.sql -text whitespace=cr-at-eol,-blank-at-eof

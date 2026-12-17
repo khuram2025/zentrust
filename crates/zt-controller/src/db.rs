@@ -292,6 +292,7 @@ pub struct Snapshot {
     /// What outside systems last reported about each device.
     pub signals: crate::signals::Signals,
     pub networks: BTreeMap<Uuid, BTreeMap<String, String>>,
+    pub adapters: crate::fabric::Adapters,
 }
 
 pub async fn snapshot(db: &PgPool) -> sqlx::Result<Snapshot> {
@@ -310,8 +311,8 @@ pub async fn snapshot(db: &PgPool) -> sqlx::Result<Snapshot> {
     let disabled: Vec<Uuid> = sqlx::query_scalar("SELECT id FROM users WHERE disabled")
         .fetch_all(&mut *tx)
         .await?;
-    let memberships: Vec<(Uuid, String,String)> =
-        sqlx::query_as("SELECT m.device_id,m.network_id,n.name FROM mesh_members m JOIN mesh_networks n ON n.id=m.network_id WHERE m.approved")
+    let memberships: Vec<(Uuid, String,String,String,Option<String>)> =
+        sqlx::query_as("SELECT m.device_id,m.network_id,n.name,n.pool,m.address FROM mesh_members m JOIN mesh_networks n ON n.id=m.network_id WHERE m.approved")
             .fetch_all(&mut *tx)
             .await?;
     let rules = rules(&mut *tx).await?;
@@ -356,8 +357,19 @@ pub async fn snapshot(db: &PgPool) -> sqlx::Result<Snapshot> {
         dev.tags.retain(|tag| !tag.starts_with("network:"));
     }
     let mut networks: BTreeMap<Uuid, BTreeMap<String, String>> = BTreeMap::new();
-    for (id, network, name) in memberships {
+    let mut adapters = crate::fabric::Adapters::new();
+    for (id, network, name, pool, address) in memberships {
         if let Some(dev) = devices.get_mut(&id) {
+            if let Some(addr) = address.and_then(|a| a.parse().ok())
+                && let Ok(pool) = pool.parse()
+                && zt_wire::update::compare_versions(&dev.client_version, "0.0.30")
+                    .is_some_and(|o| !o.is_lt())
+            {
+                adapters
+                    .entry(id)
+                    .or_default()
+                    .insert(network.clone(), (addr, pool));
+            }
             dev.tags.push(format!("network:{network}"));
             networks.entry(id).or_default().insert(network, name);
         }
@@ -371,6 +383,7 @@ pub async fn snapshot(db: &PgPool) -> sqlx::Result<Snapshot> {
         mfa_at: mfa_at.into_iter().collect(),
         signals,
         networks,
+        adapters,
     })
 }
 

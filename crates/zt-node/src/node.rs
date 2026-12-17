@@ -146,6 +146,12 @@ pub struct Status {
     /// Memberships from the current controller-signed map.
     #[serde(default)]
     pub networks: std::collections::BTreeMap<String, String>,
+    /// Assigned virtual interfaces from the signed map.
+    #[serde(default)]
+    pub adapters: std::collections::BTreeMap<String, (Ipv4Addr, Ipv4Net)>,
+    /// Best responding signed relay, or the first candidate during startup.
+    #[serde(default)]
+    pub relay_selected: Option<SocketAddr>,
     /// Serial of the map in use.
     pub map_serial: Option<u64>,
     /// When the map in use expires (Unix seconds).
@@ -298,7 +304,8 @@ struct Runtime {
     mapped_rx: Option<watch::Receiver<Option<crate::portmap::Mapping>>>,
     /// Keeps the mapping alive; ends with the node.
     _portmap: Option<AbortOnDrop>,
-    stun_tx: Option<[u8; 12]>,
+    probes: HashMap<SocketAddr, ([u8; 12], Instant)>,
+    replies: HashMap<SocketAddr, (Instant, Duration)>,
     /// Re-run STUN at the next tick (a direct path just failed, so our
     /// public address may have changed).
     stun_soon: bool,
@@ -399,7 +406,8 @@ pub async fn spawn(cfg: NodeConfig) -> Result<NodeHandle> {
         mapped: None,
         mapped_rx: portmap.is_some().then_some(map_rx),
         _portmap: portmap.map(AbortOnDrop),
-        stun_tx: None,
+        probes: HashMap::new(),
+        replies: HashMap::new(),
         stun_soon: false,
         register_soon: false,
         links_tx,
@@ -549,13 +557,17 @@ impl Runtime {
                         if self.stun_soon || now.duration_since(last_stun) >= STUN_EVERY {
                             self.stun_soon = false;
                             last_stun = now;
-                            self.send_stun(edge).await;
+                            let edges=self.edges();
+                            for candidate in edges{self.send_stun(candidate).await;}
                         }
                         if self.register_soon || now.duration_since(last_register) >= RELAY_REGISTER_EVERY {
                             self.register_soon = false;
                             last_register = now;
                             if let Some(m) = &self.map {
                                 let frame = relay::encode_register(&self.wg_public, &m.relay_token);
+                                for candidate in self.edges() {
+                                    if candidate!=edge||self.stream_tx.is_some(){ self.send_raw(&frame,candidate).await; }
+                                }
                                 self.send_relay(&frame, edge).await;
                             }
                         }
@@ -612,7 +624,7 @@ impl Runtime {
     }
 
     async fn send_raw(&self, bytes: &[u8], to: SocketAddr) {
-        if self.cfg.edge_udp_blocked && Some(to) == self.edge() {
+        if self.cfg.edge_udp_blocked && self.is_edge(to) {
             return;
         }
         if let Err(e) = self.sock.send_to(bytes, to).await {
@@ -620,15 +632,38 @@ impl Runtime {
         }
     }
 
-    /// The edge for STUN and relay. Phase 1 uses the first one the map
-    /// lists.
+    // Register with every configured relay so either peer can fail over independently.
+    fn edges(&self) -> Vec<SocketAddr> {
+        self.map
+            .as_ref()
+            .map(|m| m.edges.iter().take(16).copied().collect())
+            .unwrap_or_default()
+    }
+    fn is_edge(&self, addr: SocketAddr) -> bool {
+        self.map
+            .as_ref()
+            .is_some_and(|m| m.edges.iter().take(16).any(|e| *e == addr))
+    }
     fn edge(&self) -> Option<SocketAddr> {
-        self.map.as_ref().and_then(|m| m.edges.first().copied())
+        let now = Instant::now();
+        let edges = &self.map.as_ref()?.edges;
+        edges
+            .iter()
+            .take(16)
+            .min_by_key(|e| {
+                self.replies
+                    .get(e)
+                    .filter(|(at, _)| {
+                        now.saturating_duration_since(*at) < STUN_EVERY + Duration::from_secs(4)
+                    })
+                    .map_or(Duration::MAX, |(_, rtt)| *rtt)
+            })
+            .copied()
     }
 
     async fn send_stun(&mut self, edge: SocketAddr) {
         let tx = random_tx();
-        self.stun_tx = Some(tx);
+        self.probes.insert(edge, (tx, Instant::now()));
         self.send_raw(&zt_stun::encode_binding_request(&tx), edge)
             .await;
     }
@@ -652,19 +687,26 @@ impl Runtime {
     }
 
     async fn on_datagram(&mut self, dgram: &[u8], from: SocketAddr) {
-        if self.cfg.edge_udp_blocked && Some(from) == self.edge() {
+        if self.cfg.edge_udp_blocked && self.is_edge(from) {
             return;
         }
         let now = Instant::now();
         match classify(dgram) {
             Datagram::Stun => {
-                if Some(from) != self.edge() {
+                if !self.is_edge(from) {
                     return;
                 }
                 if let Some((tx, mapped)) = zt_stun::decode_binding_response(dgram)
-                    && Some(tx) == self.stun_tx
+                    && let Some((expected, sent)) = self.probes.get(&from).copied()
+                    && tx == expected
                 {
-                    self.stun_tx = None;
+                    self.probes.remove(&from);
+                    self.replies
+                        .insert(from, (now, now.saturating_duration_since(sent)));
+                    self.udp_heard = now;
+                    if self.edge() != Some(from) {
+                        return;
+                    }
                     self.udp_heard = now;
                     if self.reflexive != Some(mapped) {
                         info!(%mapped, "reflexive address");
@@ -675,7 +717,7 @@ impl Runtime {
             }
             Datagram::Frame(frame_kind::DISCO) => self.on_disco(dgram, from, now, None).await,
             Datagram::Frame(frame_kind::RELAY_DELIVER) => {
-                if Some(from) != self.edge() {
+                if !self.is_edge(from) {
                     return;
                 }
                 self.on_relay_deliver(dgram, from, now).await;
@@ -1065,7 +1107,7 @@ impl Runtime {
 
     fn apply_map(&mut self, map: NetworkMap) {
         self.update_lock(&map);
-        let edge_changed = self.map.as_ref().map(|m| m.edges.first()) != Some(map.edges.first());
+        let edge_changed = self.map.as_ref().map(|m| &m.edges) != Some(&map.edges);
         let mut keep: HashMap<Key32, Peer> = std::mem::take(&mut self.peers);
         self.by_id.clear();
         self.routes.clear();
@@ -1133,7 +1175,9 @@ impl Runtime {
                     continue;
                 }
                 self.routes.push((*net, info.wg_key));
-                if !map.overlay_net.overlaps(net) {
+                if !map.overlay_net.overlaps(net)
+                    && !map.adapters.values().any(|(_, pool)| pool.overlaps(net))
+                {
                     extra_routes.push(*net);
                 }
             }
@@ -1182,6 +1226,8 @@ impl Runtime {
         self.map = Some(map);
         self.state = MeshState::Up;
         if edge_changed {
+            self.probes.clear();
+            self.replies.clear();
             self.stun_soon = true;
             self.register_soon = true;
         }
@@ -1310,6 +1356,12 @@ impl Runtime {
             name: self.cfg.name.clone(),
             state: self.state,
             overlay_ip: self.map.as_ref().map(|m| m.overlay_ip),
+            adapters: self
+                .map
+                .as_ref()
+                .map(|m| m.adapters.clone())
+                .unwrap_or_default(),
+            relay_selected: self.edge(),
             networks: self
                 .map
                 .as_ref()

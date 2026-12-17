@@ -455,6 +455,7 @@ async fn expired_map_fails_closed() {
         ),
         posture: vec![],
         networks: Default::default(),
+        adapters: Default::default(),
         posture_interval_secs: 300,
         dns: None,
         update: None,
@@ -516,6 +517,7 @@ async fn required_lockdown_is_reported_only_once_in_force() {
         ),
         posture: vec![],
         networks: Default::default(),
+        adapters: Default::default(),
         posture_interval_secs: 300,
         dns: None,
         update: None,
@@ -724,6 +726,56 @@ async fn posture_gates_access_and_failing_required_checks_quarantine() {
         .await
         .unwrap();
     assert!(row.0.to_string().contains("no-such-edr-agent"), "{}", row.0);
+    ctl.abort();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn verified_membership_is_scoped_and_withdraws_the_adapter() {
+    let Some(db) = testing::fresh_database().await else {
+        return;
+    };
+    let ctl = testing::controller(db.clone()).await;
+    let uid = zt_controller::create_user(
+        &db,
+        "network-user",
+        &format!("Lab-{}-A1", uuid::Uuid::new_v4()),
+        None,
+    )
+    .await
+    .unwrap();
+    let k = testing::setup_key(&ctl.app, &["client"], true).await;
+    let a = join(&ctl, "managed", &k, false).await;
+    let b = join(&ctl, "unmanaged", &k, false).await;
+    let id = "ac1234567890fade";
+    sql(&ctl,&format!("INSERT INTO mesh_networks(id,name,pool,created_at,auto_join) VALUES ('{id}','Branch','10.173.26.0/24',0,true)")).await;
+    wait_status(&a.h, "online", |s| s.state == MeshState::Up).await;
+    assert!(
+        !control::join_network(&b.enr, &b.identity, id)
+            .await
+            .unwrap()
+    );
+    sql(
+        &ctl,
+        &format!(
+            "UPDATE devices SET user_id='{uid}' WHERE id='{}'",
+            a.enr.device_id
+        ),
+    )
+    .await;
+    assert!(
+        control::join_network(&a.enr, &a.identity, id)
+            .await
+            .unwrap()
+    );
+    wait_status(&a.h, "dedicated adapter", |s| s.adapters.contains_key(id)).await;
+    assert!(a.h.status.borrow().peers.is_empty());
+    assert!(b.h.status.borrow().adapters.is_empty());
+    sql(
+        &ctl,
+        &format!("DELETE FROM mesh_members WHERE network_id='{id}'"),
+    )
+    .await;
+    wait_status(&a.h, "adapter removed", |s| !s.adapters.contains_key(id)).await;
     ctl.abort();
 }
 

@@ -341,6 +341,9 @@ pub struct NetworkMap {
     /// Approved membership names by ID, scoped to this recipient.
     #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
     pub networks: std::collections::BTreeMap<String, String>,
+    /// Approved virtual adapters keyed by network ID. Address and subnet.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub adapters: std::collections::BTreeMap<String, (Ipv4Addr, Ipv4Net)>,
     /// Posture checks to run and report.
     #[serde(default)]
     pub posture: Vec<PostureCheck>,
@@ -527,6 +530,14 @@ impl<'de> Deserialize<'de> for RelayToken {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "method", rename_all = "snake_case")]
 pub enum EnrolMethod {
+    /// First contact via a trusted discovery directory. The ID confers no trust.
+    Network {
+        /// Public identifier.
+        network_id: String,
+        /// Optional one-time invitation, transported inside the TLS request only.
+        #[serde(default)]
+        invitation: Option<String>,
+    },
     /// A setup key an administrator created, for servers.
     SetupKey {
         /// The key as shown once at creation.
@@ -768,6 +779,7 @@ mod tests {
                 },
             }],
             networks: Default::default(),
+            adapters: Default::default(),
             posture_interval_secs: 300,
             dns: None,
             update: None,

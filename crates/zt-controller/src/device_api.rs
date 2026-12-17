@@ -26,6 +26,7 @@ use zt_wire::control::{
 
 pub fn router(app: Arc<App>) -> Router {
     Router::new()
+        .route("/v1/discover", post(discover))
         .route("/v1/enrol", post(enrol))
         .route("/v1/networks/join", post(crate::networks::join))
         .route("/v1/inventory", post(crate::networks::inventory))
@@ -211,6 +212,18 @@ pub async fn check_password(
     Ok((user, mfa_ok))
 }
 
+async fn discover(
+    State(app): State<Arc<App>>,
+    Extension(RemoteAddr(remote)): Extension<RemoteAddr>,
+    Json(req): Json<crate::networks::Join>,
+) -> ApiResult<Json<serde_json::Value>> {
+    if !app.enrol_limit.allow_ip(remote.ip()) {
+        return Err(ApiError::too_many());
+    }
+    crate::fabric::discover(&app.db, &req.network_id).await?;
+    Ok(Json(serde_json::json!({"network_id":req.network_id})))
+}
+
 async fn enrol(
     State(app): State<Arc<App>>,
     Extension(PeerIdentity(identity)): Extension<PeerIdentity>,
@@ -236,6 +249,32 @@ async fn enrol(
     }
     let settings = db::settings(&app.db).await?;
     let who = match &req.auth {
+        EnrolMethod::Network {
+            network_id,
+            invitation,
+        } => {
+            crate::fabric::discover(&app.db, network_id).await?;
+            if let Some(token) = invitation {
+                use sha2::{Digest, Sha256};
+                if !sqlx::query_scalar::<_,bool>("SELECT EXISTS(SELECT 1 FROM network_invitations WHERE network_id=$1 AND digest=$2 AND expires_at>$3)").bind(network_id).bind(Sha256::digest(token.as_bytes()).to_vec()).bind(now()).fetch_one(&app.db).await?{
+                  return Err(ApiError::forbidden("Invitation expired or invalid"))
+                }
+            }
+            if sqlx::query_scalar::<_, i64>("SELECT count(*) FROM devices WHERE state='pending'")
+                .fetch_one(&app.db)
+                .await?
+                >= 100
+            {
+                return Err(ApiError::too_many());
+            }
+            Enrollee {
+                user: None,
+                tags: vec![],
+                setup_key: None,
+                approved: false,
+                actor: Actor::System,
+            }
+        }
         EnrolMethod::Browser => {
             return start_browser_enrolment(&app, &identity, &req, &remote.ip().to_string())
                 .await
@@ -280,6 +319,13 @@ async fn enrol(
         &remote.ip().to_string(),
     )
     .await?;
+    if let EnrolMethod::Network {
+        network_id,
+        invitation,
+    } = &req.auth
+    {
+        crate::fabric::request(&app, network_id, r.device_id, invitation.as_deref(), true).await?;
+    }
     Ok(Json(r).into_response())
 }
 

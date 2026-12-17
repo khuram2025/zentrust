@@ -75,9 +75,9 @@ pub(crate) enum Scenario {
 }
 
 type Directions = BTreeMap<(Uuid, Uuid), Vec<zt_policy::Grant>>;
-fn directions(inputs: &policy::Inputs) -> Directions {
+fn directions(snap: &db::Snapshot, inputs: &policy::Inputs) -> Directions {
     let mut out = BTreeMap::new();
-    for (from, v) in zt_policy::compile(&inputs.rules, &inputs.devices) {
+    for (from, v) in crate::fabric::views(snap, inputs) {
         for (to, a) in v.peers {
             if !a.outbound.is_empty() {
                 out.insert((from, to), a.outbound);
@@ -98,6 +98,7 @@ pub(crate) async fn simulate(
     let online = app.hub.connected().await.into_iter().collect();
     let t = now();
     let before = policy::build(&snap, interval, &online, t);
+    let a = directions(&snap, &before);
     let label = match scenario {
         Scenario::Rule { id, mut rule } => {
             s.require(Perm::Rules)?;
@@ -151,8 +152,7 @@ pub(crate) async fn simulate(
         }
     };
     let after = policy::build(&snap, interval, &online, t);
-    let a = directions(&before);
-    let b = directions(&after);
+    let b = directions(&snap, &after);
     let mut affected = BTreeSet::new();
     let mut changes = Vec::new();
     let name = |id: &Uuid| {

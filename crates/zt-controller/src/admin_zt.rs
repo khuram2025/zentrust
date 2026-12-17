@@ -693,7 +693,7 @@ async fn device_access(
     let settings = db::settings(&app.db).await?;
     let online: BTreeSet<Uuid> = app.hub.connected().await.into_iter().collect();
     let inputs = policy::build(&snap, settings.posture_interval_secs, &online, now());
-    let views = zt_policy::compile(&inputs.rules, &inputs.devices);
+    let views = crate::fabric::views(&snap, &inputs);
     let view = views.get(&id).cloned().unwrap_or_default();
     let peers: Vec<_> = view
         .peers
@@ -797,6 +797,13 @@ async fn set_routes(
     if r.approved.len() > 64 {
         return Err(ApiError::bad("at most 64 routes"));
     }
+    let mut tx = app.db.begin().await?;
+    sqlx::query("LOCK TABLE mesh_networks IN SHARE MODE")
+        .execute(&mut *tx)
+        .await?;
+    let pools: Vec<String> = sqlx::query_scalar("SELECT pool FROM mesh_networks WHERE pool<>''")
+        .fetch_all(&mut *tx)
+        .await?;
     let mut nets = Vec::new();
     for x in &r.approved {
         let n: Ipv4Net = x.parse().map_err(ApiError::bad)?;
@@ -807,7 +814,13 @@ async fn set_routes(
                 "{n} is too wide; routes are /8 or longer, or 0.0.0.0/0 for an exit gateway"
             )));
         }
-        if !exit && n.overlaps(&app.cfg.overlay_net) {
+        if !exit
+            && (n.overlaps(&app.cfg.overlay_net)
+                || pools
+                    .iter()
+                    .filter_map(|p| p.parse::<Ipv4Net>().ok())
+                    .any(|p| p.overlaps(&n)))
+        {
             return Err(ApiError::bad(format!("{n} overlaps the overlay network")));
         }
         nets.push(n.to_string());
@@ -817,9 +830,10 @@ async fn set_routes(
     let n = sqlx::query("UPDATE devices SET approved_routes = $2 WHERE id = $1")
         .bind(id)
         .bind(&nets)
-        .execute(&app.db)
+        .execute(&mut *tx)
         .await?
         .rows_affected();
+    tx.commit().await?;
     if n == 0 {
         return Err(ApiError::not_found());
     }

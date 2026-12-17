@@ -506,6 +506,33 @@ async fn zero_trust_controls_over_the_api() {
     let id = net["id"].as_str().unwrap();
     assert_eq!(id.len(), 16);
     let item = format!("{networks}/{id}");
+    let fabric = format!("{item}/fabric");
+    let invitations = format!("{item}/invitations");
+    let config = json!({"pool":"10.219.17.0/24","auto_join":false,"discoverable":true});
+    assert_eq!(owner.get(&fabric).await.1["discoverable"], false);
+    assert_eq!(
+        dev.call("PUT", &fabric, Some(config.clone()), true).await.0,
+        403
+    );
+    assert_eq!(owner.call("PUT", &fabric, Some(config), true).await.0, 204);
+    assert_eq!(owner.get(&fabric).await.1["pool"], "10.219.17.0/24");
+    assert_eq!(dev.post(&invitations, json!({})).await.0, 403);
+    assert_eq!(owner.post(&invitations, json!({})).await.0, 200);
+    assert_eq!(owner.get(&fabric).await.1["invitations"], 1);
+    assert_eq!(owner.call("DELETE", &invitations, None, true).await.0, 204);
+    assert_eq!(owner.get(&fabric).await.1["invitations"], 0);
+    assert_eq!(
+        owner
+            .call(
+                "PUT",
+                &fabric,
+                Some(json!({"pool":"0.0.0.0/0","auto_join":false,"discoverable":false})),
+                true
+            )
+            .await
+            .0,
+        400
+    );
     assert_eq!(owner.get(networks).await.1[0]["id"], id);
     assert_eq!(
         owner
