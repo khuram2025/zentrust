@@ -1,6 +1,8 @@
 .zt-system { max-width: 1200px; padding: 16px 20px 32px; color: var(--text); }
 .zt-system section { display: grid; grid-template-columns: repeat(auto-fit,minmax(190px,1fr)); gap: 12px; margin: 20px 0 26px; }
 .zt-system article { border: 1px solid var(--line); border-radius: 12px; padding: 17px; font-size: 12px; }
+.zt-ha { display: flex; flex-wrap: wrap; align-items: center; gap: 10px 24px; padding: 14px 16px; background: var(--field); border-radius: 10px; margin-bottom: 22px; }
+.zt-ha strong { color: var(--ink); }
 .zt-system article strong { display: block; font-size: 19px; color: var(--ink); margin: 9px 0; }
 .zt-system h2 { font-size: 16px; color: var(--ink); }
 .zt-system small { font-weight: 400; margin-left: 10px; }

@@ -4,6 +4,8 @@ import { Err, Page, useLoad } from "../ui";
 import "./Appliance.css";
 
 interface Report {
+  ha?: { role: string; state?: string; lag?: number | null };
+  tpm?: boolean;
   time: number;
   os: string;
   kernel: string;
@@ -40,6 +42,14 @@ export default function Appliance() {
         <article>Free storage<strong>{(r.free/1073741824).toFixed(1)} GiB</strong>System volume</article>
         <article>Last local backup<strong>{r.backup ? new Date(r.backup*1000).toLocaleDateString() : "None"}</strong>{r.backup ? new Date(r.backup*1000).toLocaleTimeString() : "Check backup schedule"}</article>
       </section>
+      {r.ha && <div className="zt-ha">
+        <strong>{r.ha.role}</strong>
+        {r.ha.state && <span className={r.ha.state === "streaming" ? "zt-pass" : "zt-review"}>
+          Replication {r.ha.state}
+        </span>}
+        {r.ha.lag != null && <span>Replay lag {r.ha.lag.toLocaleString()} bytes</span>}
+        <span>TPM {r.tpm ? "present" : "absent"}</span>
+      </div>}
       <h2>Security and availability <small>{checks.filter(([,ok]) => ok).length} of {checks.length} passed</small></h2>
       <table><thead><tr><th>Control</th><th>Last observation</th></tr></thead>
         <tbody>{checks.map(([name,ok]) => <tr key={name}><td>{name}</td>

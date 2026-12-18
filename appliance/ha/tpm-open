@@ -1,0 +1,8 @@
+#!/bin/sh
+set -eu
+for _ in $(seq 1 10); do
+    [ ! -c /dev/tpmrm0 ] || break
+    sleep 1
+done
+test -c /dev/tpmrm0
+exec /usr/lib/systemd/systemd-cryptsetup attach "$1" "$2" - tpm2-device=auto,headless=yes

@@ -59,6 +59,26 @@ def latest():
                default=None, key=lambda f: f.stat().st_mtime)
 
 
+def replication():
+    if not (ETC/"ha-address").is_file():
+        return {"role": "Standalone"}
+    sql = """
+    SELECT CASE WHEN pg_is_in_recovery() THEN 'Standby' ELSE 'Primary' END,
+      CASE WHEN pg_is_in_recovery() THEN
+        (SELECT status FROM pg_stat_wal_receiver LIMIT 1)
+      ELSE (SELECT state FROM pg_stat_replication WHERE application_name='ztstandby' LIMIT 1) END,
+      CASE WHEN pg_is_in_recovery() THEN pg_wal_lsn_diff(pg_last_wal_receive_lsn(),pg_last_wal_replay_lsn())
+      ELSE (SELECT pg_wal_lsn_diff(pg_current_wal_lsn(),replay_lsn) FROM pg_stat_replication
+        WHERE application_name='ztstandby' LIMIT 1) END;
+    """
+    try:
+        role, state, lag = output("setpriv", "--reuid=postgres", "--regid=postgres", "--clear-groups",
+                                  "psql", "-XAt", "-d", "postgres", "-c", sql).split("|")
+        return dict(role=role, state=state or "disconnected", lag=int(lag) if lag else None)
+    except (OSError, sp.CalledProcessError, ValueError):
+        return {"role": "Unknown", "state": "unavailable"}
+
+
 def health():
     boot = next(Path("/sys/firmware/efi/efivars").glob("SecureBoot-*"), None)
     backup = latest()
@@ -73,9 +93,10 @@ def health():
     fw = output("nft", "list", "chain", "inet", "zentrust_host", "input") if active("nftables") and ok("nft", "list", "chain", "inet", "zentrust_host", "input") else ""
     ssh = output("sshd", "-T") if ok("sshd", "-T") else ""
     disk = output("findmnt", "-no", "SOURCE", "/")
+    ha = replication()
+    tpm = Path("/dev/tpmrm0").is_char_device()
     checks = {
         "UEFI Secure Boot": bool(boot and boot.read_bytes()[4:] == b"\1"),
-        "TPM resource manager": Path("/dev/tpmrm0").is_char_device(),
         "Encrypted root volume": "crypt" in output("lsblk", "-nso", "TYPE", disk).split(),
         "Controller service": active("zentrust-controller"),
         "PostgreSQL socket": ok("pg_isready", "-h", "/var/run/postgresql"),
@@ -89,7 +110,17 @@ def health():
         "Daily backup timer": active("zentrust-backup.timer"),
         "Backup within 26 hours": 0 <= now - saved <= 93600,
     }
+    if (ETC/"require-tpm").exists():
+        checks["Required TPM resource manager"] = tpm
+    if ha["role"] != "Standalone":
+        checks["PostgreSQL replication streaming"] = ha.get("state") == "streaming"
+        if ha["role"] == "Standby":
+            checks["Standby controller fenced"] = not checks.pop("Controller service") and not Path("/run/zt-ha-active").exists()
+            checks.pop("Backup within 26 hours")
+        else:
+            checks["Active role granted"] = Path("/run/zt-ha-active").is_file()
     report = dict(schema=1, time=now, os=platform.freedesktop_os_release()["PRETTY_NAME"],
+                  ha=ha, tpm=tpm,
                   kernel=platform.release(), version=output("dpkg-query", "-W", "-f=${Version}", "zentrust-controller"),
                   release=read(STATE/"release", "base image"), channel=read(ETC/"channel", "offline"),
                   available=updates, packages=sum(x.startswith("ii") for x in packages.splitlines()),
@@ -98,6 +129,7 @@ def health():
     atomic(ETC/"health.json", json.dumps(report, indent=2).encode(), 0o644)
     lines = [f"{report['os']}   |   {report['version']}   |   {report['channel']}",
              time.strftime("%Y-%m-%d %H:%M UTC", time.gmtime(now))]
+    lines.append(f"{ha['role']}   {ha.get('state','')}   |   TPM {'present' if tpm else 'absent'}")
     lines.extend(("  OK     " if result else "  REVIEW ") + label for label, result in checks.items())
     Path("/run/zt-health").mkdir(exist_ok=True)
     atomic(Path("/run/zt-health/status"), ("\n".join(lines)+"\n").encode(), 0o644)

@@ -24,3 +24,5 @@ Run `sudo zt update plan`. Record the SHA-256 computed from the independent back
 ## Release boundaries
 
 The lab build is unsuitable for general distribution. Require signing custody and rotation, a verified encrypted boot and recovery path, an independently reviewed dependency and licensing inventory, native boot tests on each supported hypervisor, restore and failover objectives, staged rollout with monitoring, and operational ownership of security fixes before release.
+
+For isolated encrypted pairs see [encrypted appliance and failover drills](encrypted-pair.md). These procedures are separate from the legacy warm standby workflow.

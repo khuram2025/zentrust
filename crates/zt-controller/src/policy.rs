@@ -90,10 +90,14 @@ pub fn checks_for(snap: &Snapshot, dev: &DeviceRow) -> Vec<PostureCheck> {
         .collect()
 }
 
+pub(crate) fn posture_expired(at: Option<i64>, interval: u64, now: i64) -> bool {
+    let max_age = interval.saturating_mul(3).saturating_add(60);
+    at.is_none_or(|t| now.saturating_sub(t).max(0) as u64 > max_age)
+}
+
 /// Latest results, if fresh enough to trust.
 pub fn fresh_results(dev: &DeviceRow, interval: u64, now: i64) -> Vec<PostureResult> {
-    let max_age = (interval as i64).saturating_mul(3) + 60;
-    if dev.posture_at.is_none_or(|t| now - t > max_age) {
+    if posture_expired(dev.posture_at, interval, now) {
         return Vec::new();
     }
     serde_json::from_value(dev.posture.clone()).unwrap_or_default()
@@ -403,6 +407,15 @@ pub fn dns_records(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_renewed_check_crosses_the_same_expiry_boundary_as_policy() {
+        assert!(posture_expired(None, 30, 1000));
+        assert!(!posture_expired(Some(850), 30, 1000));
+        assert!(posture_expired(Some(849), 30, 1000));
+        assert!(!posture_expired(Some(1000), 30, 1000));
+        assert!(!posture_expired(Some(849), 3600, 1000));
+    }
 
     #[test]
     fn lockdown_by_selector() {

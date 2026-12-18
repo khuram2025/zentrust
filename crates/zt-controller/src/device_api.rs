@@ -734,8 +734,7 @@ async fn record_hello(
     Ok(())
 }
 
-/// Stores posture results. Policy is recomputed only when a pass turns into
-/// a fail or back.
+/// Refresh policy on changed results and on renewal of expired evidence.
 async fn record_posture(
     app: &App,
     id: Uuid,
@@ -766,13 +765,23 @@ async fn record_posture(
         .as_ref()
         .and_then(|(v, _)| serde_json::from_value(v.clone()).ok())
         .unwrap_or_default();
+    let received = now();
+    let previous_at = prev.and_then(|(_, at)| at);
+    // The minimum interval is 30 seconds. Avoid a settings read for recent
+    // reports which cannot have expired under any supported configuration.
+    let was_stale = previous_at.is_none()
+        || (crate::policy::posture_expired(previous_at, 30, received)
+            && crate::policy::posture_expired(
+                previous_at,
+                db::settings(&app.db).await?.posture_interval_secs,
+                received,
+            ));
     sqlx::query("UPDATE devices SET posture = $2, posture_at = $3 WHERE id = $1")
         .bind(id)
         .bind(serde_json::to_value(&results)?)
-        .bind(crate::util::now())
+        .bind(received)
         .execute(&app.db)
         .await?;
-    let was_stale = prev.is_none_or(|(_, at)| at.is_none());
     if was_stale || passing(&before) != passing(&results) {
         let failed: Vec<&str> = results
             .iter()

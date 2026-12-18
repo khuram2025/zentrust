@@ -1,0 +1,22 @@
+#!/bin/sh
+set -eu
+# The boot broker runs inside initramfs only. It never logs key material.
+uuid=$(cat /etc/zt-luks-id)
+disk=/dev/disk/by-uuid/$uuid
+for _ in $(seq 1 60); do
+    [ ! -b "$disk" ] || break
+    sleep 1
+done
+test -b "$disk"
+if [ -f /etc/zentrust/tpm-unlock ]; then
+    # TPM deployments must not silently switch to the VMware boot key.
+    if /usr/lib/zt-tpm-open ztroot "$disk"; then
+        exit 0
+    fi
+    echo "TPM unlock unavailable. Provide the independent recovery key." >&2
+    exec /usr/lib/systemd/systemd-cryptsetup attach ztroot "$disk" - luks
+fi
+if /usr/lib/zt-uart "$uuid" >/dev/ttyS0 2>&1; then
+    exit 0
+fi
+exec /usr/lib/systemd/systemd-cryptsetup attach ztroot "$disk" - luks
