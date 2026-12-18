@@ -1,0 +1,19 @@
+.zt-system { max-width: 1200px; padding: 16px 20px 32px; color: var(--text); }
+.zt-system section { display: grid; grid-template-columns: repeat(auto-fit,minmax(190px,1fr)); gap: 12px; margin: 20px 0 26px; }
+.zt-system article { border: 1px solid var(--line); border-radius: 12px; padding: 17px; font-size: 12px; }
+.zt-system article strong { display: block; font-size: 19px; color: var(--ink); margin: 9px 0; }
+.zt-system h2 { font-size: 16px; color: var(--ink); }
+.zt-system small { font-weight: 400; margin-left: 10px; }
+.page .zt-system table { width: 100%; min-width: 0; table-layout: fixed; }
+.zt-system table :is(th,td) { white-space: normal; overflow-wrap: anywhere; }
+.zt-system table :is(th,td):last-child { width: 38%; }
+@media (max-width: 580px) {
+  .zt-system { padding: 8px 0 24px; }
+  .zt-system table :is(th,td) { padding: 9px 3px; }
+  .zt-system small { display:block; margin: 6px 0; }
+}
+.zt-system td:last-child, .zt-system th:last-child { text-align: right; }
+.zt-system p, .zt-stamp, .zt-system small { color: var(--muted); font-size: 13px; }
+.zt-system [role=alert], .zt-review { color: var(--warn); }
+.zt-pass { color: var(--ok); }
+.zt-pass::before, .zt-review::before { content: ""; display: inline-block; width: 7px; height: 7px; background: currentColor; border-radius: 50%; margin-right: 6px; }

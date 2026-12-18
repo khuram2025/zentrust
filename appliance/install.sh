@@ -21,13 +21,14 @@
 # alone; turn it on later in Settings) or --min-password-length N (8 to 128).
 set -euo pipefail
 
-name="" public_ip="" mgmt_net="" deb="" owner="" ssh_check=1 console_mfa="" min_pw=
+name="" public_ip="" mgmt_net="" deb="" owner="" ssh_check=1 console_mfa="" min_pw="" overlay=""
 usage() { sed -n '2,21p' "$0"; exit 2; }
 while [[ $# -gt 0 ]]; do
   case "$1" in
     --name) name=$2; shift 2 ;;
     --public-ip) public_ip=$2; shift 2 ;;
     --mgmt-net) mgmt_net=$2; shift 2 ;;
+    --overlay-net) overlay=$2; shift 2 ;;
     --deb) deb=$2; shift 2 ;;
     --owner) owner=$2; shift 2 ;;
     --skip-ssh-key-check) ssh_check=0; shift ;;
@@ -45,6 +46,8 @@ here=$(cd "$(dirname "$0")" && pwd)
 case "$VERSION_ID" in 24.04|26.04) ;; *) echo "warning: tested on Ubuntu 24.04 and 26.04, this is $VERSION_ID" >&2 ;; esac
 valid_cidr() { [[ $1 =~ ^([0-9]{1,3}\.){3}[0-9]{1,3}/[0-9]{1,2}$ ]]; }
 valid_cidr "$mgmt_net" || { echo "--mgmt-net must look like 10.0.0.0/24" >&2; exit 1; }
+overlay=${overlay:-100.64.0.0/10}
+valid_cidr "$overlay" || { echo "invalid overlay network" >&2; exit 1; }
 [[ $name =~ ^[A-Za-z0-9.-]+$ ]] || { echo "--name must be a DNS name" >&2; exit 1; }
 [[ $public_ip =~ ^[0-9.]+$|^[0-9a-fA-F:]+$ ]] || { echo "--public-ip must be an address" >&2; exit 1; }
 
@@ -70,7 +73,7 @@ command -v zt-controller >/dev/null || { echo "zt-controller is not installed; p
 step "automatic security updates"
 cat >/etc/apt/apt.conf.d/52zentrust-unattended <<'EOF'
 Unattended-Upgrade::Allowed-Origins { "${distro_id}:${distro_codename}-security"; "${distro_id}ESMApps:${distro_codename}-apps-security"; "${distro_id}ESM:${distro_codename}-infra-security"; };
-Unattended-Upgrade::Automatic-Reboot "true";
+Unattended-Upgrade::Automatic-Reboot "false";
 Unattended-Upgrade::Automatic-Reboot-Time "03:30";
 APT::Periodic::Update-Package-Lists "1";
 APT::Periodic::Unattended-Upgrade "1";
@@ -142,6 +145,7 @@ install -d -m 0750 -o root -g zentrust /etc/zentrust
 if [[ ! -f /etc/zentrust/controller.env ]] || grep -q 'zentrust\.example\.internal' /etc/zentrust/controller.env; then
   sed -e "s#^ZT_TPM=.*#ZT_TPM=$tpm#" \
       -e "s#--name [^ ]*#--name $name#" \
+      -e "s#--device-listen #--overlay-net $overlay --device-listen #" \
       -e "s#--edge-public [^ ]*#--edge-public $public_ip:3478#" \
       "$here/controller.env" >/etc/zentrust/controller.env
   chown root:zentrust /etc/zentrust/controller.env

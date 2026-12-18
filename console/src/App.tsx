@@ -17,6 +17,7 @@ import SetupKeys from "./pages/SetupKeys";
 import ApiTokens from "./pages/ApiTokens";
 import Audit from "./pages/Audit";
 import Settings from "./pages/Settings";
+import Appliance from "./pages/Appliance";
 import MyDevices from "./pages/MyDevices";
 import Posture from "./pages/Posture";
 import Requests from "./pages/Requests";
@@ -42,6 +43,7 @@ type PageId =
   | "tokens"
   | "audit"
   | "settings"
+  | "appliance"
   | "mine"
   | "access"
   | "account";
@@ -66,6 +68,7 @@ const PAGES: { id: PageId; path: string; label: string; admin: boolean }[] = [
   { id: "tokens", path: "/api-tokens", label: "API tokens", admin: true },
   { id: "audit", path: "/audit-trail", label: "Activity logs", admin: true },
   { id: "settings", path: "/settings", label: "Settings", admin: true },
+  { id: "appliance", path: "/system", label: "Appliance", admin: true },
   { id: "mine", path: "/my-devices", label: "My devices", admin: false },
   { id: "access", path: "/request-access", label: "Request access", admin: false },
   { id: "account", path: "/account", label: "Sign-in and passkeys", admin: false },
@@ -198,6 +201,7 @@ function Console({ me, logout }: { me: Me; logout: () => void }) {
         {page === "tokens" && <ApiTokens canEdit={can(me, "admins")} />}
         {page === "audit" && <Audit />}
         {page === "settings" && <Settings canEdit={can(me, "admins")} />}
+        {page === "appliance" && <Appliance />}
         {page === "posture" && <Posture canEdit={can(me, "rules")} />}
         {page === "requests" && <Requests me={me} canDecide={can(me, "rules")} />}
         {page === "changes" && <Changes me={me} canDecide={can(me, "rules")} />}

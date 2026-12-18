@@ -256,6 +256,7 @@ pub fn router(app: Arc<App>) -> Router {
         .route("/me/totp/verify", post(totp_verify))
         .route("/me/devices", get(my_devices))
         .route("/overview", get(overview))
+        .route("/v1/appliance", get(appliance))
         .route("/devices", get(list_devices))
         .route(
             "/devices/{id}",
@@ -1376,6 +1377,28 @@ async fn revoke_setup_key(
 }
 
 // ---- overview, audit, settings ---------------------------------------------
+
+// A root-owned timer publishes a bounded, non-sensitive snapshot. The
+// controller has no sudo capability and cannot choose a command or path.
+async fn appliance(s: Session) -> ApiResult<Json<serde_json::Value>> {
+    s.require(Perm::View)?;
+    let file = "/etc/zentrust/health.json";
+    if tokio::fs::metadata(file)
+        .await
+        .is_ok_and(|m| m.len() > 32768)
+    {
+        return Err(ApiError::conflict("oversized appliance health snapshot"));
+    }
+    let Ok(raw) = tokio::fs::read(file).await else {
+        return Ok(Json(json!({"available": false})));
+    };
+    let report: serde_json::Value = serde_json::from_slice(&raw)
+        .map_err(|_| ApiError::conflict("invalid appliance health snapshot"))?;
+    if raw.len() > 32768 || report["schema"] != 1 {
+        return Err(ApiError::conflict("unsupported appliance health snapshot"));
+    }
+    Ok(Json(json!({"available": true, "report": report})))
+}
 
 async fn overview(State(app): State<Arc<App>>, s: Session) -> ApiResult<Json<serde_json::Value>> {
     s.require(Perm::View)?;

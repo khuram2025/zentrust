@@ -2,6 +2,7 @@ import { ReactNode } from "react";
 
 // Line icons on a 20px grid, drawn for this console.
 const P: Record<string, ReactNode> = {
+  appliance: <><rect x="2" y="3" width="16" height="6" rx="1"/><rect x="2" y="11" width="16" height="6" rx="1"/><path d="M5 6h2m-2 8h2m6-8h2m-2 8h2"/></>,
   topology:<><rect x="7" y="2" width="6" height="5" rx="1"/><path d="M10 7v3H4v3m6-3h6v3"/><rect x="1.5" y="13" width="5" height="5" rx="1"/><rect x="13.5" y="13" width="5" height="5" rx="1"/></>,
   assistant:<><path d="M9 2c1 5 2 6 7 7-5 1-6 2-7 7-1-5-2-6-7-7 5-1 6-2 7-7Z"/><path d="M16 12v6m-3-3h6M16 2v3m-1.5-1.5h3"/></>,
   simulator:<><path d="M6 2h8m-6 0v6l-5 8q-1 2 2 2h10q3 0 2-2l-5-8V2M6 12h8"/></>,

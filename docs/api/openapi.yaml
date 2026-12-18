@@ -405,6 +405,15 @@ paths:
       parameters: [{ $ref: "#/components/parameters/Id" }]
       responses:
         "204": { description: Cancelled }
+  /api/v1/appliance:
+    get:
+      summary: Read the last appliance health snapshot with view permission
+      x-zentrust-permission: view
+      responses:
+        '200':
+          description: Availability and optional schema 1 health report
+        '403':
+          description: Insufficient permissions
   /api/overview:
     get:
       tags: [Devices]

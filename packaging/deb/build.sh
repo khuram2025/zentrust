@@ -10,6 +10,10 @@ root=$(cd "$(dirname "$0")/../.." && pwd)
 out=$(realpath -m "${1:-$root/dist}")
 version=$(sed -n 's/^version = "\(.*\)"/\1/p' "$root/Cargo.toml" | head -1)
 arch=$(dpkg --print-architecture)
+if [[ -n ${ZT_DEB_REVISION:-} ]]; then
+  [[ $ZT_DEB_REVISION =~ ^[a-z0-9.]+$ ]] || exit 2
+  version="$version-$ZT_DEB_REVISION"
+fi
 bin="${CARGO_TARGET_DIR:-$root/target}/release"
 for b in zt-controller zt-node; do
   [[ -x $bin/$b ]] || { echo "missing $bin/$b: cargo build --release --features tpm -p zt-controller -p zt-node" >&2; exit 1; }
@@ -73,6 +77,10 @@ EOF
 # ---- controller -------------------------------------------------------------
 c="$work/zentrust-controller"
 install -D -m 0755 "$bin/zt-controller" "$c/usr/bin/zt-controller"
+rustc --edition 2024 -O "$root/appliance/managed/zt.rs" -o "$c/usr/bin/zt"
+for unit in service timer; do
+  install -D -m 0644 "$root/appliance/managed/zentrust-health.$unit" "$c/usr/lib/systemd/system/zentrust-health.$unit"
+done
 mkdir -p "$c/usr/share/zentrust"
 cp -r "$root/console/dist" "$c/usr/share/zentrust/console"
 find "$c/usr/share/zentrust/console" -type d -exec chmod 0755 {} + -o -type f -exec chmod 0644 {} +
@@ -136,6 +144,7 @@ NFT
   if [ -d /run/systemd/system ]; then
     systemctl daemon-reload
     systemctl enable zentrust-controller.service >/dev/null
+    systemctl enable --now zentrust-health.timer >/dev/null
     # restart on upgrade; a fresh install starts once configured (install.sh)
     if systemctl is-active -q zentrust-controller.service; then
       systemctl restart zentrust-controller.service
@@ -148,6 +157,7 @@ cat >"$c/DEBIAN/prerm" <<'EOF'
 set -e
 if [ -d /run/systemd/system ] && [ "$1" = remove ]; then
   systemctl disable --now zentrust-controller.service >/dev/null || true
+  systemctl disable --now zentrust-health.timer >/dev/null || true
 fi
 EOF
 cat >"$c/DEBIAN/postrm" <<'EOF'
@@ -164,7 +174,7 @@ package zentrust-controller \
   "ZenTrust controller appliance service
  On-premises controller for the ZenTrust zero trust mesh: enrolment,
  identity, policy, signed network maps, relay and the admin console." \
-  "$(shlib_deps "$bin/zt-controller")adduser, systemd"
+  "$(shlib_deps "$bin/zt-controller")adduser, systemd, python3 (>= 3.11), openssl, iproute2"
 
 # ---- node -------------------------------------------------------------------
 n="$work/zentrust-node"
