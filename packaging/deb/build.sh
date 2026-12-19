@@ -91,6 +91,9 @@ install -D -m 0644 "$root/appliance/apparmor/usr.bin.zt-controller" "$c/etc/appa
 install -D -m 0644 "$root/appliance/controller.env" "$c/usr/share/zentrust/controller.env.example"
 install -D -m 0644 "$root/README.md" "$c/usr/share/doc/zentrust-controller/README.md"
 cp -r "$root/appliance" "$c/usr/share/zentrust/appliance"
+for file in connector.py connector.service check_feed.py zt-feed-check.service zt-feed-check.timer; do
+  install -m 0644 "$root/services/registration/$file" "$c/usr/share/zentrust/appliance/managed/$file"
+done
 find "$c/usr/share/zentrust/appliance" -type f -exec chmod 0644 {} +
 chmod 0755 "$c/usr/share/zentrust/appliance/install.sh" "$c/usr/share/zentrust/appliance/nftables/zentrust-appliance.nft" \
   "$c/usr/share/zentrust/appliance/backup.sh" "$c/usr/share/zentrust/appliance/check.sh" "$c/usr/share/zentrust/appliance/rollback.sh" "$c/usr/share/zentrust/appliance/standby/"*.sh

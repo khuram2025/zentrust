@@ -1,5 +1,6 @@
 # SQLx checksums include every byte. Keep applied migrations identical across checkouts.
 appliance/ha/* text eol=lf
+services/registration/* text eol=lf
 crates/zt-controller/migrations/*.sql text eol=lf
 # 0014 shipped with a CRLF on the last line. Preserve the original bytes.
 crates/zt-controller/migrations/0014_networks.sql -text whitespace=cr-at-eol

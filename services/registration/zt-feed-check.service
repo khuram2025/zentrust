@@ -1,0 +1,25 @@
+[Unit]
+Description=Check authenticated ZenTrust release metadata
+After=network-online.target zt-connector.service
+ConditionPathExists=/run/zt-ha-active
+ConditionPathExists=/etc/zentrust/connector.json
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/python3 -IB /usr/local/lib/zentrust-edge/check_feed.py
+LoadCredential=connector.json:/etc/zentrust/connector.json
+LoadCredential=release.pub:/etc/zentrust/release.pub
+LoadCredential=sequence:/var/lib/zt-maintenance/sequence
+LoadCredential=channel:/etc/zentrust/channel
+DynamicUser=yes
+TimeoutStartSec=100
+NoNewPrivileges=yes
+ProtectHome=yes
+ProtectSystem=strict
+PrivateDevices=yes
+PrivateTmp=yes
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+ProtectKernelTunables=yes
+ProtectControlGroups=yes
+CapabilityBoundingSet=
+MemoryMax=128M
+LimitNOFILE=64

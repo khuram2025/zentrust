@@ -168,13 +168,14 @@ def schema():
                       "-c", "SELECT max(version) FROM _sqlx_migrations WHERE success"))
 
 
-def verified():
-    meta = STAGE/"release.json"
-    require(all(p.is_file() for p in (meta, STAGE/"release.sig", STAGE/"controller.deb",
+def verified(stage=None):
+    stage = stage or STAGE
+    meta = stage/"release.json"
+    require(all(p.is_file() for p in (meta, stage/"release.sig", stage/"controller.deb",
                                      ETC/"release.pub")), "Stage a signed package and configure release trust first")
     require(meta.stat().st_size <= 8192, "Invalid release metadata")
     require(ok("openssl", "pkeyutl", "-verify", "-pubin", "-inkey", ETC/"release.pub",
-               "-rawin", "-in", meta, "-sigfile", STAGE/"release.sig"), "Invalid release signature")
+               "-rawin", "-in", meta, "-sigfile", stage/"release.sig"), "Invalid release signature")
     m = json.loads(meta.read_bytes())
     channel = read(ETC/"channel")
     require(channel in ("lab", "pilot", "stable") and m["channel"] == channel, "Channel mismatch")
@@ -182,9 +183,12 @@ def verified():
     require(type(m["sequence"]) is int and m["sequence"] > int(read(STATE/"sequence", "0")), "Replay blocked")
     require(m["schema"] == schema(), "Schema mismatch")
     require(type(m["expires"]) is int and m["expires"] <= time.time()+31*86400, "Invalid lifetime")
-    deb = STAGE/"controller.deb"
+    deb = stage/"controller.deb"
     require(digest(deb) == m["sha256"], "Payload digest mismatch")
     arch = output("dpkg", "--print-architecture")
+    if (ETC/"connector.json").is_file():
+        require(m.get("product") == "zentrust-controller" and m.get("arch") == arch,
+                "Wrong release target")
     for field, value in [("Architecture", arch), ("Package", "zentrust-controller"), ("Version", m["version"])]:
         require(output("dpkg-deb", "-f", deb, field) == value, "Unexpected package " + field)
     old = output("dpkg-query", "-W", "-f=${Version}", "zentrust-controller")
@@ -195,6 +199,27 @@ def verified():
     return m, deb
 
 
+def edge():
+    import importlib.util
+    spec = importlib.util.spec_from_file_location("zt_connector", HERE/"connector.py")
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def report(event):
+    if not (ETC/"connector.json").is_file():
+        return
+    if (ETC/"ha-address").is_file() and not Path("/run/zt-ha-active").exists():
+        run("logger", "-t", "zt-maintenance", "--", "Standby release", event)
+        return
+    try:
+        client = edge()
+        client.request(client.config(), "/report", {"event": event, "version": client.version()})
+    except Exception:
+        print("Gateway report unavailable", file=sys.stderr)
+
+
 def fetch():
     import urllib.parse
     base = read(ETC/"feed")
@@ -203,14 +228,27 @@ def fetch():
     require(url.scheme == "https" and url.hostname and not url.username and not url.query and
             not url.fragment and channel in ("lab", "pilot", "stable"), "Invalid HTTPS feed")
     STAGE.mkdir(mode=0o700, exist_ok=True)
+    connected = (ETC/"connector.json").is_file()
+    if connected:
+        client = edge()
+        cfg = client.config()
+        require(base == cfg["url"] + "/feed/controller", "Unexpected release origin")
     with tempfile.TemporaryDirectory(dir=STATE) as work:
         for name, limit in [("release.json", 8192), ("release.sig", 256), ("controller.deb", 536870912)]:
+            if connected:
+                with client.request(cfg, "/feed/controller/"+channel+"/"+name, stream=True) as res:
+                    with (Path(work)/name).open("xb") as f:
+                        for chunk in res.iter_content(65536):
+                            require(f.tell()+len(chunk) <= limit, "Oversized release")
+                            f.write(chunk)
+                continue
             run("curl", "--disable", "--fail", "--silent", "--show-error", "--proto", "=https",
                 "--max-time", "300", "--max-filesize", str(limit), "--output", Path(work)/name,
                 base.rstrip("/")+"/"+channel+"/"+name)
+        verified(Path(work))
         for name in ("controller.deb", "release.sig", "release.json"):
             os.replace(Path(work)/name, STAGE/name)
-    verified()
+    report("planned")
 
 
 def restart():
@@ -229,14 +267,32 @@ def audit():
         "zt-controller", "verify-audit")
 
 
+def passive():
+    return ((ETC/"ha-address").is_file() and not Path("/run/zt-ha-active").exists()
+            and not ok("systemctl", "is-active", "zentrust-controller")
+            and replication().get("role") == "Standby"
+            and replication().get("state") == "streaming")
+
+
+def installed_health(standby):
+    if standby:
+        require(passive(), "Standby lost replication or fencing")
+    else:
+        restart()
+
+
 def rollback():
     old = STATE/"previous.deb"
+    standby = passive()
+    require(standby or not (ETC/"ha-address").exists() or Path("/run/zt-ha-active").exists(),
+            "Uncertain HA role")
     require(digest(old) == read(STATE/"previous.sha256"), "Previous package damaged")
     require(schema() == int(read(STATE/"previous.schema")), "Changed schema needs supervised database recovery")
     run("dpkg", "-i", old)
-    restart()
+    installed_health(standby)
     shutil.copyfile(old, STATE/"current.deb")
     atomic(STATE/"release", b"rolled back")
+    report("rolled-back")
 
 
 def apply():
@@ -247,21 +303,29 @@ def apply():
     b = backup()
     require(0 <= time.time()-b.stat().st_mtime < 3600 and digest(b) == read(STATE/"offhost.sha256"),
             "Verify a fresh off-host backup and record its SHA-256 before applying")
-    require(ok("systemctl", "is-active", "zentrust-controller"), "Controller must be healthy before upgrade")
-    audit()
+    standby = passive()
+    if (ETC/"ha-address").is_file():
+        require(standby and m.get("standby_safe") is True, "Upgrade the fenced, streaming standby first")
+    if not standby:
+        require(ok("systemctl", "is-active", "zentrust-controller"), "Controller must be healthy before upgrade")
+        audit()
     shutil.copyfile(old, STATE/"previous.deb")
     atomic(STATE/"previous.sha256", digest(old).encode())
     atomic(STATE/"previous.schema", str(m["schema"]).encode())
     atomic(STATE/"sequence", str(m["sequence"]).encode())
     try:
         run("dpkg", "-i", deb)
-        restart()
+        installed_health(standby)
+        require(output("dpkg-query", "-W", "-f=${Version}", "zentrust-controller") == m["version"],
+                "Installed version mismatch")
         require(schema() == m["schema"], "Unexpected migration")
     except (SystemExit, sp.CalledProcessError):
+        report("failed")
         rollback()
         raise
     shutil.copyfile(deb, old)
     atomic(STATE/"release", f"release {m['sequence']}".encode())
+    report("applied")
 
 
 def network(op):

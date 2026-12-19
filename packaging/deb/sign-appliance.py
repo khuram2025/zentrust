@@ -17,6 +17,7 @@ def main():
     cli.add_argument("--schema", type=int, required=True)
     cli.add_argument("--key", type=Path, required=True)
     cli.add_argument("--days", type=int, default=7)
+    cli.add_argument("--standby-safe", action="store_true", help="Reviewed for a fenced same-schema rolling update")
     args = cli.parse_args()
     if not (1 <= args.days <= 30 and args.sequence > 0 and args.schema > 0):
         cli.error("Invalid sequence, schema or lifetime")
@@ -36,6 +37,7 @@ def main():
         digest = hashlib.file_digest(source, "sha256").hexdigest()
     metadata = folder / "release.json"
     metadata.write_text(json.dumps(dict(channel=args.channel, sequence=args.sequence,
+        product=field("Package"), arch=field("Architecture"), standby_safe=args.standby_safe,
         schema=args.schema, version=field("Version"), sha256=digest,
         expires=int(time.time())+args.days*86400), sort_keys=True))
     sp.run(["openssl", "pkeyutl", "-sign", "-inkey", args.key, "-rawin",
