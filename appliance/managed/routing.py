@@ -111,7 +111,31 @@ def validate(cfg, protected):
     )
 
 
-def rules(cfg):
+def credentials(cfg):
+    auth = CONFIG.with_name("routing-auth.json")
+    if not any(p["mode"] != "static" for p in cfg["ports"].values()):
+        return {}
+    require(
+        auth.is_file()
+        and not auth.is_symlink()
+        and auth.stat().st_uid == 0
+        and auth.stat().st_mode & 0o077 == 0,
+        "Missing private routing credentials",
+    )
+    keys = json.loads(auth.read_bytes())
+    for name, port in cfg["ports"].items():
+        if port["mode"] != "static":
+            require(
+                re.fullmatch("[A-Za-z0-9_-]{32,64}", keys.get(name, "")),
+                "Invalid peer credential",
+            )
+    require(len(set(keys.values())) == len(keys), "Use independent peer keys")
+    return keys
+
+
+def rules(cfg, keys=None):
+    if keys is None:
+        keys = credentials(cfg)
     ports = cfg["ports"]
 
     def permit(prefixes):
@@ -135,15 +159,16 @@ def rules(cfg):
         channel = f"ipv4 {{ import {permit(p['learn'])}; export {permit(q['static'] + q['learn'])}; }};"
         source = f'iifname "{name}" ip saddr {peer}'
         if p["mode"] == "ospf":
+            auth = f'authentication cryptographic; password "{keys[name]}" {{ id 1; algorithm hmac sha256; }};'
             bird.append(
-                f'protocol ospf v2 {name} {{ {channel} area 0 {{ interface "{name}" {{ type ptp; hello 1; dead 4; retransmit 2; wait 4; }}; }}; }}'
+                f'protocol ospf v2 {name} {{ {channel} area 0 {{ interface "{name}" {{ type ptp; {auth} hello 1; dead 4; retransmit 2; wait 4; }}; }}; }}'
             )
             inbound.append(
                 f"{source} ip daddr {{ {local}, 224.0.0.5, 224.0.0.6 }} ip protocol ospf accept"
             )
         if p["mode"] == "bgp":
             bird.append(
-                f"protocol bgp {name} {{ local {local} as {p['local_as']}; neighbor {peer} as {p['remote_as']}; hold time 9; keepalive time 3; connect retry time 2; startup hold time 10; {channel} }}"
+                f'protocol bgp {name} {{ local {local} as {p["local_as"]}; neighbor {peer} as {p["remote_as"]}; password "{keys[name]}"; hold time 9; keepalive time 3; connect retry time 2; startup hold time 10; {channel} }}'
             )
             inbound.append(f"{source} ip daddr {local} tcp dport 179 accept")
         src = ", ".join([peer] + p["static"] + p["learn"])
@@ -196,6 +221,7 @@ def check():
     if vip.exists():
         denied.append(ipaddress.IPv4Interface(vip.read_text().split()[1]).network)
     validate(cfg, denied)
+    credentials(cfg)
     return cfg
 
 
@@ -239,8 +265,11 @@ def start():
         )
     bird, nft = rules(cfg)
     RUN.mkdir(mode=0o755, exist_ok=True)
-    (RUN / "bird.conf").write_text(bird)
-    (RUN / "bird.conf").chmod(0o644)
+    with (RUN / "bird.conf").open("x") as stream:
+        os.fchmod(stream.fileno(), 0o600)
+        stream.write(bird)
+    shutil.chown(RUN / "bird.conf", "root", "bird")
+    (RUN / "bird.conf").chmod(0o640)
     (RUN / "control").mkdir(mode=0o750, exist_ok=True)
     shutil.chown(RUN / "control", "bird", "bird")
     run("bird", "-p", "-c", RUN / "bird.conf")

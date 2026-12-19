@@ -1,5 +1,6 @@
 import { useState } from "react";
 import "./Routing.css";
+import RouteEditor from "./RouteEditor";
 
 export interface NetworkReport {
   error?: boolean;
@@ -17,7 +18,7 @@ export default function Routing({net,primary}:{net:NetworkReport; primary:boolea
   const views = ["Interfaces", "Neighbors", "Routes"];
   const cols = [
     ["Interface","Role","IPv4 address","MTU","Link"],
-    ["Protocol","Peer address","Interface","Session"],
+    ["Protocol","Peer address","Interface","Authentication","Session"],
     ["Destination","Next hop","Interface","Source"]
   ];
   return <div className="zt-routing">
@@ -27,6 +28,7 @@ export default function Routing({net,primary}:{net:NetworkReport; primary:boolea
         {primary ? (ready ? "Routing active" : "Check routing") : net.active ? "Unexpected forwarding" : "Standby fenced"}
       </span>}
     </div>
+    {net.configured && primary && <RouteEditor/>}
     <div role="group" aria-label="Network data" className="zt-switch">
       {views.map((label,i) => <button key={label} aria-pressed={view === i} onClick={() => setView(i)}>
         {label} <span>{[net.interfaces.length, net.peers.length,net.routes.length][i]}</span>
@@ -38,7 +40,7 @@ export default function Routing({net,primary}:{net:NetworkReport; primary:boolea
           <td data-label="IPv4 address">{n.addresses.join(", ") || "Unassigned"}</td><td data-label="MTU">{n.mtu}</td>
           <td data-label="Link"><span className={n.up ? "zt-pass" : undefined}>{n.up ? "Up" : "Down"}</span></td></tr>)}
         {view === 1 && net.peers.map(p=><tr key={p.interface}><td data-label="Protocol"><b>{p.protocol}</b></td><td data-label="Peer address">{p.address}</td>
-          <td data-label="Interface">{p.interface}</td><td data-label="Session"><span className={["Full","Established"].includes(p.state) ? "zt-pass" : "zt-review"}>{p.state}</span></td></tr>)}
+          <td data-label="Interface">{p.interface}</td><td data-label="Authentication">{p.protocol==="BGP"?"TCP MD5":"HMAC-SHA-256"}</td><td data-label="Session"><span className={["Full","Established"].includes(p.state) ? "zt-pass" : "zt-review"}>{p.state}</span></td></tr>)}
         {view === 2 && net.routes.map(r=><tr key={r.interface+r.prefix}><td data-label="Destination"><b>{r.prefix}</b></td>
           <td data-label="Next hop">{r.gateway || "On link"}</td><td data-label="Interface">{r.interface}</td><td data-label="Source">{r.protocol}</td></tr>)}
       </tbody></table>

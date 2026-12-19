@@ -169,6 +169,18 @@ def perform(req, s, tmp):
     action = req["action"]
     ha = op.replication()
     s["ha"] = ha["role"] != "Standalone"
+    if action == "configure-routing":
+        import route_change
+
+        op.require(
+            ha.get("role") == "Primary"
+            and ha.get("state") == "streaming"
+            and Path("/run/zt-ha-active").exists(),
+            "Healthy HA required",
+        )
+        route_change.enqueue(req)
+        save(s, "ready", "Routing change sent to the HA coordinator.")
+        return
     if action == "backup":
         b = op.backup(True)
         op.require(b.stat().st_size <= 64 * 1024**2, "Use offline backup")
@@ -273,15 +285,22 @@ def main():
             "3i", conn.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, 12)
         )[1]
         op.require(uid == pwd.getpwnam("zentrust").pw_uid, "Local controller required")
-        data = conn.makefile("rb").readline(1025)
-        op.require(len(data) <= 1024 and data.endswith(b"\n"), "Invalid request")
+        data = conn.makefile("rb").readline(8193)
+        op.require(len(data) <= 8192 and data.endswith(b"\n"), "Invalid request")
         req = json.loads(data)
         op.require(
-            req["action"] in ("check", "backup", "install-os", "install-core"),
+            req["action"]
+            in ("check", "backup", "install-os", "install-core", "configure-routing"),
             "Invalid action",
         )
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         s = json.loads(op.read(STATUS, "{}"))
+        if (op.STATE / "routing-request.json").is_file() and req["action"] != "check":
+            op.require(
+                json.loads((op.STATE / "routing-request.json").read_bytes())["until"]
+                < time.time(),
+                "Routing change pending",
+            )
         if QUEUE.is_file() and req["action"] != "check":
             op.require(
                 json.loads(QUEUE.read_bytes())["until"] < time.time(),

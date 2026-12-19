@@ -1409,7 +1409,19 @@ async fn snapshot() -> ApiResult<serde_json::Value> {
 
 async fn maintenance_state(s: Session) -> ApiResult<Json<serde_json::Value>> {
     maintenance_owner(&s)?;
-    Ok(Json(snapshot().await?))
+    let mut state = snapshot().await?;
+    let path = "/etc/zentrust/routing-state.json";
+    if tokio::fs::metadata(path)
+        .await
+        .is_ok_and(|m| m.len() <= 32768)
+    {
+        let data = tokio::fs::read(path)
+            .await
+            .map_err(|_| ApiError::conflict("Routing status unavailable"))?;
+        state["routing"] = serde_json::from_slice(&data)
+            .map_err(|_| ApiError::conflict("Malformed routing status"))?;
+    }
+    Ok(Json(state))
 }
 
 #[derive(Deserialize, Serialize)]
@@ -1420,6 +1432,8 @@ struct Maintenance {
     release: String,
     #[serde(default)]
     backup: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    routing: Option<serde_json::Value>,
 }
 
 fn hash_string(value: &str) -> bool {
@@ -1432,7 +1446,20 @@ async fn maintenance(
     Json(req): Json<Maintenance>,
 ) -> ApiResult<StatusCode> {
     maintenance_owner(&s)?;
+    if req.routing.is_some() && req.action != "configure-routing" {
+        return Err(ApiError::new(
+            StatusCode::BAD_REQUEST,
+            "Unexpected routing configuration",
+        ));
+    }
     match req.action.as_str() {
+        "configure-routing"
+            if hash_string(&req.release)
+                && req.backup.is_empty()
+                && req
+                    .routing
+                    .as_ref()
+                    .is_some_and(|r| r.is_object() && r.to_string().len() <= 6144) => {}
         "check" | "backup" if req.release.is_empty() && req.backup.is_empty() => {}
         "install-core" | "install-os" if hash_string(&req.release) && hash_string(&req.backup) => {}
         _ => {
