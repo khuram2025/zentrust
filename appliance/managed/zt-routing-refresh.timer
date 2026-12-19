@@ -1,0 +1,12 @@
+[Unit]
+Description=Refresh ZenTrust network status after a role change
+PartOf=zt-routing.service
+After=zt-routing.service
+
+[Timer]
+OnActiveSec=12s
+AccuracySec=1s
+Unit=zentrust-health.service
+
+[Install]
+WantedBy=zt-routing.service

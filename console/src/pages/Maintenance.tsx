@@ -69,9 +69,6 @@ function Updates({ refresh }: { refresh: () => void }) {
     {job?.time && <p>Last action {new Date(job.time*1000).toLocaleString()}
       {job.last_core_sequence != null && <> · Core sequence {job.last_core_sequence} · OS sequence {job.last_os_sequence || "—"}</>}
     </p>}
-    {job?.interfaces && <details><summary>Network interfaces ({job.interfaces.length})</summary>
-      {job.interfaces.map(n => <p key={n.name}><b>{n.name}</b> · {n.role} · {n.up ? "Up" : "Down"} · {n.addresses.join(", ") || "No IPv4 address"}</p>)}
-    </details>}
     <div className="zt-tools">
       <button disabled={busy || queued} onClick={() => run("backup")}>Create encrypted backup</button>
       {fresh && <>

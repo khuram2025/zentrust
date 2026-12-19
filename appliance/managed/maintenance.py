@@ -178,30 +178,7 @@ def perform(req, s, tmp):
         save(s, "ready", "Backup verified. Save a copy outside the appliance.")
         return
     if action == "check":
-        service = op.read(op.ETC / "ha-address").split()
-        s["interfaces"] = [
-            {
-                "name": n["ifname"],
-                "up": "UP" in n["flags"],
-                "role": (
-                    "Standalone"
-                    if not service
-                    else "Service"
-                    if n["ifname"] == service[0]
-                    else "HA"
-                    if n["ifname"] == "ztha"
-                    else "Additional"
-                ),
-                "addresses": [
-                    a["local"] + "/" + str(a["prefixlen"])
-                    for a in n["addr_info"]
-                    if a["family"] == "inet"
-                ],
-            }
-            for n in json.loads(op.output("ip", "-j", "addr", "show"))
-            if n["ifname"] != "lo"
-        ]
-
+        s["interfaces"] = op.network_status()["interfaces"]
         s.update(
             core=offer("controller", tmp / "controller"), os=offer("os", tmp / "os")
         )

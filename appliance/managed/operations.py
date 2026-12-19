@@ -79,6 +79,61 @@ def replication():
         return {"role": "Unknown", "state": "unavailable"}
 
 
+def network_status():
+    service = read(ETC/"ha-address").split()
+    roles = {"ztha": "HA replication", "ztmgmt": "Management",
+             "ztwest": "Transit", "zteast": "Transit"}
+    if service:
+        roles[service[0]] = "Service"
+    enabled = (ETC/"routing.json").exists()
+    active = Path("/run/netns/zt-routing").exists()
+    result = {"configured": enabled, "active": active, "peers": [], "routes": [], "interfaces": []}
+    links = json.loads(output("ip", "-j", "addr", "show"))
+    if active:
+        links.extend(json.loads(output("ip", "-n", "zt-routing", "-j", "addr", "show")))
+    for row in links[:18]:
+        name = row["ifname"]
+        if name != "lo":
+            result["interfaces"].append({
+                "name": name,
+                "role": roles.get(name, "Additional" if service else "Standalone"),
+                "up": "LOWER_UP" in row["flags"],
+                "mtu": row["mtu"],
+                "addresses": [a["local"]+"/"+str(a["prefixlen"]) for a in row["addr_info"]
+                              if a["family"] == "inet"][:4],
+            })
+    result["interfaces"].sort(key=lambda n: n["name"])
+    if not enabled:
+        return result
+    ports = json.loads((ETC/"routing.json").read_bytes())["ports"]
+    def protocols(*args):
+        return output("birdc", "-s", "/run/zt-routing/control/bird.ctl", "show", *args)
+    states = protocols("protocols").splitlines() if active else []
+    neighbors = protocols("ospf", "neighbors").splitlines() if active and any(
+        v["mode"] == "ospf" for v in ports.values()) else []
+    for name, port in ports.items():
+        proto = port["mode"]
+        state = next((s.split()[-1] for s in states if s.split()[:1] == [name]), "Waiting")
+        if proto == "ospf":
+            state = "Full" if any(name in s.split() and "Full/" in s for s in neighbors) else "Waiting"
+        if proto != "static":
+            result["peers"].append({"interface": name, "address": port["peer"], "protocol": proto.upper(),
+                                    "state": state if active else "Inactive"})
+    if active:
+        rows = json.loads(output("ip", "-n", "zt-routing", "-j", "-4", "route", "show"))
+        for route in rows[:40]:
+            dev = route.get("dev")
+            if dev not in ports:
+                continue
+            port = ports[dev]
+            net = str(ipaddress.IPv4Network(route["dst"]))
+            source = "Connected" if route["protocol"] == "kernel" else (
+                "Static" if net in port["static"] else port["mode"].upper())
+            result["routes"].append({"prefix": net, "gateway": route.get("gateway", ""),
+                                     "interface": dev, "protocol": source})
+    return result
+
+
 def health():
     boot = next(Path("/sys/firmware/efi/efivars").glob("SecureBoot-*"), None)
     backup = latest()
@@ -119,7 +174,19 @@ def health():
             checks.pop("Backup within 26 hours")
         else:
             checks["Active role granted"] = Path("/run/zt-ha-active").is_file()
-    report = dict(schema=1, time=now, os=platform.freedesktop_os_release()["PRETTY_NAME"],
+    try:
+        net = network_status()
+        if net["configured"]:
+            writer = ha["role"] == "Primary" and Path("/run/zt-ha-active").exists()
+            checks["Routing follows HA role"] = net["active"] == writer
+            if writer:
+                checks["Routing adjacencies"] = all(
+                    peer["state"] in ("Full", "Established") for peer in net["peers"])
+            checks["Host forwarding disabled"] = read(Path("/proc/sys/net/ipv4/ip_forward")) == "0"
+    except (OSError, sp.CalledProcessError, ValueError, TypeError, KeyError, IndexError):
+        net = {"error": True}
+        checks["Network telemetry"] = False
+    report = dict(schema=1, network=net, time=now, os=platform.freedesktop_os_release()["PRETTY_NAME"],
                   ha=ha, tpm=tpm,
                   kernel=platform.release(), version=output("dpkg-query", "-W", "-f=${Version}", "zentrust-controller"),
                   release=read(STATE/"release", "base image"), channel=read(ETC/"channel", "offline"),

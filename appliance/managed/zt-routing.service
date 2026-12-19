@@ -1,0 +1,24 @@
+[Unit]
+Description=ZenTrust isolated IPv4 routing
+ConditionPathExists=/etc/zentrust/routing.json
+ConditionPathExists=/run/zt-ha-active
+After=zentrust-controller.service
+BindsTo=zentrust-controller.service
+PartOf=zentrust-controller.service
+StartLimitIntervalSec=120
+StartLimitBurst=3
+
+[Service]
+Type=simple
+Environment=PATH=/usr/sbin:/usr/bin:/sbin:/bin
+RuntimeDirectory=zt-routing
+ExecStart=/usr/bin/python3 -IB /usr/share/zentrust/appliance/managed/routing.py start
+ExecStopPost=/usr/bin/python3 -IB /usr/share/zentrust/appliance/managed/routing.py stop
+Restart=on-failure
+RestartSec=4
+TimeoutStopSec=35
+UMask=0027
+NoNewPrivileges=yes
+
+[Install]
+WantedBy=zentrust-controller.service

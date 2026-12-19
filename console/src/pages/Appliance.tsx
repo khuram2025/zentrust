@@ -3,8 +3,10 @@ import { api } from "../api";
 import { Err, Page, useLoad } from "../ui";
 import "./Appliance.css";
 import Maintenance from "./Maintenance";
+import Routing, { type NetworkReport } from "./Routing";
 
 interface Report {
+  network?: NetworkReport;
   ha?: { role: string; state?: string; lag?: number | null };
   tpm?: boolean;
   time: number;
@@ -51,6 +53,7 @@ export default function Appliance() {
         {r.ha.lag != null && <span>Replay lag {r.ha.lag.toLocaleString()} bytes</span>}
         <span>TPM {r.tpm ? "present" : "absent"}</span>
       </div>}
+      {r.network && <Routing net={r.network} primary={r.ha?.role === "Primary"} />}
       <Maintenance refresh={reload} />
       <h2>Security and availability <small>{checks.filter(([,ok]) => ok).length} of {checks.length} passed</small></h2>
       <table><thead><tr><th>Control</th><th>Last observation</th></tr></thead>
