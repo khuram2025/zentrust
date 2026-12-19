@@ -73,7 +73,29 @@ class Gates(unittest.TestCase):
         )
         self.assertEqual(policy["agent"], {})
         self.pointer.write_text(json.dumps(policy))
-        return set(policy["controller"][ch]["cohort"])
+        lane = "os" if req["product"] == "zentrust-os" else "controller"
+        return set(policy[lane][ch]["cohort"])
+
+    def test_os_approval_is_package_specific(self):
+        self.step("lab", 100)
+        old = json.loads(self.pointer.read_bytes())["controller"]
+        folder = self.root / "os" / "lab" / "1"
+        folder.mkdir(parents=True)
+        (folder / "package.deb").write_bytes(b"test")
+        record = json.loads(self.meta["lab"])
+        record.update(
+            product="zentrust-os", ubuntu="26.04", package="wget", standby_safe=False
+        )
+        blob = json.dumps(record).encode()
+        self.meta["lab"] = blob
+        (folder / "release.json").write_bytes(blob)
+        (folder / "release.sig").write_bytes(self.signer.sign(blob))
+        with self.assertRaises(ValueError):
+            self.step(
+                "lab", 100, product="zentrust-os", package="patch", ubuntu="26.04"
+            )
+        self.step("lab", 100, product="zentrust-os", package="wget", ubuntu="26.04")
+        self.assertEqual(json.loads(self.pointer.read_bytes())["controller"], old)
 
     def test_staged(self):
         self.step("lab", 100)

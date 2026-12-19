@@ -2,6 +2,7 @@ import { useEffect } from "react";
 import { api } from "../api";
 import { Err, Page, useLoad } from "../ui";
 import "./Appliance.css";
+import Maintenance from "./Maintenance";
 
 interface Report {
   ha?: { role: string; state?: string; lag?: number | null };
@@ -50,12 +51,13 @@ export default function Appliance() {
         {r.ha.lag != null && <span>Replay lag {r.ha.lag.toLocaleString()} bytes</span>}
         <span>TPM {r.tpm ? "present" : "absent"}</span>
       </div>}
+      <Maintenance refresh={reload} />
       <h2>Security and availability <small>{checks.filter(([,ok]) => ok).length} of {checks.length} passed</small></h2>
       <table><thead><tr><th>Control</th><th>Last observation</th></tr></thead>
         <tbody>{checks.map(([name,ok]) => <tr key={name}><td>{name}</td>
           <td><span className={ok ? "zt-pass" : "zt-review"}>{ok ? "Passed" : "Needs attention"}</span></td></tr>)}</tbody>
       </table>
-      <p>Package counts use the local Ubuntu cache. Run <code>zt update plan</code> on the appliance to inspect a staged ZenTrust release.</p>
+      <p>Ubuntu package counts include updates outside the approved Zentryc release channel.</p>
     </div>}
   </Page>;
 }

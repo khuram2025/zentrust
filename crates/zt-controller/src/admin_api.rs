@@ -257,6 +257,11 @@ pub fn router(app: Arc<App>) -> Router {
         .route("/me/devices", get(my_devices))
         .route("/overview", get(overview))
         .route("/v1/appliance", get(appliance))
+        .route(
+            "/v1/appliance/maintenance",
+            get(maintenance_state).post(maintenance),
+        )
+        .route("/v1/appliance/backup", get(maintenance_backup))
         .route("/devices", get(list_devices))
         .route(
             "/devices/{id}",
@@ -1380,6 +1385,147 @@ async fn revoke_setup_key(
 
 // A root-owned timer publishes a bounded, non-sensitive snapshot. The
 // controller has no sudo capability and cannot choose a command or path.
+fn maintenance_owner(s: &Session) -> ApiResult<()> {
+    s.require(Perm::Admins)?;
+    if s.token.is_some() || s.user.totp_secret.is_none() {
+        return Err(ApiError::forbidden("Use an owner session with MFA"));
+    }
+    Ok(())
+}
+
+async fn snapshot() -> ApiResult<serde_json::Value> {
+    let file = "/etc/zentrust/maintenance.json";
+    if !tokio::fs::metadata(file)
+        .await
+        .is_ok_and(|m| m.len() <= 65536)
+    {
+        return Ok(json!({"state":"idle"}));
+    }
+    let raw = tokio::fs::read(file)
+        .await
+        .map_err(|_| ApiError::conflict("Maintenance state unavailable"))?;
+    serde_json::from_slice(&raw).map_err(|_| ApiError::conflict("Invalid maintenance state"))
+}
+
+async fn maintenance_state(s: Session) -> ApiResult<Json<serde_json::Value>> {
+    maintenance_owner(&s)?;
+    Ok(Json(snapshot().await?))
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct Maintenance {
+    action: String,
+    #[serde(default)]
+    release: String,
+    #[serde(default)]
+    backup: String,
+}
+
+fn hash_string(value: &str) -> bool {
+    value.len() == 64 && value.bytes().all(|c| c.is_ascii_hexdigit())
+}
+
+async fn maintenance(
+    State(app): State<Arc<App>>,
+    s: Session,
+    Json(req): Json<Maintenance>,
+) -> ApiResult<StatusCode> {
+    maintenance_owner(&s)?;
+    match req.action.as_str() {
+        "check" | "backup" if req.release.is_empty() && req.backup.is_empty() => {}
+        "install-core" | "install-os" if hash_string(&req.release) && hash_string(&req.backup) => {}
+        _ => {
+            return Err(ApiError::new(
+                StatusCode::BAD_REQUEST,
+                "Invalid maintenance request",
+            ));
+        }
+    }
+    audit::record(
+        &app.db,
+        &s.actor(),
+        "appliance.request",
+        &req.action,
+        json!({"release":req.release}),
+    )
+    .await?;
+    send_maintenance(&req).await?;
+    Ok(StatusCode::ACCEPTED)
+}
+
+#[cfg(unix)]
+async fn send_maintenance(req: &Maintenance) -> ApiResult<()> {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let result = tokio::time::timeout(std::time::Duration::from_secs(8), async {
+        let mut conn = tokio::net::UnixStream::connect("/run/zt-maintenance.sock").await?;
+        let mut msg = serde_json::to_vec(req)?;
+        msg.push(b'\n');
+        conn.write_all(&msg).await?;
+        let mut response = [0u8; 3];
+        conn.read_exact(&mut response).await?;
+        Ok::<_, std::io::Error>(response)
+    })
+    .await;
+    match result {
+        Ok(Ok(bytes)) if &bytes == b"OK\n" => Ok(()),
+        _ => Err(ApiError::conflict(
+            "Maintenance busy or unavailable. Refresh and check the appliance service.",
+        )),
+    }
+}
+
+#[cfg(not(unix))]
+async fn send_maintenance(_: &Maintenance) -> ApiResult<()> {
+    Err(ApiError::conflict(
+        "Maintenance requires a managed appliance",
+    ))
+}
+
+async fn maintenance_backup(
+    State(app): State<Arc<App>>,
+    s: Session,
+) -> ApiResult<impl IntoResponse> {
+    maintenance_owner(&s)?;
+    let snap = snapshot().await?;
+    let hash = snap["backup"]
+        .as_str()
+        .filter(|h| hash_string(h))
+        .ok_or_else(ApiError::not_found)?;
+    let path = "/etc/zentrust/maintenance.ztbackup";
+    let meta = tokio::fs::symlink_metadata(path)
+        .await
+        .map_err(|_| ApiError::not_found())?;
+    if !meta.is_file() || meta.len() > 64 * 1024 * 1024 {
+        return Err(ApiError::conflict("Use the offline backup workflow"));
+    }
+    let data = tokio::fs::read(path)
+        .await
+        .map_err(|_| ApiError::not_found())?;
+    if zt_wire::update::hex(&auth::sha256(&data)) != hash {
+        return Err(ApiError::conflict("Create a fresh backup"));
+    }
+    audit::record(
+        &app.db,
+        &s.actor(),
+        "appliance.backup.download",
+        "controller",
+        json!({}),
+    )
+    .await?;
+    Ok((
+        [
+            (header::CONTENT_TYPE, "application/octet-stream"),
+            (
+                header::CONTENT_DISPOSITION,
+                "attachment; filename=\"ZenTrust.ztbackup\"",
+            ),
+            (header::CACHE_CONTROL, "private, no-store"),
+        ],
+        data,
+    ))
+}
+
 async fn appliance(s: Session) -> ApiResult<Json<serde_json::Value>> {
     s.require(Perm::View)?;
     let file = "/etc/zentrust/health.json";

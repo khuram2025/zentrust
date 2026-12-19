@@ -81,6 +81,9 @@ rustc --edition 2024 -O "$root/appliance/managed/zt.rs" -o "$c/usr/bin/zt"
 for unit in service timer; do
   install -D -m 0644 "$root/appliance/managed/zentrust-health.$unit" "$c/usr/lib/systemd/system/zentrust-health.$unit"
 done
+for unit in zt-maintenance.socket zt-maintenance@.service; do
+  install -D -m 0644 "$root/appliance/managed/$unit" "$c/usr/lib/systemd/system/$unit"
+done
 mkdir -p "$c/usr/share/zentrust"
 cp -r "$root/console/dist" "$c/usr/share/zentrust/console"
 find "$c/usr/share/zentrust/console" -type d -exec chmod 0755 {} + -o -type f -exec chmod 0644 {} +
@@ -148,6 +151,9 @@ NFT
     systemctl daemon-reload
     systemctl enable zentrust-controller.service >/dev/null
     systemctl enable --now zentrust-health.timer >/dev/null
+    if [ -f /etc/zentrust/connector.json ]; then
+      systemctl enable --now zt-maintenance.socket >/dev/null
+    fi
     # restart on upgrade; a fresh install starts once configured (install.sh)
     if systemctl is-active -q zentrust-controller.service; then
       systemctl restart zentrust-controller.service
@@ -160,6 +166,7 @@ cat >"$c/DEBIAN/prerm" <<'EOF'
 set -e
 if [ -d /run/systemd/system ] && [ "$1" = remove ]; then
   systemctl disable --now zentrust-controller.service >/dev/null || true
+  systemctl disable --now zt-maintenance.socket >/dev/null || true
   systemctl disable --now zentrust-health.timer >/dev/null || true
 fi
 EOF

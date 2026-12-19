@@ -255,7 +255,11 @@ class Directory(unittest.IsolatedAsyncioTestCase):
 
     async def test_agent_pause_does_not_stop_controller(self):
         policy = {}
-        for product, consumer in (("controller", "a"), ("agent", "member")):
+        for product, consumer in (
+            ("controller", "a"),
+            ("agent", "member"),
+            ("os", "a"),
+        ):
             folder = self.base / product / "lab" / "1"
             folder.mkdir(parents=True)
             (folder / "release.json").write_text("{}")
@@ -268,6 +272,11 @@ class Directory(unittest.IsolatedAsyncioTestCase):
                 }
             }
         (self.base / "rollout.json").write_text(json.dumps(policy))
+        os_path = "/feed/os/lab/release.json"
+        await self.call("member", os_path, expected=403)
+        await self.call("a", os_path)
+        await self.call("portal", "/control", {"action": "pause", "product": "os"})
+        await self.call("a", os_path, expected=404)
         route = "/feed/agent/lab/release.json"
         await self.call("member", route)
         await self.call(

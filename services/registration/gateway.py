@@ -346,7 +346,7 @@ class Gateway:
             not isinstance(doc, dict)
             or set(doc) - {"action", "product"}
             or doc.get("action") not in ("pause", "resume")
-            or doc.get("product", "controller") not in ("controller", "agent")
+            or doc.get("product", "controller") not in ("controller", "agent", "os")
         ):
             raise web.HTTPBadRequest()
         product = doc.get("product", "controller")
@@ -361,7 +361,7 @@ class Gateway:
     async def feed(self, req):
         target = req.match_info["product"]
         who = await self.authenticate(
-            req, "controllers" if target == "controller" else "members"
+            req, "controllers" if target in ("controller", "os") else "members"
         )
         channel = req.match_info["channel"]
         name = req.match_info["name"]
@@ -379,7 +379,9 @@ class Gateway:
         if name not in (
             "release.json",
             "release.sig",
-            {"agent": "agent.msi", "controller": "controller.deb"}[target],
+            {"agent": "agent.msi", "controller": "controller.deb", "os": "package.deb"}[
+                target
+            ],
         ):
             raise web.HTTPNotFound()
         f = self.releases / target / channel / rule["version"] / name
@@ -417,6 +419,10 @@ class Gateway:
             {
                 "release": release,
                 "held": self.held(),
+                "os_held": self.held("os"),
+                "os": json.loads((self.releases / "rollout.json").read_bytes())
+                .get("os", {})
+                .get("lab", {}),
                 "agent_held": self.held("agent"),
                 "agent": json.loads((self.releases / "rollout.json").read_bytes())
                 .get("agent", {})
@@ -446,7 +452,7 @@ class Gateway:
                 web.get("/ready", self.ready, allow_head=False),
                 web.get("/session", self.session, allow_head=False),
                 web.get(
-                    "/feed/{product:controller|agent}/{channel:lab|pilot|stable}/{name}",
+                    "/feed/{product:controller|agent|os}/{channel:lab|pilot|stable}/{name}",
                     self.feed,
                     allow_head=False,
                 ),

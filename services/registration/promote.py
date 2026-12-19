@@ -1,4 +1,4 @@
-"""Build a controller cohort pointer for a protected, immutable release directory.
+"""Build an appliance cohort pointer for a protected, immutable release directory.
 
 An operator supplies separately trusted public keys. The release signer signs the
 metadata and a second approver signs the exact promotion request. Deployment is
@@ -35,7 +35,7 @@ def promote(root, request, approval, release_key, approval_key, now):
         channel in STAGES and re.fullmatch("[A-Za-z0-9][0-9A-Za-z._+~-]{0,63}", version)
     )
     require(
-        decision["product"] == "zentrust-controller"
+        decision["product"] in ("zentrust-controller", "zentrust-os")
         and now - 3600 <= decision["time"] <= now
     )
     require(
@@ -44,9 +44,12 @@ def promote(root, request, approval, release_key, approval_key, now):
         and decision["recovered"] is True
         and 0 <= decision["failure_rate"] <= 0.01
     )
-    folder = root / "controller" / channel / version
+    system = decision["product"] == "zentrust-os"
+    target = "os" if system else "controller"
+    payload = "package.deb" if system else "controller.deb"
+    folder = root / target / channel / version
     require(folder.resolve().is_relative_to(root.resolve()) and not folder.is_symlink())
-    for name in ("release.json", "release.sig", "controller.deb"):
+    for name in ("release.json", "release.sig", payload):
         require((folder / name).is_file() and not (folder / name).is_symlink())
     metadata = (folder / "release.json").read_bytes()
     release_key.verify((folder / "release.sig").read_bytes(), metadata)
@@ -65,13 +68,21 @@ def promote(root, request, approval, release_key, approval_key, now):
         and type(record["sequence"]) is int
         and record["sequence"] > 0
     )
-    with (folder / "controller.deb").open("rb") as f:
+    if system:
+        require(
+            record["package"] in ("wget", "patch", "xxd")
+            and record["package"] == decision["package"]
+            and record["ubuntu"] == decision["ubuntu"] == "26.04"
+            and record["arch"] == "amd64"
+            and record.get("standby_safe") is False
+        )
+    with (folder / payload).open("rb") as f:
         require(hashlib.file_digest(f, "sha256").hexdigest() == record["sha256"])
     pointer = root / "rollout.json"
     existing = pointer.read_bytes() if pointer.exists() else b"{}"
     require(hashlib.sha256(existing).hexdigest() == decision["previous_sha256"])
     policy = json.loads(existing)
-    lanes = policy.setdefault("controller", {})
+    lanes = policy.setdefault(target, {})
     stage = decision["percent"]
     stages = STAGES[channel]
     require(type(stage) is int and stage in stages)

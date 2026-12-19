@@ -29,6 +29,18 @@ promote.py validates the signed metadata, payload digest, separate approver sign
 
 The read-only timer verifies metadata with jitter. Operators run zt update fetch and plan before applying. Check the installed package cache and a fresh verified off-host backup. Apply on a fenced, streaming standby. Verify replication, switch with external fencing, confirm agent health and update the former writer only after it rejoins. For same-schema recovery roll back on a fenced standby and preserve the consumed sequence. A migration requires supervised recovery.
 
+## Appliance console and Ubuntu releases
+
+An enrolled appliance with a configured connector, pinned release public key and installed package cache enables the maintenance socket on upgrade. On a newly enrolled installation, enable zt-maintenance.socket after provisioning the connector. The console requires an interactive owner session with MFA. The service accepts only check, backup, install-core and install-os. The worker uses the same maintenance lock as the CLI.
+
+Use the offline Debian signer for both tracks. For the OS track, add --ubuntu 26.04 and --ubuntu-sha256 with the digest from the authenticated Ubuntu package index. Supply an independent increasing OS sequence, the current schema, a fresh destination, a private Ed25519 key file and a matching channel. Sign only the unmodified amd64 Ubuntu package. Keep the index digest independent of the payload. The allowlist is wget, patch and xxd. Keep the normal Ubuntu security timer enabled.
+
+Publish the three files package.deb, release.json and release.sig to an immutable os/channel/version directory in the intended tenant. The OS track offers one package at a time. Use product zentrust-os in the signed promotion decision and include the exact package name and ubuntu version string. Use a distinct approval key. Run promote.py against the current pointer and deploy its output atomically after verifying the previous pointer still matches. A channel change requires signing the appropriate channel metadata. Use a fresh OS sequence for each new release. Include product os in the lab pause/resume request. Recheck both OS and controller availability after changing holds.
+
+On a standalone appliance, check the release in Appliance, download a freshly verified encrypted backup, select the saved copy in the browser and confirm the version. The worker rechecks the offer and payload on installation. It requires the Ubuntu package to match the local authenticated APT index after refresh and rejects additional package changes. Recheck service health and package status. A reboot or a failed OS installation requires supervised recovery. Keep a separate system recovery point.
+
+On HA, the console only stages a standby-safe core release. An external coordinator must verify the expiring request in /var/lib/zt-maintenance/rolling.json against the current authority, active staged payload, release channel, unexpired rollout and the independently saved backup. Expiry is at most 30 minutes. Use the fenced rolling procedure above, then check again in the UI. Ubuntu installs on the live writer are blocked. Keep hypervisor credentials and power controls outside the appliance.
+
 ## Tests
 
 Install requirements-test.txt into a disposable Python 3.12 environment. From the root run python -m unittest discover -s services/registration -v. All tests use synthetic keys, temporary state and loopback sockets. Passing them cannot establish public reachability, production capacity, Windows installer trust or geographic redundancy.

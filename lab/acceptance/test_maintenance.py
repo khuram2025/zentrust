@@ -1,0 +1,123 @@
+"""Exercise the appliance's signed OS track without invoking a package manager."""
+
+import importlib.util
+import json
+import sys
+import time
+import unittest
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from types import SimpleNamespace
+from unittest.mock import patch
+
+source = Path(__file__).resolve().parents[2] / "appliance/managed/maintenance.py"
+spec = importlib.util.spec_from_file_location("maintenance", source)
+jobs = importlib.util.module_from_spec(spec)
+with (
+    patch.object(sys, "path", sys.path.copy()),
+    patch.dict(
+        sys.modules, {name: SimpleNamespace() for name in ("fcntl", "pwd", "grp")}
+    ),
+):
+    spec.loader.exec_module(jobs)
+
+
+class MaintenanceTests(unittest.TestCase):
+    def setUp(self):
+        root = self.enterContext(TemporaryDirectory())
+        self.root = Path(root)
+        self.meta = {
+            "version": "2.1",
+            "channel": "lab",
+            "product": "zentrust-os",
+            "sequence": 3,
+            "arch": "amd64",
+            "expires": int(time.time()) + 600,
+            "sha256": "a" * 64,
+            "ubuntu": "26.04",
+            "package": "wget",
+        }
+        self.enterContext(patch.multiple(jobs.op, STATE=self.root, ETC=self.root))
+        self.enterContext(patch.object(jobs.op, "output", return_value="amd64"))
+        self.valid = self.enterContext(patch.object(jobs.op, "ok", return_value=True))
+        self.enterContext(patch.object(jobs, "installed", return_value="1"))
+        self.enterContext(patch.object(jobs, "receive", side_effect=self.receive))
+        self.enterContext(
+            patch.object(
+                jobs.platform,
+                "freedesktop_os_release",
+                return_value={"ID": "ubuntu", "VERSION_ID": "26.04"},
+            )
+        )
+        (self.root / "channel").write_text("lab")
+        (self.root / "sequence").write_text("10")
+
+    def receive(self, product, name, folder, limit):
+        self.assertEqual(product, "os")
+        if name == "release.json":
+            (folder / name).write_text(json.dumps(self.meta))
+        else:
+            (folder / name).write_bytes(b"fixture")
+
+    def test_independent_os_sequence(self):
+        offer = jobs.offer("os", self.root / "first")
+        self.assertTrue(offer["available"])
+        (self.root / "os-sequence").write_text("3")
+        with self.assertRaisesRegex(SystemExit, "replay"):
+            jobs.offer("os", self.root / "second")
+
+    def test_invalid_target(self):
+        for i, (key, value) in enumerate(
+            [
+                ("ubuntu", "24.04"),
+                ("arch", "arm64"),
+                ("package", "unknown"),
+                ("channel", "stable"),
+                ("version", "--option"),
+                ("product", "zentrust-controller"),
+                ("expires", 0),
+                ("sha256", "invalid"),
+                ("sequence", True),
+            ]
+        ):
+            with (
+                self.subTest(key=key),
+                patch.dict(self.meta, {key: value}),
+                self.assertRaises(SystemExit),
+            ):
+                jobs.offer("os", self.root / str(i))
+
+    def test_bad_signature(self):
+        self.valid.return_value = False
+        with self.assertRaisesRegex(SystemExit, "Signature"):
+            jobs.offer("os", self.root / "bad")
+
+    def test_modified_payload_is_rejected_before_apt(self):
+        with (
+            patch.object(jobs.op, "run") as run,
+            self.assertRaisesRegex(SystemExit, "payload"),
+        ):
+            jobs.system_update(self.meta, self.root)
+        run.assert_not_called()
+
+    def test_no_live_ha_os_install(self):
+        with (
+            patch.object(jobs.op, "replication", return_value={"role": "Primary"}),
+            patch.object(jobs.op, "backup", return_value=source),
+            patch.object(jobs.op, "digest", return_value="b" * 64),
+            patch.object(jobs.time, "time", return_value=source.stat().st_mtime + 1),
+            patch.object(jobs, "offer", return_value=dict(self.meta, available=True)),
+            patch.object(jobs, "system_update") as install,
+        ):
+            req = {
+                "action": "install-os",
+                "release": self.meta["sha256"],
+                "backup": "b" * 64,
+            }
+            with self.assertRaisesRegex(SystemExit, "HA needs"):
+                jobs.perform(
+                    req,
+                    {"os": dict(self.meta, available=True), "backup": "b" * 64},
+                    self.root,
+                )
+            install.assert_not_called()

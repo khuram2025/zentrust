@@ -1,0 +1,15 @@
+[Unit]
+Description=ZenTrust owner maintenance requests
+ConditionPathExists=/etc/zentrust/connector.json
+
+[Socket]
+ListenStream=/run/zt-maintenance.sock
+SocketMode=0660
+SocketUser=root
+SocketGroup=zentrust
+Accept=yes
+MaxConnections=2
+RemoveOnStop=yes
+
+[Install]
+WantedBy=sockets.target
