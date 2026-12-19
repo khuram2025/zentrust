@@ -1,4 +1,4 @@
-"""Single-tenant registration gateway. Use only behind an HTTPS reverse proxy."""
+"""Isolated tenant registration gateways behind one HTTPS reverse proxy."""
 
 import asyncio
 import hashlib
@@ -24,8 +24,9 @@ from invitation import binding, verify
 
 
 class Gateway:
-    def __init__(self, config, state, releases):
+    def __init__(self, config, state, releases, prefix=""):
         self.config = config
+        self.prefix = prefix
         self.releases = releases
         self.db = sqlite3.connect(state)
         self.db.executescript("""
@@ -111,7 +112,7 @@ class Gateway:
                 stamp,
                 nonce,
                 req.method,
-                req.path,
+                req.path.removeprefix(self.prefix),
                 hashlib.sha256(body).hexdigest(),
             )
         ).encode()
@@ -332,24 +333,30 @@ class Gateway:
         )
         self.db.close()
 
-    def held(self):
+    def held(self, product="controller"):
         row = self.db.execute(
-            "SELECT paused FROM holds WHERE target='controller/lab'"
+            "SELECT paused FROM holds WHERE target=?", (product + "/lab",)
         ).fetchone()
         return bool(row and row[0])
 
     async def control(self, req):
         who = await self.authenticate(req, "portal")
         doc = await req.json()
-        if doc not in ({"action": "pause"}, {"action": "resume"}):
+        if (
+            not isinstance(doc, dict)
+            or set(doc) - {"action", "product"}
+            or doc.get("action") not in ("pause", "resume")
+            or doc.get("product", "controller") not in ("controller", "agent")
+        ):
             raise web.HTTPBadRequest()
+        product = doc.get("product", "controller")
         with self.db:
             self.db.execute(
-                "INSERT OR REPLACE INTO holds VALUES('controller/lab',?)",
-                (int(doc["action"] == "pause"),),
+                "INSERT OR REPLACE INTO holds VALUES(?,?)",
+                (product + "/lab", int(doc["action"] == "pause")),
             )
-        self.event(who, doc["action"])
-        return web.json_response({"held": self.held()})
+        self.event(who, product + "-" + doc["action"])
+        return web.json_response({"held": self.held(product)})
 
     async def feed(self, req):
         target = req.match_info["product"]
@@ -361,7 +368,7 @@ class Gateway:
         policy = json.loads((self.releases / "rollout.json").read_bytes())
         rule = policy.get(target, {}).get(channel, {})
         if (
-            (target == "controller" and channel == "lab" and self.held())
+            (channel == "lab" and self.held(target))
             or rule.get("paused", True)
             or who not in rule.get("cohort", [])
             or not re.fullmatch("[a-zA-Z0-9._+~-]{1,64}", rule.get("version", ""))
@@ -410,6 +417,10 @@ class Gateway:
             {
                 "release": release,
                 "held": self.held(),
+                "agent_held": self.held("agent"),
+                "agent": json.loads((self.releases / "rollout.json").read_bytes())
+                .get("agent", {})
+                .get("lab", {}),
                 "lease": row,
                 "owner": self.config["active"],
                 "epoch": self.config["epoch"],
@@ -447,17 +458,53 @@ class Gateway:
         return app
 
 
+def fleet(config, state_dir, releases):
+    """Each registered tenant has its own authority, identity keys, feed and socket pool."""
+    tenants = config.get("tenants", {})
+    seen = set()
+    networks = set()
+    for name, cfg in [("", config), *tenants.items()]:
+        if name in tenants and not re.fullmatch("[a-z0-9][a-z0-9-]{1,39}", name):
+            raise ValueError("Invalid tenant slug")
+        if cfg["network"] in networks or not cfg.get("require_activation", True):
+            raise ValueError("Expected unique, activation-protected networks")
+        networks.add(cfg["network"])
+        keys = {bytes.fromhex(cfg["issuer"])}
+        for group in ("controllers", "members", "witness", "operators", "portal"):
+            for subject, value in cfg[group].items():
+                key = bytes.fromhex(value)
+                if group == "portal" and cfg["operators"].get(subject) == value:
+                    continue
+                if len(key) != 32 or key in keys:
+                    raise ValueError("Invalid or reused identity key")
+                keys.add(key)
+        if keys & seen:
+            raise ValueError("Identity keys cannot be shared across tenants")
+        seen.update(keys)
+    primary = Gateway(config, state_dir / "state.db", releases).app()
+    for slug, cfg in tenants.items():
+        prefix = "/tenants/" + slug
+        child = Gateway(
+            cfg,
+            state_dir / ("tenant-" + slug + ".db"),
+            releases / "tenants" / slug,
+            prefix,
+        )
+        primary.add_subapp(prefix, child.app())
+    return primary
+
+
 if __name__ == "__main__":
     config = json.loads(
         (Path(os.environ["CREDENTIALS_DIRECTORY"]) / "gateway.json").read_bytes()
     )
-    service = Gateway(
+    application = fleet(
         config,
-        Path(os.environ["STATE_DIRECTORY"]) / "state.db",
+        Path(os.environ["STATE_DIRECTORY"]),
         Path("/opt/zentrust-gateway/releases"),
     )
     web.run_app(
-        service.app(),
+        application,
         path="/run/zentrust-gateway/gateway.sock",
         access_log=None,
         handler_cancellation=True,

@@ -1,10 +1,12 @@
 [Unit]
 Description=Check authenticated ZenTrust release metadata
 After=network-online.target zt-connector.service
-ConditionPathExists=/run/zt-ha-active
+ConditionPathExists=|/run/zt-ha-active
+ConditionPathExists=|/etc/zentrust/standalone
 ConditionPathExists=/etc/zentrust/connector.json
 [Service]
 Type=oneshot
+ExecCondition=/bin/sh -c 'test -f /run/zt-ha-active || test ! -f /etc/zentrust/ha-address'
 ExecStart=/usr/bin/python3 -IB /usr/local/lib/zentrust-edge/check_feed.py
 LoadCredential=connector.json:/etc/zentrust/connector.json
 LoadCredential=release.pub:/etc/zentrust/release.pub

@@ -2,7 +2,8 @@
 Description=ZenTrust outbound agent registration
 After=network-online.target zentrust-controller.service
 PartOf=zentrust-controller.service
-ConditionPathExists=/run/zt-ha-active
+ConditionPathExists=|/run/zt-ha-active
+ConditionPathExists=|/etc/zentrust/standalone
 ConditionPathExists=/etc/zentrust/connector.json
 [Service]
 Type=simple

@@ -12,7 +12,7 @@ from pathlib import Path
 from aiohttp.test_utils import TestClient, TestServer
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 from cryptography.hazmat.primitives.serialization import Encoding, PublicFormat
-from gateway import Gateway
+from gateway import Gateway, fleet
 from invitation import issue
 from witness import handover
 
@@ -96,6 +96,74 @@ class Directory(unittest.IsolatedAsyncioTestCase):
                 hmac.digest(self.keys[who], msg, "sha256").hex(),
             )
         return body
+
+    async def test_multi_tenant(self):
+        import copy
+
+        parent = copy.deepcopy(self.cfg)
+        primary = Ed25519PrivateKey.generate()
+        other = Ed25519PrivateKey.generate()
+        parent.update(
+            require_activation=True,
+            issuer=primary.public_key().public_bytes_raw().hex(),
+        )
+        secondary = copy.deepcopy(parent)
+        secondary.update(
+            network=secrets.token_hex(8),
+            issuer=other.public_key().public_bytes_raw().hex(),
+        )
+        parent["tenants"] = {"second": secondary}
+        with self.assertRaises(ValueError):
+            fleet(parent, self.base, self.base)
+        for group in ("members", "controllers", "witness", "portal", "operators"):
+            secondary[group] = {k: secrets.token_hex(32) for k in secondary[group]}
+        private = Ed25519PrivateKey.generate()
+        secondary["controllers"]["a"] = private.public_key().public_bytes_raw().hex()
+        root = self.base / "tenants" / "second"
+        root.mkdir(parents=True)
+        for folder in (root, self.base):
+            (folder / "rollout.json").write_text("{}")
+        await self.c.close()
+        self.c = TestClient(TestServer(fleet(parent, self.base, self.base)))
+        await self.c.start_server()
+        self.addAsyncCleanup(self.c.close)
+        await self.call("a", "/activate", issue(parent, "controllers", "a", primary))
+        await self.call("a", "/lease", self.record)
+        await self.call("portal", "/control", {"action": "pause"})
+        old = self.nodes["a"]
+        other_member = bytes.fromhex(secondary["members"]["member"])
+
+        async def tenant(who, path, obj, code):
+            data = json.dumps(obj).encode() if obj else b""
+            res = await self.c.request(
+                "POST" if obj else "GET",
+                "/tenants/second" + path,
+                data=data,
+                headers=self.headers(who, path, data),
+            )
+            await res.read()
+            self.assertEqual(res.status, code)
+            return await res.json() if code == 200 else None
+
+        await tenant("a", "/authority", None, 403)
+        await tenant("operator", "/status", None, 403)
+        self.nodes["a"] = private
+        await tenant("a", "/activate", issue(parent, "controllers", "a", primary), 403)
+        await tenant("a", "/activate", issue(secondary, "controllers", "a", other), 200)
+        await tenant("a", "/lease", self.record, 403)
+        await tenant(
+            "a", "/lease", dict(self.record, network=secondary["network"]), 200
+        )
+        await self.call("a", "/authority", expected=403)
+        self.nodes["a"] = old
+        self.keys["member"] = other_member
+        await tenant(
+            "member", "/activate", issue(secondary, "members", "member", other), 200
+        )
+        await self.call("member", "/resolve", {"network": self.network}, 403)
+        self.keys["operator"] = bytes.fromhex(secondary["operators"]["operator"])
+        self.assertFalse((await tenant("operator", "/status", None, 200))["held"])
+        self.assertTrue(self.base.joinpath("tenant-second.db").exists())
 
     async def test_activation(self):
         from unittest.mock import patch
@@ -184,6 +252,32 @@ class Directory(unittest.IsolatedAsyncioTestCase):
                     payload = secrets.token_bytes(32768)
                     await sender.send_bytes(payload)
                     self.assertEqual(await receiver.receive_bytes(timeout=2), payload)
+
+    async def test_agent_pause_does_not_stop_controller(self):
+        policy = {}
+        for product, consumer in (("controller", "a"), ("agent", "member")):
+            folder = self.base / product / "lab" / "1"
+            folder.mkdir(parents=True)
+            (folder / "release.json").write_text("{}")
+            policy[product] = {
+                "lab": {
+                    "version": "1",
+                    "paused": False,
+                    "until": time.time() + 3600,
+                    "cohort": [consumer],
+                }
+            }
+        (self.base / "rollout.json").write_text(json.dumps(policy))
+        route = "/feed/agent/lab/release.json"
+        await self.call("member", route)
+        await self.call(
+            "portal", "/control", {"action": "pause", "product": "other"}, 400
+        )
+        await self.call("portal", "/control", {"action": "pause", "product": "agent"})
+        await self.call("member", route, expected=404)
+        await self.call("a", "/feed/controller/lab/release.json")
+        await self.call("portal", "/control", {"action": "resume", "product": "agent"})
+        await self.call("member", route)
 
     async def test_cohorts_and_emergency_pause(self):
         path = "/feed/controller/lab/release.json"

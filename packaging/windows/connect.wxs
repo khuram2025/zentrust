@@ -1,0 +1,38 @@
+<Wix xmlns="http://wixtoolset.org/schemas/v4/wxs" xmlns:ui="http://wixtoolset.org/schemas/v4/wxs/ui">
+  <Package Name="ZenTrust Connect" Manufacturer="ZenTrust" Version="$(var.Version)" UpgradeCode="911e4995-8f43-47e0-aade-3591842941b3" Scope="perMachine" Compressed="yes">
+    <MajorUpgrade DowngradeErrorMessage="A newer ZenTrust Connect release is installed." Schedule="afterInstallInitialize" />
+    <MediaTemplate EmbedCab="yes" />
+    <Icon Id="Connect.ico" SourceFile="$(var.BinDir)\ZenTrust.ico" />
+    <Property Id="ARPPRODUCTICON" Value="Connect.ico" />
+    <Property Id="ARPCOMMENTS" Value="Managed device access, agent and secure controller discovery." />
+    <ui:WixUI Id="WixUI_Minimal" />
+    <WixVariable Id="WixUILicenseRtf" Value="$(var.BinDir)\notice.rtf" />
+    <WixVariable Id="WixUIBannerBmp" Value="$(var.BinDir)\Banner.bmp" />
+    <WixVariable Id="WixUIDialogBmp" Value="$(var.BinDir)\Dialog.bmp" />
+    <Property Id="WIXUI_EXITDIALOGOPTIONALTEXT" Value="Open ZenTrust Connect to check your network and updates. A managed device profile is required." />
+    <StandardDirectory Id="ProgramFiles64Folder">
+      <Directory Id="APP" Name="ZenTrust Connect">
+        <Component Id="Service" Bitness="always64">
+          <File Source="$(var.BinDir)\ConnectService.exe" KeyPath="yes" />
+          <ServiceInstall Name="ZenTrustConnect" DisplayName="ZenTrust Connect" Description="Connects this device to its managed network and reports device health." Type="ownProcess" Start="auto" ErrorControl="normal" Account="LocalSystem" />
+          <ServiceControl Id="Manage" Name="ZenTrustConnect" Start="install" Stop="both" Remove="uninstall" Wait="yes" />
+        </Component>
+        <Component Id="Client" Bitness="always64">
+          <File Source="$(var.BinDir)\ZenTrustConnect.exe" KeyPath="yes">
+            <Shortcut Id="Menu" Directory="ProgramMenuFolder" Name="ZenTrust Connect" Advertise="yes" Icon="Connect.ico" WorkingDirectory="APP" />
+          </File>
+        </Component>
+        <Component Id="Agent" Bitness="always64"><File Source="$(var.BinDir)\zt-node.exe" KeyPath="yes" /></Component>
+        <Component Id="Link" Bitness="always64"><File Source="$(var.BinDir)\ZenTrust.AgentLink.exe" KeyPath="yes" /></Component>
+        <Component Id="Driver" Bitness="always64"><File Source="$(var.BinDir)\wintun.dll" KeyPath="yes" /></Component>
+        <Component Id="Signer" Bitness="always64"><File Source="$(var.BinDir)\release.cer" KeyPath="yes" /></Component>
+        <Component Id="Notice" Bitness="always64"><File Source="$(var.BinDir)\Wintun-LICENSE.txt" KeyPath="yes" /></Component>
+      </Directory>
+    </StandardDirectory>
+    <StandardDirectory Id="ProgramMenuFolder" />
+    <Feature Id="Main" Title="ZenTrust Connect">
+      <ComponentRef Id="Service"/><ComponentRef Id="Client"/><ComponentRef Id="Agent"/>
+      <ComponentRef Id="Link"/><ComponentRef Id="Driver"/><ComponentRef Id="Signer"/><ComponentRef Id="Notice"/>
+    </Feature>
+  </Package>
+</Wix>

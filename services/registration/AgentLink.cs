@@ -12,7 +12,7 @@ using System.Threading.Tasks;
 using System.Web.Script.Serialization;
 
 class AgentLink {
-    static readonly string dir = AppDomain.CurrentDomain.BaseDirectory;
+    static readonly string dir = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.CommonApplicationData),"ZenTrustConnect","Gateway");
     static readonly Encoding utf = new UTF8Encoding(false);
     static readonly SemaphoreSlim slots = new SemaphoreSlim(8,8);
     static byte[] key;

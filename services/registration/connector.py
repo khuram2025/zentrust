@@ -151,7 +151,11 @@ async def serve(cfg):
     last = 0
     try:
         while True:
-            if not Path("/run/zt-ha-active").is_file():
+            standalone = (
+                cfg.get("standalone") is True
+                and not Path("/etc/zentrust/ha-address").exists()
+            )
+            if not standalone and not Path("/run/zt-ha-active").is_file():
                 raise RuntimeError("active-role marker missing")
             try:
                 _, test = await asyncio.wait_for(

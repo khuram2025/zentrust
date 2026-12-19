@@ -30,7 +30,7 @@ function WindowsDownload() {
     <div className="agent-download">
       <div className="small">
         <div>Windows x64 · MSI {data.version} · {(data.size / 1048576).toFixed(1)} MiB</div>
-        {data.lab_only && <strong>Unsigned · Lab use only</strong>}
+        {data.lab_only && <strong>Private lab release · Managed enrollment required</strong>}
       </div>
       <a className="button" href="/api/downloads/windows-x64.msi" download
         title={"SHA-256 " + data.sha256}>

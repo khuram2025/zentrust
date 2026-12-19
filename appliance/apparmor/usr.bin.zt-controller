@@ -28,6 +28,9 @@ profile zt-controller /usr/bin/zt-controller flags=(enforce, attach_disconnected
   /etc/zentrust/** r,
   owner /var/lib/zentrust/ rw,
   owner /var/lib/zentrust/** rwk,
+  # Installer payloads are provisioned by root, never written by the service.
+  /var/lib/zentrust/installers/windows-x64.json r,
+  /var/lib/zentrust/installers/windows-x64.msi r,
 
   # encrypted backups (zentrust-backup.service, and restore from them);
   # the backup passphrase arrives as a systemd credential
