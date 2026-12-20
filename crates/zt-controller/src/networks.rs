@@ -22,6 +22,7 @@ use uuid::Uuid;
 pub fn routes() -> Router<Arc<App>> {
     Router::new()
         .route("/networks", get(list).post(create))
+        .route("/networks/suggest-pool", get(crate::fabric::suggest))
         .route("/networks/{id}", get(detail).put(update).delete(remove))
         .route(
             "/networks/{id}/members/{device}",
@@ -44,10 +45,13 @@ struct Network {
     name: String,
     description: String,
     created_at: i64,
+    pool: String,
 }
 #[derive(Deserialize)]
 struct Input {
     name: String,
+    #[serde(default)]
+    pool: Option<String>,
     #[serde(default)]
     description: String,
 }
@@ -69,7 +73,7 @@ async fn list(State(app): State<Arc<App>>, s: Session) -> ApiResult<Json<Vec<Net
     s.require(Perm::View)?;
     Ok(Json(
         sqlx::query_as(
-            "SELECT id,name,description,created_at FROM mesh_networks ORDER BY lower(name),id",
+            "SELECT id,name,description,created_at,pool FROM mesh_networks ORDER BY lower(name),id",
         )
         .fetch_all(&app.db)
         .await?,
@@ -83,7 +87,7 @@ async fn detail(
 ) -> ApiResult<Json<Value>> {
     s.require(Perm::View)?;
     let net: Network =
-        sqlx::query_as("SELECT id,name,description,created_at FROM mesh_networks WHERE id=$1")
+        sqlx::query_as("SELECT id,name,description,created_at,pool FROM mesh_networks WHERE id=$1")
             .bind(&id)
             .fetch_optional(&app.db)
             .await?
@@ -98,21 +102,39 @@ async fn create(
     Json(input): Json<Input>,
 ) -> ApiResult<Json<Network>> {
     s.require(Perm::Groups)?;
-    Ok(Json(create_network(&app.db, &s.actor(), input).await?))
+    if input.pool.is_some() {
+        s.require(Perm::Rules)?;
+    }
+    Ok(Json(
+        create_network(&app.db, &s.actor(), input, Some(app.cfg.overlay_net)).await?,
+    ))
 }
 
-async fn create_network(db: &sqlx::PgPool, actor: &Actor, input: Input) -> ApiResult<Network> {
+async fn create_network(
+    db: &sqlx::PgPool,
+    actor: &Actor,
+    input: Input,
+    overlay: Option<zt_policy::Ipv4Net>,
+) -> ApiResult<Network> {
     input.validate()?;
     let id = format!("{:016x}", rand::random::<u64>());
     let mut tx = db.begin().await?;
-    let net=sqlx::query_as("INSERT INTO mesh_networks(id,name,description,created_at) VALUES($1,$2,$3,$4) RETURNING id,name,description,created_at")
-      .bind(&id).bind(input.name.trim()).bind(input.description.trim()).bind(now()).fetch_one(&mut *tx).await?;
+    let pool = input.pool.as_deref().map(str::trim).unwrap_or_default();
+    if input.pool.is_some() {
+        sqlx::query("LOCK TABLE mesh_networks IN SHARE ROW EXCLUSIVE MODE")
+            .execute(&mut *tx)
+            .await?;
+        let overlay = overlay.ok_or_else(|| ApiError::bad("Missing transport range"))?;
+        crate::fabric::check_pool(&mut tx, "", pool, overlay).await?;
+    }
+    let net = sqlx::query_as("INSERT INTO mesh_networks(id,name,description,created_at,pool) VALUES($1,$2,$3,$4,$5) RETURNING id,name,description,created_at,pool")
+        .bind(&id).bind(input.name.trim()).bind(input.description.trim()).bind(now()).bind(pool).fetch_one(&mut *tx).await?;
     audit::append(
         &mut tx,
         actor,
         "network.create",
         &id,
-        json!({"name":input.name}),
+        json!({"name":input.name,"pool":pool}),
     )
     .await?;
     tx.commit().await?;
@@ -234,10 +256,19 @@ async fn approve_member(db: &sqlx::PgPool, actor: &Actor, id: String, dev: Uuid)
 /// Local provisioning uses the same validation and audit trail as the console.
 pub async fn cli_create(url: &str, name: String, description: String) -> anyhow::Result<String> {
     let db = db::connect(url).await?;
-    create_network(&db, &Actor::System, Input { name, description })
-        .await
-        .map(|n| n.id)
-        .map_err(|e| anyhow::anyhow!(e.message))
+    create_network(
+        &db,
+        &Actor::System,
+        Input {
+            name,
+            description,
+            pool: None,
+        },
+        None,
+    )
+    .await
+    .map(|n| n.id)
+    .map_err(|e| anyhow::anyhow!(e.message))
 }
 
 pub async fn cli_approve(url: &str, network: String, device: Uuid) -> anyhow::Result<()> {

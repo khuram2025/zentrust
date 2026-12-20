@@ -11,7 +11,7 @@ type State={managed?:Managed;state:string;message?:string;directory?:{
 }};
 export default function FirstStart(){
  const {data:me}=useLoad(()=>api.get<Me>("/me"));
- if(me?.role!=="owner"||!me.mfa_ok||!me.totp_enabled)return null;
+ if(me?.role!=="owner"||(!me.mfa_ok&&(me.mfa_required||me.totp_enabled)))return null;
  return <Guide/>;
 }
 function Guide(){

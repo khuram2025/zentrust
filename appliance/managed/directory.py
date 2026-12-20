@@ -36,7 +36,7 @@ def contact(doc, package=False):
             json.dumps(doc).encode(),
             {
                 "Content-Type": "application/json",
-                "User-Agent": "ZenTrust-Appliance/0.0.37",
+                "User-Agent": "ZenTrust-Appliance/0.0.38",
             },
         )
         r = c.getresponse()

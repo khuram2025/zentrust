@@ -52,6 +52,60 @@ fn validate_pool(pool: &str, overlay: Ipv4Net) -> ApiResult<Ipv4Net> {
     Ok(net)
 }
 
+async fn reserved(tx: &mut Tx<'_>, id: &str) -> ApiResult<Vec<Ipv4Net>> {
+    let mut ranges: Vec<String> = sqlx::query_scalar(
+        "SELECT pool FROM mesh_networks WHERE id<>$1 AND pool<>'' UNION SELECT unnest(approved_routes) FROM devices",
+    ).bind(id).fetch_all(&mut **tx).await?;
+    if let Ok(local) = std::env::var("ZT_LOCAL_NETWORKS") {
+        ranges.extend(local.split(',').map(str::to_string));
+    }
+    Ok(ranges
+        .iter()
+        .filter_map(|r| r.parse::<Ipv4Net>().ok())
+        .filter(|r| r.prefix_len() > 0)
+        .collect())
+}
+
+pub(crate) async fn check_pool(
+    tx: &mut Tx<'_>,
+    id: &str,
+    pool: &str,
+    overlay: Ipv4Net,
+) -> ApiResult<()> {
+    let net = validate_pool(pool, overlay)?;
+    if reserved(tx, id)
+        .await?
+        .iter()
+        .any(|other| net.overlaps(other))
+    {
+        return Err(ApiError::conflict(
+            "Address range overlaps a local subnet, another network or an approved route",
+        ));
+    }
+    Ok(())
+}
+
+fn suggestion(excluded: &[Ipv4Net]) -> Option<String> {
+    for second in (0..=246).rev() {
+        for third in 0..=255 {
+            let text = format!("10.{second}.{third}.0/24");
+            let net = text.parse::<Ipv4Net>().ok()?;
+            if !excluded.iter().any(|other| net.overlaps(other)) {
+                return Some(text);
+            }
+        }
+    }
+    None
+}
+
+pub(crate) async fn suggest(State(app): State<Arc<App>>, s: Session) -> ApiResult<Json<Value>> {
+    s.require(Perm::Groups)?;
+    let mut tx = app.db.begin().await?;
+    let mut excluded = reserved(&mut tx, "").await?;
+    excluded.push(app.cfg.overlay_net);
+    Ok(Json(json!({"pool":suggestion(&excluded)})))
+}
+
 pub(crate) async fn allocate(tx: &mut Tx<'_>, id: &str) -> ApiResult<()> {
     let pool = lock(tx, id).await?;
     if pool.is_empty() {
@@ -106,17 +160,7 @@ pub(crate) async fn configure(
     let old = lock(&mut tx, &id).await?;
     let pool = input.pool.trim();
     if !pool.is_empty() {
-        let net = validate_pool(pool, app.cfg.overlay_net)?;
-        let reserved:Vec<String>=sqlx::query_scalar("SELECT pool FROM mesh_networks WHERE id<>$1 AND pool<>'' UNION SELECT unnest(approved_routes) FROM devices").bind(&id).fetch_all(&mut *tx).await?;
-        if reserved
-            .iter()
-            .filter_map(|r| r.parse::<Ipv4Net>().ok())
-            .any(|r| r.prefix_len() > 0 && net.overlaps(&r))
-        {
-            return Err(ApiError::conflict(
-                "Address range overlaps another network or an approved subnet",
-            ));
-        }
+        check_pool(&mut tx, &id, pool, app.cfg.overlay_net).await?;
     }
     if old != pool {
         sqlx::query("UPDATE mesh_members SET address=NULL WHERE network_id=$1")
@@ -358,6 +402,14 @@ pub(crate) fn views(snap: &db::Snapshot, inputs: &policy::Inputs) -> BTreeMap<Uu
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn suggestions_skip_entire_reserved_ranges() {
+        let excluded = [
+            "10.246.0.0/16".parse().unwrap(),
+            "10.245.0.128/25".parse().unwrap(),
+        ];
+        assert_eq!(suggestion(&excluded).as_deref(), Some("10.245.1.0/24"));
+    }
     #[test]
     fn pools_are_private_aligned_and_bounded() {
         let overlay = "100.64.0.0/16".parse().unwrap();

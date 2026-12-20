@@ -1387,8 +1387,9 @@ async fn revoke_setup_key(
 // controller has no sudo capability and cannot choose a command or path.
 fn maintenance_owner(s: &Session) -> ApiResult<()> {
     s.require(Perm::Admins)?;
-    if s.token.is_some() || s.user.totp_secret.is_none() {
-        return Err(ApiError::forbidden("Use an owner session with MFA"));
+    // Session extraction already enforces the console MFA policy and enrolled factors.
+    if s.token.is_some() {
+        return Err(ApiError::forbidden("Use an interactive owner session"));
     }
     Ok(())
 }

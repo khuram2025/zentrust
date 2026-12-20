@@ -636,6 +636,13 @@ paths:
       parameters: [{ $ref: "#/components/parameters/Id" }]
       responses:
         "204": { description: Reset }
+  /api/networks/suggest-pool:
+    get:
+      tags: [Networks]
+      summary: Suggest an available private IPv4 subnet for a new network
+      x-zentrust-permission: groups
+      responses:
+        "200": { description: Suggested pool or null if a manual subnet is needed }
   /api/networks:
     get:
       tags: [Networks]
@@ -656,6 +663,7 @@ paths:
               required: [name]
               properties:
                 name: { type: string, maxLength: 64 }
+                pool: { type: string, description: "Optional private /16 to /29 device subnet. Also requires rules permission." }
                 description: { type: string, maxLength: 512 }
       responses:
         "200": { description: Success }

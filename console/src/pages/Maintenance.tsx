@@ -21,8 +21,8 @@ export default function Maintenance({ refresh }: { refresh: () => void }) {
     <div className="zt-tools"><h2>Software updates</h2>
       <a href="https://zentryc.com/ota/zentrust/manual/" target="_blank" rel="noreferrer">Installation &amp; HA guide ↗</a>
     </div>
-    {me?.role === "owner" && me.mfa_ok && me.totp_enabled ?
-      <Updates refresh={refresh} /> : <p>Sign in as an owner with two-factor authentication to manage updates.</p>}
+    {me?.role === "owner" && (me.mfa_ok || (!me.mfa_required && !me.totp_enabled)) ?
+      <Updates refresh={refresh} /> : <p>Sign in as an owner to manage updates.</p>}
   </>;
 }
 

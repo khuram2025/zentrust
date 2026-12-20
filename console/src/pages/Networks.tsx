@@ -1,10 +1,10 @@
 import { Fabric, NetworkSettings, Routing, NetworkTabs } from "./NetworkSettings";
 import {useParams} from "./security";
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import { api, Device, Rule, when } from "../api";
 import { act, Badge, Err, Page, useLoad } from "../ui";
 
-type Network = { id: string; name: string; description: string; created_at: number };
+type Network = { id: string; name: string; description: string; pool: string; created_at: number };
 type Member = { device_id: string; requested_at: number; approved: boolean };
 type Permissions = { canKeys:boolean; canEdit: boolean; canRule: boolean };
 
@@ -13,9 +13,20 @@ export default function Networks(props: Permissions) {
   return id && /^[a-f0-9]{16}$/.test(id) ? <Detail id={id} {...props} /> : <List {...props} />;
 }
 
-function Editor({ network, cancel, saved }: {
-  network?: Network; cancel: () => void; saved: () => void;
+function Editor({ network, cancel, saved, canPool }: {
+  network?: Network; canPool?: boolean; cancel: () => void; saved: () => void;
 }) {
+  const [pool, setPool] = useState("");
+  const [suggested, setSuggested] = useState("");
+  const withPool = !network && canPool;
+  useEffect(() => {
+    if (!withPool) return;
+    let live = true;
+    api.get<{pool:string|null}>("/networks/suggest-pool").then(({pool}) => {
+      if (live && pool) {setSuggested(pool);setPool(v => v || pool);}
+    }).catch(() => {if (live) setError("Automatic suggestion unavailable. Enter a private subnet.");});
+    return () => {live = false;};
+  }, [withPool]);
   const [name, setName] = useState(network?.name ?? "");
   const [description, setDescription] = useState(network?.description ?? "");
   const [error, setError] = useState<string | null>(null);
@@ -24,7 +35,7 @@ function Editor({ network, cancel, saved }: {
     e.preventDefault();
     setBusy(true);
     try {
-      const input = {name: name.trim(), description: description.trim()};
+      const input = {...(withPool ? {pool:pool.trim()} : {}), name: name.trim(), description: description.trim()};
       if (network) {
         await api.put("/networks/" + network.id, input);
         saved();
@@ -39,26 +50,34 @@ function Editor({ network, cancel, saved }: {
       <label>Network name<input required maxLength={64} value={name} placeholder="Engineering" onChange={e => setName(e.target.value)} /></label>
       <label>Description<input maxLength={512} value={description} placeholder="Who needs access and why" onChange={e => setDescription(e.target.value)} /></label>
     </div>
+    {withPool && <div>
+      <label>Private device network<input required placeholder="10.246.0.0/24" value={pool} onChange={e=>setPool(e.target.value)} /></label>
+      <div className="row wrap">
+        <small className="muted">Approved devices receive a unique IP in this network. Use a private /16 through /29 outside your LAN and VPN routes.</small>
+        {suggested && <button type="button" className="ghost" onClick={()=>setPool(suggested)}>Use suggested {suggested}</button>}
+      </div>
+    </div>}
+    {!network && !canPool && <p className="muted">An administrator with policy permission can assign a dedicated subnet in IP management.</p>}
     <Err msg={error} />
     <div className="row">
-      <button disabled={!name.trim() || busy}>{network ? "Save changes" : "Create network"}</button>
+      <button disabled={!name.trim() || (withPool && !pool.trim()) || busy}>{network ? "Save changes" : "Create network"}</button>
       <button type="button" className="ghost" onClick={cancel}>Cancel</button>
     </div>
   </form>;
 }
 
-function List({canEdit}: Permissions) {
+function List({canEdit,canRule}: Permissions) {
   const {data, error} = useLoad(() => api.get<Network[]>("/networks"));
   const [create, setCreate] = useState(false);
   return <Page title="Networks" actions={canEdit && !create && <button onClick={() => setCreate(true)}>New network</button>}>
     <p className="muted">Group devices on the encrypted mesh. Approve join requests and choose which connections each network can make.</p>
-    {create && <Editor cancel={() => setCreate(false)} saved={() => setCreate(false)} />}
+    {create && <Editor canPool={canRule} cancel={() => setCreate(false)} saved={() => setCreate(false)} />}
     <Err msg={error} />
     {data && (data.length ? <table>
-      <thead><tr><th>Network</th><th>Network ID</th><th>Description</th><th>Created</th></tr></thead>
+      <thead><tr><th>Network</th><th>Network ID</th><th>Device subnet</th><th>Description</th><th>Created</th></tr></thead>
       <tbody>{data.map(n => <tr key={n.id}>
         <td><a href={"/networks?id=" + n.id}>{n.name}</a></td>
-        <td><code>{n.id}</code></td><td>{n.description}</td><td>{when(n.created_at)}</td>
+        <td><code>{n.id}</code></td><td><code>{n.pool || "Shared"}</code></td><td>{n.description}</td><td>{when(n.created_at)}</td>
       </tr>)}</tbody>
     </table> : <div className="card">No networks yet. Creating one leaves existing device access unchanged.</div>)}
   </Page>;

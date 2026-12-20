@@ -61,10 +61,14 @@ fi
 
 step "packages"
 export DEBIAN_FRONTEND=noninteractive
+if [[ ${ZT_BUNDLED_INSTALL:-0} == 1 ]]; then
+  dpkg-query -W postgresql nftables apparmor apparmor-utils auditd chrony unattended-upgrades ca-certificates tpm2-tools curl >/dev/null
+else
 apt-get update -q
 apt-get install -y -q --no-install-recommends \
   postgresql nftables apparmor apparmor-utils auditd chrony unattended-upgrades \
   ca-certificates tpm2-tools curl
+fi
 if [[ -n $deb ]]; then
   apt-get install -y -q "$(realpath "$deb")"
 fi

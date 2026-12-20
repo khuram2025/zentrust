@@ -1,7 +1,6 @@
 #!/usr/bin/python3 -I
 """Local bootstrap for a clean ZenTrust evaluation VM."""
 
-import getpass
 import ipaddress as ip
 import json
 import os
@@ -118,48 +117,19 @@ def local_console():
         return False
 
 
-def choose():
-    while True:
-        try:
-            return select_address()
-        except (ValueError, sp.CalledProcessError) as exc:
-            print(exc if isinstance(exc, ValueError) else "Network trial failed. Check the adapter and settings.")
-            if ask("Retry network setup? (yes/no)", "yes").lower() not in ("y", "yes"):
-                raise ValueError("Network setup cancelled.") from None
-
-
 def confirm_address():
     print("Check connectivity now. Press Enter within 90 seconds to keep the address.")
     print("Type REVERT or wait to restore the previous settings > ", end="", flush=True)
     return bool(select.select([sys.stdin], [], [], 90)[0]) and sys.stdin.readline() == "\n"
 
 
-def select_address():
-    ports = hosts()
-    print("\n1   Management interface")
-    for dev, ips in ports.items():
-        print(
-            f"    {dev:<12} {Path('/sys/class/net', dev, 'address').read_text().strip()}   {', '.join(ips) or 'No IPv4 address'}"
-        )
-    if not ports:
-        raise ValueError("Connect an Ethernet adapter first.")
-    dev = ask("Adapter", next(iter(ports)) if len(ports) == 1 else "")
-    if dev not in ports:
-        raise ValueError("Unknown adapter")
-    console = local_console()
-    mode = ask(
-        "Use current DHCP reservation or static IPv4? (current/static)",
-        "static" if console and not ports[dev] else "current",
-    ).lower()
-    if mode == "current":
-        if len(ports[dev]) != 1:
-            raise ValueError("Use static or check DHCP.")
-        return str(address(ports[dev][0]))
-    if mode != "static":
-        raise ValueError("Choose current or static.")
-    if not console:
-        raise ValueError("For static addressing, run sudo zt-setup on the VM console (tty1).")
-    interface = ip.IPv4Interface(ask("Static IPv4 / prefix (e.g. 192.168.50.10/24)"))
+def static_address(dev):
+    if not local_console():
+        raise ValueError("Use the VM console for static addressing.")
+    value = ask("Static IPv4 address (e.g. 192.168.50.10 or 192.168.50.10/24)")
+    if "/" not in value:
+        value += "/" + ask("Subnet mask or prefix", "24")
+    interface = ip.IPv4Interface(value)
     addr = address(str(interface.ip))
     gateway = address(ask("IPv4 gateway"))
     dns = ip.IPv4Address(ask("DNS server"))
@@ -190,7 +160,7 @@ def select_address():
         }
     }
     print("Apply", interface, "on", dev, "via", gateway, "DNS", dns)
-    if ask("Type APPLY to test for 90 seconds") != "APPLY":
+    if ask("1  Test settings for 90 seconds   2  Back", "1").lower() not in ("1", "apply", "yes"):
         raise ValueError("No changes.")
     # /run shadows the same file in /etc. A reboot during the trial must
     # restore the saved configuration, even if the wizard never returns.
@@ -220,207 +190,257 @@ def select_address():
     return str(addr)
 
 
-def setup():
-    if (ETC / "ha-address").exists():
-        raise ValueError("Use the HA workflow.")
-    if (ETC / "directory-enabled").exists():
-        print(
-            "Already provisioned. Open https://"
-            + (ETC / "directory-enabled").read_text().strip()
-            + ":9443"
-        )
-        return
-    if out("getent", "shadow", "setup").split(":")[2] == "0":
-        raise ValueError("Change the setup password on the VM console first.")
-    put(ISSUE, "\n  ZenTrust   |   Sign in as setup and run sudo zt-setup to resume.\n\n")
-    print(
-        "\nZenTrust   /   Set up this appliance\nUse a private network and reserve the controller IP before enrollment."
-    )
-    STATE.mkdir(parents=True, exist_ok=True, mode=0o700)
-    plan = STATE / "setup-plan.json"
-    if not plan.exists():
-        addr = choose()
-        print("\n2   Administrator access")
-        workstation = str(address(ask("Management workstation IPv4 (SSH and HTTPS)")))
-        if workstation == addr:
-            raise ValueError("Enter your computer's address, not this VM.")
-        overlay = ip.IPv4Network(ask("Private device network", "10.246.0.0/24"))
-        address(str(overlay.network_address))
-        if (
-            overlay.prefixlen != 24
-            or ip.IPv4Address(addr) in overlay
-            or ip.IPv4Address(workstation) in overlay
-        ):
-            raise ValueError("Use a separate private /24.")
-        for r in json.loads(out("ip", "-j", "-4", "route")):
-            if r.get("dst", "default") != "default" and overlay.overlaps(
-                ip.IPv4Network(r["dst"], strict=False)
-            ):
-                raise ValueError("Mesh overlaps local routing.")
-        print(
-            "\n3   Review\n    Management https://"
-            + addr
-            + ":9443\n    Device API "
-            + addr
-            + ":8443\n    Trusted workstation "
-            + workstation
-            + "/32\n    Mesh "
-            + str(overlay)
-        )
-        print(
-            "SSH uses your changed setup password only from the trusted workstation. Root login stays disabled."
-        )
-        if ask("Type INSTALL to configure the firewall and install") != "INSTALL":
-            raise ValueError("Installation cancelled.")
-        put(
-            plan,
-            json.dumps(
-                {"addr": addr, "workstation": workstation, "overlay": str(overlay)}
-            ),
-        )
-    values = json.loads(plan.read_bytes())
-    addr, workstation, mesh = [values[k] for k in ("addr", "workstation", "overlay")]
-    if not any(addr in values for values in hosts().values()):
-        raise ValueError("Restore the reserved management address before resuming.")
+def menu():
+    ports = hosts()
+    dev = next(iter(ports), "")
+    while True:
+        ports = hosts()
+        if not ports:
+            raise ValueError("Connect an Ethernet adapter first.")
+        if dev not in ports:
+            dev = next(iter(ports))
+        print("\n  ZenTrust    /    Network setup\n")
+        for name, ips in ports.items():
+            mac = Path("/sys/class/net", name, "address").read_text().strip()
+            print("  " + ("> " if name == dev else "  "), name, mac, ", ".join(ips) or "No IPv4 address")
+        print("\n  1  Continue with the current address (reserve DHCP leases)")
+        print("  2  Configure static IPv4")
+        print("  3  Select a different adapter")
+        print("  4  Network diagnostics")
+        print("  5  Exit and resume later")
+        choice = ask("Select an option", "1" if len(ports[dev]) == 1 else "2")
+        try:
+            if choice == "1":
+                if len(ports[dev]) == 1:
+                    return dev, str(address(ports[dev][0]))
+                print("Choose static IPv4 or select an adapter with one IPv4 address.")
+            elif choice == "2":
+                return dev, static_address(dev)
+            elif choice == "3":
+                new = ask("Enter an adapter name", dev)
+                if new in ports:
+                    dev = new
+                else:
+                    print("Choose a listed adapter.")
+            elif choice == "4":
+                run("ip", "-br", "-4", "address")
+                run("ip", "-4", "route")
+                sp.run(["resolvectl", "dns", dev])
+                try:
+                    run("timeout", "5", "getent", "ahostsv4", "zentryc.com", stdout=sp.DEVNULL)
+                    print("Zentryc DNS lookup passed.")
+                except sp.CalledProcessError:
+                    print("Zentryc DNS unavailable. Local installation can continue offline.")
+            elif choice == "5":
+                raise KeyboardInterrupt
+            else:
+                print("Choose 1 to 5.")
+        except (ValueError, sp.CalledProcessError) as exc:
+            print(exc if isinstance(exc, ValueError) else "Network configuration failed. Check the adapter.")
+
+
+def identity(dev, addr):
+    entries = json.loads(out("ip", "-j", "-4", "address", "show", "dev", dev))
+    prefix = next((a["prefixlen"] for e in entries for a in e["addr_info"] if a["local"] == addr), None)
+    if prefix is None:
+        raise ValueError("Management address changed. Select the adapter again.")
+    local = ip.IPv4Interface(f"{addr}/{prefix}")
+    routes = json.loads(out("ip", "-j", "-4", "route"))
+    gateway = next((r["gateway"] for r in routes if r.get("dst") == "default" and r.get("dev") == dev and "gateway" in r), "Not configured")
+    dns = sp.run(["resolvectl", "dns", dev], text=True, capture_output=True).stdout.partition(":")[2].strip()
+    return local.network, dict(addr=addr, address=str(local), adapter=dev, gateway=gateway, dns=dns or "Not configured")
+
+
+def transport():
+    local = [ip.IPv4Network(r["dst"], strict=False)
+             for r in json.loads(out("ip", "-j", "-4", "route"))
+             if r.get("dst", "default") != "default"]
+    for second in range(64, 128):
+        candidate = ip.IPv4Network(f"100.{second}.0.0/16")
+        if not any(candidate.overlaps(n) for n in local):
+            return str(candidate), ",".join(str(n) for n in local)
+    raise ValueError("No free internal transport subnet. Review the local routes.")
+
+
+def packages():
     os.chdir(MEDIA)
-    run("sha256sum", "-c", "SHA256SUMS")
-    run(
-        "openssl",
-        "pkeyutl",
-        "-verify",
-        "-rawin",
-        "-pubin",
-        "-inkey",
-        "evaluation.pub",
-        "-sigfile",
-        "controller.sig",
-        "-in",
-        "controller.deb",
-    )
-    os.environ["DEBIAN_FRONTEND"] = "noninteractive"
-    if not (STATE / "setup-base").exists():
-        print(
-            "\n4   Installing signed software and Ubuntu dependencies. This may take several minutes.",
-            flush=True,
-        )
-        run("apt-get", "update", "-q")
-        run("apt-get", "install", "-y", "--no-install-recommends", "./controller.deb", "python3-requests", "python3-cryptography", "python3-websockets")
+    os.environ.update(DEBIAN_FRONTEND="noninteractive", ZT_BUNDLED_INSTALL="1")
+    print("\n  1/3   Verifying signed installation media", flush=True)
+    run("sha256sum", "-c", "SHA256SUMS", stdout=sp.DEVNULL)
+    run("openssl", "pkeyutl", "-verify", "-rawin", "-pubin", "-inkey", "evaluation.pub",
+        "-sigfile", "controller.sig", "-in", "controller.deb", stdout=sp.DEVNULL)
+    deps = sorted((MEDIA / "deps").glob("*.deb"))
+    if not deps:
+        raise ValueError("Installation media is incomplete.")
+    if not (STATE / "packages-ready").exists():
+        print("  2/3   Installing local packages. Keep this console open.", flush=True)
+        # APT also treats local file: archives as downloads. Give it an
+        # empty source list instead, so only the verified DEBs are available.
+        with tempfile.TemporaryDirectory(dir="/run") as empty, open(STATE / "install.log", "ab") as log:
+            sources = Path(empty) / "sources.list"
+            sources.touch()
+            run("apt-get", "-o", "DPkg::Lock::Timeout=120",
+                "-o", "Dir::Etc::sourcelist=" + str(sources),
+                "-o", "Dir::Etc::sourceparts=" + empty, "install", "-y",
+                "--no-install-recommends", "./controller.deb", *deps,
+                stdout=log, stderr=sp.STDOUT)
         run("install", "-m", "0600", "controller.deb", STATE / "current.deb")
-        run(
-            "/usr/share/zentrust/appliance/install.sh",
-            "--skip-ssh-key-check",
-            "--name",
-            addr,
-            "--public-ip",
-            addr,
-            "--mgmt-net",
-            workstation + "/32",
-            "--overlay-net",
-            mesh,
-            "--console-mfa",
-            "on",
-        )
-        put(STATE / "setup-base", "ok")
+        put(STATE / "packages-ready", "ok")
+
+
+def configure(addr, doc, allowed):
+    mesh, routes = transport()
+    workstation = str(address(doc["client"]))
+    if workstation == addr:
+        raise ValueError("Use a separate management computer.")
+    if any(ip.IPv4Network(net).overlaps(ip.IPv4Network(mesh)) for net in allowed):
+        raise ValueError("Management networks must be outside the internal transport range.")
+    put(STATE / "setup-plan.json", json.dumps(dict(addr=addr, workstation=workstation,
+        overlay=mesh, allowed=allowed, ssh=doc["ssh"], deployment=doc["deployment"])))
+    print("  Applying firewall, database and controller settings…", flush=True)
+    with open(STATE / "install.log", "ab") as log:
+        run("/usr/share/zentrust/appliance/install.sh", "--skip-ssh-key-check",
+            "--name", addr, "--public-ip", addr, "--mgmt-net", allowed[0],
+            "--overlay-net", mesh, "--console-mfa", "on" if doc["mfa"] else "off",
+            stdout=log, stderr=sp.STDOUT)
+    env_file = ETC / "controller.env"
+    env_text = re.sub(r"(?m)^ZT_LOCAL_NETWORKS=.*\n?", "", env_file.read_text())
+    put(env_file, env_text.rstrip() + "\nZT_LOCAL_NETWORKS=" + routes + "\n", 0o640)
+    run("chgrp", "zentrust", env_file)
+    run("systemctl", "restart", "zentrust-controller")
+    firewall = Path("/etc/nftables.conf")
+    rules = firewall.read_text()
+    if len(allowed) > 1:
+        rules = rules.replace("ip saddr $MGMT_NET tcp dport 9443 accept",
+                              "ip saddr { " + ", ".join(allowed) + " } tcp dport 9443 accept")
+    if not doc["ssh"]:
+        rules = "\n".join(line for line in rules.splitlines() if "tcp dport 22 " not in line) + "\n"
+    run("nft", "-c", "-f", "-", input=rules.encode())
+    put(firewall, rules, 0o755)
+    run("nft", "-f", firewall)
     ssh = Path("/etc/ssh/sshd_config")
-    original = ssh.read_text()
-    if "# ZenTrust management workstation" not in original:
-        put(
-            ssh,
-            original
+    if doc["ssh"]:
+        original = ssh.read_text()
+        put(ssh, original.split("# ZenTrust management workstation")[0].rstrip()
             + "\n# ZenTrust management workstation\nMatch User setup Address "
-            + workstation
-            + "/32\n    AuthenticationMethods any\n    PasswordAuthentication yes\n",
-            0o644,
-        )
+            + workstation + "/32\n    AuthenticationMethods any\n    PasswordAuthentication yes\n", 0o644)
         try:
             run("/usr/sbin/sshd", "-t")
         except BaseException:
             put(ssh, original, 0o644)
             raise
-    Path("/etc/ssh/sshd_config.d/00-zt-first-login.conf").unlink(missing_ok=True)
-    run("/usr/sbin/sshd", "-t")
-    run("systemctl", "enable", "--now", "ssh.socket")
-    run("systemctl", "try-reload-or-restart", "ssh.service")
+        Path("/etc/ssh/sshd_config.d/00-zt-first-login.conf").unlink(missing_ok=True)
+        run("systemctl", "enable", "--now", "ssh.socket")
+        run("systemctl", "try-reload-or-restart", "ssh.service")
+    else:
+        put(Path("/etc/ssh/sshd_config.d/00-zt-first-login.conf"), "DenyUsers setup\n", 0o644)
+        run("systemctl", "disable", "--now", "ssh.socket", "ssh.service")
     env = "ZT_DATABASE_URL=postgres:///zentrust?host=/var/run/postgresql"
-    if (
-        out(
-            "runuser",
-            "-u",
-            "postgres",
-            "--",
-            "psql",
-            "-XtA",
-            "-d",
-            "zentrust",
-            "-c",
-            "SELECT count(*) FROM users",
-        )
-        == "0"
-    ):
-        print(
-            "\n5   Choose a separate web password for admin. Use at least 12 characters."
-        )
-        while True:
-            pw = getpass.getpass("Web password: ")
-            if len(pw) >= 12 and pw == getpass.getpass("Confirm web password: "):
-                break
-            print("Try again. Check length and confirmation.")
-        run(
-            "runuser",
-            "-u",
-            "zentrust",
-            "--",
-            "env",
-            env,
-            "zt-controller",
-            "create-user",
-            "--username",
-            "admin",
-            "--role",
-            "owner",
-            input=(pw + "\n").encode(),
-        )
-    pin = out(
-        "runuser",
-        "-u",
-        "zentrust",
-        "--",
-        "env",
-        "ZT_TPM=" + ("device:/dev/tpmrm0" if Path("/dev/tpmrm0").exists() else ""),
-        "zt-controller",
-        "pin",
-        "--state-dir",
-        "/var/lib/zentrust",
-        "--name",
-        addr,
-    )
+    if out("runuser", "-u", "postgres", "--", "psql", "-XtA", "-d", "zentrust",
+           "-c", "SELECT count(*) FROM users") != "0":
+        raise ValueError("An account already exists. Resume from the VM console.")
+    run("runuser", "-u", "zentrust", "--", "env", env, "zt-controller", "create-user",
+        "--username", "admin", "--role", "owner", input=(doc["password"] + "\n").encode(), stdout=sp.DEVNULL)
+    put(STATE / "owner-created", addr)
+    return finalize(addr, doc["activation"], doc["deployment"])
+
+
+def finalize(addr, activation="", deployment="standalone"):
+    env = "ZT_DATABASE_URL=postgres:///zentrust?host=/var/run/postgresql"
+    pin = out("runuser", "-u", "zentrust", "--", "env", env,
+              "ZT_TPM=" + ("device:/dev/tpmrm0" if Path("/dev/tpmrm0").exists() else ""),
+              "zt-controller", "pin", "--state-dir", "/var/lib/zentrust", "--name", addr)
     put(STATE / "device.pin", pin)
-    put(
-        ETC / "directory-state.json",
-        json.dumps({"connected": False, "address": addr}),
-        0o640,
-    )
+    put(ETC / "directory-state.json", json.dumps({"connected":False,"address":addr}), 0o640)
     run("chgrp", "zentrust", ETC / "directory-state.json")
-    put(ETC / "directory-enabled", addr, 0o644)
     run("systemctl", "daemon-reload")
     run("systemctl", "enable", "--now", "zt-maintenance.socket", "zt-directory.timer")
     run("zt", "backup", "create", stdout=sp.DEVNULL)
     run("zt", "health", stdout=sp.DEVNULL)
-    print(
-        "\nReady   https://"
-        + addr
-        + ":9443   |   Sign in as admin and enroll MFA.\nOpen Appliance to register. Use sudo zt-setup to show the URL."
-    )
-    run(
-        "openssl",
-        "x509",
-        "-in",
-        "/var/lib/zentrust/admin-tls.crt",
-        "-noout",
-        "-fingerprint",
-        "-sha256",
-    )
+    put(ETC / "directory-enabled", addr, 0o644)
+    message = "Local setup complete. You can register later under Appliance."
+    if deployment == "prepare-ha":
+        message = "Local setup complete. HA requires a separate standby, witness and commissioning."
+    if activation:
+        try:
+            sys.path.insert(0, "/usr/share/zentrust/appliance/managed")
+            import directory
+            message = directory.perform("register-controller", activation)
+        except (Exception, SystemExit):
+            message = "Local setup complete. Registration was unavailable. Retry under Appliance."
+    print("\n  Ready   https://" + addr + ":9443   |   Sign in as admin.\n  " + message)
+    run("openssl", "x509", "-in", "/var/lib/zentrust/admin-tls.crt", "-noout", "-fingerprint", "-sha256")
     run("ssh-keygen", "-lf", "/etc/ssh/ssh_host_ed25519_key.pub")
+    return message
+
+
+def pair(addr, subnet, info):
+    import secrets
+    import runpy
+    validate = runpy.run_path(str(MEDIA / "pairing.py"))["validate"]
+    code = secrets.token_hex(6).upper()
+    child = None
+    with tempfile.TemporaryDirectory(dir="/run") as folder:
+        crt, key = (str(Path(folder, n)) for n in ["cert.pem", "key.pem"])
+        run("openssl", "req", "-x509", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:P-256",
+            "-nodes", "-days", "1", "-subj", "/CN=ZenTrust Setup", "-addext",
+            "subjectAltName=IP:" + addr, "-keyout", key, "-out", crt, stderr=sp.DEVNULL)
+        fingerprint = out("openssl", "x509", "-in", crt, "-noout", "-fingerprint", "-sha256")
+        try:
+            child = sp.Popen([sys.executable, "-IB", MEDIA / "pairing.py"],
+                             stdin=sp.PIPE, stdout=sp.PIPE, text=True)
+            print(json.dumps(dict(addr=addr, subnet=str(subnet), info=info, code=code,
+                                  crt=crt, key=key)), file=child.stdin, flush=True)
+            if child.stdout.readline().strip() != "ready":
+                raise ValueError("Unable to open the local setup page.")
+            print("\n  3/3   Finish in a browser on the same private network")
+            print("  Open        https://" + addr + ":9444/")
+            print("  Setup code  " + "-".join([code[:4], code[4:8], code[8:]]))
+            print("  Verify      " + fingerprint)
+            print("  Expires in 15 minutes. Keep this console open. Ctrl+C cancels pairing.", flush=True)
+            raw = child.stdout.readline(16384)
+            if not raw:
+                raise ValueError("Pairing expired or cancelled.")
+            doc = json.loads(raw)
+            allowed = validate(doc, str(subnet))
+            message = configure(addr, doc, allowed)
+            print(json.dumps({"message":message}), file=child.stdin, flush=True)
+            child.wait(timeout=12)
+        finally:
+            if child and child.poll() is None:
+                child.kill()
+                child.wait()
+
+
+def setup():
+    if (ETC / "ha-address").exists():
+        raise ValueError("Use the HA workflow.")
+    if (ETC / "directory-enabled").exists():
+        print("Already provisioned. Open https://" + (ETC / "directory-enabled").read_text().strip() + ":9443")
+        return
+    if not local_console():
+        raise ValueError("Start pairing at the VM console.")
+    if out("getent", "shadow", "setup").split(":")[2] == "0":
+        raise ValueError("Change the setup password on the VM console first.")
+    os.umask(0o022)
+    STATE.mkdir(parents=True, exist_ok=True, mode=0o700)
+    import fcntl
+    with (STATE / "firstboot.lock").open("a") as lock:
+        fcntl.flock(lock.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        if (STATE / "owner-created").exists():
+            finalize((STATE / "owner-created").read_text())
+            return
+        dev, addr = menu()
+        subnet, info = identity(dev, addr)
+        if not any(subnet.subnet_of(ip.IPv4Network(n)) for n in ("10.0.0.0/8","172.16.0.0/12","192.168.0.0/16")):
+            raise ValueError("Use a private management subnet.")
+        put(ISSUE, "\n  ZenTrust   |   Sign in as setup and run sudo zt-setup to resume.\n\n")
+        packages()
+        if (STATE / "setup-plan.json").exists():
+            # A previous partial install may have closed the pairing port.
+            sp.run(["nft", "insert", "rule", "inet", "zentrust_host", "input",
+                    "ip", "saddr", str(subnet), "tcp", "dport", "9444", "accept"])
+        pair(addr, subnet, info)
 
 
 if __name__ == "__main__":
@@ -433,12 +453,12 @@ if __name__ == "__main__":
             setup()
         else:
             raise ValueError("Unknown option.")
-    except (ValueError, sp.CalledProcessError, EOFError, KeyboardInterrupt) as e:
+    except (ValueError, sp.CalledProcessError, EOFError, KeyboardInterrupt, OSError, sp.TimeoutExpired) as e:
         print(
             "Setup incomplete.",
             str(e)
             if isinstance(e, ValueError)
-            else "Check networking.",
+            else "Check the console or /var/lib/zt-maintenance/install.log.",
             "Run sudo zt-setup to resume.",
         )
         sys.exit(1)
