@@ -41,3 +41,25 @@
 .gw .gw-fields>*{max-width:none}
 .gw-row>div{min-width:0;overflow-wrap:anywhere}
 .gw .gw-row footer{gap:8px}
+
+.gw-editor{position:fixed;inset:0 0 0 auto;margin:0;padding:0;border:0;max-width:100%;width:min(460px,100vw);max-height:none;height:100dvh;color:var(--ink);background:#fff;box-shadow:-8px 0 30px #10274318}
+.gw-editor::backdrop{background:#17233c45}
+.gw .gw-editor form{margin:0;padding:0;border:0;display:flex;flex-direction:column;gap:0;height:100%}
+.gw-editor header,.gw-editor footer{padding:20px 24px;border-bottom:1px solid var(--line)}
+.gw-editor header button.ghost{font-size:20px;border:none;color:var(--text)}
+.gw-editor small{color:var(--muted)}
+.gw-editor .gw-content{flex:1;overflow:auto;padding:22px 24px;display:flex;flex-direction:column;gap:14px}
+.gw-editor .gw-content>*{flex-shrink:0}
+.gw-editor .gw-content label{max-width:none;color:var(--ink)}
+.gw-editor :is(input,select){padding:10px;border:1px solid #dce3ec;background:white;border-radius:7px;min-height:40px}
+.gw-editor .gw-tabs button{flex:1;white-space:normal;padding:8px}
+.gw-editor footer{justify-content:flex-end;border-top:1px solid var(--line)}
+.gw-editor .gw-assignment button{margin-top:10px}
+.gw .gw-delete.ghost,.gw-invalid{color:#b33129}
+.gw-invalid{font-size:13px;background:#fff2ef;border-radius:8px;padding:12px}
+.gw .gw-editor button.danger{background:#b62722;color:white;border-color:#b62722}
+.gw .gw-editor button:disabled{opacity:.5}
+
+.gw-draft{font-size:13px}
+.gw-draft b{color:#8b590f;background:#fff6e4;padding:4px 10px;border-radius:14px;font-weight:500}
+.gw-editor footer{padding-inline:16px;gap:8px}

@@ -1,4 +1,4 @@
-# Standalone appliance routing in 0.0.43-1
+# Standalone appliance routing in 0.0.44-1
 
 An owner can inspect interfaces and the installed IPv4 routes under **Settings**. The management interface remains in the system routing table. The gateway uses separate Ethernet ports and an isolated routing table. The appliance does not need a second NIC for normal mesh operation. This feature concerns access from network members to a private LAN through a dedicated port. HA transit configuration remains under **Appliance**.
 
@@ -7,7 +7,13 @@ An owner can inspect interfaces and the installed IPv4 routes under **Settings**
 - **Settings → Routing table → Appliance** is the default. Routes created here are available to all current and future networks. Existing routes without an explicit network keep their original behavior.
 - **Network** limits a new route to approved members of the selected network. Opening **Networks → Routing → Manage network routes** selects that network. Inherited global routes are managed at appliance level. A device with memberships in multiple networks can receive the routes of each approved membership.
 - Neither scope grants access by itself. Route approval, the access policy, device health and isolation still apply. The policy compiler checks membership before issuing grants to the client and the gateway, including when a service rule covers a larger or smaller subnet.
-- The gateway has one forwarding table. Destination prefixes cannot overlap across scopes. To change scope, review grants, withdraw approval and recreate the route. The installed IPv4 table is a read-only view of the appliance.
+- The gateway has one forwarding table. Destination prefixes cannot overlap across scopes. To change scope, select **Edit**, review grants and withdraw any approval before saving. The installed IPv4 table is a read-only view of the appliance.
+
+## Test a route without forwarding traffic
+
+Choose **Add route**, confirm the scope and interface, then enter a private IPv4 subnet or a single host such as `172.20.9.2/32`. Use **Save as draft** to test without a router. The appliance stores up to eight drafts. Reload to check the saved value, choose **Edit draft** and **Save draft**, or choose **Delete draft** and confirm. Drafts never change the forwarding table, restart the gateway or advertise routes to clients.
+
+To publish a remote host, choose **Via router** and enter the address of a router on the interface LAN that reaches the destination. For a local subnet use **Directly connected** or **Publish subnet** in the appliance IPv4 table. Review the proposed correction when the input has an extra dot or contains host bits. System routes and the primary management link remain protected.
 
 ## Publish a destination
 
@@ -24,6 +30,6 @@ An owner can inspect interfaces and the installed IPv4 routes under **Settings**
 - A missing management address pauses port changes. HA, system and externally configured ports are protected.
 
 - **Networks → Routing → Appliance routing table** opens the table with the network selected. **Access rules** manages the individual grants. Remove a grant to detach a network, taking overlapping grants into account.
-- Withdraw approval before retiring an advertised route. Delete the relevant exact policies, remove the route, then release an unused port. Changing ports or routes restarts the isolated gateway. Allow the encrypted sessions to reconnect.
+- Use **Edit** or **Delete** on a saved client route. Withdraw an active approval in the editor, then save changes or confirm deletion. Access policies remain saved. Review them before republishing. Inherited rows link to the appliance scope. Release unused ports under Interfaces. Changing ports or routes restarts the isolated gateway. Allow the encrypted sessions to reconnect.
 - Record the port MAC, address, prefix and next hops outside the VM. Hardware bindings and the gateway's local identity are not part of the controller database backup. If restoring on different hardware, reconcile the old gateway device and approvals before enabling new routes.
 - The system table is read-only. Default routes, internet exits, IPv6 forwarding and HA transit configuration are outside the standalone editor. It supports up to eight dedicated interfaces and 24 explicit routes. Avoid overlaps with local networks, management, overlay and device address pools.

@@ -120,3 +120,49 @@ class GatewayTests(unittest.TestCase):
             gw.sync_scopes(self.cfg)
             encoded = query.call_args.args[0].split("decode('")[1].split("'")[0]
             self.assertEqual(json.loads(bytes.fromhex(encoded)), {device:{}})
+
+    def test_route_edit_and_delete_are_guarded_by_revision_and_approval(self):
+        from unittest.mock import MagicMock
+        import json
+        state = MagicMock()
+        state.__truediv__.return_value.read_bytes.return_value = json.dumps({
+            "device_id": "00000000-0000-0000-0000-000000000001"
+        }).encode()
+        with patch.object(gw, "STATE", state), patch.object(gw, "config", return_value=self.cfg), \
+             patch.object(gw, "sql", return_value="172.20.9.0/24"), patch.object(gw, "validate_local"), \
+             patch.object(gw, "run") as run:
+            edit = deepcopy(self.cfg)
+            edit["routes"][0]["network"] = "0123456789abcdef"
+            for new in [edit, dict(self.cfg, routes=[])]:
+                with self.assertRaisesRegex(gw.Invalid, "another session"):
+                    gw.apply(dict(release="stale", routing=new))
+                with self.assertRaisesRegex(gw.Invalid, "Withdraw"):
+                    gw.apply(dict(release=gw.revision(self.cfg), routing=new))
+            run.assert_not_called()
+
+    def test_subnet_correction_and_duplicate_scope(self):
+        self.cfg["routes"][0]["prefix"] = "172.20.9.5/24"
+        with self.assertRaisesRegex(gw.Invalid, "172.20.9.0/24"):
+            self.validate()
+        self.cfg["routes"][0]["prefix"] = "172.20.9.0/24"
+        self.cfg["routes"].append(dict(self.cfg["routes"][0], network="0123456789abcdef"))
+        with self.assertRaisesRegex(gw.Invalid, "existing route"):
+            self.validate()
+
+    def test_draft_lifecycle_does_not_touch_forwarding(self):
+        row = dict(interface="ens2", prefix="172.20.7.2/32", via="")
+        configs = [self.cfg, dict(self.cfg, drafts=[row]),
+                   dict(self.cfg, drafts=[dict(row, network="0123456789abcdef")]), self.cfg]
+        with patch.object(gw.op,"ETC") as etc, patch.object(gw, "snapshot"), \
+             patch.object(gw.op, "atomic") as write, patch.object(gw, "run") as run:
+            etc.__truediv__.return_value.exists.side_effect = [True,False]*3
+            for old, new in zip(configs, configs[1:]):
+                with patch.object(gw,"config",return_value=old):
+                    gw.apply(dict(release=gw.revision(old),routing=new))
+                self.assertEqual(gw.active_routes(new), self.cfg["routes"])
+            self.assertEqual(write.call_count, 3)
+            run.assert_not_called()
+        for rows in [[row,row],[dict(row, prefix="172.20..2/32")],[dict(row,via="bad")],
+                     [dict(row,network="invalid")], [dict(row,extra="invalid")]]:
+            with self.assertRaises(ValueError):
+                gw.validate_drafts(rows)

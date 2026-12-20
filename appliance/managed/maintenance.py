@@ -200,11 +200,11 @@ def perform(req, s, tmp):
 
         op.require(not s["ha"], "Standalone setup only")
         try:
-            gateway.apply(req)
+            result = gateway.apply(req)
         except (gateway.Invalid, ValueError) as exc:
             save(s, "failed", str(exc) if isinstance(exc, gateway.Invalid) else "Check the IPv4 address and prefix.")
             return
-        save(s, "ready", "Gateway settings applied. Review route approval and network policies.")
+        save(s, "ready", result or "Gateway settings applied. Review route approval and network policies.")
         return
     if action == "configure-routing":
         import route_change

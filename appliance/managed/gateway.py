@@ -74,9 +74,30 @@ def active_routes(cfg):
     return [r for r in cfg["routes"] if r["interface"] in live]
 
 
+def validate_drafts(rows):
+    check(isinstance(rows, list) and len(rows) <= 8, "Save up to eight draft routes.")
+    seen = set()
+    for row in rows:
+        fields = {"interface", "prefix", "via"}
+        check(isinstance(row, dict) and set(row) in (fields, fields | {"network"}) and
+              all(type(v) is str for v in row.values()) and
+              re.fullmatch(r"(?:en|eth)[a-zA-Z0-9]{1,12}", row["interface"]) and
+              ("network" not in row or re.fullmatch(r"[a-f0-9]{16}", row["network"])),
+              "Invalid draft interface or network.")
+        dst = NET(row["prefix"])
+        check(addr_ok(dst) and str(dst) == row["prefix"], "Use a private IPv4 prefix for the draft.")
+        if row["via"]:
+            ADDR(row["via"])
+        ident = (row.get("network"), row["prefix"])
+        check(ident not in seen, "A draft for this destination exists in this scope. Edit that draft.")
+        seen.add(ident)
+
+
 def validate(cfg, inventory, protected, leases=None):
-    check(isinstance(cfg, dict) and set(cfg) == {"ports", "routes"}, "Invalid routing configuration.")
-    for key in cfg:
+    check(isinstance(cfg, dict) and set(cfg) in ({"ports", "routes"}, {"ports", "routes", "drafts"}),
+          "Invalid routing configuration.")
+    validate_drafts(cfg.get("drafts", []))
+    for key in ("ports", "routes"):
         check(isinstance(cfg[key], list) and len(cfg[key]) <= (8 if key == "ports" else 24),
               "Up to 8 interfaces and 24 routes are supported.")
     ports = {}
@@ -113,10 +134,16 @@ def validate(cfg, inventory, protected, leases=None):
             check(re.fullmatch(r"[a-f0-9]{16}", row["network"]), "Choose a valid network.")
         a = ports.get(row["interface"])
         check(row["interface"] in ports, "Remove dependent routes before removing an interface.")
-        dst = NET(row["prefix"])
-        check(str(dst) == row["prefix"] and addr_ok(dst) and
-              not any(dst.overlaps(n) for n in protected + routes),
-              "Choose a distinct private subnet outside management, client and existing routes.")
+        try:
+            dst = NET(row["prefix"], strict=False)
+        except ValueError:
+            raise Invalid("Enter an IPv4 destination with prefix length, for example 172.20.8.0/24.") from None
+        check(str(dst) == row["prefix"], f"Use the network address {dst}.")
+        check(addr_ok(dst), "Use a private IPv4 subnet within 10/8, 172.16/12 or 192.168/16.")
+        check(not any(dst.overlaps(n) for n in protected),
+              "Destination overlaps management, a client address pool or another protected route.")
+        check(not any(dst.overlaps(n) for n in routes),
+              "Destination overlaps an existing route. Edit its scope instead of adding a duplicate.")
         if row["via"]:
             via = ADDR(row["via"])
             check((not a or (via in a.network and via not in (a.ip, a.network.network_address, a.network.broadcast_address)))
@@ -256,13 +283,25 @@ def apply(req):
     old = config()
     check(req["release"] == revision(old), "Routing changed in another session. Refresh and review.")
     cfg = req["routing"]
-    validate_local(cfg)
     check(cfg != old, "No routing changes.")
-    removed = {r["prefix"] for r in old["routes"] if r not in cfg["routes"]}
-    if removed and (STATE/"enrolment.json").exists():
+    # Drafts never enter the forwarding table, DHCP handler or controller
+    # allowlist. Updating only drafts must not restart an active tunnel.
+    if isinstance(cfg, dict) and set(cfg) in ({"ports", "routes"}, {"ports", "routes", "drafts"}) and all(
+            json.dumps(cfg[k], sort_keys=True) == json.dumps(old[k], sort_keys=True) for k in ("ports", "routes")):
+        check((op.ETC/"standalone").exists() and not (op.ETC/"ha-address").exists(),
+              "Standalone appliance required.")
+        validate_drafts(cfg.get("drafts", []))
+        op.atomic(CONFIG, json.dumps(cfg).encode())
+        snapshot()
+        return "Drafts updated. Live routing is unchanged."
+    validate_local(cfg)
+    changed = {r["prefix"] for r in old["routes"] if r not in cfg["routes"]}
+    changed.update(r["prefix"] for r in cfg["routes"] if r not in old["routes"])
+    if changed and (STATE/"enrolment.json").exists():
         device = str(uuid.UUID(json.loads((STATE/"enrolment.json").read_bytes())["device_id"]))
         approved = sql("SELECT unnest(approved_routes) FROM devices WHERE id='"+device+"'")
-        check(not removed.intersection(approved.splitlines()), "Withdraw the route approval first.")
+        check(not changed.intersection(approved.splitlines()),
+              "Withdraw the existing approval for this destination in gateway device settings first.")
     run("systemctl", "stop", UNIT, timeout=35)
     try:
         op.atomic(CONFIG,json.dumps(cfg).encode())
