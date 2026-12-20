@@ -1150,6 +1150,106 @@ async fn browser_enrolment_by_code() {
     ctl.abort();
 }
 
+// A child process isolates the managed service flag from the other tests.
+#[cfg(windows)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn portal_update_roundtrip() {
+    if std::env::var("ZT_CONNECT_UPDATES").as_deref() != Ok("1") {
+        let status = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "portal_update_roundtrip"])
+            .env("ZT_CONNECT_UPDATES", "1")
+            .status()
+            .unwrap();
+        assert!(status.success());
+        return;
+    }
+    let Some(db) = testing::fresh_database().await else {
+        return;
+    };
+    let ctl = testing::controller(db.clone()).await;
+    let key = testing::setup_key(&ctl.app, &["lab"], true).await;
+    let keys = DeviceKeys::generate();
+    let enr = control::enrol(
+        &format!("https://localhost:{}", ctl.device_addr.port()),
+        &ctl.app.keys.pin,
+        &keys,
+        "portal",
+        "windows",
+        EnrolMethod::SetupKey { key },
+        |_| {},
+    )
+    .await
+    .unwrap();
+    let owner = zt_controller::create_user(&db, "owner", "correct horse 123", Some("owner"))
+        .await
+        .unwrap();
+    let reader = zt_controller::create_user(&db, "viewer", "correct horse 123", Some("auditor"))
+        .await
+        .unwrap();
+    let cookie = testing::session_cookie(&ctl.app, owner).await;
+    let view = testing::session_cookie(&ctl.app, reader).await;
+    let path = format!("/api/updates/portal/{}", enr.device_id);
+    let id = enr.device_id;
+    let profile = testing::temp_dir("portal");
+    let (_c, candidates) = tokio::sync::watch::channel(vec![]);
+    let (_l, links) = tokio::sync::watch::channel(vec![]);
+    let (tx, mut rx) = tokio::sync::mpsc::channel(16);
+    let task = tokio::spawn(control::run(
+        enr,
+        keys.identity_secret,
+        candidates,
+        links,
+        tx,
+        Some(profile.join("map.json")),
+        vec![],
+        None,
+    ));
+    timeout(Duration::from_secs(10), rx.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    let (code, list) = testing::admin_call(&ctl, "GET", "/api/updates", Some(&cookie), None).await;
+    assert_eq!(code, 200);
+    assert_eq!(list["accepts_updates"], false);
+    assert_eq!(list["clients"][0]["connection"]["enabled"], true);
+    assert_eq!(
+        testing::admin_call(&ctl, "POST", &path, Some(&view), None)
+            .await
+            .0,
+        403
+    );
+    let (code, result) = testing::admin_call(&ctl, "POST", &path, Some(&cookie), None).await;
+    assert_eq!(code, 200);
+    let file = profile.join("portal-update.request");
+    eventually("portal check delivered", || async { file.is_file() }).await;
+    let msg: serde_json::Value = serde_json::from_slice(&std::fs::read(file).unwrap()).unwrap();
+    assert_eq!(msg["request"], result["request"]);
+    assert_eq!(msg.as_object().unwrap().len(), 2);
+    assert_eq!(
+        testing::admin_call(&ctl, "POST", &path, Some(&cookie), None)
+            .await
+            .0,
+        409
+    );
+    let response =
+        serde_json::json!({"request":result["request"],"type":"portal_result","status":"current"});
+    std::fs::write(profile.join("portal-update.status"), response.to_string()).unwrap();
+    eventually("client status visible", || async {
+        let (_, v) = testing::admin_call(&ctl, "GET", "/api/updates", Some(&cookie), None).await;
+        v["clients"][0]["connection"]["last"]["status"] == "current"
+    })
+    .await;
+    testing::set_device_state(&ctl.app, id, "revoked").await;
+    assert_eq!(
+        testing::admin_call(&ctl, "POST", &path, Some(&cookie), None)
+            .await
+            .0,
+        404
+    );
+    task.abort();
+    std::fs::remove_dir_all(profile).unwrap();
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn connect_feed_requires_approved_device_and_known_file() {
     let Some(db) = testing::fresh_database().await else {

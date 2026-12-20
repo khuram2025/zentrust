@@ -1,6 +1,14 @@
 # ZenTrust Connect Windows releases
 
-Connect 0.0.44 supports the cloud directory and earlier HA station gateway. The Windows x64 Connect MSI has its own product identity and service. Keep the independent ZenTrust node installer and its update channel separate.
+Connect 0.0.46 supports the cloud directory and earlier HA station gateway. The Windows x64 Connect MSI has its own product identity and service. Keep the independent ZenTrust node installer and its update channel separate.
+
+## Ask a device to check Zentryc
+
+On controller 0.0.46-1 or later, open **Client updates** as an administrator. Choose an approved, connected Windows device and select **Update from Zentryc**. Confirm the device name. The service needs Connect 0.0.46 or later. For earlier versions use the existing automatic check or the signed installer from the [release portal](https://zentryc.com/ota/zentrust/).
+
+The authenticated connection carries a request ID. The Windows service contacts its fixed Zentryc endpoint using the active profile. It checks the signed stable offer, version, package hash and publisher. The device must be eligible for the rollout. Controller-only policy blocks internet checks. If automatic updates are off, approve the installation locally. A pending restart needs a local decision. Allow a minute before requesting another check.
+
+The device may disconnect during installation. Verify the version and connection after it returns. The trigger expires and is never queued for offline devices. The separate upload feature uses the controller's local release keys. A controller without those keys can still request a portal check.
 
 ## Transition and verification
 
