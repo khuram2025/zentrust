@@ -161,6 +161,11 @@ enum Cmd {
     /// Install the staged client update after checking its signature,
     /// version and file again (run as root by zentrust-update.service).
     ApplyUpdate,
+    /// Read one Connect feed object over the enrolled, pinned mTLS session.
+    ConnectFeed {
+        #[arg(value_parser = ["release.json", "release.sig", "agent.msi"])]
+        file: String,
+    },
 }
 
 #[derive(Subcommand, Debug)]
@@ -919,6 +924,32 @@ async fn cli(args: Args) -> Result<()> {
                 Ok(())
             }
         },
+        Cmd::ConnectFeed { file } => {
+            let enr = Enrolment::load(&args.state_dir)?;
+            let key = args.state_dir.join("node.key");
+            anyhow::ensure!(key.is_file(), "missing enrolled key");
+            let keys = load_keys(&key, args.tpm.as_deref())?;
+            let limit = match file.as_str() {
+                "agent.msi" => 64 * 1024 * 1024,
+                "release.sig" => 1024,
+                _ => 8192,
+            };
+            let path = format!("/v1/connect-feed/{file}");
+            let data = tokio::time::timeout(
+                std::time::Duration::from_secs(60),
+                control::get_bytes(
+                    &enr.controller,
+                    &enr.pin,
+                    &keys.identity_secret,
+                    &path,
+                    limit,
+                ),
+            )
+            .await??;
+            anyhow::ensure!(data.len() as u64 <= limit, "oversized feed object");
+            std::io::stdout().lock().write_all(&data)?;
+            Ok(())
+        }
         Cmd::ApplyUpdate => {
             let m = zt_node::updater::apply(
                 &args.state_dir.join("updates"),

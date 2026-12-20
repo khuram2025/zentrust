@@ -34,6 +34,7 @@ pub fn router(app: Arc<App>) -> Router {
         .route("/v1/connect", get(connect))
         .route("/v1/relay", get(relay_stream))
         .route("/v1/health", get(|| async { "ok" }))
+        .route("/v1/connect-feed/{file}", get(connect_feed))
         .route("/v1/updates/{sha}", get(download_update))
         .with_state(app)
 }
@@ -616,6 +617,40 @@ async fn relay_session(
     relay.close_stream(&client);
     let _ = sink.close().await;
     debug!(device = %id, "relay stream closed");
+}
+
+// Connect checks its own signed manifest independently of the node channel.
+async fn connect_feed(
+    State(app): State<Arc<App>>,
+    Extension(PeerIdentity(identity)): Extension<PeerIdentity>,
+    axum::extract::Path(file): axum::extract::Path<String>,
+    req: axum::extract::Request,
+) -> ApiResult<Response> {
+    let identity = identity.ok_or_else(|| ApiError::unauthorized("device certificate required"))?;
+    let dev = db::device_by_identity(&app.db, &identity)
+        .await?
+        .ok_or_else(|| ApiError::unauthorized("unknown device"))?;
+    if dev.state != "approved" {
+        return Err(ApiError::forbidden("device not approved"));
+    }
+    if !matches!(file.as_str(), "agent.msi" | "release.json" | "release.sig") {
+        return Err(ApiError::not_found());
+    }
+    let dir = app.cfg.state_dir.join("connect-stable");
+    let path = dir.join(file);
+    if dir.is_symlink() || path.is_symlink() || !path.is_file() {
+        return Err(ApiError::not_found());
+    }
+    use tower::ServiceExt;
+    let mut res = tower_http::services::ServeFile::new(path)
+        .oneshot(req)
+        .await
+        .map_err(|_| ApiError::not_found())?;
+    res.headers_mut().insert(
+        axum::http::header::CACHE_CONTROL,
+        axum::http::HeaderValue::from_static("private, no-store"),
+    );
+    Ok(res.map(axum::body::Body::new))
 }
 
 /// A release file, for enrolled devices only, and only while it is offered.

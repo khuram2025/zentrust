@@ -1150,6 +1150,73 @@ async fn browser_enrolment_by_code() {
     ctl.abort();
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn connect_feed_requires_approved_device_and_known_file() {
+    let Some(db) = testing::fresh_database().await else {
+        return;
+    };
+    let ctl = testing::controller(db).await;
+    let k = testing::setup_key(&ctl.app, &["lab"], true).await;
+    let profile = testing::temp_dir("connect-profile");
+    let keys = DeviceKeys::load_or_create(&profile.join("node.key")).unwrap();
+    let enr = control::enrol(
+        &format!("https://localhost:{}", ctl.device_addr.port()),
+        &ctl.app.keys.pin,
+        &keys,
+        "connect",
+        "windows",
+        EnrolMethod::SetupKey { key: k },
+        |_| {},
+    )
+    .await
+    .unwrap();
+    enr.save(&profile).unwrap();
+    let dir = ctl.app.cfg.state_dir.join("connect-stable");
+    std::fs::create_dir_all(&dir).unwrap();
+    let get = |file| {
+        std::process::Command::new(env!("CARGO_BIN_EXE_zt-node"))
+            .arg("--state-dir")
+            .arg(&profile)
+            .arg("connect-feed")
+            .arg(file)
+            .output()
+            .unwrap()
+    };
+    assert!(!get("release.json").status.success());
+    for (file, size) in [
+        ("release.json", 209),
+        ("release.sig", 384),
+        ("agent.msi", 4_000_000),
+    ] {
+        let payload: Vec<_> = (0..size).map(|i| (i % 256) as u8).collect();
+        std::fs::write(dir.join(file), &payload).unwrap();
+        let result = get(file);
+        assert!(result.status.success());
+        assert!(result.stdout == payload);
+    }
+    std::fs::write(dir.join("release.json"), vec![0; 8193]).unwrap();
+    assert!(!get("release.json").status.success());
+    std::fs::write(dir.join("other"), b"not served").unwrap();
+    assert!(
+        control::get_bytes(
+            &enr.controller,
+            &enr.pin,
+            &keys.identity_secret,
+            "/v1/connect-feed/other",
+            1024
+        )
+        .await
+        .is_err()
+    );
+    sqlx::query("UPDATE devices SET state = 'revoked' WHERE id = $1")
+        .bind(enr.device_id)
+        .execute(&ctl.app.db)
+        .await
+        .unwrap();
+    assert!(!get("agent.msi").status.success());
+    std::fs::remove_dir_all(profile).unwrap();
+}
+
 /// The administrator offers a signed client release; the device downloads it
 /// over its pinned channel, checks it against the release key built into it
 /// and stages it for the root update unit. Releases the device's keys do

@@ -209,39 +209,68 @@ class ConnectService : ServiceBase {
         }finally{phase="";}
         return false;
     }
+    static bool PendingRestart(){
+        using(var key=Registry.LocalMachine.OpenSubKey(ConnectUpdates.RestartKey,true)){
+            if(key==null||key.GetValue("Version")==null)return false;
+            long due;
+            if(Int64.TryParse(key.GetValue("Due","").ToString(),out due)){
+                long now=DateTimeOffset.UtcNow.ToUnixTimeSeconds();
+                if(now>=due){
+                    key.DeleteValue("Due",false);
+                    // Never catch up an old schedule after sleep or downtime.
+                    if(now-due<60){
+                        using(var task=Process.Start(new ProcessStartInfo(Path.Combine(Environment.SystemDirectory,"shutdown.exe"),
+                            "/r /t 0 /d p:4:2"){UseShellExecute=false,CreateNoWindow=true})){
+                            task.WaitForExit(5000);
+                        }
+                    }
+                }
+            }
+            return true;
+        }
+    }
     void UpdateLoop(){
         DateTime next=DateTime.UtcNow.AddSeconds(18);
+        string previous=active;
         while(!stop.WaitOne(2000)){
             try {
+                if(PendingRestart())continue;
+                if(previous!=active){previous=active;next=DateTime.UtcNow.AddSeconds(18);Put("Offer","");}
                 string request=Get("UpdateRequest");
-                bool automatic=Get("Automatic")=="1";
+                bool automatic=Get("Automatic")!="0";
                 bool scheduled=automatic && (request=="automatic" || (request=="" && DateTime.UtcNow>=next));
                 if(request==""&&!scheduled)continue;
                 if(phase!="")continue;
                 Put("UpdateRequest","");
+                Put("Offer","");
                 next=DateTime.UtcNow.AddHours(6);
+                string mode=Get("UpdateSource");
                 string path=Profile(active);
                 if(!Enrolled(path)){Put("UpdateStatus","Join a network to check for updates.");continue;}
+                ConnectUpdates.CleanPackages(path);
                 Put("UpdateStatus","Checking signed release…");
                 var updater=new ConnectUpdates(path);
                 bool apply=scheduled||request=="install";
-                var offered=updater.Check(apply);
+                var offer=updater.Check(mode);
+                var offered=offer.Version;
+                if(path!=Profile(active)||mode!=Get("UpdateSource"))continue;
                 Put("Checked",DateTime.UtcNow.ToString("o"));
-                Put("Offer","");
                 if(offered<=Version.Parse(BuildInfo.Version)){
-                    Put("UpdateStatus","Up to date");continue;
+                    Put("UpdateStatus","Up to date via "+(offer.Source=="controller"?"controller":"zentryc.com"));continue;
                 }
-                if(!apply||scheduled&&Get("Automatic")!="1"){
+                if(!apply||scheduled&&Get("Automatic")=="0"){
                     Put("Offer",offered.ToString());
                     Put("UpdateStatus","Version "+offered+" is available.");continue;
                 }
+                Put("UpdateStatus","Downloading "+offered+"…");
+                string job=updater.Stage(offer);
                 if(stop.WaitOne(0))return;
                 updating=true;
+                if(path!=Profile(active)||phase!=""||mode!=Get("UpdateSource")||scheduled&&Get("Automatic")=="0")continue;
                 Put("UpdateStatus","Installing "+offered+"…");
-                if(stop.WaitOne(2500))return;
-                using(var installer=updater.Apply(offered)){
+                using(var installer=ConnectUpdates.Apply(job)){
                     while(!installer.WaitForExit(1000))if(stop.WaitOne(0))return;
-                    if(installer.ExitCode!=0&&installer.ExitCode!=3010)throw new IOException();
+                    if(installer.ExitCode!=0)next=DateTime.UtcNow.AddMinutes(30);
                 }
             }catch(Exception){
                 Put("UpdateStatus","No verified release available. Check access or try later.");
@@ -291,7 +320,9 @@ class ConnectService : ServiceBase {
         if(worker!=null)worker.Join(12000);
     }
     protected override void OnShutdown(){OnStop();}
-    public static void Main() {
+    public static int Main(string[] args) {
+        if(args.Length==1&&args[0]=="--install")return ConnectUpdates.Install();
         ServiceBase.Run(new ConnectService {ServiceName="ZenTrustConnect",CanShutdown=true});
+        return 0;
     }
 }

@@ -25,6 +25,9 @@ sealed class ConnectClient : Form {
     readonly Label state=new Label(),active=new Label(),ip=new Label(),path=new Label(),peers=new Label(),
         note=new Label(),updates=new Label(),lamp=new Label(),checkedAt=new Label();
     readonly CheckBox automatic=new CheckBox();
+    readonly ComboBox source=new ComboBox{DropDownStyle=ComboBoxStyle.DropDownList,AccessibleName="Update source"};
+    static readonly string[] sources={"auto","controller","internet"};
+    bool prompted;
     readonly Button join=new Button(),check=new Button();
     readonly System.Windows.Forms.Timer timer=new System.Windows.Forms.Timer{Interval=1300};
     Dictionary<string,string> view=new Dictionary<string,string>();
@@ -45,6 +48,20 @@ sealed class ConnectClient : Form {
             else if(args.Length==2 && args[0]=="--automatic" && (args[1]=="on"||args[1]=="off")){
                 key.SetValue("Automatic",args[1]=="on"?"1":"0");
                 if(args[1]=="on")key.SetValue("UpdateRequest","automatic");
+            }else if(args.Length==2&&args[0]=="--source"&&Array.IndexOf(sources,args[1])>=0){
+                key.SetValue("UpdateSource",args[1]);
+                key.SetValue("Offer","");
+                key.SetValue("UpdateRequest","check");
+            }else if(args.Length==2&&args[0]=="--restart"){
+                using(var pending=key.OpenSubKey("PendingRestart",true)){
+                    if(pending==null||pending.GetValue("Version")==null)return 3;
+                    if(args[1]=="cancel")pending.DeleteValue("Due",false);
+                    else{
+                        long due,now=DateTimeOffset.UtcNow.ToUnixTimeSeconds();
+                        if(!long.TryParse(args[1],out due)||due<=now||due>now+7*86400)return 2;
+                        pending.SetValue("Due",due.ToString());
+                    }
+                }
             }else if(args.Length==1 && (args[0]=="--check"||args[0]=="--apply"))
                 key.SetValue("UpdateRequest",args[0]=="--check"?"check":"install");
             else return 2;
@@ -132,6 +149,45 @@ sealed class ConnectClient : Form {
             "Switch network",MessageBoxButtons.YesNo,MessageBoxIcon.Question,MessageBoxDefaultButton.Button2)!=DialogResult.Yes)return;
         Submit("--join "+id);
     }
+    static string Restart(out long due){
+        due=0;
+        using(var key=Registry.LocalMachine.OpenSubKey(Key+@"\PendingRestart")){
+            if(key==null)return "";
+            Int64.TryParse(key.GetValue("Due","").ToString(),out due);
+            return key.GetValue("Version","").ToString();
+        }
+    }
+    void PlanRestart(){
+        long due;
+        string version=Restart(out due);
+        if(version=="")return;
+        if(due>0){
+            if(MessageBox.Show("Cancel the scheduled Windows restart?","ZenTrust Connect",
+                MessageBoxButtons.YesNo,MessageBoxIcon.Question,MessageBoxDefaultButton.Button2)==DialogResult.Yes)
+                Submit("--restart cancel");
+            return;
+        }
+        using(var dialog=new Form{Text="Finish updating ZenTrust Connect",Font=Face(14),ClientSize=new Size(435,200),
+            FormBorderStyle=FormBorderStyle.FixedDialog,StartPosition=FormStartPosition.CenterScreen,
+            MaximizeBox=false,MinimizeBox=false,Icon=Icon,AutoScaleMode=AutoScaleMode.Dpi}){
+            Caption(dialog,"Version "+version+" needs a Windows restart. Save your work before the time you choose.",20,12,395,60,15,ink);
+            var picker=new DateTimePicker{Format=DateTimePickerFormat.Custom,CustomFormat="ddd, dd MMM yyyy  HH:mm",
+                Value=DateTime.Now.AddHours(1),Bounds=new Rectangle(22,80,388,32),AccessibleName="Local restart time"};
+            dialog.Controls.Add(picker);
+            var later=new Button();var schedule=new Button();
+            ActionAt(dialog,later,"Later",121,138,100,40,false);
+            ActionAt(dialog,schedule,"Schedule restart",230,138,180,40,true);
+            later.DialogResult=DialogResult.Cancel;dialog.CancelButton=later;
+            schedule.Click+=delegate{
+                var date=picker.Value.AddSeconds(-picker.Value.Second);
+                if(date<DateTime.Now.AddMinutes(1)||date>DateTime.Now.AddDays(7)||TimeZoneInfo.Local.IsInvalidTime(date)||TimeZoneInfo.Local.IsAmbiguousTime(date)){
+                    MessageBox.Show(dialog,"Choose a valid time between one minute and seven days from now.");return;
+                }
+                due=new DateTimeOffset(date).ToUnixTimeSeconds();dialog.DialogResult=DialogResult.OK;
+            };
+            if(dialog.ShowDialog()==DialogResult.OK)Submit("--restart "+due);
+        }
+    }
     void RefreshState(){
         refreshing=true;
         try{
@@ -162,12 +218,25 @@ sealed class ConnectClient : Form {
             if(status=="Awaiting approval")help="Ask the owner to approve the device and network membership.";
             if(!live)help="Waiting for the ZenTrust Connect service. Check Windows Services.";
             note.Text=DateTime.UtcNow<until?localNote:Value("notice",help);
-            automatic.Checked=Read("Automatic")=="1";automatic.Enabled=live;
+            automatic.Checked=Read("Automatic")!="0";automatic.Enabled=live;
+            if(!source.DroppedDown)source.SelectedIndex=Math.Max(0,Array.IndexOf(sources,Read("UpdateSource")));
             string result=Read("UpdateStatus");
             updates.Text=result==""?"Signed updates require an active profile.":result;
             checkedAt.Text="Last check   "+LocalTime(Read("Checked"));
             check.Text=Read("Offer")==""?"Check now":"Install update";
-            check.Enabled=live&&enrolled&&!busy&&!result.StartsWith("Checking")&&!result.StartsWith("Installing");
+            source.Enabled=live&&!busy&&!result.StartsWith("Checking")&&!result.StartsWith("Installing")&&!result.StartsWith("Downloading");
+            check.Enabled=source.Enabled&&enrolled;
+            long due;
+            if(Restart(out due)!=""){
+                check.Enabled=live;
+                check.Text=due>0?"Cancel restart":"Plan restart";
+                updates.Text=due>0?"Windows restart scheduled for "+DateTimeOffset.FromUnixTimeSeconds(due).LocalDateTime.ToString("g"):"Restart Windows to finish the update.";
+                if(!prompted&&due==0&&live&&timer.Enabled){
+                    prompted=true;
+                    tray.ShowBalloonTip(4000,Text,updates.Text,ToolTipIcon.Info);
+                    PlanRestart();
+                }
+            }
         }catch(Exception){state.Text="Waiting for service";join.Enabled=check.Enabled=false;}
         finally{refreshing=false;}
     }
@@ -176,7 +245,7 @@ sealed class ConnectClient : Form {
         AutoScaleDimensions=new SizeF(96,96);AutoScaleMode=AutoScaleMode.Dpi;
         Text="ZenTrust Connect";StartPosition=FormStartPosition.CenterScreen;
         FormBorderStyle=FormBorderStyle.FixedSingle;MaximizeBox=false;BackColor=canvas;
-        ClientSize=new Size(594,628);Font=Face(14);AutoScroll=true;
+        ClientSize=new Size(594,672);Font=Face(14);AutoScroll=true;
         Icon=Icon.ExtractAssociatedIcon(Application.ExecutablePath);
         var logo=new PictureBox{Image=new Icon(Icon,40,40).ToBitmap(),SizeMode=PictureBoxSizeMode.Zoom,Bounds=new Rectangle(24,17,40,40)};
         Controls.Add(logo);
@@ -204,11 +273,12 @@ sealed class ConnectClient : Form {
         ActionAt(access,join,"Join network",358,51,169,38,true);join.Click+=delegate{Join();};
         network.KeyDown+=delegate(object sender,KeyEventArgs e){if(e.KeyCode==Keys.Enter){e.SuppressKeyPress=true;if(join.Enabled)Join();}};
         TextAt(access,note,"",20,94,510,54,14,muted);
-        var settings=Section(433,145);
+        var settings=Section(433,189);
         Caption(settings,"Software updates",20,12,300,30,17,ink,true);
         TextAt(settings,updates,"",20,44,338,41,14,muted);
         ActionAt(settings,check,"Check now",363,22,164,38,false);
         check.Click+=delegate{
+            long due;if(Restart(out due)!=""){PlanRestart();return;}
             if(Read("Offer")=="")Submit("--check");
             else if(MessageBox.Show(this,"Install the signed update and reconnect?","Update ZenTrust Connect",MessageBoxButtons.YesNo)==DialogResult.Yes)Submit("--apply");
         };
@@ -216,7 +286,11 @@ sealed class ConnectClient : Form {
         automatic.Bounds=new Rectangle(24,95,222,32);settings.Controls.Add(automatic);
         automatic.CheckedChanged+=delegate{if(!refreshing)Submit("--automatic "+(automatic.Checked?"on":"off"));};
         TextAt(settings,checkedAt,"",265,94,271,34,13,muted);
-        Caption(this,"Runs at startup. Closing this window keeps the agent connected.",24,582,550,37,13,muted);
+        Caption(settings,"Update source",22,138,165,31,14,ink,true);
+        source.Items.AddRange(new[]{"Controller and zentryc.com","Controller only","zentryc.com only"});
+        source.Bounds=new Rectangle(202,140,324,34);settings.Controls.Add(source);
+        source.SelectionChangeCommitted+=delegate{Submit("--source "+sources[source.SelectedIndex]);};
+        Caption(this,"Runs at startup. Closing this window keeps the agent connected.",24,626,550,37,13,muted);
         var menu=new ContextMenuStrip();
         menu.Items.Add("Open status",null,delegate{ShowStatus();});
         menu.Items.Add("Change network",null,delegate{ShowStatus();network.Focus();network.SelectAll();});

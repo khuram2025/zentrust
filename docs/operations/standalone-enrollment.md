@@ -11,7 +11,7 @@ Use **Updates** to check the signed stable feed. Confirm the target is a standal
 ## Joining a network
 
 1. Choose a non-overlapping subnet per network and enable discovery under **Enrollment**. Wait for the 16-character ID to appear under **Settings → Cloud connectivity**. An unpublished or conflicting ID must be resolved before handing it out.
-2. Install ZenTrust Connect 0.0.40 on an approved Windows lab machine. Verify the publisher and MSI hash. Open **Start → ZenTrust Connect**, enter the 16-character Network ID and select **Join network**. Windows may ask for permission to change the machine profile. Connect discovers the controller over HTTPS without asking for the controller address or its administrator password.
+2. Install the signed ZenTrust Connect 0.0.44 or later MSI on an approved Windows machine. Verify the Zentryc LLC publisher and MSI hash. Open **Start → ZenTrust Connect**, enter the 16-character Network ID and select **Join network**. Windows may ask for permission to change the machine profile. Connect discovers the controller over HTTPS without asking for the controller address or its administrator password.
 3. Verify device identity under **Devices**, especially when machines share names. Approve the device and the network membership separately. Review reported posture and give only the access required.
 4. Check the virtual address, applied policy and actual peer traffic. The hosted outbound connection carries the pinned device API. Peer traffic needs a working direct UDP path or a separately configured compatible relay. A successful registration alone does not establish peer reachability.
 
@@ -23,7 +23,9 @@ The service starts at boot. The blue shield appears in the notification area at 
 
 For an enrolled machine, enter another ID or choose a saved ID and confirm **Switch network**. Only one Connect profile runs at a time. Switching to a new network can pause access while its owner approves the device and membership. Switch back using the saved ID list if needed. If discovery fails, check the published ID, registration lease, outbound HTTPS and WebSocket access.
 
-Use **Check now** and **Install update** for a manual update. **Automatic updates** opts the machine into signed updates, with scheduled checks every six hours. The lab feed requires an authorized profile and a trusted lab publisher. A failed or unauthorized check does not mean the installed version is current.
+Use **Check now** and **Install update** for a manual update. **Automatic updates** is enabled by default and keeps an existing explicit off setting. An enrolled machine checks shortly after service start or profile switch and then every six hours. A failed check retries after 30 minutes. **Update source** selects both sources, the controller alone or zentryc.com alone. In combined mode the newest verified offer wins, with the controller preferred on a tie. A missing or unauthorized feed cannot establish that a machine is current.
+
+Access may briefly disconnect while the signed MSI replaces the service. When Windows requires a restart, select **Plan restart** to choose a local time within seven days, or **Later** to defer. Use **Cancel restart** to remove a schedule. A scheduled restart can affect all sessions. Save work first. A missed restart by a minute or more is discarded. See [Connect releases](connect-releases.md) for the transition from lab builds, signing and distribution.
 
 ## Legacy enrollment in 0.0.38-1
 
