@@ -16,7 +16,7 @@
   </NetworkSection>
   <VirtualSystem ovf:id="vm">
     <Info>A virtual machine</Info>
-    <Name>ZenTrust Appliance @VERSION@ Evaluation</Name>
+    <Name>ZenTrust Appliance @VERSION@</Name>
     <OperatingSystemSection ovf:id="94" vmw:osType="ubuntu64Guest">
       <Info>The kind of installed guest operating system</Info>
     </OperatingSystemSection>
@@ -25,7 +25,7 @@
       <System>
         <vssd:ElementName>Virtual Hardware Family</vssd:ElementName>
         <vssd:InstanceID>0</vssd:InstanceID>
-        <vssd:VirtualSystemIdentifier>ZenTrust Appliance @VERSION@ Evaluation</vssd:VirtualSystemIdentifier>
+        <vssd:VirtualSystemIdentifier>ZenTrust Appliance @VERSION@</vssd:VirtualSystemIdentifier>
         <vssd:VirtualSystemType>vmx-19</vssd:VirtualSystemType>
       </System>
       <Item>

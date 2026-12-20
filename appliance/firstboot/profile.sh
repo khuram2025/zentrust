@@ -1,4 +1,4 @@
-if [ "$(id -un)" = ztmaint ] && [ "$(tty)" = /dev/tty1 ]; then
+if [ "$(id -un)" = setup ] && [ "$(tty)" = /dev/tty1 ]; then
     clear
     if [ ! -f /etc/zentrust/directory-enabled ]; then
         printf '\nZenTrust first start. Use your new maintenance password for sudo.\n'

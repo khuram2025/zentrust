@@ -1,6 +1,6 @@
-# Standalone enrollment in the 0.0.37 lab appliance
+# Standalone enrollment in 0.0.37-3
 
-This workflow applies to the standalone lab build. Keep an administrator at the VMware console until both SSH and the browser work from the selected management workstation. Use a fresh import and a unique identity for each instance. HA pairs use their existing managed configuration.
+The standalone wizard enrolls authorized pilot appliances on the lab channel. Stable channel provisioning is handled by the release operator. Release 0.0.37-3 has separate stable and lab manifests. The package is identical. Existing appliances keep their login accounts and passwords after an update. The setup account applies to fresh imports of the new OVA. Keep an administrator at the VMware console until both SSH and the browser work from the selected management workstation. Use a fresh import and a unique identity for each instance. HA pairs use their existing managed configuration.
 
 ## Address setup
 

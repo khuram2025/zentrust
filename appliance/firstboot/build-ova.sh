@@ -3,14 +3,15 @@
 # This base digest pins both the root partition offset and the cloud-init layout.
 set -euo pipefail
 umask 077
-[[ $# == 4 && $EUID != 0 ]] || { echo "Usage: $0 base.vmdk controller.deb controller.sig evaluation.pub" >&2; exit 2; }
+[[ $# == 5 && $EUID != 0 ]] || { echo "Usage: $0 base.vmdk controller.deb controller.sig evaluation.pub console.hash" >&2; exit 2; }
 src=$(cd "$(dirname "$0")" && pwd)
 base=$(realpath "$1")
 [[ $(sha256sum "$base" | cut -d' ' -f1) == 58357adcb7a98b2ecab476f4e48acc005ec56fbbfe47391d1a7d0c0b4c538a08 ]]
 [[ $(dpkg-deb -f "$2" Package) == zentrust-controller && $(dpkg-deb -f "$2" Architecture) == amd64 ]]
 version=$(dpkg-deb -f "$2" Version | cut -d- -f1)
 [[ "$version" =~ ^[0-9]+[.][0-9]+[.][0-9]+$ ]]
-name=ZenTrust-$version
+name=ZenTrust-$(dpkg-deb -f "$2" Version)
+[[ "$name" =~ ^ZenTrust-[0-9]+[.][0-9]+[.][0-9]+-[0-9]+$ ]]
 out=$PWD
 [[ ! -e "$out/$name.ova" && ! -e "$out/$name.sha256" ]]
 tmp=$(mktemp -d "$out/.ova.XXXXXXXX")
@@ -18,6 +19,8 @@ trap 'rm -rf -- "$tmp"' EXIT
 cp -- "$2" "$tmp/controller.deb"
 cp -- "$3" "$tmp/controller.sig"
 cp -- "$4" "$tmp/evaluation.pub"
+install -m 0600 "$5" "$tmp/console.hash"
+printf '%s\n' 'DenyUsers setup' >"$tmp/console-deny.conf"
 cp -- "$src"/{zt-setup,profile.sh,cloud.cfg,console.conf,zt-directory.service,zt-directory.timer,template.ovf.in} "$tmp/"
 cd "$tmp"
 sha256sum controller.deb >SHA256SUMS
@@ -35,6 +38,8 @@ writefile(){
 echo "mkdir $d"
 echo "mkdir /etc/systemd/system/getty@tty1.service.d"
 for i in controller.deb controller.sig evaluation.pub SHA256SUMS;do writefile "$i" "$d/$i" 0100644;done
+writefile console.hash "$d/console.hash" 0100600
+writefile console-deny.conf /etc/ssh/sshd_config.d/00-zt-first-login.conf 0100644
 writefile zt-setup /usr/local/sbin/zt-setup 0100755
 writefile profile.sh /etc/profile.d/zentrust.sh 0100644
 writefile console.conf /etc/systemd/system/getty@tty1.service.d/zen.conf 0100644
@@ -52,7 +57,7 @@ truncate -s 40G scratch.raw
 disk=$name-disk1.vmdk
 qemu-img convert -f raw -O vmdk -o subformat=streamOptimized,adapter_type=lsilogic scratch.raw "$disk"
 qemu-img compare -f raw -F vmdk scratch.raw "$disk"
-python3 - "$version" "$disk" <<'PY'
+python3 - "${name#ZenTrust-}" "$disk" <<'PY'
 from pathlib import Path
 import sys,struct
 version=sys.argv[1]

@@ -6,7 +6,6 @@ import ipaddress as ip
 import json
 import os
 import re
-import secrets
 import subprocess as sp
 import sys
 import tempfile
@@ -35,26 +34,34 @@ def put(file, text, mode=0o600):
 
 
 def first():
-    # Display the bootstrap secret only on the physical console before login.
+    # The deployment password is accepted only for the initial console rotation.
     shadow = sp.run(
-        ["getent", "shadow", "ztmaint"], text=True, capture_output=True, check=False
+        ["getent", "shadow", "setup"], text=True, capture_output=True, check=False
     )
     if shadow.returncode:
-        run("useradd", "-m", "-s", "/bin/bash", "-G", "sudo", "ztmaint")
+        run("useradd", "-m", "-s", "/bin/bash", "-G", "sudo", "setup")
         shadow = sp.run(
-            ["getent", "shadow", "ztmaint"], text=True, capture_output=True, check=True
+            ["getent", "shadow", "setup"], text=True, capture_output=True, check=True
         )
     marker = Path("/var/lib/zt-console-initialized")
-    if not marker.exists() or shadow.stdout.split(":")[2] == "0":
-        phrase = secrets.token_hex(6)
-        run("chpasswd", input=("ztmaint:" + phrase + "\n").encode())
-        run("chage", "-d", "0", "ztmaint")
+    verifier = MEDIA / "console.hash"
+    if not marker.exists():
+        if shadow.stdout.split(":")[1] not in ("!", "!!", "*"):
+            raise ValueError("Unexpected existing setup account.")
+        digest = verifier.read_text().strip()
+        if not re.fullmatch(r"\$6\$[./a-zA-Z0-9]{1,16}\$[./a-zA-Z0-9]{86}", digest):
+            raise ValueError("Invalid initial console verifier.")
+        run("chpasswd", "-e", input=("setup:" + digest + "\n").encode())
+        run("chage", "-d", "0", "setup")
         put(marker, "initialized\n")
+        verifier.unlink()
+        pending = True
+    else:
+        pending = shadow.stdout.split(":")[2] == "0"
+    if pending:
         put(
             ISSUE,
-            "\n  ZenTrust   |   First start\n\n  Username   ztmaint\n  Temporary password   "
-            + phrase
-            + "\n\n  Enter the temporary password again when asked for your current password.\n  Set a new password, then follow the setup wizard. Password typing is hidden.\n\n",
+            "\n  ZenTrust   |   First start\n\n  Username   setup\n  Use the initial password from your deployment administrator.\n\n  Enter it again when asked for your current password.\n  Set a new password, then follow the setup wizard. Password typing is hidden.\n\n",
         )
     else:
         url = ETC / "directory-enabled"
@@ -63,7 +70,7 @@ def first():
             if url.exists()
             else "Run sudo zt-setup after signing in."
         )
-        put(ISSUE, "\n  ZenTrust   |   Maintenance login: ztmaint\n  " + text + "\n\n")
+        put(ISSUE, "\n  ZenTrust   |   Maintenance login: setup\n  " + text + "\n\n")
 
 
 def ask(label, default=""):
@@ -171,8 +178,8 @@ def setup():
             + ":9443"
         )
         return
-    if out("getent", "shadow", "ztmaint").split(":")[2] == "0":
-        raise ValueError("Change the ztmaint password on the VM console first.")
+    if out("getent", "shadow", "setup").split(":")[2] == "0":
+        raise ValueError("Change the setup password on the VM console first.")
     ISSUE.unlink(missing_ok=True)
     print(
         "\nZenTrust   /   Set up this appliance\nUse a private network and reserve the controller IP before enrollment."
@@ -209,7 +216,7 @@ def setup():
             + str(overlay)
         )
         print(
-            "SSH uses your changed ztmaint password only from the trusted workstation. Root login stays disabled."
+            "SSH uses your changed setup password only from the trusted workstation. Root login stays disabled."
         )
         if ask("Type INSTALL to configure the firewall and install") != "INSTALL":
             raise ValueError("Installation cancelled.")
@@ -268,7 +275,7 @@ def setup():
         put(
             ssh,
             original
-            + "\n# ZenTrust management workstation\nMatch User ztmaint Address "
+            + "\n# ZenTrust management workstation\nMatch User setup Address "
             + workstation
             + "/32\n    AuthenticationMethods any\n    PasswordAuthentication yes\n",
             0o644,
@@ -278,6 +285,8 @@ def setup():
         except BaseException:
             put(ssh, original, 0o644)
             raise
+    Path("/etc/ssh/sshd_config.d/00-zt-first-login.conf").unlink(missing_ok=True)
+    run("/usr/sbin/sshd", "-t")
     run("systemctl", "enable", "--now", "ssh.socket")
     run("systemctl", "try-reload-or-restart", "ssh.service")
     env = "ZT_DATABASE_URL=postgres:///zentrust?host=/var/run/postgresql"
