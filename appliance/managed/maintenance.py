@@ -195,6 +195,17 @@ def perform(req, s, tmp):
         message = directory.perform(action, req.get("activation"))
         save(s, "ready", message)
         return
+    if action == "configure-gateway":
+        import gateway
+
+        op.require(not s["ha"], "Standalone setup only")
+        try:
+            gateway.apply(req)
+        except (gateway.Invalid, ValueError) as exc:
+            save(s, "failed", str(exc) if isinstance(exc, gateway.Invalid) else "Check the IPv4 address and prefix.")
+            return
+        save(s, "ready", "Gateway settings applied. Review route approval and network policies.")
+        return
     if action == "configure-routing":
         import route_change
 
@@ -321,6 +332,7 @@ def main():
                 "backup",
                 "install-os",
                 "install-core",
+                "configure-gateway",
                 "configure-routing",
                 "register-controller",
                 "refresh-registration",

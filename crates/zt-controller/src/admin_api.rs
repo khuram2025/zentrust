@@ -649,6 +649,8 @@ pub(crate) struct DeviceView {
     signals: Vec<crate::signals::Signal>,
     advertised_routes: Vec<String>,
     approved_routes: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    appliance_routes: Option<BTreeMap<String, String>>,
     dns_name: Option<String>,
 }
 
@@ -685,6 +687,7 @@ pub(crate) async fn device_views(app: &App, rows: Vec<DeviceRow>) -> ApiResult<V
             posture_at: d.posture_at,
             advertised_routes: d.advertised_routes,
             approved_routes: d.approved_routes,
+            appliance_routes: snap.appliance_routes.get(&d.id).cloned(),
             id: d.id,
             user: d.user_id.and_then(|u| users.get(&u).cloned()),
             online: online.contains(&d.id),
@@ -1411,6 +1414,17 @@ async fn snapshot() -> ApiResult<serde_json::Value> {
 async fn maintenance_state(s: Session) -> ApiResult<Json<serde_json::Value>> {
     maintenance_owner(&s)?;
     let mut state = snapshot().await?;
+    let ports = "/etc/zentrust/gateway-state.json";
+    if tokio::fs::metadata(ports)
+        .await
+        .is_ok_and(|m| m.len() <= 131072)
+    {
+        let raw = tokio::fs::read(ports)
+            .await
+            .map_err(|_| ApiError::conflict("Interface snapshot unavailable"))?;
+        state["gateway"] = serde_json::from_slice(&raw)
+            .map_err(|_| ApiError::conflict("Malformed interface snapshot"))?;
+    }
     let directory = "/etc/zentrust/directory-state.json";
     if tokio::fs::metadata(directory)
         .await
@@ -1486,7 +1500,12 @@ async fn maintenance(
     if req.activation.is_some() != (req.action == "register-controller") {
         return Err(ApiError::conflict("Unexpected activation field"));
     }
-    if req.routing.is_some() && req.action != "configure-routing" {
+    if req.routing.is_some()
+        && !matches!(
+            req.action.as_str(),
+            "configure-routing" | "configure-gateway"
+        )
+    {
         return Err(ApiError::new(
             StatusCode::BAD_REQUEST,
             "Unexpected routing configuration",
@@ -1513,7 +1532,7 @@ async fn maintenance(
         | "disconnect-controller"
         | "fetch-agent"
             if req.release.is_empty() && req.backup.is_empty() => {}
-        "configure-routing"
+        "configure-routing" | "configure-gateway"
             if hash_string(&req.release)
                 && req.backup.is_empty()
                 && req
@@ -1534,7 +1553,7 @@ async fn maintenance(
         &s.actor(),
         "appliance.request",
         &req.action,
-        json!({"release":req.release}),
+        json!({"release":req.release, "gateway":if req.action == "configure-gateway" { req.routing.as_ref() } else { None }}),
     )
     .await?;
     send_maintenance(&req).await?;

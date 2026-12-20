@@ -75,21 +75,23 @@ export function NetworkSettings({id,tab,config,devices,canConfigure,canInvite,re
 }
 
 export function Routing({config,devices,rules,id,canRule}:{config:Fabric;devices:Device[];rules:Rule[];id:string;canRule:boolean}){
- const routes=devices.flatMap(d=>Array.from(new Set([...d.advertised_routes,...d.approved_routes])).map(net=>({d,net})));
+ const routes=devices.flatMap(d=>Array.from(new Set([...d.advertised_routes,...d.approved_routes]))
+   .filter(net=>!d.appliance_routes||d.appliance_routes[net]===""||d.appliance_routes[net]===id)
+   .map(net=>({d,net})));
  return <>
   <section className="sec-box net-config">
-   <div className="sec-line"><h2>Routing and gateways</h2><a href="/topology">Live topology →</a></div>
-   <p className="muted">Gateway candidates are shared across the controller. Only approved advertisements with an active access rule carry traffic. An exit route also needs explicit client selection.</p>
+   <div className="sec-line"><h2>Routing and gateways</h2><a href={"/settings?tab=routing&network="+id}>Manage network routes →</a><a href="/topology">Live topology →</a></div>
+   <p className="muted">This network inherits appliance-wide routes. Routes assigned to another network are excluded. Only approved advertisements with an active access rule carry traffic. An exit route also needs explicit client selection.</p>
    <div className="sec-scroll"><table><thead><tr><th>Destination</th><th>Gateway</th><th>Advertisement</th><th>Approval</th><th>Network rules</th><th/></tr></thead>
    <tbody>
     {config.pool&&<tr><td>{config.pool}</td><td>Direct adapter</td><td>Connected</td><td>Membership</td><td>{rules.filter(r=>r.enabled&&r.dst.includes("network:"+id)).length}</td><td><a href={"/firewall?src=network:"+id+"&dst=network:"+id}>Inspect</a></td></tr>}
-    {routes.map(({d,net})=><tr key={d.id+net}><td>{net}{net==="0.0.0.0/0"&&" · Exit"}</td>
+    {routes.map(({d,net})=><tr key={d.id+net}><td>{net}{net==="0.0.0.0/0"&&" · Exit"}{d.appliance_routes&&<small className="muted">{d.appliance_routes[net]?" · This network":" · Inherited"}</small>}</td>
       <td><a href={"/devices?device="+d.id+"&tab=settings"}>{d.name}</a></td><td>{!d.advertised_routes.includes(net)?"Withdrawn":d.online?"Online":"Offline"}</td>
       <td>{d.approved_routes.includes(net)?"Approved":"Pending"}</td><td>{rules.filter(r=>r.enabled&&r.src.includes("network:"+id)&&r.dst.includes("net:"+net)).length} exact matches</td>
       <td>{canRule&&<a href={"/access-rules?network="+id+"&route="+encodeURIComponent(net)}>Create policy</a>}</td>
     </tr>)}
    </tbody></table></div>
-   {!routes.length&&<p className="empty">No gateways have advertised routes. Use a Linux gateway to advertise a private subnet or an exit route.</p>}
+   {!routes.length&&<p className="empty">No advertised routes. Configure a dedicated appliance interface or an external subnet gateway first.</p>}
   </section>
   <section className="sec-box net-config"><h2>Relay candidates</h2>
    <p className="muted">Agents probe trusted relays and prefer a responsive, low-latency path when direct communication is unavailable.</p>

@@ -212,6 +212,11 @@ pub fn build(snap: &Snapshot, posture_interval: u64, online: &BTreeSet<Uuid>, no
                 .approved_routes
                 .iter()
                 .filter(|r| d.advertised_routes.contains(r))
+                .filter(|r| {
+                    snap.appliance_routes
+                        .get(&d.id)
+                        .is_none_or(|active| active.contains_key(*r))
+                })
                 .filter_map(|r| r.parse().ok())
                 .collect();
             Device {
@@ -501,7 +506,50 @@ mod tests {
             signals: BTreeMap::new(),
             networks: BTreeMap::new(),
             adapters: Default::default(),
+            appliance_routes: Default::default(),
         }
+    }
+
+    #[test]
+    fn appliance_scope_tracks_approved_membership_and_fails_closed_when_paused() {
+        let client = device("windows", "0.0.40", serde_json::Value::Null);
+        let mut snap = snapshot(&client, vec![]);
+        let mut gw = client.clone();
+        gw.id = Uuid::from_u128(2);
+        gw.overlay_ip += 1;
+        let prefix = "172.21.0.0/24";
+        gw.approved_routes = vec![prefix.into()];
+        gw.advertised_routes = gw.approved_routes.clone();
+        snap.devices.insert(gw.id, gw.clone());
+        let can_route = |s: &Snapshot| {
+            let mut inputs = build(s, 60, &BTreeSet::new(), 1000);
+            inputs.rules.push(Rule::allow(
+                "service",
+                vec!["*".parse().unwrap()],
+                vec!["net:172.21.0.0/16".parse().unwrap()],
+                vec!["tcp:443".parse().unwrap()],
+            ));
+            crate::fabric::views(s, &inputs)[&client.id]
+                .peers
+                .contains_key(&gw.id)
+        };
+        assert!(can_route(&snap));
+        let scope = "0123456789abcdef";
+        snap.appliance_routes
+            .insert(gw.id, [(prefix.into(), scope.into())].into());
+        assert!(!can_route(&snap));
+        snap.networks
+            .insert(client.id, [(scope.into(), "Test".into())].into());
+        assert!(can_route(&snap));
+        snap.networks.clear();
+        assert!(!can_route(&snap));
+        snap.appliance_routes
+            .get_mut(&gw.id)
+            .unwrap()
+            .insert(prefix.into(), String::new());
+        assert!(can_route(&snap));
+        snap.appliance_routes.get_mut(&gw.id).unwrap().clear();
+        assert!(!can_route(&snap));
     }
 
     fn check(name: &str, spec: serde_json::Value, platforms: &[&str]) -> PostureRow {

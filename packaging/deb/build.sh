@@ -77,11 +77,12 @@ EOF
 # ---- controller -------------------------------------------------------------
 c="$work/zentrust-controller"
 install -D -m 0755 "$bin/zt-controller" "$c/usr/bin/zt-controller"
+install -D -m 0755 "$bin/zt-node" "$c/usr/lib/zentrust/gateway-node"
 rustc --edition 2024 -O "$root/appliance/managed/zt.rs" -o "$c/usr/bin/zt"
 for unit in service timer; do
   install -D -m 0644 "$root/appliance/managed/zentrust-health.$unit" "$c/usr/lib/systemd/system/zentrust-health.$unit"
 done
-for unit in zt-routing.service zt-routing-refresh.timer zt-maintenance.socket zt-maintenance@.service; do
+for unit in zt-routing.service zt-routing-refresh.timer zt-maintenance.socket zt-maintenance@.service zt-gateway.service zt-lease@.service zt-interfaces.timer zt-interfaces.service; do
   install -D -m 0644 "$root/appliance/managed/$unit" "$c/usr/lib/systemd/system/$unit"
 done
 mkdir -p "$c/usr/share/zentrust"
@@ -104,6 +105,7 @@ for file in connector.service zt-feed-check.service zt-feed-check.timer; do
 done
 sed -i '/^DynamicUser=yes/a RuntimeDirectory=zt-outbound' "$c/usr/lib/systemd/system/zt-connector.service"
 find "$c/usr/share/zentrust/appliance" -type f -exec chmod 0644 {} +
+chmod 0755 "$c/usr/share/zentrust/appliance/managed/lease.py"
 chmod 0755 "$c/usr/share/zentrust/appliance/install.sh" "$c/usr/share/zentrust/appliance/nftables/zentrust-appliance.nft" \
   "$c/usr/share/zentrust/appliance/backup.sh" "$c/usr/share/zentrust/appliance/check.sh" "$c/usr/share/zentrust/appliance/rollback.sh" "$c/usr/share/zentrust/appliance/standby/"*.sh
 mkdir -p "$c/DEBIAN"
@@ -157,6 +159,13 @@ NFT
     systemctl daemon-reload
     systemctl enable zentrust-controller.service >/dev/null
     systemctl enable --now zentrust-health.timer >/dev/null
+    if [ -f /etc/zentrust/directory-enabled ]; then
+      systemctl enable --now zt-interfaces.timer >/dev/null
+      systemctl enable zt-gateway.service >/dev/null
+      if [ -f /var/lib/zt-maintenance/gateway.json ]; then
+        systemctl try-restart zt-gateway.service
+      fi
+    fi
     if [ -f /etc/zentrust/routing.json ] && [ -x /usr/sbin/bird ]; then
       systemctl enable zt-routing.service zt-routing-refresh.timer >/dev/null
     fi
@@ -177,6 +186,7 @@ if [ -d /run/systemd/system ] && [ "$1" = remove ]; then
   systemctl disable --now zentrust-controller.service >/dev/null || true
   systemctl disable --now zt-routing-refresh.timer zt-routing.service >/dev/null || true
   systemctl disable --now zt-maintenance.socket >/dev/null || true
+  systemctl disable --now zt-interfaces.timer zt-gateway.service >/dev/null || true
   systemctl disable --now zentrust-health.timer >/dev/null || true
 fi
 EOF
@@ -194,7 +204,7 @@ package zentrust-controller \
   "ZenTrust controller appliance service
  On-premises controller for the ZenTrust zero trust mesh: enrolment,
  identity, policy, signed network maps, relay and the admin console." \
-  "$(shlib_deps "$bin/zt-controller")adduser, systemd, python3 (>= 3.11), openssl, iproute2"
+  "$(shlib_deps "$bin/zt-controller")adduser, systemd, python3 (>= 3.11), openssl, iproute2, busybox-static"
 
 # ---- node -------------------------------------------------------------------
 n="$work/zentrust-node"

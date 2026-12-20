@@ -358,6 +358,8 @@ def finalize(addr, activation="", deployment="standalone"):
     run("zt", "health", stdout=sp.DEVNULL)
     put(ETC / "directory-enabled", addr, 0o644)
     run("systemctl", "enable", "--now", "zt-maintenance.socket", "zt-directory.timer")
+    if Path("/usr/lib/systemd/system/zt-interfaces.timer").exists():
+        run("systemctl", "enable", "--now", "zt-interfaces.timer", "zt-gateway.service")
     if deployment == "prepare-ha":
         message = "Local setup complete. HA requires a separate standby, witness and commissioning."
     else:

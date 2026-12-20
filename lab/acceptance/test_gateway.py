@@ -1,0 +1,122 @@
+"""Gateway validation does not need root, real links or a database."""
+from copy import deepcopy
+from pathlib import Path
+import sys
+import unittest
+from unittest.mock import patch
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[2]/"appliance"/"managed"))
+with patch.dict(sys.modules, {"fcntl": object()} if sys.platform == "win32" else {}):
+    import gateway as gw
+
+
+class GatewayTests(unittest.TestCase):
+    def setUp(self):
+        self.cfg = {"ports": [{"name": "ens2", "mac": "02:00:00:00:00:01", "address": "172.20.8.1/24"}],
+                    "routes": [{"interface": "ens2", "prefix": "172.20.9.0/24", "via": "172.20.8.2"}]}
+        self.inv = {"ens2": "02:00:00:00:00:01"}
+        self.protected = [gw.NET("10.0.0.0/24"), gw.NET("172.20.10.0/24")]
+
+    def validate(self):
+        return gw.validate(self.cfg, self.inv, self.protected)
+
+    def test_valid_direct_and_remote(self):
+        self.cfg["routes"].append(dict(interface="ens2", prefix="172.20.8.0/24", via=""))
+        self.assertIn("ens2", self.validate())
+        self.assertEqual({}, gw.validate(gw.EMPTY, {}, []))
+
+    def test_port_identity(self):
+        for name in ["ens1", "lo", "ens2;id", "ztmgmt", "ztha"]:
+            self.cfg["ports"][0]["name"] = name
+            with self.assertRaises(ValueError):
+                self.validate()
+        self.cfg["ports"][0].update(name="ens2", mac="02:00:00:00:00:02")
+        with self.assertRaises(ValueError):
+            self.validate()
+
+    def test_protected_destinations(self):
+        for prefix in ["10.0.0.0/22", "172.20.10.1/32", "0.0.0.0/0", "203.0.113.0/24",
+                       "127.0.0.1/32", "169.254.0.0/16", "172.20.9.1/24", "172.20.8.0/25"]:
+            self.cfg["routes"][0]["prefix"] = prefix
+            with self.assertRaises(ValueError):
+                self.validate()
+
+    def test_bad_next_hop(self):
+        for via in ["", "172.20.8.1", "172.20.8.255", "172.20.8.0", "172.20.7.1", "bad"]:
+            self.cfg["routes"][0]["via"] = via
+            with self.assertRaises(ValueError):
+                self.validate()
+
+    def test_overlap_and_revision(self):
+        orig = gw.revision(self.cfg)
+        self.cfg["routes"].append(deepcopy(self.cfg["routes"][0]))
+        self.assertNotEqual(orig, gw.revision(self.cfg))
+        with self.assertRaises(ValueError):
+            self.validate()
+
+    def test_no_unexpected_fields(self):
+        self.cfg["routes"][0]["command"] = "ignored"
+        with self.assertRaises(ValueError):
+            self.validate()
+
+    def test_legacy_profile_and_pause(self):
+        self.assertEqual(gw.active_routes(self.cfg), self.cfg["routes"])
+        self.cfg["ports"][0]["enabled"] = False
+        self.validate()
+        self.assertEqual(gw.active_routes(self.cfg), [])
+        self.assertEqual(len(self.cfg["routes"]), 1)
+
+    def test_invalid_interface_settings(self):
+        port = self.cfg["ports"][0]
+        for bad in [dict(enabled=0), dict(enabled="false"), dict(mode="auto"),
+                    dict(mode="dhcp"), dict(mode="static", address="")]:
+            self.cfg["ports"][0] = dict(port, **bad)
+            with self.assertRaises(ValueError):
+                self.validate()
+
+    def test_dhcp_lease_must_match_protected_networks_and_next_hop(self):
+        self.cfg["ports"][0].update(mode="dhcp", address="")
+        self.assertIsNone(self.validate()["ens2"])
+        for addr in ["10.0.0.2/24", "172.20.7.1/24", "172.20.8.2/24", "172.20.8.255/24"]:
+            with self.assertRaises(ValueError):
+                gw.validate(self.cfg, self.inv, self.protected, {"ens2":addr})
+        self.assertTrue(gw.validate(self.cfg, self.inv, self.protected, {"ens2":"172.20.8.3/24"}))
+
+    def test_protect_primary_by_name_and_mac(self):
+        port = self.cfg["ports"][0]
+        port.update(enabled=False)
+        with patch.object(gw.op, "ETC") as root, patch.object(gw, "config"), patch.object(gw, "inventory") as inv:
+            root.__truediv__.return_value.exists.side_effect = [True, False, True] * 3
+            for name, mac in [(port["name"], "02:00:00:00:00:09"), ("ens3", port["mac"])]:
+                inv.return_value = [dict(name=name, mac=mac, primary=True)]
+                with self.assertRaisesRegex(ValueError, "primary management"):
+                    gw.validate_local(self.cfg)
+            inv.return_value = []
+            with self.assertRaisesRegex(ValueError, "cannot be identified"):
+                gw.validate_local(self.cfg)
+
+    def test_scope_validation_and_storage(self):
+        import json
+        from unittest.mock import MagicMock
+        route = self.cfg["routes"][0]
+        for bad in ["", "*", "global", "A"*16, "0"*17, "1234;delete", None]:
+            route["network"] = bad
+            with self.assertRaises(ValueError):
+                self.validate()
+        node = MagicMock()
+        device = "00000000-0000-0000-0000-000000000001"
+        node.__truediv__.return_value.read_bytes.return_value = json.dumps({"device_id":device}).encode()
+        with patch.object(gw, "STATE", node), patch.object(gw, "sql") as query:
+            for scope in ["0123456789abcdef", None]:
+                if scope:
+                    route["network"] = scope
+                else:
+                    del route["network"]
+                self.validate()
+                gw.sync_scopes(self.cfg)
+                encoded = query.call_args.args[0].split("decode('")[1].split("'")[0]
+                self.assertEqual(json.loads(bytes.fromhex(encoded)), {device:{route["prefix"]:scope or ""}})
+            self.cfg["ports"][0]["enabled"] = False
+            gw.sync_scopes(self.cfg)
+            encoded = query.call_args.args[0].split("decode('")[1].split("'")[0]
+            self.assertEqual(json.loads(bytes.fromhex(encoded)), {device:{}})

@@ -293,6 +293,8 @@ pub struct Snapshot {
     pub signals: crate::signals::Signals,
     pub networks: BTreeMap<Uuid, BTreeMap<String, String>>,
     pub adapters: crate::fabric::Adapters,
+    /// Dedicated gateways have an explicit list of active prefixes. Empty scope means global.
+    pub appliance_routes: BTreeMap<Uuid, BTreeMap<String, String>>,
 }
 
 pub async fn snapshot(db: &PgPool) -> sqlx::Result<Snapshot> {
@@ -311,6 +313,14 @@ pub async fn snapshot(db: &PgPool) -> sqlx::Result<Snapshot> {
     let disabled: Vec<Uuid> = sqlx::query_scalar("SELECT id FROM users WHERE disabled")
         .fetch_all(&mut *tx)
         .await?;
+    let appliance_routes = sqlx::query_scalar::<
+        _,
+        sqlx::types::Json<BTreeMap<Uuid, BTreeMap<String, String>>>,
+    >("SELECT value FROM settings WHERE key = 'appliance_routes'")
+    .fetch_optional(&mut *tx)
+    .await?
+    .map(|v| v.0)
+    .unwrap_or_default();
     let memberships: Vec<(Uuid, String,String,String,Option<String>)> =
         sqlx::query_as("SELECT m.device_id,m.network_id,n.name,n.pool,m.address FROM mesh_members m JOIN mesh_networks n ON n.id=m.network_id WHERE m.approved")
             .fetch_all(&mut *tx)
@@ -383,6 +393,7 @@ pub async fn snapshot(db: &PgPool) -> sqlx::Result<Snapshot> {
         mfa_at: mfa_at.into_iter().collect(),
         signals,
         networks,
+        appliance_routes,
         adapters,
     })
 }
