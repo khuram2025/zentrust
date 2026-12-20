@@ -58,3 +58,39 @@ class GatewayTests(unittest.TestCase):
         self.cfg["routes"][0]["command"] = "ignored"
         with self.assertRaises(ValueError):
             self.validate()
+
+    def test_legacy_profile_and_pause(self):
+        self.assertEqual(gw.active_routes(self.cfg), self.cfg["routes"])
+        self.cfg["ports"][0]["enabled"] = False
+        self.validate()
+        self.assertEqual(gw.active_routes(self.cfg), [])
+        self.assertEqual(len(self.cfg["routes"]), 1)
+
+    def test_invalid_interface_settings(self):
+        port = self.cfg["ports"][0]
+        for bad in [dict(enabled=0), dict(enabled="false"), dict(mode="auto"),
+                    dict(mode="dhcp"), dict(mode="static", address="")]:
+            self.cfg["ports"][0] = dict(port, **bad)
+            with self.assertRaises(ValueError):
+                self.validate()
+
+    def test_dhcp_lease_must_match_protected_networks_and_next_hop(self):
+        self.cfg["ports"][0].update(mode="dhcp", address="")
+        self.assertIsNone(self.validate()["ens2"])
+        for addr in ["10.0.0.2/24", "172.20.7.1/24", "172.20.8.2/24", "172.20.8.255/24"]:
+            with self.assertRaises(ValueError):
+                gw.validate(self.cfg, self.inv, self.protected, {"ens2":addr})
+        self.assertTrue(gw.validate(self.cfg, self.inv, self.protected, {"ens2":"172.20.8.3/24"}))
+
+    def test_protect_primary_by_name_and_mac(self):
+        port = self.cfg["ports"][0]
+        port.update(enabled=False)
+        with patch.object(gw.op, "ETC") as root, patch.object(gw, "config"), patch.object(gw, "inventory") as inv:
+            root.__truediv__.return_value.exists.side_effect = [True, False, True] * 3
+            for name, mac in [(port["name"], "02:00:00:00:00:09"), ("ens3", port["mac"])]:
+                inv.return_value = [dict(name=name, mac=mac, primary=True)]
+                with self.assertRaisesRegex(ValueError, "primary management"):
+                    gw.validate_local(self.cfg)
+            inv.return_value = []
+            with self.assertRaisesRegex(ValueError, "cannot be identified"):
+                gw.validate_local(self.cfg)

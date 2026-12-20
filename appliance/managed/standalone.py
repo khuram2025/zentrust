@@ -50,6 +50,25 @@ def revert(state):
     state.pop("trial", None)
     publish(state)
     op.run("netplan", "apply", umask=0o022)
+    restore_gateway()
+
+
+def restore_gateway():
+    if Path("/run/zt-gateway-owned").exists():
+        from gateway import restore_link
+        for _ in range(15):
+            try:
+                restore_link()
+                return
+            except op.sp.CalledProcessError:
+                time.sleep(1)
+        restore_link()
+
+
+def has_management_lease(dev):
+    current = op.read(op.ETC/"directory-enabled")
+    rows = json.loads(op.output("ip", "-j", "-4", "addr", "show", "dev", dev))
+    return any(a["local"] == current and a.get("dynamic") for row in rows for a in row.get("addr_info", []))
 
 
 def static(action, profile, state):
@@ -58,22 +77,59 @@ def static(action, profile, state):
         if action == "static-confirm":
             op.require(time.time() < state["trial"]["until"] and
                        op.ok("systemctl", "is-active", "--quiet", UNIT+".timer"), "Trial expired")
+            automatic = state["trial"].get("mode") == "dhcp"
+            if automatic:
+                op.require(has_management_lease(state["trial"]["adapter"]), "Management reservation does not match")
+            restore_gateway()
             op.atomic(PLAN, TRIAL.read_bytes())
-            state["static"] = state.pop("trial")
-            state["static"].pop("until")
+            if automatic:
+                state.pop("trial")
+                state.pop("static", None)
+            else:
+                state["static"] = state.pop("trial")
+                state["static"].pop("until")
             TRIAL.unlink()
             publish(state)
         else:
             revert(state)
         op.run("systemctl", "stop", UNIT+".timer")
         return "Network trial finished."
+    automatic = profile == {"mode":"dhcp"}
     op.require(not TRIAL.exists() and not op.ok("systemctl", "is-active", "--quiet", UNIT+".timer")
-               and set(profile) == {"prefix", "gateway", "dns"}, "Invalid IP trial")
+               and (automatic or set(profile) == {"prefix", "gateway", "dns"}), "Invalid IP trial")
     addr = op.read(op.ETC/"directory-enabled")
     ports = [p["ifname"] for p in json.loads(op.output("ip", "-j", "-4", "addr"))
              if any(a["local"] == addr for a in p.get("addr_info", []))]
     op.require(len(ports) == 1 and re.fullmatch(r"(?:en|eth)[a-zA-Z0-9]{1,12}", ports[0]),
                "Unknown management adapter")
+    cfg = {"dhcp4":True} if automatic else management_static(addr, profile)
+    TRIAL.parent.mkdir(exist_ok=True)
+    op.atomic(TRIAL, json.dumps({"network":{"version":2, "ethernets":{ports[0]:cfg}}}).encode())
+    try:
+        op.run("netplan", "generate", umask=0o022)
+        op.run("systemd-run", "--unit="+UNIT, "--on-active=90s", "--timer-property=AccuracySec=1s",
+               "/usr/bin/python3", "-IB", __file__, "revert")
+        state["trial"] = dict(profile, adapter=ports[0], until=int(time.time())+90)
+        publish(state)
+        op.run("netplan", "apply", umask=0o022, timeout=30)
+        if automatic:
+            for _ in range(20):
+                if has_management_lease(ports[0]):
+                    break
+                time.sleep(1)
+            else:
+                revert(state)
+                op.ok("systemctl", "stop", UNIT+".timer")
+                return "No matching DHCP reservation. Restored the previous management settings."
+        restore_gateway()
+    except BaseException:
+        revert(state)
+        op.ok("systemctl", "stop", UNIT+".timer")
+        raise
+    return "Confirm network access within 90 seconds."
+
+
+def management_static(addr, profile):
     prefix = profile["prefix"]
     op.require(type(prefix) is int and 8 <= prefix <= 30, "Invalid prefix")
     iface = ipaddress.IPv4Interface(f"{addr}/{prefix}")
@@ -85,23 +141,8 @@ def static(action, profile, state):
                gw != iface.ip and all(a not in (net.network_address, net.broadcast_address)
                for a in (iface.ip, gw)) and not (dns.is_unspecified or dns.is_multicast or dns.is_loopback),
                "Invalid gateway, subnet or DNS")
-    cfg = {"dhcp4":False, "addresses":[str(iface)], "routes":[{"to":"default","via":str(gw)}],
+    return {"dhcp4":False, "addresses":[str(iface)], "routes":[{"to":"default","via":str(gw)}],
            "nameservers":{"addresses":[str(dns)]}}
-    TRIAL.parent.mkdir(exist_ok=True)
-    op.atomic(TRIAL, json.dumps({"network":{"version":2, "ethernets":{ports[0]:cfg}}}).encode())
-    try:
-        # networkd must be able to read Netplan's generated runtime files.
-        # Keep the stricter maintenance umask for credentials and the YAML itself.
-        op.run("netplan", "generate", umask=0o022)
-        op.run("systemd-run", "--unit="+UNIT, "--on-active=90s", "--timer-property=AccuracySec=1s",
-               "/usr/bin/python3", "-IB", __file__, "revert")
-        state["trial"] = dict(profile, adapter=ports[0], until=int(time.time())+90)
-        publish(state)
-        op.run("netplan", "apply", umask=0o022)
-    except BaseException:
-        revert(state)
-        raise
-    return "Confirm network access within 90 seconds."
 
 
 def request_info(directory):

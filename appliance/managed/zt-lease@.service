@@ -1,0 +1,19 @@
+[Unit]
+Description=ZenTrust isolated DHCPv4 client on %I
+BindsTo=zt-gateway.service
+After=zt-gateway.service
+
+[Service]
+Type=exec
+NetworkNamespacePath=/run/netns/zt-gateway
+ExecStart=/usr/bin/busybox udhcpc -f -R -B -o -O 1 -O 51 -i %i -s /usr/share/zentrust/appliance/managed/lease.py
+Restart=on-failure
+RestartSec=5
+TimeoutStopSec=5
+CapabilityBoundingSet=CAP_NET_ADMIN CAP_NET_RAW CAP_NET_BIND_SERVICE
+NoNewPrivileges=yes
+ProtectHome=yes
+ProtectSystem=strict
+PrivateDevices=yes
+RestrictAddressFamilies=AF_INET AF_PACKET AF_NETLINK AF_UNIX
+UMask=0077

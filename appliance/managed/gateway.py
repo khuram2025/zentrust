@@ -27,6 +27,7 @@ NET = ip.IPv4Network
 ADDR = ip.IPv4Address
 PRIVATE = tuple(map(NET, ["10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16"]))
 EMPTY = {"ports": [], "routes": []}
+LEASE_LIMITS = Path("/run/zt-gateway-protected.json")
 
 
 class Invalid(ValueError):
@@ -60,24 +61,47 @@ def addr_ok(a):
     return any(a.subnet_of(p) for p in PRIVATE)
 
 
-def validate(cfg, inventory, protected):
+def dhcp(p):
+    return p.get("mode", "static") == "dhcp"
+
+
+def enabled(p):
+    return p.get("enabled", True)
+
+
+def active_routes(cfg):
+    live = {p["name"] for p in cfg["ports"] if enabled(p)}
+    return [r for r in cfg["routes"] if r["interface"] in live]
+
+
+def validate(cfg, inventory, protected, leases=None):
     check(isinstance(cfg, dict) and set(cfg) == {"ports", "routes"}, "Invalid routing configuration.")
     for key in cfg:
         check(isinstance(cfg[key], list) and len(cfg[key]) <= (8 if key == "ports" else 24),
               "Up to 8 interfaces and 24 routes are supported.")
     ports = {}
     for row in cfg["ports"]:
-        check(isinstance(row, dict) and set(row) == {"name", "mac", "address"}
-              and all(type(v) is str for v in row.values()), "Invalid interface.")
+        check(isinstance(row, dict) and {"name", "mac", "address"} <= set(row)
+              and set(row) <= {"name", "mac", "address", "mode", "enabled"}
+              and all(type(v) is str for k,v in row.items() if k != "enabled")
+              and type(enabled(row)) is bool and row.get("mode","static") in ("static","dhcp"),
+              "Invalid interface.")
         name = row["name"]
         check(re.fullmatch(r"(?:en|eth)[a-zA-Z0-9]{1,12}", name) and name not in ports and
               re.fullmatch(r"(?:[0-9a-f]{2}:){5}[0-9a-f]{2}", row["mac"]) and
               inventory.get(name) == row["mac"], "Choose a free dedicated NIC. Check its MAC address.")
-        a = ip.IPv4Interface(row["address"])
-        check(str(a) == row["address"] and 8 <= a.network.prefixlen <= 30 and addr_ok(a.network)
+        address = row["address"]
+        if dhcp(row):
+            check(not address, "DHCP addresses are assigned by the server.")
+            address = (leases or {}).get(name)
+            if not address:
+                ports[name] = None
+                continue
+        a = ip.IPv4Interface(address)
+        check(str(a) == address and 8 <= a.network.prefixlen <= 30 and addr_ok(a.network)
               and a.ip not in (a.network.network_address, a.network.broadcast_address),
               "Use a private host address and prefix, for example 172.20.8.1/24.")
-        check(not any(a.network.overlaps(n) for n in protected + [p.network for p in ports.values()]),
+        check(not any(a.network.overlaps(n) for n in protected + [p.network for p in ports.values() if p]),
               "Interface overlaps a protected network or another port.")
         ports[name] = a
     routes = []
@@ -85,18 +109,18 @@ def validate(cfg, inventory, protected):
         check(isinstance(row, dict) and set(row) == {"interface", "prefix", "via"} and
               all(type(v) is str for v in row.values()), "Invalid route.")
         a = ports.get(row["interface"])
-        check(a is not None, "Remove dependent routes before removing an interface.")
+        check(row["interface"] in ports, "Remove dependent routes before removing an interface.")
         dst = NET(row["prefix"])
         check(str(dst) == row["prefix"] and addr_ok(dst) and
               not any(dst.overlaps(n) for n in protected + routes),
               "Choose a distinct private subnet outside management, client and existing routes.")
         if row["via"]:
             via = ADDR(row["via"])
-            check(via in a.network and via not in (a.ip, a.network.network_address, a.network.broadcast_address)
-                  and not any(dst.overlaps(p.network) for p in ports.values()),
+            check((not a or (via in a.network and via not in (a.ip, a.network.network_address, a.network.broadcast_address)))
+                  and not any(dst.overlaps(p.network) for p in ports.values() if p),
                   "Use a different on-link next hop and a remote destination.")
-        else:
-            check(dst.subnet_of(a.network) and dst.prefixlen <= 32 and dst != NET(str(a.ip)+"/32"),
+        elif a:
+            check(dst.subnet_of(a.network) and dst != NET(str(a.ip)+"/32"),
                   "A directly connected destination must be on the selected interface.")
         routes.append(dst)
     return ports
@@ -113,7 +137,8 @@ def routes(ns=None):
 def inventory(cfg):
     management = op.read(op.ETC/"directory-enabled")
     ha = (op.ETC/"ha-address").exists() or not (op.ETC/"standalone").exists()
-    reserved = {r.get("dev") for r in routes() if r.get("dst") == "default"}
+    defaults = [r for r in routes() if r.get("dst") == "default"]
+    reserved = {r.get("dev") for r in defaults}
     active = Path("/run/netns/"+NS).exists()
     ports = {p["name"]: p for p in cfg["ports"]}
     result = []
@@ -127,8 +152,11 @@ def inventory(cfg):
             managed = name in ports and mac == ports[name]["mac"]
             phys = bool(re.fullmatch(r"(?:en|eth)[a-zA-Z0-9]{1,12}", name)) and (Path("/sys/class/net")/name/"device").exists()
             role = "Reserved"
-            if name in reserved or any(v.split("/")[0] == management for v in addr) or name == "ztmgmt":
+            primary = ns is None and (any(v.split("/")[0] == management for v in addr) or name == "ztmgmt")
+            if primary:
                 role = "Management"
+            elif name in reserved:
+                role = "System route"
             elif name == "ztha":
                 role = "HA"
             elif ns == "zt-routing":
@@ -136,16 +164,28 @@ def inventory(cfg):
             elif not ha and not row.get("master") and (ns == NS and managed or
                      ns is None and phys and all(a.get("dynamic") or a.get("scope")!="global" for a in row.get("addr_info", []))):
                 role = "Gateway" if managed else "Available"
+            dynamic = any(a.get("dynamic") for a in row.get("addr_info", []) if a["family"]=="inet")
+            mode = ("dhcp" if dhcp(ports[name]) else "static") if managed else (
+                "dhcp" if dynamic else "static" if addr else "none")
             result.append(dict(name=name, mac=mac, addresses=addr[:8], role=role, mtu=row["mtu"],
+                               mode=mode, primary=primary,
+                               gateway=next((r.get("gateway","") for r in defaults if r.get("dev")==name),""),
                                up="LOWER_UP" in row["flags"], enabled="UP" in row["flags"]))
-    return sorted(result, key=lambda x: x["name"])
+    return sorted(result, key=lambda x: (not x["primary"], x["name"]))
 
 
-def validate_local(cfg):
+def validate_local(cfg, starting=False):
     check((op.ETC/"standalone").exists() and not (op.ETC/"ha-address").exists()
           and (op.ETC/"directory-enabled").exists(), "Standalone appliance required.")
     inv = inventory(config())
-    allowed = {p["name"]:p["mac"] for p in inv if p["role"] in ("Available", "Gateway")}
+    check(any(p["primary"] for p in inv), "Management interface cannot be identified. Changes are paused.")
+    allowed = {p["name"]:p["mac"] for p in inv if not p["primary"] and p["role"] in ("Available", "Gateway")}
+    check(isinstance(cfg,dict) and isinstance(cfg.get("ports"), list)
+          and all(isinstance(p,dict) and isinstance(p.get("name"),str) for p in cfg["ports"]),
+          "Invalid interface list.")
+    check(not any(p["name"] == n["name"] or p.get("mac") == n["mac"]
+                  for p in cfg["ports"] for n in inv if n["primary"]),
+          "The primary management port cannot be disabled or reassigned.")
     protected = [NET(json.loads((op.STATE/"setup-plan.json").read_bytes())["overlay"])]
     protected.extend(NET(a) for a in sql("SELECT pool FROM mesh_networks WHERE pool IS NOT NULL").splitlines())
     replacing = {p.get("name") for p in cfg.get("ports", []) if isinstance(p,dict)}
@@ -155,7 +195,18 @@ def validate_local(cfg):
     device = str(uuid.UUID(node["device_id"])) if node else "00000000-0000-0000-0000-000000000000"
     advertised = sql("SELECT DISTINCT unnest(approved_routes) FROM devices WHERE state='approved' AND id<>'"+device+"'")
     protected.extend(NET(n) for n in advertised.splitlines() if n != "0.0.0.0/0")
-    return validate(cfg, allowed, protected)
+    leases = {p["name"]:p["addresses"][0] for p in inv
+              if p["role"]=="Gateway" and p["mode"]=="dhcp" and p["addresses"] and not starting}
+    ports = validate(cfg, allowed, protected, leases)
+    if starting:
+        op.atomic(LEASE_LIMITS,json.dumps([str(n) for n in protected]).encode())
+    else:
+        old = config()
+        for route in cfg["routes"]:
+            if route not in old["routes"]:
+                check(ports[route["interface"]] and any(enabled(p) and p["name"]==route["interface"]
+                      for p in cfg["ports"]), "Enable this interface and wait for its IPv4 address first.")
+    return ports
 
 
 def snapshot():
@@ -175,12 +226,13 @@ def snapshot():
     doc = dict(config=cfg, revision=revision(cfg), time=int(time.time()), interfaces=inventory(cfg),
                table=table[:128], truncated=len(table)>128, device=node.get("device_id"),
                standalone=(op.ETC/"standalone").exists() and not (op.ETC/"ha-address").exists(),
-               state="Off" if not cfg["ports"] else "Stopped" if not active else "Ready" if not cfg["routes"] else
+               state="Off" if not any(map(enabled,cfg["ports"])) else "Stopped" if not active else "Ready" if not active_routes(cfg) else
                "Online" if status.get("state")=="up" and (STATE/"status.json").stat().st_mtime>time.time()-12 else "Starting")
     op.atomic(STATUS,json.dumps(doc).encode(),0o644)
 
 
 def apply(req):
+    check(not Path("/run/netplan/99-zt-management.yaml").exists(), "Finish the management address trial first.")
     old = config()
     check(req["release"] == revision(old), "Routing changed in another session. Refresh and review.")
     cfg = req["routing"]
@@ -196,7 +248,7 @@ def apply(req):
         op.atomic(CONFIG,json.dumps(cfg).encode())
         if cfg["ports"]:
             run("systemctl","start",UNIT,timeout=50)
-        if cfg["routes"]:
+        if active_routes(cfg):
             for _ in range(24):
                 if op.ok("ip", "-n", NS, "link", "show", "zt0"):
                     break
@@ -224,11 +276,17 @@ def down():
         Path("/run/zt-gateway-owned").unlink(missing_ok=True)
 
 
+def restore_link():
+    if Path("/run/zt-gateway-owned").exists() and Path("/sys/class/net/"+HOST).exists():
+        controller = str(ADDR(op.read(op.ETC/"directory-enabled")))
+        run("ip","route","replace",REMOTE+"/32","dev",HOST,"src",controller)
+
+
 def up():
     cfg = config()
     if not cfg["ports"]:
         return
-    validate_local(cfg)
+    validate_local(cfg, starting=True)
     controller = str(ADDR(op.read(op.ETC/"directory-enabled")))
     check(not Path("/sys/class/net/"+HOST).exists() and not Path("/run/netns/"+NS).exists(), "Gateway busy.")
     run("ip","netns","add",NS)
@@ -244,16 +302,17 @@ def up():
     # The UDP relay binds to wildcard. Its replies must come from the edge
     # address in the signed map, even over this private point-to-point link.
     # Deleting the veth removes this single host route automatically.
-    run("ip","route","add",REMOTE+"/32","dev",HOST,"src",controller)
+    restore_link()
     ns("ip","addr","add",REMOTE+"/30","dev",LINK)
     ns("ip","link","set",LINK,"up")
     ns("ip","route","add",controller+"/32","via",GATEWAY,"dev",LINK)
     # Only allow traffic between the authenticated tunnel and its configured LAN.
     forward = "\n".join('iifname "zt0" oifname "%s" ip daddr %s accept' %
-                        (r["interface"],r["prefix"]) for r in cfg["routes"])
+                        (r["interface"],r["prefix"]) for r in active_routes(cfg))
     ns("nft","-f","-",data=f"""table inet zt_gateway_guard {{
  chain input {{ type filter hook input priority -20; policy drop;
   iifname "lo" accept
+  udp sport 67 udp dport 68 accept
   iifname "{LINK}" ip saddr {{ {controller}, {GATEWAY} }} ct state established,related accept
   iifname "{LINK}" ip saddr {controller} udp sport 3478 udp dport 41641 accept
  }}
@@ -266,12 +325,19 @@ def up():
         name=p["name"]
         run("ip","link","set",name,"netns",NS)
         ns("ip","addr","flush","dev",name)
-        ns("ip","addr","add",p["address"],"dev",name)
+        if not enabled(p):
+            ns("ip","link","set",name,"down")
+            continue
+        if not dhcp(p):
+            ns("ip","addr","add",p["address"],"dev",name)
         ns("ip","link","set",name,"up")
-    for r in cfg["routes"]:
-        if r["via"]:
+        if dhcp(p):
+            run("systemctl","--no-block","start","zt-lease@"+name+".service")
+    static = {p["name"] for p in cfg["ports"] if not dhcp(p)}
+    for r in active_routes(cfg):
+        if r["via"] and r["interface"] in static:
             ns("ip","route","add",r["prefix"],"via",r["via"],"dev",r["interface"],"proto","static")
-    if not cfg["routes"]:
+    if not active_routes(cfg):
         return
     STATE.mkdir(mode=0o700,exist_ok=True)
     if not (STATE/"enrolment.json").exists():
@@ -287,11 +353,11 @@ def serve():
     cfg=config()
     if not cfg["ports"]:
         return
-    if not cfg["routes"]:
+    if not active_routes(cfg):
         os.execl("/usr/bin/sleep","sleep","infinity")
     args=[NODE,"--state-dir",str(STATE),"up","--tun-name","zt0","--no-local-candidates",
           "--relay-only","--port-mapping","off","--no-dns","--no-auto-update"]
-    for row in cfg["routes"]:
+    for row in active_routes(cfg):
         args.extend(["--advertise-route",row["prefix"]])
     os.execvp("ip",["ip","netns","exec",NS]+args)
 

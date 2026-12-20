@@ -1,18 +1,19 @@
+import Interfaces from "./Interfaces";
 import { useEffect, useState } from "react";
 import { api, Device, Rule } from "../api";
 import { Err, isPending } from "../ui";
 import "./Gateway.css";
 
-type Port = { name:string; mac:string; address:string };
+export type Port = { name:string; mac:string; address:string; mode?:"dhcp"|"static"; enabled?:boolean };
 type Route = { interface:string; prefix:string; via:string };
-type Config = { ports:Port[]; routes:Route[] };
-type Link = { name:string; mac:string; addresses:string[]; up:boolean; enabled:boolean; mtu:number; role:string };
-type Snapshot = {
+export type Config = { ports:Port[]; routes:Route[] };
+export type Link = { name:string; mac:string; addresses:string[]; up:boolean; enabled:boolean; mtu:number; role:string; mode:"dhcp"|"static"|"none"; primary:boolean; gateway:string };
+export type Snapshot = {
   config:Config; revision:string; time:number; interfaces:Link[];
   table:(Route & {scope:string; source:string; metric:number})[];
   truncated:boolean; device?:string; standalone:boolean; state:string;
 };
-type Maintenance = {state:string; message?:string; gateway?:Snapshot};
+export type Maintenance = {state:string; message?:string; gateway?:Snapshot; managed?:{trial?:{until:number};static?:{dns:string}};directory?:{address:string}};
 type Network = {id:string;name:string};
 const endpoint="/v1/appliance/maintenance";
 const params=new URLSearchParams(location.search);
@@ -20,10 +21,6 @@ const emptyRoute={interface:params.get("port")||"",prefix:"",via:""};
 const routeUrl="/settings?tab=routing";
 const nicUrl="/settings?tab=interfaces";
 const deviceUrl="/devices?device=";
-const nicIcon=<svg width="21" height="21" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.65" strokeLinejoin="round" aria-hidden="true">
-  <path d="M3 4h18v12h-5v4H8v-4H3zM7 5v5m3-5v5m4-5v5m3-5v5"/>
-</svg>;
-
 export default function Gateway({routes}:{routes:boolean}){
   const [data,set]=useState<Maintenance>();
   const [devices,setDevices]=useState<Device[]>([]);
@@ -32,7 +29,6 @@ export default function Gateway({routes}:{routes:boolean}){
   const [error,fail]=useState("");
   const [note,notify]=useState("");
   const [busy,saving]=useState(false);
-  const [editing,edit]=useState<Port>();
   const [route,draft]=useState<Route>(emptyRoute);
   const [adding,add]=useState(!!params.get("port"));
   const [selected,select]=useState(params.get("network")||"");
@@ -43,7 +39,7 @@ export default function Gateway({routes}:{routes:boolean}){
   const network=networks.find(n=>n.id===selected);
   const pending=data?.state==="busy";
   const stale=!g||Math.abs(Date.now()/1000-g.time)>45;
-  const locked=busy||pending||stale||!g?.standalone;
+  const locked=busy||pending||!!error||stale||!g?.standalone||!g.interfaces.some(n=>n.primary);
   useEffect(()=>{
     let live=true;
     let timer:number;
@@ -63,6 +59,8 @@ export default function Gateway({routes}:{routes:boolean}){
   },[tick]);
   function refresh(){reload(n=>n+1)}
   async function save(config:Config,summary:string){
+    const comparable=(c:Config)=>JSON.stringify(c,["ports","routes","name","mac","address","mode","enabled","interface","prefix","via"]);
+    if(g&&comparable(g.config)===comparable(config)){notify("No changes to save.");return true}
     if(!g||locked||!confirm(summary+"\n\nThe gateway will restart. Active routed connections may briefly pause. Management stays separate."))return;
     saving(true);fail("");notify("");
     try{
@@ -71,8 +69,9 @@ export default function Gateway({routes}:{routes:boolean}){
         await new Promise(done=>setTimeout(done,1100));
         const m=await api.get<Maintenance>(endpoint);
         if(m.state==="failed"){notify(m.message||"Change rejected.");return}
-        if(m.state==="ready"&&m.gateway?.revision!==g.revision){
-          set(m);edit(undefined);add(false);draft(emptyRoute);notify(m.message||"Saved.");return;
+        if(m.state==="ready"&&i>3&&m.gateway?.revision===g.revision){notify(m.message||"Settings unchanged.");return}
+        if(m.state==="ready"&&m.gateway&&m.gateway.revision!==g.revision){
+          set(m);add(false);draft(emptyRoute);notify(routes?(m.message||"Saved."):"Interface saved. Link status refreshes automatically.");return true;
         }
       }
       notify("Still waiting for the appliance. Refresh before making another change.");
@@ -90,7 +89,29 @@ export default function Gateway({routes}:{routes:boolean}){
     }catch{notify("The controller could not change route approval. Check pending changes and the gateway status.")}
     finally{saving(false);refresh()}
   }
-  const canEdit=(n:string)=>g?.interfaces.some(p=>p.name===n&&["Gateway","Available"].includes(p.role));
+  async function manage(action:string,profile?:object){
+    if(busy||pending||action==="static-trial"&&locked)return false;
+    saving(true);fail("");notify("");
+    try{
+      await api.post(endpoint,{action,profile});
+      notify("Waiting for the management connection…");
+      for(let i=0;i<32;i++){
+        await new Promise(done=>setTimeout(done,1300));
+        try{
+          const m=await api.get<Maintenance>(endpoint);
+          if(m.state==="busy")continue;
+          set(m);notify(m.message||"Check management access.");
+          return m.state==="ready";
+        }catch{continue}
+      }
+      notify("Reconnect to check management access. Unconfirmed changes expire after 90 seconds.");
+      return true;
+    }catch{notify("Unable to apply settings. Check the address and your owner session.");return false}
+    finally{saving(false);refresh()}
+  }
+  if(!routes)return <><Err msg={error}/>{g&&data?<Interfaces data={data} gateway={g} locked={locked}
+    busy={busy||pending} message={stale?"Inventory is stale. Changes are paused until the next scan.":note} save={save} manage={manage} refresh={refresh}/>:<p>Waiting for interface inventory…</p>}</>;
+  const usable=cfg?.ports.filter(p=>p.enabled!==false&&g?.interfaces.some(n=>n.name===p.name&&n.mac===p.mac&&n.enabled&&n.addresses.length))||[];
   return <section className="gw">
     <header><div><h2>{routes?"Routing table":"Appliance interfaces"}</h2>
       <p>{routes?"Publish a private subnet through a dedicated port. Select a client network and allow only the services it needs.":"New adapters appear automatically. Management and HA links are protected."}</p></div>
@@ -107,31 +128,11 @@ export default function Gateway({routes}:{routes:boolean}){
     {stale&&<p role="alert">Inventory is stale. Changes are paused until the next sample.</p>}
     {!g.standalone&&<p>This appliance uses managed HA routing. <a href="/system">Open HA and transit settings</a></p>}
     {(busy||pending||note)&&<div className="gw-notice" role="status">{busy||pending?"Waiting for appliance…":note}</div>}
-    {!routes?<><div className="gw-ports">
-    {g.interfaces.map(n=>{
-      const p=cfg.ports.find(p=>p.name===n.name&&p.mac===n.mac);
-      return <article key={n.name+n.mac}>
-        <header><strong>{nicIcon}{n.name}</strong><span className="gw-link"><i className={"gw-dot "+(n.up?"up":"")}/>{n.up?"Link up":n.enabled?"No carrier":"Down"}</span></header>
-        <dl>{Object.entries({Role:n.role,IPv4:n.addresses.join(", ")||"Unassigned",MAC:n.mac,MTU:n.mtu}).map(([k,v])=><div key={k}><dt>{k}</dt><dd>{v}</dd></div>)}</dl>
-        <footer>{canEdit(n.name)?<>
-          <button disabled={locked} onClick={()=>edit(p||{name:n.name,mac:n.mac,address:""})}>{p?"Edit address":"Configure port"}</button>
-          {p&&<a href={routeUrl+"&port="+encodeURIComponent(n.name)}>Add route →</a>}</>:<span>System managed</span>}</footer>
-      </article>})}
-    </div>
-    {cfg.ports.filter(p=>!g.interfaces.some(n=>p.name===n.name&&p.mac===n.mac)).map(p=>
-      <p key={p.mac}>Missing port {p.name} · {p.mac} <button disabled={locked} onClick={()=>edit(p)}>Review port</button></p>)}
-    {editing&&<form className="gw-panel" onSubmit={e=>{e.preventDefault();save({...cfg,ports:[...cfg.ports.filter(p=>p.name!==editing.name),editing]},"Assign "+editing.address+" to "+editing.name+"? This replaces any automatic address on that NIC.")}}>
-      <h3>Dedicated gateway · {editing.name}</h3><p>Use an unused private IPv4 address on the connected LAN. This port will be isolated from appliance management.</p>
-      <label>IPv4 address / prefix<input autoFocus required placeholder="172.20.8.1/24" value={editing.address} onChange={e=>edit({...editing,address:e.target.value.trim()})}/></label>
-      <footer><button disabled={locked||!canEdit(editing.name)}>Save interface</button><button type="button" className="ghost" onClick={()=>edit(undefined)}>Cancel</button>
-      {cfg.ports.some(p=>p.name===editing.name)&&<button type="button" className="ghost" disabled={locked||cfg.routes.some(r=>r.interface===editing.name)} onClick={()=>save({...cfg,ports:cfg.ports.filter(p=>p.name!==editing.name)},"Release "+editing.name+" back to the operating system?")}>Release port</button>}</footer>
-      {cfg.routes.some(r=>r.interface===editing.name)&&<p>Remove its published routes before releasing this port.</p>}
-    </form>}</>:<>
-    <div className="gw-panel"><header><h3>Client routes</h3><button disabled={locked||!cfg.ports.length} onClick={()=>{draft({...emptyRoute,interface:cfg.ports[0].name});add(true)}}>Add route</button></header>
-    {!cfg.ports.length?<p><a href={nicUrl}>Configure a dedicated interface</a> before adding routes.</p>:<>
+    <div className="gw-panel"><header><h3>Client routes</h3><button disabled={locked||!usable.length} onClick={()=>{draft({...emptyRoute,interface:usable[0].name});add(true)}}>Add route</button></header>
+    {!usable.length?<p><a href={nicUrl}>Configure a dedicated interface</a> before adding routes.</p>:<>
     {adding&&<form onSubmit={e=>{e.preventDefault();save({...cfg,routes:[...cfg.routes,route]},"Advertise "+route.prefix+" on "+route.interface+"? Existing approvals and policies can become effective.")}}>
       <div className="gw-fields"><label>Interface<select required value={route.interface} onChange={e=>draft({...route,interface:e.target.value})}><option value="">Choose interface</option>
-        {cfg.ports.map(p=><option key={p.name} value={p.name}>{p.name} · {p.address}</option>)}</select></label>
+        {usable.map(p=><option key={p.name} value={p.name}>{p.name} · {p.address||g.interfaces.find(n=>n.name===p.name)?.addresses[0]}</option>)}</select></label>
       <label>Destination subnet<input required placeholder="172.20.8.0/24" value={route.prefix} onChange={e=>draft({...route,prefix:e.target.value.trim()})}/></label>
       <label>Next hop (optional)<input placeholder="Directly connected" value={route.via} onChange={e=>draft({...route,via:e.target.value.trim()})}/></label></div>
       <p>For a remote subnet, use a router on the selected port. Direct routes must be within its subnet. Routed traffic uses the gateway’s LAN address.</p>
@@ -141,12 +142,13 @@ export default function Gateway({routes}:{routes:boolean}){
     <p>Approve a route, then attach it by saving a service policy for the selected network. Manage or detach existing grants in <a href="/access-rules">Access rules</a>.</p>
     </>}
     {cfg.routes.map(r=>{
-      const live=gateway?.online&&gateway.advertised_routes.includes(r.prefix)&&g.state==="Online"&&g.interfaces.some(p=>p.name===r.interface&&p.up);
+      const paused=cfg.ports.some(p=>p.name===r.interface&&p.enabled===false);
+      const live=!paused&&gateway?.online&&gateway.advertised_routes.includes(r.prefix)&&g.state==="Online"&&g.interfaces.some(p=>p.name===r.interface&&p.up&&p.enabled&&p.addresses.length);
       const approved=gateway?.approved_routes.includes(r.prefix);
       const grants=rules.filter(q=>q.action==="allow"&&q.dst.includes("net:"+r.prefix));
       return <article className="gw-row" key={r.prefix}>
         <div><strong>{r.prefix}</strong><p>{r.interface} · {r.via?"Via "+r.via:"Directly connected"}</p></div>
-        <div><b>{!live?"Waiting for gateway":approved?"Approved":"Pending approval"}</b>
+        <div><b>{paused?"Paused · port disabled":!live?"Waiting for gateway":approved?"Approved":"Pending approval"}</b>
         <p>{grants.map(q=><a key={q.id} href={"/access-rules?edit="+q.id}>{q.name} · {q.status} </a>)}{!grants.length&&"No exact grants"}</p></div>
         <footer>
           <button className="ghost" disabled={locked||(!live&&!approved)} onClick={()=>approve(r.prefix,!approved)}>{approved?"Withdraw":"Approve route"}</button>
@@ -161,7 +163,6 @@ export default function Gateway({routes}:{routes:boolean}){
     <div className="gw-scroll"><table><thead><tr>{["Destination","Next hop","Interface","Table","Source","Metric"].map(h=><th key={h}>{h}</th>)}</tr></thead>
     <tbody>{g.table.map((r,i)=><tr key={i}><td>{r.prefix}</td><td>{r.via||"On link"}</td><td>{r.interface}</td><td>{r.scope}</td><td>{r.source}</td><td>{r.metric}</td></tr>)}</tbody></table></div>
     {g.truncated&&<p>Showing the first 128 installed routes.</p>}
-    </>}
     </>}
   </section>
 }
