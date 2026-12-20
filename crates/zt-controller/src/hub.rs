@@ -31,6 +31,8 @@ struct Observation {
 }
 
 struct Conn {
+    connect_updates: bool,
+    portal: Option<(Uuid, i64, Option<zt_wire::control::PortalStatus>)>,
     observation: Observation,
     conn_id: u64,
     tx: mpsc::Sender<ControllerMsg>,
@@ -63,6 +65,78 @@ fn unix_now() -> u64 {
 }
 
 impl Hub {
+    pub(crate) async fn enable_connect_updates(&self, id: Uuid, conn: u64) {
+        if let Some(c) = self
+            .conns
+            .lock()
+            .await
+            .get_mut(&id)
+            .filter(|c| c.conn_id == conn)
+        {
+            c.connect_updates = true;
+        }
+    }
+
+    pub(crate) async fn portal_clients(&self) -> BTreeMap<Uuid, serde_json::Value> {
+        self.conns.lock().await.iter().map(|(id,c)| {
+            let request = c.portal.map(|(request, at, status)| serde_json::json!({
+                "request": request, "at": at, "status": status
+            }));
+            (*id,serde_json::json!({"enabled":c.connect_updates && c.content.is_some(), "last":request}))
+        }).collect()
+    }
+
+    pub(crate) async fn request_portal_update(&self, id: Uuid) -> Option<Uuid> {
+        let mut conns = self.conns.lock().await;
+        let c = conns.get_mut(&id)?;
+        let now = crate::util::now();
+        if !c.connect_updates
+            || c.content.is_none()
+            || c.portal.is_some_and(|(_, at, _)| now - at < 60)
+        {
+            return None;
+        }
+        let request = Uuid::new_v4();
+        c.tx.try_send(ControllerMsg::PortalUpdate { request })
+            .ok()?;
+        c.portal = Some((request, now, None));
+        Some(request)
+    }
+
+    pub(crate) async fn portal_result(
+        &self,
+        id: Uuid,
+        conn: u64,
+        request: Uuid,
+        status: zt_wire::control::PortalStatus,
+    ) -> bool {
+        let mut conns = self.conns.lock().await;
+        let Some(c) = conns
+            .get_mut(&id)
+            .filter(|c| c.conn_id == conn && c.content.is_some())
+        else {
+            return false;
+        };
+        let Some((expected, at, last)) = &mut c.portal else {
+            return false;
+        };
+        if request != *expected
+            || crate::util::now() - *at > 300
+            || *last == Some(status)
+            || !matches!(
+                last,
+                None | Some(
+                    zt_wire::control::PortalStatus::Checking
+                        | zt_wire::control::PortalStatus::Installing
+                )
+            )
+        {
+            return false;
+        }
+        *last = Some(status);
+        true
+    }
+
     pub(crate) async fn observe(
         &self,
         id: Uuid,
@@ -177,6 +251,8 @@ impl Hub {
         conns.insert(
             id,
             Conn {
+                connect_updates: false,
+                portal: None,
                 conn_id,
                 tx,
                 candidates,

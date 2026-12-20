@@ -517,7 +517,13 @@ async fn session(
         .await
         .context("control channel handshake")?;
     let (mut sink, mut stream) = ws.split();
+    let connect_dir = cache
+        .as_ref()
+        .and_then(|p| p.parent())
+        .filter(|_| cfg!(windows) && std::env::var("ZT_CONNECT_UPDATES").as_deref() == Ok("1"));
+    let mut portal = None;
     let hello = DeviceMsg::Hello {
+        connect_updates: connect_dir.is_some(),
         version: PROTOCOL_VERSION.into(),
         client_version: env!("CARGO_PKG_VERSION").into(),
         have_serial: *last_serial,
@@ -557,6 +563,18 @@ async fn session(
                     _ => continue,
                 };
                 let update = match serde_json::from_str::<ControllerMsg>(&text)? {
+                    ControllerMsg::PortalUpdate { request } => {
+                        if let Some(dir) = connect_dir {
+                            let msg = serde_json::json!({"request": request, "at": unix_now()});
+                            if write_atomic(&dir.join("portal-update.request"), &serde_json::to_vec(&msg)?).is_ok() {
+                                portal = Some((request, unix_now(), None));
+                            } else {
+                                let result = DeviceMsg::PortalResult { request, status: zt_wire::control::PortalStatus::Failed };
+                                sink.send(Message::Text(serde_json::to_string(&result)?.into())).await?;
+                            }
+                        }
+                        continue;
+                    }
                     ControllerMsg::Map { map } => {
                         match map.verify(&enr.map_key, enr.device_id, *last_serial, unix_now()) {
                             Ok(m) => {
@@ -599,6 +617,16 @@ async fn session(
                 }
             }
             _ = tick.tick(), if observe => {
+                if let (Some(dir),Some((request,at,previous)))=(connect_dir,portal) {
+                    if unix_now().saturating_sub(at)>300 {
+                        portal=None;
+                    } else if let Ok(bytes)=std::fs::read(dir.join("portal-update.status"))
+                        && let Ok(result @ DeviceMsg::PortalResult{request:response,status})=serde_json::from_slice(&bytes)
+                        && response==request && previous!=Some(status) {
+                        sink.send(Message::Text(serde_json::to_string(&result)?.into())).await?;
+                        portal=Some((request,at,Some(status)));
+                    }
+                }
                 let msg=DeviceMsg::Links{samples:links.borrow().clone()};
                 sink.send(Message::Text(serde_json::to_string(&msg)?.into())).await?;
             }

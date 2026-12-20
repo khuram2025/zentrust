@@ -633,6 +633,8 @@ pub struct LinkSample {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum DeviceMsg {
+    /// Result of a controller-requested check of the built-in Connect feed.
+    PortalResult { request: Uuid, status: PortalStatus },
     /// Latest observed peer paths, only on controllers that request them.
     Links { samples: Vec<LinkSample> },
     /// Attributed response to an immediate health request.
@@ -659,6 +661,9 @@ pub enum DeviceMsg {
         /// the right update.
         #[serde(default)]
         platform: String,
+        /// Only the managed Windows Connect service can act on these requests.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        connect_updates: bool,
     },
     /// Results of the posture checks in the current map.
     Posture {
@@ -681,10 +686,24 @@ pub struct PeerEndpoints {
     pub candidates: Vec<SocketAddr>,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PortalStatus {
+    Checking,
+    Current,
+    Available,
+    Installing,
+    Failed,
+    Restricted,
+    RestartPending,
+}
+
 /// Controller to device on the WebSocket.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum ControllerMsg {
+    /// A hint only. No URLs, package names or installer arguments are accepted.
+    PortalUpdate { request: Uuid },
     /// This controller accepts path observations.
     Observe,
     /// Rerun the signed map's existing health checks now.

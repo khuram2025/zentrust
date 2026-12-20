@@ -856,7 +856,7 @@ async fn record_addr(app: &App, id: Uuid, ip: std::net::IpAddr) -> sqlx::Result<
 async fn session(app: Arc<App>, id: Uuid, remote: std::net::IpAddr, socket: WebSocket) {
     let (mut sink, mut stream) = socket.split();
     let hello = tokio::time::timeout(Duration::from_secs(10), stream.next()).await;
-    let (candidates, modern) = match hello {
+    let (candidates, modern, connect_updates) = match hello {
         Ok(Some(Ok(Message::Text(t)))) => match serde_json::from_str::<DeviceMsg>(&t) {
             Ok(DeviceMsg::Hello {
                 version,
@@ -864,6 +864,7 @@ async fn session(app: Arc<App>, id: Uuid, remote: std::net::IpAddr, socket: WebS
                 client_version,
                 routes,
                 platform,
+                connect_updates,
                 ..
             }) if version == PROTOCOL_VERSION => {
                 debug!(device = %id, %client_version, "device connected");
@@ -877,6 +878,7 @@ async fn session(app: Arc<App>, id: Uuid, remote: std::net::IpAddr, socket: WebS
                     clean(candidates),
                     zt_wire::update::compare_versions(&client_version, "0.0.29")
                         .is_some_and(|o| !o.is_lt()),
+                    connect_updates && platform == "windows-x86_64",
                 )
             }
             _ => {
@@ -891,6 +893,9 @@ async fn session(app: Arc<App>, id: Uuid, remote: std::net::IpAddr, socket: WebS
         let _ = tx.try_send(ControllerMsg::Observe);
     }
     let conn = app.hub.register(id, tx, candidates).await;
+    if connect_updates {
+        app.hub.enable_connect_updates(id, conn).await;
+    }
     db::touch_device(&app.db, id).await;
     let mut ping = tokio::time::interval(Duration::from_secs(25));
     ping.tick().await;
@@ -914,6 +919,11 @@ async fn session(app: Arc<App>, id: Uuid, remote: std::net::IpAddr, socket: WebS
                             app.hub.update_candidates(id, clean(candidates)).await;
                         }
                         Ok(DeviceMsg::Links{samples})=>app.hub.observe(id,conn,samples).await,
+                        Ok(DeviceMsg::PortalResult{request,status})=>{
+                            if app.hub.portal_result(id,conn,request,status).await {
+                                let _=crate::audit::record(&app.db,&Actor::Device(id),"update.portal.result",&id.to_string(),serde_json::json!({"request":request,"status":status})).await;
+                            }
+                        }
                         Ok(DeviceMsg::Rechecked{request,results})=>{
                             if app.hub.expected(id,conn,request).await {
                                 let failed:Vec<String>=results.iter().take(64).filter(|r|!r.ok).map(|r|r.name.chars().take(64).collect()).collect();

@@ -1098,10 +1098,21 @@ paths:
   /api/updates:
     get:
       tags: [Updates]
-      summary: Signed client releases stored on the appliance
+      summary: Windows client update status and locally stored releases
       x-zentrust-permission: view
       responses:
-        "200": { description: Releases, content: { application/json: { schema: { type: array, items: { type: object } } } } }
+        "200": { description: Clients and releases, content: { application/json: { schema: { type: object } } } }
+  /api/updates/portal/{id}:
+    post:
+      tags: [Updates]
+      summary: Ask an approved online Windows client to contact its Zentryc release feed
+      x-zentrust-permission: admins
+      parameters:
+        - { name: id, in: path, required: true, schema: { type: string, format: uuid } }
+      responses:
+        "200": { description: Request sent to the current device session }
+        "404": { description: Device is ineligible }
+        "409": { description: Offline, unsupported or a request was sent recently }
   /api/updates/{sha}/offer:
     post:
       tags: [Updates]

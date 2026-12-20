@@ -123,8 +123,34 @@ struct UpdateView {
 pub fn admin_routes() -> Router<Arc<App>> {
     Router::new()
         .route("/updates", get(list))
+        .route("/updates/portal/{id}", post(portal_update))
         .route("/updates/{sha}/offer", post(offer))
         .route("/updates/{sha}/withdraw", post(withdraw))
+}
+
+async fn portal_update(
+    State(app): State<Arc<App>>,
+    s: Session,
+    Path(id): Path<uuid::Uuid>,
+) -> ApiResult<Json<serde_json::Value>> {
+    s.require(Perm::Admins)?;
+    let eligible:bool=sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM devices WHERE id=$1 AND state='approved' AND platform='windows-x86_64')")
+        .bind(id).fetch_one(&app.db).await?;
+    if !eligible {
+        return Err(ApiError::not_found());
+    }
+    let request=app.hub.request_portal_update(id).await.ok_or_else(||ApiError::conflict(
+        "No request sent. Check the device connection, Connect version and one-minute cooldown."
+    ))?;
+    crate::audit::record(
+        &app.db,
+        &s.actor(),
+        "update.portal.request",
+        &id.to_string(),
+        json!({"request":request}),
+    )
+    .await?;
+    Ok(Json(json!({"request":request})))
 }
 
 async fn list(State(app): State<Arc<App>>, s: Session) -> ApiResult<Json<serde_json::Value>> {
@@ -139,7 +165,15 @@ async fn list(State(app): State<Arc<App>>, s: Session) -> ApiResult<Json<serde_j
     )
     .fetch_all(&app.db)
     .await?;
+    let devices:Vec<(uuid::Uuid,String,i64,String)>=sqlx::query_as(
+        "SELECT id,name,overlay_ip,client_version FROM devices WHERE state='approved' AND platform='windows-x86_64' ORDER BY name,id"
+    ).fetch_all(&app.db).await?;
+    let connections = app.hub.portal_clients().await;
+    let clients=devices.into_iter().map(|(id,name,ip,version)|json!({
+        "id":id,"name":name,"ip":crate::util::ip_from_db(ip),"version":version,"connection":connections.get(&id)
+    })).collect::<Vec<_>>();
     Ok(Json(json!({
+        "clients":clients,
         "updates": rows,
         "accepts_updates": !app.cfg.release_keys.is_empty(),
         "running": running.into_iter().map(|(p, v, n)| json!({ "platform": p, "version": v, "devices": n })).collect::<Vec<_>>(),

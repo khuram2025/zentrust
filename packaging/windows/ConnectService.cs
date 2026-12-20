@@ -20,9 +20,11 @@ class ConnectService : ServiceBase {
     readonly ManualResetEvent stop = new ManualResetEvent(false);
     Thread worker;
     static Process Launch(string name, string args) {
-        return Process.Start(new ProcessStartInfo(Path.Combine(bin,name),args) {
+        var start=new ProcessStartInfo(Path.Combine(bin,name),args) {
             UseShellExecute=false,CreateNoWindow=true,WorkingDirectory=bin
-        });
+        };
+        if(name=="zt-node.exe")start.EnvironmentVariables["ZT_CONNECT_UPDATES"]="1";
+        return Process.Start(start);
     }
     static void Close(Process p) {
         if(p==null)return;
@@ -229,36 +231,64 @@ class ConnectService : ServiceBase {
             return true;
         }
     }
+    static string PortalRequest(string path){
+        var file=Path.Combine(path,"portal-update.request");
+        if(!File.Exists(file))return "";
+        var request=Read(file);
+        File.Delete(file);
+        Guid id;
+        long age=DateTimeOffset.UtcNow.ToUnixTimeSeconds()-Convert.ToInt64(request["at"]);
+        return age>=0&&age<=120&&Guid.TryParse(Field(request,"request"),out id)?id.ToString():"";
+    }
+    static void Report(string path,string id,string status){
+        if(id=="")return;
+        File.WriteAllText(Path.Combine(path,"portal-update.status"),
+            new JavaScriptSerializer().Serialize(new {type="portal_result",request=id,status=status}),utf);
+    }
     void UpdateLoop(){
         DateTime next=DateTime.UtcNow.AddSeconds(18);
         string previous=active;
         while(!stop.WaitOne(2000)){
+            string portal="",path="";
             try {
-                if(PendingRestart())continue;
+                if(phase!="")continue;
+                path=Profile(active);
+                portal=PortalRequest(path);
+                if(PendingRestart()){Report(path,portal,"restart_pending");continue;}
                 if(previous!=active){previous=active;next=DateTime.UtcNow.AddSeconds(18);Put("Offer","");}
                 string request=Get("UpdateRequest");
                 bool automatic=Get("Automatic")!="0";
                 bool scheduled=automatic && (request=="automatic" || (request=="" && DateTime.UtcNow>=next));
-                if(request==""&&!scheduled)continue;
-                if(phase!="")continue;
-                Put("UpdateRequest","");
+                if(portal==""&&request==""&&!scheduled)continue;
+                if(portal=="")Put("UpdateRequest","");
                 Put("Offer","");
                 next=DateTime.UtcNow.AddHours(6);
-                string mode=Get("UpdateSource");
-                string path=Profile(active);
+                string preference=Get("UpdateSource"),mode=preference;
+                if(portal!=""){
+                    if(preference=="controller"){
+                        Report(path,portal,"restricted");
+                        Put("UpdateStatus","Internet updates disabled by local policy.");
+                        continue;
+                    }
+                    Report(path,portal,"checking");
+                    mode="internet";
+                    scheduled=automatic;
+                }
                 if(!Enrolled(path)){Put("UpdateStatus","Join a network to check for updates.");continue;}
                 ConnectUpdates.CleanPackages(path);
                 Put("UpdateStatus","Checking signed release…");
                 var updater=new ConnectUpdates(path);
-                bool apply=scheduled||request=="install";
+                bool apply=scheduled||(portal==""&&request=="install");
                 var offer=updater.Check(mode);
                 var offered=offer.Version;
-                if(path!=Profile(active)||mode!=Get("UpdateSource"))continue;
+                if(path!=Profile(active)||preference!=Get("UpdateSource")){Report(path,portal,"restricted");continue;}
                 Put("Checked",DateTime.UtcNow.ToString("o"));
                 if(offered<=Version.Parse(BuildInfo.Version)){
+                    Report(path,portal,"current");
                     Put("UpdateStatus","Up to date via "+(offer.Source=="controller"?"controller":"zentryc.com"));continue;
                 }
                 if(!apply||scheduled&&Get("Automatic")=="0"){
+                    Report(path,portal,"available");
                     Put("Offer",offered.ToString());
                     Put("UpdateStatus","Version "+offered+" is available.");continue;
                 }
@@ -266,13 +296,17 @@ class ConnectService : ServiceBase {
                 string job=updater.Stage(offer);
                 if(stop.WaitOne(0))return;
                 updating=true;
-                if(path!=Profile(active)||phase!=""||mode!=Get("UpdateSource")||scheduled&&Get("Automatic")=="0")continue;
+                if(path!=Profile(active)||phase!=""||preference!=Get("UpdateSource")||scheduled&&Get("Automatic")=="0"){
+                    Report(path,portal,"restricted");continue;
+                }
+                Report(path,portal,"installing");
                 Put("UpdateStatus","Installing "+offered+"…");
                 using(var installer=ConnectUpdates.Apply(job)){
                     while(!installer.WaitForExit(1000))if(stop.WaitOne(0))return;
-                    if(installer.ExitCode!=0)next=DateTime.UtcNow.AddMinutes(30);
+                    if(installer.ExitCode!=0){Report(path,portal,"failed");next=DateTime.UtcNow.AddMinutes(30);}
                 }
             }catch(Exception){
+                try{Report(path,portal,"failed");}catch(Exception){}
                 Put("UpdateStatus","No verified release available. Check access or try later.");
                 next=DateTime.UtcNow.AddMinutes(30);
             }finally{updating=false;}
