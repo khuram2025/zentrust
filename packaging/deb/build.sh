@@ -97,6 +97,12 @@ cp -r "$root/appliance" "$c/usr/share/zentrust/appliance"
 for file in connector.py connector.service check_feed.py zt-feed-check.service zt-feed-check.timer; do
   install -m 0644 "$root/services/registration/$file" "$c/usr/share/zentrust/appliance/managed/$file"
 done
+for file in connector.service zt-feed-check.service zt-feed-check.timer; do
+  dest=$file
+  if [ "$file" = connector.service ]; then dest=zt-connector.service; fi
+  sed 's|/usr/local/lib/zentrust-edge/|/usr/share/zentrust/appliance/managed/|g' "$root/services/registration/$file" >"$c/usr/lib/systemd/system/$dest"
+done
+sed -i '/^DynamicUser=yes/a RuntimeDirectory=zt-outbound' "$c/usr/lib/systemd/system/zt-connector.service"
 find "$c/usr/share/zentrust/appliance" -type f -exec chmod 0644 {} +
 chmod 0755 "$c/usr/share/zentrust/appliance/install.sh" "$c/usr/share/zentrust/appliance/nftables/zentrust-appliance.nft" \
   "$c/usr/share/zentrust/appliance/backup.sh" "$c/usr/share/zentrust/appliance/check.sh" "$c/usr/share/zentrust/appliance/rollback.sh" "$c/usr/share/zentrust/appliance/standby/"*.sh

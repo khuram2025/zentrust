@@ -168,6 +168,8 @@ async def serve(cfg):
                     raise RuntimeError("invalid lease")
                 if not ready.is_set():
                     print("Agent endpoint registered", flush=True)
+                if standalone and Path("/run/zt-outbound").is_dir():
+                    Path("/run/zt-outbound/lease").write_text(str(int(result["expires"])))
                 last = time.monotonic()
                 ready.set()
                 await asyncio.sleep(55 + random.random() * 5)

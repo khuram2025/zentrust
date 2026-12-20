@@ -8,6 +8,7 @@ type Offer = {
 };
 type Job = {
   directory?: { connected: boolean };
+  managed?: { enrolled: boolean };
   state: string; message?: string; backup?: string; backup_time?: number;
   time?: number; ha?: boolean; last_core_sequence?: number; last_os_sequence?: number; core?: Offer; os?: Offer;
   interfaces?: { name: string; up: boolean; addresses: string[]; role: string }[];
@@ -63,7 +64,7 @@ function Updates({ refresh }: { refresh: () => void }) {
 
   return <div className="zt-maint">
     <div className="zt-tools">
-      {job?.directory ? <strong>Evaluation · Signed OTA requires separate enrollment.</strong> : <button disabled={busy} onClick={() => run("check")}>Check for updates</button>}
+      {job?.directory && !job.managed?.enrolled ? <strong>Enable signed OTA in Managed services.</strong> : <button disabled={busy} onClick={() => run("check")}>Check for updates</button>}
       <span role={job?.state === "failed" ? "alert" : "status"}>{job?.message || "Check Zentryc for signed releases."}</span>
     </div>
     <Err msg={problem || error} />

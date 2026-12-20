@@ -435,7 +435,8 @@ paths:
               properties:
                 action:
                   type: string
-                  enum: [check, backup, install-core, install-os, configure-routing, register-controller, refresh-registration, disconnect-controller, fetch-agent]
+                  enum: [check, backup, install-core, install-os, configure-routing, register-controller, refresh-registration, disconnect-controller, fetch-agent, prepare-managed, enroll-managed, start-tunnel, stop-tunnel, leave-managed, static-trial, static-confirm, static-cancel]
+                profile: {type: object, writeOnly: true}
                 activation: {type: string, writeOnly: true, pattern: '^[a-fA-F0-9]{32}$'}
                 routing: {type: object}
                 release: {type: string}

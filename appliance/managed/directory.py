@@ -36,7 +36,7 @@ def contact(doc, package=False):
             json.dumps(doc).encode(),
             {
                 "Content-Type": "application/json",
-                "User-Agent": "ZenTrust-Appliance/0.0.36",
+                "User-Agent": "ZenTrust-Appliance/0.0.37",
             },
         )
         r = c.getresponse()
@@ -147,5 +147,7 @@ if __name__ == "__main__":
         except BlockingIOError:
             # A maintenance job owns this cycle. The next timer retries.
             sys.exit(0)
+        import standalone
+        standalone.refresh()
         if IDENTITY.exists() and json.loads(op.read(VIEW, "{}")).get("connected"):
             perform("refresh-registration")

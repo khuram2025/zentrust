@@ -1421,6 +1421,17 @@ async fn maintenance_state(s: Session) -> ApiResult<Json<serde_json::Value>> {
         state["directory"] = serde_json::from_slice(&raw)
             .map_err(|_| ApiError::conflict("Invalid directory state"))?;
     }
+    let managed = "/etc/zentrust/standalone-state.json";
+    if tokio::fs::metadata(managed)
+        .await
+        .is_ok_and(|m| m.len() <= 4096)
+    {
+        let raw = tokio::fs::read(managed)
+            .await
+            .map_err(|_| ApiError::conflict("Standalone status unavailable"))?;
+        state["managed"] = serde_json::from_slice(&raw)
+            .map_err(|_| ApiError::conflict("Invalid standalone status"))?;
+    }
     let path = "/etc/zentrust/routing-state.json";
     if tokio::fs::metadata(path)
         .await
@@ -1447,6 +1458,8 @@ struct Maintenance {
     routing: Option<serde_json::Value>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     activation: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    profile: Option<serde_json::Value>,
 }
 
 fn hash_string(value: &str) -> bool {
@@ -1459,6 +1472,16 @@ async fn maintenance(
     Json(req): Json<Maintenance>,
 ) -> ApiResult<StatusCode> {
     maintenance_owner(&s)?;
+    if req.profile.is_some() != matches!(req.action.as_str(), "enroll-managed" | "static-trial")
+        || req
+            .profile
+            .as_ref()
+            .is_some_and(|p| !p.is_object() || p.to_string().len() > 4096)
+    {
+        return Err(ApiError::conflict(
+            "Unexpected enrollment or network settings",
+        ));
+    }
     if req.activation.is_some() != (req.action == "register-controller") {
         return Err(ApiError::conflict("Unexpected activation field"));
     }
@@ -1477,7 +1500,17 @@ async fn maintenance(
                     .as_ref()
                     .is_some_and(|v| v.len() == 32 && v.bytes().all(|c| c.is_ascii_hexdigit())) => {
         }
-        "refresh-registration" | "disconnect-controller" | "fetch-agent"
+        "prepare-managed"
+        | "enroll-managed"
+        | "start-tunnel"
+        | "stop-tunnel"
+        | "leave-managed"
+        | "static-trial"
+        | "static-confirm"
+        | "static-cancel"
+        | "refresh-registration"
+        | "disconnect-controller"
+        | "fetch-agent"
             if req.release.is_empty() && req.backup.is_empty() => {}
         "configure-routing"
             if hash_string(&req.release)

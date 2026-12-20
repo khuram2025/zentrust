@@ -245,7 +245,7 @@ def setup():
             flush=True,
         )
         run("apt-get", "update", "-q")
-        run("apt-get", "install", "-y", "--no-install-recommends", "./controller.deb")
+        run("apt-get", "install", "-y", "--no-install-recommends", "./controller.deb", "python3-requests", "python3-cryptography", "python3-websockets")
         run("install", "-m", "0600", "controller.deb", STATE / "current.deb")
         run(
             "/usr/share/zentrust/appliance/install.sh",

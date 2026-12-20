@@ -169,6 +169,15 @@ def perform(req, s, tmp):
     action = req["action"]
     ha = op.replication()
     s["ha"] = ha["role"] != "Standalone"
+    if action in ("prepare-managed", "enroll-managed", "start-tunnel", "stop-tunnel", "leave-managed", "static-trial", "static-confirm", "static-cancel"):
+        import standalone
+        op.require(not s["ha"], "Standalone setup only")
+        message = standalone.perform(action, req.get("profile"))
+        if action in ("leave-managed", "enroll-managed"):
+            for name in ("core", "os", "last_core_sequence", "last_os_sequence"):
+                s.pop(name, None)
+        save(s, "ready", message)
+        return
     if action in (
         "register-controller",
         "refresh-registration",
@@ -181,6 +190,8 @@ def perform(req, s, tmp):
             not s["ha"] and (op.ETC / "directory-enabled").is_file(),
             "Standalone setup only",
         )
+        if action == "disconnect-controller":
+            op.require(not (op.ETC/"connector.json").exists(), "Leave managed services first")
         message = directory.perform(action, req.get("activation"))
         save(s, "ready", message)
         return
@@ -315,6 +326,7 @@ def main():
                 "refresh-registration",
                 "disconnect-controller",
                 "fetch-agent",
+                "prepare-managed", "enroll-managed", "start-tunnel", "stop-tunnel", "leave-managed", "static-trial", "static-confirm", "static-cancel",
             ),
             "Invalid action",
         )
