@@ -11,11 +11,19 @@ Use **Updates** to check the signed stable feed. Confirm the target is a standal
 ## Joining a network
 
 1. Choose a non-overlapping subnet per network and enable discovery under **Enrollment**. Wait for the 16-character ID to appear under **Settings → Cloud connectivity**. An unpublished or conflicting ID must be resolved before handing it out.
-2. Install ZenTrust Connect 0.0.39 on an approved Windows lab machine. Use the correct publisher and verify the MSI hash. Existing profiles are preserved. In a new profile, enter the ID and select **Join network**. No administrator password or public management port is involved.
+2. Install ZenTrust Connect 0.0.40 on an approved Windows lab machine. Verify the publisher and MSI hash. Open **Start → ZenTrust Connect**, enter the 16-character Network ID and select **Join network**. Windows may ask for permission to change the machine profile. Connect discovers the controller over HTTPS without asking for the controller address or its administrator password.
 3. Verify device identity under **Devices**, especially when machines share names. Approve the device and the network membership separately. Review reported posture and give only the access required.
 4. Check the virtual address, applied policy and actual peer traffic. The hosted outbound connection carries the pinned device API. Peer traffic needs a working direct UDP path or a separately configured compatible relay. A successful registration alone does not establish peer reachability.
 
 Use **Disconnect** to suspend the hosted path. Use **Reconnect** to restore a valid registration. Turning off discovery withdraws the hosted route for that network, including existing remote users. Review that impact first.
+
+## Windows status, switching and updates
+
+The service starts at boot. The blue shield appears in the notification area at sign-in. Click the shield to see status, or right-click it and choose **Connection details**. Closing the window keeps the tray running. **Exit tray** closes the desktop app while the service continues to run.
+
+For an enrolled machine, enter another ID or choose a saved ID and confirm **Switch network**. Only one Connect profile runs at a time. Switching to a new network can pause access while its owner approves the device and membership. Switch back using the saved ID list if needed. If discovery fails, check the published ID, registration lease, outbound HTTPS and WebSocket access.
+
+Use **Check now** and **Install update** for a manual update. **Automatic updates** opts the machine into signed updates, with scheduled checks every six hours. The lab feed requires an authorized profile and a trusted lab publisher. A failed or unauthorized check does not mean the installed version is current.
 
 ## Legacy enrollment in 0.0.38-1
 

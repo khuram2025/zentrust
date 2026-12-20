@@ -30,14 +30,14 @@ $dist=(New-Item -ItemType Directory -Path "$out\bin" -Force).FullName
 Export-Certificate -Cert $certificate -FilePath "$dist\release.cer"|Out-Null
 $pin=(Get-FileHash "$dist\release.cer").Hash.ToLowerInvariant()
 "internal static class BuildInfo {internal const string Version = ""$Version"";internal const string Signer = ""$pin"";}"|Set-Content -Encoding ascii "$out\BuildInfo.cs"
-'<assembly xmlns="urn:schemas-microsoft-com:asm.v1" manifestVersion="1.0"><trustInfo xmlns="urn:schemas-microsoft-com:asm.v3"><security><requestedPrivileges><requestedExecutionLevel level="requireAdministrator" uiAccess="false"/></requestedPrivileges></security></trustInfo></assembly>'|Set-Content -Encoding ascii "$out\app.manifest"
+'<assembly xmlns="urn:schemas-microsoft-com:asm.v1" manifestVersion="1.0"><trustInfo xmlns="urn:schemas-microsoft-com:asm.v3"><security><requestedPrivileges><requestedExecutionLevel level="asInvoker" uiAccess="false"/></requestedPrivileges></security></trustInfo><application xmlns="urn:schemas-microsoft-com:asm.v3"><windowsSettings><dpiAware xmlns="http://schemas.microsoft.com/SMI/2005/WindowsSettings">true</dpiAware></windowsSettings></application></assembly>'|Set-Content -Encoding ascii "$out\app.manifest"
 Copy-Item $Agent "$dist\zt-node.exe" -Force
 Copy-Item "$Wintun\bin\amd64\wintun.dll" "$dist\wintun.dll" -Force
 Copy-Item "$Wintun\LICENSE.txt" "$dist\Wintun-LICENSE.txt" -Force
 Copy-Item "$here\connect.rtf" "$dist\notice.rtf" -Force
 & "$here\branding.ps1" -Out $dist
 $common=@('/nologo','/optimize+','/platform:x64','/codepage:65001','/target:winexe','/r:System.Web.Extensions.dll','/r:System.Security.dll')
-& $compiler @common /r:System.ServiceProcess.dll "/out:$dist\ConnectService.exe" "$out\BuildInfo.cs" "$here\ConnectService.cs"
+& $compiler @common /r:System.ServiceProcess.dll "/out:$dist\ConnectService.exe" "$out\BuildInfo.cs" "$here\ConnectService.cs" "$here\ConnectUpdates.cs"
 if($LASTEXITCODE){throw 'Service compilation failed'}
 & $compiler @common "/out:$dist\ZenTrust.AgentLink.exe" "$out\BuildInfo.cs" "$here\..\..\services\registration\AgentLink.cs"
 if($LASTEXITCODE){throw 'Discovery compilation failed'}

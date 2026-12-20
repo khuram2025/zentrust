@@ -12,7 +12,7 @@ using System.Threading.Tasks;
 using System.Web.Script.Serialization;
 
 class AgentLink {
-    static readonly string dir = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.CommonApplicationData),"ZenTrustConnect","Gateway");
+    static string dir = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.CommonApplicationData),"ZenTrustConnect","Gateway");
     static readonly Encoding utf = new UTF8Encoding(false);
     static readonly SemaphoreSlim slots = new SemaphoreSlim(8,8);
     static byte[] key;
@@ -132,6 +132,11 @@ class AgentLink {
         try {
             ServicePointManager.SecurityProtocol=SecurityProtocolType.Tls12;
             ServicePointManager.DefaultConnectionLimit=16;
+            if(args.Length>=2 && args[0]=="--profile") {
+                if(!System.Text.RegularExpressions.Regex.IsMatch(args[1],@"\A[a-f0-9]{16}\z"))return 2;
+                dir=Path.Combine(Path.GetDirectoryName(dir),"Profiles",args[1],"Gateway");
+                args=args.Length==3?new[]{args[2]}:new string[0];
+            }
             var cfg=new JavaScriptSerializer().Deserialize<Dictionary<string,string>>(File.ReadAllText(Path.Combine(dir,"link.json")));
             id=cfg["id"];network=cfg["network"];baseUri=cfg["url"];directAddress=cfg["direct"];listen=int.Parse(cfg["listen"]);
             if(!baseUri.StartsWith("https://",StringComparison.Ordinal))return 2;

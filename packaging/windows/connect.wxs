@@ -17,8 +17,11 @@
           <ServiceInstall Name="ZenTrustConnect" DisplayName="ZenTrust Connect" Description="Connects this device to its managed network and reports device health." Type="ownProcess" Start="auto" ErrorControl="normal" Account="LocalSystem" />
           <ServiceControl Id="Manage" Name="ZenTrustConnect" Start="install" Stop="both" Remove="uninstall" Wait="yes" />
         </Component>
+        <Component Id="Login" Bitness="always64" Guid="B2DBB8A2-1F4E-4F3A-9A96-BCEEC87D029A">
+          <RegistryValue Root="HKLM" Key="Software\Microsoft\Windows\CurrentVersion\Run" Name="ZenTrustConnect" Type="string" Value="&quot;[#ConnectUI]&quot; --tray" KeyPath="yes" />
+        </Component>
         <Component Id="Client" Bitness="always64">
-          <File Source="$(var.BinDir)\ZenTrustConnect.exe" KeyPath="yes">
+          <File Id="ConnectUI" Source="$(var.BinDir)\ZenTrustConnect.exe" KeyPath="yes">
             <Shortcut Id="Menu" Directory="ProgramMenuFolder" Name="ZenTrust Connect" Advertise="yes" Icon="Connect.ico" WorkingDirectory="APP" />
           </File>
         </Component>
@@ -31,7 +34,7 @@
     </StandardDirectory>
     <StandardDirectory Id="ProgramMenuFolder" />
     <Feature Id="Main" Title="ZenTrust Connect">
-      <ComponentRef Id="Service"/><ComponentRef Id="Client"/><ComponentRef Id="Agent"/>
+      <ComponentRef Id="Login"/><ComponentRef Id="Service"/><ComponentRef Id="Client"/><ComponentRef Id="Agent"/>
       <ComponentRef Id="Link"/><ComponentRef Id="Driver"/><ComponentRef Id="Signer"/><ComponentRef Id="Notice"/>
     </Feature>
   </Package>

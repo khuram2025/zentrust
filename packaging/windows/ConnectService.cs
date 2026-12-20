@@ -1,4 +1,5 @@
 using System;
+using Microsoft.Win32;
 using System.Text;
 using System.Net;
 using System.Security.Cryptography;
@@ -50,80 +51,235 @@ class ConnectService : ServiceBase {
                !r.IdentityReference.Equals(admins))throw new UnauthorizedAccessException();
         }
     }
-    const string endpoint="https://zentryc.com/zt-cloud/v1";
+    const string RegPath=@"SOFTWARE\ZenTrust\Connect";
+    const string Cloud="https://zentryc.com/zt-cloud/v1";
     static readonly UTF8Encoding utf=new UTF8Encoding(false);
-    static void SetStatus(string value) {
-        File.WriteAllText(Path.Combine(root,"join-status.txt"), value,utf);
+    static string active="",notice="",phase="";
+    static volatile bool updating;
+    static bool Valid(string id){
+        return id!=null && System.Text.RegularExpressions.Regex.IsMatch(id,@"\A[a-f0-9]{16}\z");
     }
-    static void Join(string network) {
-        if(!System.Text.RegularExpressions.Regex.IsMatch(network,@"\A[a-f0-9]{16}\z"))
-            throw new InvalidDataException();
-        ServicePointManager.SecurityProtocol=SecurityProtocolType.Tls12;
-        SetStatus("Looking up the network…");
-        var gateway=Path.Combine(root,"Gateway");
+    static string Get(string name){
+        using(var key=Registry.LocalMachine.OpenSubKey(RegPath))return key==null?"":key.GetValue(name,"").ToString();
+    }
+    static void Put(string name,string value){
+        using(var key=Registry.LocalMachine.CreateSubKey(RegPath))key.SetValue(name,value);
+    }
+    static string Profile(string id){
+        if(id=="")return root;
+        if(!Valid(id))throw new InvalidDataException();
+        return Path.Combine(root,"Profiles",id);
+    }
+    static string Arguments(string id){return id==""?"":"--profile "+id;}
+    static bool Enrolled(string dir){return File.Exists(Path.Combine(dir,"enrolment.json"));}
+    static Dictionary<string,object> Read(string name){
+        return new JavaScriptSerializer().Deserialize<Dictionary<string,object>>(File.ReadAllText(name,utf));
+    }
+    static string Field(Dictionary<string,object> data,string key){
+        return data!=null && data.ContainsKey(key)?Convert.ToString(data[key]):"";
+    }
+    static string Network(string path){
+        try {return Field(Read(Path.Combine(path,"Gateway","link.json")),"network");}
+        catch(Exception){return "";}
+    }
+    static Dictionary<string,string> Profiles(){
+        var items=new Dictionary<string,string>();
+        string original=Network(root);
+        if(Valid(original)&&Enrolled(root))items[original]="";
+        var parent=Path.Combine(root,"Profiles");
+        if(Directory.Exists(parent))foreach(string p in Directory.GetDirectories(parent)){
+            string id=Path.GetFileName(p);
+            if(Valid(id)&&Enrolled(p)&&Network(p)==id)items[id]=id;
+        }
+        return items;
+    }
+    static void Publish(bool running){
+        var path=Profile(active);
+        string network=Enrolled(path)?Network(path):"";
+        string result=network==""?"Ready to join":"Connecting";
+        var view=new Dictionary<string,string>{
+            {"version",BuildInfo.Version},{"network",network},{"notice",notice},
+            {"profiles",String.Join(",",Profiles().Keys)},{"time",DateTimeOffset.UtcNow.ToUnixTimeSeconds().ToString()}
+        };
+        if(network!=""){
+            try {
+                var enrol=Read(Path.Combine(path,"enrolment.json"));
+                var link=Read(Path.Combine(path,"Gateway","link.json"));
+                view["device"]=Field(enrol,"device_id");
+                view["host"]=new Uri(Field(link,"url")).Host;
+                view["address"]=Field(enrol,"overlay_ip");
+                var route=File.ReadAllText(Path.Combine(path,"Gateway","connection.txt")).Trim().Split(' ');
+                view["route"]=route[route.Length-1]=="direct"?"Direct TLS":"Encrypted NAT tunnel";
+                view["last"]=route[0];
+                var file=Path.Combine(path,"status.json");
+                var state=Read(file);
+                var nets=state["networks"] as Dictionary<string,object>;
+                var adapters=state["adapters"] as Dictionary<string,object>;
+                if(nets!=null && nets.ContainsKey(network))view["name"]=Field(nets,network);
+                if(adapters!=null && adapters.ContainsKey(network)){
+                    var addr=adapters[network] as System.Collections.IList;
+                    if(addr!=null&&addr.Count>0)view["address"]=addr[0].ToString();
+                }
+                var peers=state["peers"] as System.Collections.IList;
+                if(peers!=null)view["peers"]=peers.Count.ToString();
+                if(running && File.GetLastWriteTimeUtc(file)>DateTime.UtcNow.AddSeconds(-12)){
+                    if(Field(state,"state")=="up" && nets!=null && nets.ContainsKey(network)){
+                        result=Convert.ToInt64(state["map_expires_at"])>DateTimeOffset.UtcNow.ToUnixTimeSeconds()?"Connected":"Reconnecting";
+                    } else result="Awaiting approval";
+                }
+            }catch(Exception){
+                if(running && !File.Exists(Path.Combine(path,"status.json")))result="Awaiting approval";
+            }
+        }
+        view["status"]=phase!=""?phase:result;
+        Put("View",new JavaScriptSerializer().Serialize(view));
+    }
+    static void Progress(string label,string text){
+        phase=label;notice=text;Publish(false);
+    }
+    void Join(string network,int port){
+        Progress("Discovering network","Looking up the network ID at zentryc.com…");
+        var path=Profile(network);
+        var gateway=Path.Combine(path,"Gateway");
         Directory.CreateDirectory(gateway);
-        var serializer=new JavaScriptSerializer { MaxJsonLength=4096 };
-        var req=(HttpWebRequest)WebRequest.Create(endpoint+"/join");
+        var serializer=new JavaScriptSerializer {MaxJsonLength=4096};
+        var req=(HttpWebRequest)WebRequest.Create(Cloud+"/join");
         req.Method="POST";req.AllowAutoRedirect=false;req.Proxy=null;
         req.ContentType="application/json";req.Timeout=12000;req.ReadWriteTimeout=12000;
         byte[] body=utf.GetBytes(serializer.Serialize(new {network=network,version=BuildInfo.Version}));
         using(var stream=req.GetRequestStream())stream.Write(body,0,body.Length);
         Dictionary<string,string> cfg;
         using(var res=req.GetResponse())
-        using(var stream=new StreamReader(res.GetResponseStream(),utf)) {
+        using(var stream=new StreamReader(res.GetResponseStream(),utf)){
             char[] buf=new char[4097];int n=stream.ReadBlock(buf,0,buf.Length);
             if(n>=buf.Length)throw new InvalidDataException();
             cfg=serializer.Deserialize<Dictionary<string,string>>(new string(buf,0,n));
         }
         if(cfg["network"]!=network || !System.Text.RegularExpressions.Regex.IsMatch(cfg["pin"],@"\Asha256/[A-Za-z0-9+/]{43}=\z")
-          || !System.Text.RegularExpressions.Regex.IsMatch(cfg["id"],@"\A[a-f0-9]{32}\z") || cfg["key"].Length!=64)
+           || !System.Text.RegularExpressions.Regex.IsMatch(cfg["id"],@"\A[a-f0-9]{32}\z") || cfg["key"].Length!=64)
             throw new InvalidDataException();
         byte[] key=new byte[32];
         for(int i=0;i<32;i++)key[i]=Convert.ToByte(cfg["key"].Substring(i*2,2),16);
         File.WriteAllBytes(Path.Combine(gateway,"link.bin"),ProtectedData.Protect(key,null,DataProtectionScope.LocalMachine));
         File.Delete(Path.Combine(gateway,"epoch"));
         File.WriteAllText(Path.Combine(gateway,"link.json"),serializer.Serialize(new {
-            id=cfg["id"],network=network,url=endpoint,direct="",listen="41843",pin=cfg["pin"]
+            id=cfg["id"],network=network,url=Cloud,direct="",listen=port.ToString(),pin=cfg["pin"]
         }),utf);
-        SetStatus("Verifying the controller and requesting approval…");
-        Process bridge=Launch("ZenTrust.AgentLink.exe","");
+        Progress("Verifying controller","Checking the controller certificate and sending the request…");
+        Process bridge=Launch("ZenTrust.AgentLink.exe",Arguments(network));
         try {
-            if(bridge.WaitForExit(1200))throw new IOException();
+            if(bridge.WaitForExit(1100)||stop.WaitOne(0))throw new IOException();
             var start=new ProcessStartInfo(Path.Combine(bin,"zt-node.exe"),
-                "--state-dir \""+root+"\" connect --bridge-port 41843 --bridge-pin "+cfg["pin"]){
+                "--state-dir \""+path+"\" connect --bridge-port "+port+" --bridge-pin "+cfg["pin"]){
                 UseShellExecute=false,CreateNoWindow=true,WorkingDirectory=bin,RedirectStandardInput=true};
             using(var child=Process.Start(start)){
                 child.StandardInput.WriteLine(network);child.StandardInput.Close();
-                if(!child.WaitForExit(40000)){child.Kill();throw new System.TimeoutException();}
-                if(child.ExitCode!=0)throw new IOException();
+                for(int i=0;!child.WaitForExit(250);i++){
+                    if(i>150||stop.WaitOne(0)){child.Kill();throw new System.TimeoutException();}
+                }
+                if(child.ExitCode!=0||!Enrolled(path))throw new IOException();
             }
-            SetStatus("Request sent. Ask your administrator to approve this device and its membership.");
         } finally {Close(bridge);}
     }
-    void RunAgent() {
-        while(!stop.WaitOne(0)) {
-            Process link=null,node=null;
-            try {
-                SecureProfile();
-                if(!File.Exists(Path.Combine(root,"enrolment.json"))) {
-                    var request=Path.Combine(root,"join.txt");
-                    if(File.Exists(request)){
-                        try {Join(File.ReadAllText(request,utf));}
-                        catch(WebException e){SetStatus("Unable to reach the network. Check discovery and HTTPS. ("+e.Status+")");}
-                        catch(Exception e){SetStatus("Join failed. Verify the ID and retry. ("+e.GetType().Name+")");}
-                        finally {File.Delete(request);}
-                    }
-                    stop.WaitOne(1500);continue;
+    bool SelectNetwork(string network){
+        if(!Valid(network))return false;
+        try {
+            string next;
+            if(Profiles().TryGetValue(network,out next)){
+                if(next==active){notice="This network is already selected.";return false;}
+                Progress("Switching network","Verifying the saved connection…");
+                using(var check=Launch("ZenTrust.AgentLink.exe",Arguments(next)+" check")){
+                    if(!check.WaitForExit(15000)){check.Kill();throw new IOException();}
+                    if(check.ExitCode!=0)throw new IOException();
                 }
-                link=Launch("ZenTrust.AgentLink.exe","");
-                if(stop.WaitOne(900)||link.HasExited)continue;
-                node=Launch("zt-node.exe","--state-dir \""+root+"\" --control-socket \\\\.\\pipe\\zt-connect up --tun-name ztp4 --port 41746 --port-mapping off --no-dns --no-auto-update");
-                while(!stop.WaitOne(1500)&&!link.HasExited&&!node.HasExited) {}
-            } catch (Exception e) {
-                EventLog.WriteEntry("Profile unavailable: "+e.GetType().Name,EventLogEntryType.Warning);
-            } finally {
-                Close(node);Close(link);stop.WaitOne(3000);
+            }else{
+                var path=Profile(active);
+                int port=41844;
+                if(Enrolled(path)&&Field(Read(Path.Combine(path,"Gateway","link.json")),"listen")=="41844")port=41845;
+                Join(network,port);
+                next=network;
             }
+            Put("ActiveProfile",next);
+            active=next;notice="";
+            return true;
+        }catch(WebException){
+            notice="Network unavailable. Check the ID and ask the owner to enable discovery under Enrollment.";
+        }catch(Exception){
+            notice="Could not verify the controller. Check internet access, discovery and the trial status.";
+        }finally{phase="";}
+        return false;
+    }
+    void UpdateLoop(){
+        DateTime next=DateTime.UtcNow.AddSeconds(18);
+        while(!stop.WaitOne(2000)){
+            try {
+                string request=Get("UpdateRequest");
+                bool automatic=Get("Automatic")=="1";
+                bool scheduled=automatic && (request=="automatic" || (request=="" && DateTime.UtcNow>=next));
+                if(request==""&&!scheduled)continue;
+                if(phase!="")continue;
+                Put("UpdateRequest","");
+                next=DateTime.UtcNow.AddHours(6);
+                string path=Profile(active);
+                if(!Enrolled(path)){Put("UpdateStatus","Join a network to check for updates.");continue;}
+                Put("UpdateStatus","Checking signed release…");
+                var updater=new ConnectUpdates(path);
+                bool apply=scheduled||request=="install";
+                var offered=updater.Check(apply);
+                Put("Checked",DateTime.UtcNow.ToString("o"));
+                Put("Offer","");
+                if(offered<=Version.Parse(BuildInfo.Version)){
+                    Put("UpdateStatus","Up to date");continue;
+                }
+                if(!apply||scheduled&&Get("Automatic")!="1"){
+                    Put("Offer",offered.ToString());
+                    Put("UpdateStatus","Version "+offered+" is available.");continue;
+                }
+                if(stop.WaitOne(0))return;
+                updating=true;
+                Put("UpdateStatus","Installing "+offered+"…");
+                if(stop.WaitOne(2500))return;
+                using(var installer=updater.Apply(offered)){
+                    while(!installer.WaitForExit(1000))if(stop.WaitOne(0))return;
+                    if(installer.ExitCode!=0&&installer.ExitCode!=3010)throw new IOException();
+                }
+            }catch(Exception){
+                Put("UpdateStatus","No verified release available. Check access or try later.");
+                next=DateTime.UtcNow.AddMinutes(30);
+            }finally{updating=false;}
+        }
+    }
+    void RunAgent(){
+        ServicePointManager.SecurityProtocol=SecurityProtocolType.Tls12;
+        SecureProfile();
+        active=Get("ActiveProfile");
+        if(!Valid(active)||!Enrolled(Profile(active)))active="";
+        Put("UpdateStatus","Ready to check");Put("Offer","");
+        new Thread(UpdateLoop){IsBackground=true}.Start();
+        while(!stop.WaitOne(0)){
+            Process link=null,node=null;
+            try{
+                string path=Profile(active);
+                if(Enrolled(path)){
+                    link=Launch("ZenTrust.AgentLink.exe",Arguments(active));
+                    if(stop.WaitOne(850)||link.HasExited)continue;
+                    node=Launch("zt-node.exe","--state-dir \""+path+"\" --control-socket \\\\.\\pipe\\zt-connect up --tun-name ztp4 --port 41746 --port-mapping off --no-dns --no-auto-update");
+                }
+                while(!stop.WaitOne(0)){
+                    bool running=node!=null&&!node.HasExited&&!link.HasExited;
+                    Publish(running);
+                    var request=Get("NetworkRequest");
+                    if(request!=""&&!updating){
+                        Put("NetworkRequest","");
+                        if(SelectNetwork(request))break;
+                        Publish(running);
+                    }
+                    if(node!=null&&!running)break;
+                    if(stop.WaitOne(1100))break;
+                }
+            }catch(Exception e){
+                EventLog.WriteEntry("Profile unavailable: "+e.GetType().Name,EventLogEntryType.Warning);
+            }finally{Close(node);Close(link);stop.WaitOne(900);}
         }
     }
     protected override void OnStart(string[] args) {

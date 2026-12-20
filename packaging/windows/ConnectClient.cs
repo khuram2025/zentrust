@@ -1,176 +1,263 @@
 using System;
-using System.Drawing;
-using System.IO;
-using System.Net;
-using System.Windows.Forms;
-using System.Diagnostics;
 using System.Collections.Generic;
-using System.Web.Script.Serialization;
-using System.Threading.Tasks;
-using System.Security.Cryptography;
-using System.Security.Cryptography.X509Certificates;
-using System.Security.Principal;
-using System.Text;
+using System.Diagnostics;
+using System.Drawing;
+using System.Drawing.Drawing2D;
+using System.IO;
 using System.Reflection;
+using System.Runtime.InteropServices;
+using System.Security.Principal;
+using System.Text.RegularExpressions;
+using System.Threading;
+using System.Web.Script.Serialization;
+using System.Windows.Forms;
+using Microsoft.Win32;
+
 [assembly: AssemblyVersion(BuildInfo.Version)]
 
-class ConnectClient : Form {
-    static readonly string root = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.CommonApplicationData),"ZenTrustConnect");
-    static readonly string gateway=Path.Combine(root,"Gateway");
-    static readonly Encoding utf=new UTF8Encoding(false);
-    static readonly Color navy=Color.FromArgb(20,40,69),blue=Color.FromArgb(0,101,197);
-    readonly Label state=new Label(),address=new Label(),message=new Label();
-    readonly Button update = new Button();
-    static string Hex(byte[] data){return BitConverter.ToString(data).Replace("-","").ToLowerInvariant();}
-    static string Hash(byte[] data){using(var sha=SHA256.Create())return Hex(sha.ComputeHash(data));}
-    static Dictionary<string,object> Parse(string text){return new JavaScriptSerializer().Deserialize<Dictionary<string,object>>(text);}
-    static long Now(){return DateTimeOffset.UtcNow.ToUnixTimeSeconds();}
-    static Dictionary<string,object> Read(string path){return Parse(File.ReadAllText(path));}
-    static void Require(bool ok){if(!ok)throw new InvalidDataException();}
-    static byte[] Fetch(string name,int max) {
-        var cfg=Read(Path.Combine(gateway,"link.json"));
-        string endpoint=(string)cfg["url"],id=(string)cfg["id"];
-        var uri=new Uri(endpoint);
-        Require(uri.Scheme=="https"&&uri.UserInfo==""&&uri.Query==""&&uri.Fragment=="");
-        var key=ProtectedData.Unprotect(File.ReadAllBytes(Path.Combine(gateway,"link.bin")),null,DataProtectionScope.LocalMachine);
-        string path="/feed/agent/lab/"+name,stamp=Now().ToString(),nonce=Guid.NewGuid().ToString("N");
-        string signed=String.Join("\n","ZT1",id,stamp,nonce,"GET",path,Hash(new byte[0]));
-        var req=(HttpWebRequest)WebRequest.Create(endpoint+path);
-        req.Timeout=45000;req.ReadWriteTimeout=45000;req.AllowAutoRedirect=false;req.Proxy=null;
-        req.Headers["X-ZT-ID"]=id;req.Headers["X-ZT-Time"]=stamp;req.Headers["X-ZT-Nonce"]=nonce;
-        using(var mac=new HMACSHA256(key))req.Headers["X-ZT-Proof"]=Hex(mac.ComputeHash(utf.GetBytes(signed)));
-        using(var res=(HttpWebResponse)req.GetResponse())
-        using(var stream=res.GetResponseStream())
-        using(var dest=new MemoryStream()){
-            Require(res.StatusCode==HttpStatusCode.OK&&res.ContentLength<=max);
-            byte[] bytes=new byte[32768]; int n;
-            while((n=stream.Read(bytes,0,bytes.Length))!=0){Require(dest.Length+n<=max);dest.Write(bytes,0,n);}
-            return dest.ToArray();
+sealed class ConnectClient : Form {
+    const string Key=@"SOFTWARE\ZenTrust\Connect";
+    static readonly Color ink=Color.FromArgb(22,42,67), muted=Color.FromArgb(81,101,125),
+        blue=Color.FromArgb(0,104,222),green=Color.FromArgb(0,123,92),
+        line=Color.FromArgb(219,229,241),canvas=Color.FromArgb(244,248,253);
+    readonly NotifyIcon tray=new NotifyIcon();
+    readonly ComboBox network=new ComboBox();
+    readonly Label state=new Label(),active=new Label(),ip=new Label(),path=new Label(),peers=new Label(),
+        note=new Label(),updates=new Label(),lamp=new Label(),checkedAt=new Label();
+    readonly CheckBox automatic=new CheckBox();
+    readonly Button join=new Button(),check=new Button();
+    readonly System.Windows.Forms.Timer timer=new System.Windows.Forms.Timer{Interval=1300};
+    Dictionary<string,string> view=new Dictionary<string,string>();
+    string saved="",last="",localNote="";
+    DateTime until=DateTime.MinValue;
+    bool quit,refreshing;
+    static string Read(string name){
+        using(var key=Registry.LocalMachine.OpenSubKey(Key))return key==null?"":key.GetValue(name,"").ToString();
+    }
+    static bool Valid(string id){return Regex.IsMatch(id,@"\A[a-f0-9]{16}\z");}
+    static bool Admin(){return new WindowsPrincipal(WindowsIdentity.GetCurrent()).IsInRole(WindowsBuiltInRole.Administrator);}
+    static int Command(string[] args){
+        if(!Admin())return 5;
+        using(var key=Registry.LocalMachine.OpenSubKey(Key,true)){
+            if(key==null)return 3;
+            if(args.Length==2 && args[0]=="--join" && Valid(args[1].ToLowerInvariant()))
+                key.SetValue("NetworkRequest",args[1].ToLowerInvariant());
+            else if(args.Length==2 && args[0]=="--automatic" && (args[1]=="on"||args[1]=="off")){
+                key.SetValue("Automatic",args[1]=="on"?"1":"0");
+                if(args[1]=="on")key.SetValue("UpdateRequest","automatic");
+            }else if(args.Length==1 && (args[0]=="--check"||args[0]=="--apply"))
+                key.SetValue("UpdateRequest",args[0]=="--check"?"check":"install");
+            else return 2;
+        }
+        return 0;
+    }
+    async void Submit(string command){
+        try{
+            join.Enabled=check.Enabled=automatic.Enabled=false;
+            int result;
+            if(Admin())result=Command(command.Split(' '));
+            else result=await System.Threading.Tasks.Task.Run(delegate{
+                using(var task=Process.Start(new ProcessStartInfo(Application.ExecutablePath,command){
+                    Verb="runas",UseShellExecute=true})){
+                    task.WaitForExit();return task.ExitCode;
+                }
+            });
+            if(result!=0)throw new InvalidOperationException();
+            if(command.StartsWith("--join")){
+                network.Text="";
+                Inform("Request sent to the Windows service.",2);
+            }
+        }catch(Exception){Inform("No change made. Check the service and administrator permission.",6);}
+        finally{RefreshState();}
+    }
+    void Inform(string text,int seconds){localNote=text;until=DateTime.UtcNow.AddSeconds(seconds);note.Text=text;}
+    string Value(string key,string fallback=""){
+        string s;return view.TryGetValue(key,out s)&&!String.IsNullOrEmpty(s)?s:fallback;
+    }
+    static Font Face(float size,bool bold=false){return new Font("Segoe UI",size,bold?FontStyle.Bold:FontStyle.Regular,GraphicsUnit.Pixel);}
+    static void TextAt(Control p,Label label,string text,int x,int y,int w,int h,float size,Color color,bool bold=false){
+        label.Bounds=new Rectangle(x,y,w,h);label.Text=text;label.Font=Face(size,bold);
+        label.UseMnemonic=false;label.AutoEllipsis=true;label.TextAlign=ContentAlignment.MiddleLeft;
+        label.ForeColor=color;label.BackColor=Color.Transparent;p.Controls.Add(label);
+    }
+    static void Caption(Control p,string text,int x,int y,int w,int h,float size,Color color,bool bold=false){
+        TextAt(p,new Label(),text,x,y,w,h,size,color,bold);
+    }
+    static void ActionAt(Control p,Button b,string label,int x,int y,int w,int h,bool primary){
+        b.Text=label;b.Bounds=new Rectangle(x,y,w,h);b.FlatStyle=FlatStyle.Flat;
+        b.FlatAppearance.BorderSize=primary?0:1;b.FlatAppearance.BorderColor=line;
+        b.BackColor=primary?blue:Color.White;b.ForeColor=primary?Color.White:blue;
+        b.Font=Face(14,true);b.Cursor=Cursors.Hand;p.Controls.Add(b);
+    }
+    sealed class Card:Panel{
+        public Card(){DoubleBuffered=true;BackColor=Color.White;}
+        protected override void OnPaint(PaintEventArgs e){
+            base.OnPaint(e);
+            int r=16,w=Width-1,h=Height-1;
+            using(var outline=new GraphicsPath())using(var fill=new SolidBrush(canvas))using(var pen=new Pen(line)){
+                outline.AddArc(0,0,r,r,180,90);outline.AddArc(w-r,0,r,r,270,90);
+                outline.AddArc(w-r,h-r,r,r,0,90);outline.AddArc(0,h-r,r,r,90,90);outline.CloseFigure();
+                e.Graphics.SmoothingMode=SmoothingMode.AntiAlias;
+                using(var region=new Region(ClientRectangle)){
+                    region.Exclude(outline);e.Graphics.FillRegion(fill,region);
+                }
+                e.Graphics.DrawPath(pen,outline);
+            }
         }
     }
-    static Version Check(bool download) {
-        var raw=Fetch("release.json",8192);
-        var sig=Fetch("release.sig",1024);
-        var pub=File.ReadAllBytes(Path.Combine(AppDomain.CurrentDomain.BaseDirectory,"release.cer"));
-        Require(Hash(pub)==BuildInfo.Signer);
-        using(var cert=new X509Certificate2(pub))
-        using(var rsa=cert.GetRSAPublicKey()){
-            Require(cert.NotAfter.ToUniversalTime()>DateTime.UtcNow && cert.NotBefore.ToUniversalTime()<=DateTime.UtcNow);
-            Require(rsa.VerifyData(raw,sig,HashAlgorithmName.SHA256,RSASignaturePadding.Pkcs1));
-        }
-        var m=Parse(utf.GetString(raw));
-        Require((string)m["product"]=="zentrust-connect"&&(string)m["arch"]=="amd64"&&(string)m["channel"]=="lab");
-        long expiry=Convert.ToInt64(m["expires"]);
-        Require(expiry>Now()&&expiry<=Now()+31*86400);
-        var version=Version.Parse((string)m["version"]);
-        Require(version.Revision==-1&&version.Build>=0&&version>=Version.Parse(BuildInfo.Version));
-        long seq=Convert.ToInt64(m["sequence"]);
-        Require(seq==version.Major*100000000L+version.Minor*100000L+version.Build&&version.Build<=65535&&version.Minor<=255&&version.Major<=255);
-        if(!download||version==Version.Parse(BuildInfo.Version))return version;
-        byte[] data=Fetch("agent.msi",64*1024*1024);
-        Require(data.Length==Convert.ToInt32(m["size"])&&Hash(data)==(string)m["sha256"]);
-        string folder=Path.Combine(root,"Packages");
-        Directory.CreateDirectory(folder);
-        Require((new DirectoryInfo(folder).Attributes&FileAttributes.ReparsePoint)==0);
-        string msi=Path.Combine(folder,"ZenTrustConnect-"+version+".msi");
-        if(!File.Exists(msi)) {
-            string tmp=Path.Combine(folder,Guid.NewGuid().ToString("N")+".tmp");
-            File.WriteAllBytes(tmp,data);File.Move(tmp,msi);
-        }
-        Require(Hash(File.ReadAllBytes(msi))==(string)m["sha256"]);
-        using(var signed=new X509Certificate2(X509Certificate.CreateFromSignedFile(msi)))
-            Require(Hash(signed.RawData)==BuildInfo.Signer);
-        return version;
+    Card Section(int top,int height){
+        var p=new Card{Bounds=new Rectangle(22,top,550,height)};
+        Controls.Add(p);return p;
     }
-    static void Apply(Version version) {
-        Require(version>Version.Parse(BuildInfo.Version));
-        string msi=Path.Combine(root,"Packages","ZenTrustConnect-"+version+".msi");
-        Process.Start(new ProcessStartInfo(Path.Combine(Environment.SystemDirectory,"msiexec.exe"),
-            "/i \""+msi+"\" /qn /norestart /L! \""+msi+".log\""){UseShellExecute=false});
+    void ShowStatus(){
+        Show();WindowState=FormWindowState.Normal;Activate();RefreshState();
     }
-    void TextAt(Label l,string text,int x,int y,int w,int h,float size,Color color,bool bold) {
-        l.Text=text;l.Bounds=new Rectangle(x,y,w,h);l.ForeColor=color;l.Font=new Font("Segoe UI",size,bold?FontStyle.Bold:FontStyle.Regular);
-        Controls.Add(l);
+    void Details(){
+        var info="Computer     "+Environment.MachineName+"\nNetwork ID     "+Value("network","None")+
+            "\nDevice ID     "+Value("device","Pending")+"\nVirtual address     "+Value("address","Pending")+
+            "\nDiscovery service     "+Value("host","zentryc.com")+"\nAgent connection     "+Value("route","Pending")+
+            "\nLast tunnel session     "+LocalTime(Value("last"))+"\nClient version     "+BuildInfo.Version;
+        MessageBox.Show(this,info,"Connection details",MessageBoxButtons.OK,MessageBoxIcon.Information);
     }
-    static void RequestJoin(string id){
-        id=id.Trim().ToLowerInvariant();
-        Require(System.Text.RegularExpressions.Regex.IsMatch(id,@"\A[0-9a-f]{16}\z"));
-        Require(Directory.Exists(root) && !File.Exists(Path.Combine(root,"enrolment.json")));
-        var dir=new DirectoryInfo(root);
-        Require((dir.Attributes&FileAttributes.ReparsePoint)==0);
-        var owner=dir.GetAccessControl().GetOwner(typeof(SecurityIdentifier));
-        Require(owner.Equals(new SecurityIdentifier(WellKnownSidType.LocalSystemSid,null))||
-                owner.Equals(new SecurityIdentifier(WellKnownSidType.BuiltinAdministratorsSid,null)));
-        string temp=Path.Combine(root,Guid.NewGuid().ToString("N"));
-        File.WriteAllText(temp,id,utf);
-        File.Move(temp,Path.Combine(root,"join.txt"));
+    static string LocalTime(string stamp){
+        DateTimeOffset when;
+        return DateTimeOffset.TryParse(stamp,out when)?when.LocalDateTime.ToString("g"):"—";
     }
-    readonly TextBox network=new TextBox();
-    readonly Button join=new Button();
-    void JoinControls(){
-        TextAt(new Label(),"Network ID",30,165,240,24,10,navy,true);
-        network.Bounds=new Rectangle(30,193,275,38);
-        network.Font=new Font("Consolas",14);network.MaxLength=16;
-        join.Text="Join network";join.Bounds=new Rectangle(320,191,196,36);
-        join.BackColor=blue;join.ForeColor=Color.White;join.FlatStyle=FlatStyle.Flat;
-        join.Font=new Font("Segoe UI",10,FontStyle.Bold);
-        Controls.Add(network);Controls.Add(join);
-        join.Click+=delegate{
-            try {RequestJoin(network.Text);join.Enabled=false;address.Text="Request queued…";}
-            catch(Exception){address.Text="Enter a 16-character network ID and check that the service is running.";}
-        };
-        AcceptButton=join;
+    void Join(){
+        string id=network.Text.Trim().ToLowerInvariant();
+        if(!Valid(id)){Inform("Enter exactly 16 characters using 0–9 and A–F.",5);network.Focus();return;}
+        if(Value("network")==id){Inform("This network is already selected.",4);return;}
+        if(Value("network")!="" && MessageBox.Show(this,
+            "Switch to "+id+"?\n\nYour current connection will pause after verification. You can return using the saved ID list. New devices may need approval.",
+            "Switch network",MessageBoxButtons.YesNo,MessageBoxIcon.Question,MessageBoxDefaultButton.Button2)!=DialogResult.Yes)return;
+        Submit("--join "+id);
     }
     void RefreshState(){
-        bool enrolled=File.Exists(Path.Combine(root,"enrolment.json"));
-        network.Enabled=join.Enabled=!enrolled&&!File.Exists(Path.Combine(root,"join.txt"));
-        if(enrolled)try{network.Text=(string)Read(Path.Combine(gateway,"link.json"))["network"];}catch(Exception){}
-        try {
-            var path=Path.Combine(root,"status.json");
-            var info=Read(path);
-            bool up=(string)info["state"]=="up"&& (DateTime.UtcNow-File.GetLastWriteTimeUtc(path)).TotalMinutes<6;
-            state.Text=up?"Connected":"Waiting for connection";
-            state.ForeColor=up?Color.FromArgb(0,123,101):navy;
-            address.Text="Virtual IP    "+info["overlay_ip"]+"      •      Network    "+Read(Path.Combine(gateway,"link.json"))["network"];
-        } catch(Exception){state.Text=enrolled?"Awaiting connection":"Join a network";address.Text="Enter the network ID supplied by your administrator.";
-        try{address.Text=File.ReadAllText(Path.Combine(root,"join-status.txt"));}catch(IOException){}}
-    }
-    ConnectClient(){
-        Text="ZenTrust Connect";ClientSize=new Size(585,340);BackColor=Color.White;
-        FormBorderStyle=FormBorderStyle.FixedDialog;MaximizeBox=false;StartPosition=FormStartPosition.CenterScreen;
-        TextAt(new Label(),"ZEN TRUST    /    NETWORK ACCESS",28,23,520,24,9,blue,true);
-        TextAt(state,"Checking connection",27,60,540,47,22,navy,true);
-        TextAt(address,"",30,109,520,53,11,navy,false);
-        TextAt(new Label(),"Windows client and agent   "+BuildInfo.Version,30,249,510,30,12,navy,true);
-        TextAt(message,"Check the signed lab release before updating.",30,285,526,41,10,navy,false);
-        update.Text="Check for updates";update.Bounds=new Rectangle(30,339,196,42);
-        update.BackColor=blue;update.ForeColor=Color.White;update.FlatStyle=FlatStyle.Flat;update.Font=new Font("Segoe UI",10,FontStyle.Bold);
-        Controls.Add(update);
-        update.Click+=async delegate {
-            update.Enabled=false;message.Text="Checking release signature…";
-            try {
-                var v=await Task.Run(()=>Check(false));
-                if(v==Version.Parse(BuildInfo.Version))message.Text="You have the current release.";
-                else if(MessageBox.Show("Install version "+v+" now? Network access will briefly reconnect.","ZenTrust Connect",MessageBoxButtons.YesNo)==DialogResult.Yes) {
-                    message.Text="Downloading and verifying…";
-                    var next=await Task.Run(()=>Check(true));Require(next==v);Apply(v);Close();
-                } else message.Text="Version "+v+" is available.";
-            } catch(Exception){message.Text="No verified update available. Check your connection or contact your administrator.";}
-            finally{update.Enabled=true;}
-        };
-        ClientSize=new Size(580,405);JoinControls();RefreshState();var timer=new Timer {Interval=4000};timer.Tick+=delegate{RefreshState();};timer.Start();
-    }
-    [STAThread] public static int Main(string[] args){
-        ServicePointManager.SecurityProtocol=SecurityProtocolType.Tls12;
+        refreshing=true;
         try{
-            Require(new WindowsPrincipal(WindowsIdentity.GetCurrent()).IsInRole(WindowsBuiltInRole.Administrator));
-            Application.EnableVisualStyles();
-            if(args.Length==0){Application.Run(new ConnectClient());return 0;}
-            if(args.Length==2&&args[0]=="--join"){RequestJoin(args[1]);return 0;}
-            if(args[0]=="--self-test"){using(var ui=new ConnectClient()){ui.CreateControl();ui.RefreshState();return ui.state.Text=="Connected"?0:3;}}
-            if(args[0]=="--check"){Check(false);return 0;}
-            if(args[0]=="--apply"){var v=Check(true);if(v>Version.Parse(BuildInfo.Version))Apply(v);return 0;}
-            return 2;
-        }catch(Exception e){return e is CryptographicException ? 11:e is WebException ? 12:e is InvalidDataException ? 13:14;}
+            var raw=Read("View");
+            view=raw==""?new Dictionary<string,string>():new JavaScriptSerializer().Deserialize<Dictionary<string,string>>(raw);
+            long time;
+            bool live=long.TryParse(Value("time"),out time)&&DateTimeOffset.UtcNow.ToUnixTimeSeconds()-time<18;
+            string status=live?Value("status","Connecting"):"Service offline";
+            bool connected=status=="Connected",enrolled=Value("network")!="";
+            bool busy=status=="Discovering network"||status=="Switching network"||status=="Verifying controller";
+            lamp.ForeColor=connected?green:busy?blue:Color.FromArgb(195,124,15);
+            state.Text=status;
+            active.Text=enrolled?Value("name","Network")+"   ·   "+Value("network"):"Connect using the ID from your network administrator.";
+            ip.Text=connected?Value("address","—"):"—";path.Text=connected?Value("route","Connecting"):"—";
+            peers.Text=connected?Value("peers","0"):"—";
+            tray.Text="ZenTrust Connect · "+status;
+            if(last!=status){
+                last=status;
+                if(!Visible&&status=="Awaiting approval")tray.ShowBalloonTip(3500,"ZenTrust Connect","Ask the administrator to approve your device and membership.",ToolTipIcon.Info);
+            }
+            if(saved!=Value("profiles")&&!network.DroppedDown){
+                saved=Value("profiles");string original=network.Text;
+                network.Items.Clear();network.Items.AddRange(saved.Split(new[]{','},StringSplitOptions.RemoveEmptyEntries));network.Text=original;
+            }
+            join.Text=enrolled?"Switch network":"Join network";
+            join.Enabled=live&&!busy;
+            string help=enrolled?"Enter a new ID or choose a saved network to switch.":"Find this ID in Networks. Ask the owner to enable discovery.";
+            if(status=="Awaiting approval")help="Ask the owner to approve the device and network membership.";
+            if(!live)help="Waiting for the ZenTrust Connect service. Check Windows Services.";
+            note.Text=DateTime.UtcNow<until?localNote:Value("notice",help);
+            automatic.Checked=Read("Automatic")=="1";automatic.Enabled=live;
+            string result=Read("UpdateStatus");
+            updates.Text=result==""?"Signed updates require an active profile.":result;
+            checkedAt.Text="Last check   "+LocalTime(Read("Checked"));
+            check.Text=Read("Offer")==""?"Check now":"Install update";
+            check.Enabled=live&&enrolled&&!busy&&!result.StartsWith("Checking")&&!result.StartsWith("Installing");
+        }catch(Exception){state.Text="Waiting for service";join.Enabled=check.Enabled=false;}
+        finally{refreshing=false;}
+    }
+    public ConnectClient(){
+        SuspendLayout();
+        AutoScaleDimensions=new SizeF(96,96);AutoScaleMode=AutoScaleMode.Dpi;
+        Text="ZenTrust Connect";StartPosition=FormStartPosition.CenterScreen;
+        FormBorderStyle=FormBorderStyle.FixedSingle;MaximizeBox=false;BackColor=canvas;
+        ClientSize=new Size(594,628);Font=Face(14);AutoScroll=true;
+        Icon=Icon.ExtractAssociatedIcon(Application.ExecutablePath);
+        var logo=new PictureBox{Image=new Icon(Icon,40,40).ToBitmap(),SizeMode=PictureBoxSizeMode.Zoom,Bounds=new Rectangle(24,17,40,40)};
+        Controls.Add(logo);
+        Caption(this,"ZenTrust Connect",74,17,350,40,22,ink,true);
+        Caption(this,"v"+BuildInfo.Version,494,20,78,33,14,muted);
+        var overview=Section(73,174);
+        TextAt(overview,lamp,"●",20,15,28,38,22,green);
+        TextAt(overview,state,"Checking status",49,13,348,40,24,ink,true);
+        TextAt(overview,active,"",22,53,505,27,14,muted);
+        var details=new Button();ActionAt(overview,details,"Details",427,17,100,34,false);
+        details.Click+=delegate{Details();};
+        overview.Controls.Add(new Panel{BackColor=line,Bounds=new Rectangle(22,91,505,1)});
+        Caption(overview,"Virtual IP",22,103,142,23,13,muted);
+        Caption(overview,"Connection",193,103,208,23,13,muted);
+        Caption(overview,"Peers",452,103,76,23,13,muted);
+        TextAt(overview,ip,"—",22,126,169,27,15,ink,true);
+        TextAt(overview,path,"—",193,126,246,27,15,ink,true);
+        TextAt(overview,peers,"—",452,126,76,27,15,ink,true);
+        var access=Section(261,158);
+        Caption(access,"Network ID",20,12,270,34,17,ink,true);
+        Caption(access,"16 hexadecimal characters",316,14,214,30,13,muted);
+        network.Bounds=new Rectangle(23,55,321,34);network.Font=new Font("Consolas",19,FontStyle.Regular,GraphicsUnit.Pixel);
+        network.AccessibleName="Network ID";network.DropDownStyle=ComboBoxStyle.DropDown;
+        network.MaxLength=64;network.IntegralHeight=false;network.DropDownHeight=160;access.Controls.Add(network);
+        ActionAt(access,join,"Join network",358,51,169,38,true);join.Click+=delegate{Join();};
+        network.KeyDown+=delegate(object sender,KeyEventArgs e){if(e.KeyCode==Keys.Enter){e.SuppressKeyPress=true;if(join.Enabled)Join();}};
+        TextAt(access,note,"",20,94,510,54,14,muted);
+        var settings=Section(433,145);
+        Caption(settings,"Software updates",20,12,300,30,17,ink,true);
+        TextAt(settings,updates,"",20,44,338,41,14,muted);
+        ActionAt(settings,check,"Check now",363,22,164,38,false);
+        check.Click+=delegate{
+            if(Read("Offer")=="")Submit("--check");
+            else if(MessageBox.Show(this,"Install the signed update and reconnect?","Update ZenTrust Connect",MessageBoxButtons.YesNo)==DialogResult.Yes)Submit("--apply");
+        };
+        automatic.Text="Automatic updates";automatic.Font=Face(14,true);automatic.ForeColor=ink;
+        automatic.Bounds=new Rectangle(24,95,222,32);settings.Controls.Add(automatic);
+        automatic.CheckedChanged+=delegate{if(!refreshing)Submit("--automatic "+(automatic.Checked?"on":"off"));};
+        TextAt(settings,checkedAt,"",265,94,271,34,13,muted);
+        Caption(this,"Runs at startup. Closing this window keeps the agent connected.",24,582,550,37,13,muted);
+        var menu=new ContextMenuStrip();
+        menu.Items.Add("Open status",null,delegate{ShowStatus();});
+        menu.Items.Add("Change network",null,delegate{ShowStatus();network.Focus();network.SelectAll();});
+        menu.Items.Add("Connection details",null,delegate{ShowStatus();Details();});
+        menu.Items.Add(new ToolStripSeparator());
+        menu.Items.Add("Exit tray",null,delegate{quit=true;Application.Exit();});
+        tray.Icon=Icon;tray.ContextMenuStrip=menu;tray.Text=Text;tray.Visible=true;
+        tray.MouseClick+=delegate(object sender,MouseEventArgs e){if(e.Button==MouseButtons.Left)ShowStatus();};
+        FormClosing+=delegate(object sender,FormClosingEventArgs e){
+            if(!quit&&e.CloseReason==CloseReason.UserClosing){e.Cancel=true;Hide();}
+        };
+        Resize+=delegate{if(WindowState==FormWindowState.Minimized)Hide();};
+        Shown+=delegate{network.Focus();};
+        ResumeLayout(true);
+        RefreshState();
+        timer.Tick+=delegate{RefreshState();};timer.Start();
+    }
+    protected override void Dispose(bool disposing){
+        if(disposing){timer.Dispose();tray.Visible=false;tray.Dispose();}
+        base.Dispose(disposing);
+    }
+    [DllImport("kernel32.dll",CharSet=CharSet.Unicode)]
+    static extern int RegisterApplicationRestart(string commandLine,int flags);
+    [STAThread] public static int Main(string[] args){
+        try{
+            bool hidden=args.Length==1&&args[0]=="--tray";
+            if(args.Length!=0&&!hidden)return Command(args);
+            Application.EnableVisualStyles();Application.SetCompatibleTextRenderingDefault(false);
+            bool first;
+            using(var signal=new EventWaitHandle(false,EventResetMode.AutoReset,@"Local\ZenTrust.Connect.Status",out first)){
+                if(!first){if(!hidden)signal.Set();return 0;}
+                RegisterApplicationRestart("--tray",0);
+                using(var ui=new ConnectClient()){
+                    ui.timer.Tick+=delegate{if(signal.WaitOne(0))ui.ShowStatus();};
+                    if(!hidden||ui.Value("network")=="")ui.ShowStatus();
+                    var ctx=new ApplicationContext();
+                    ui.FormClosed+=delegate{ctx.ExitThread();};
+                    Application.Run(ctx);
+                }
+            }
+            return 0;
+        }catch(Exception){return 1;}
     }
 }
