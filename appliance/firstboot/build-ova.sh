@@ -3,7 +3,7 @@
 # This base digest pins both the root partition offset and the cloud-init layout.
 set -euo pipefail
 umask 077
-[[ $# == 5 && $EUID != 0 ]] || { echo "Usage: $0 base.vmdk controller.deb controller.sig evaluation.pub console.hash" >&2; exit 2; }
+[[ ($# == 5 || $# == 6) && $EUID != 0 ]] || { echo "Usage: $0 base.vmdk controller.deb controller.sig evaluation.pub console.hash [media-revision]" >&2; exit 2; }
 src=$(cd "$(dirname "$0")" && pwd)
 base=$(realpath "$1")
 [[ $(sha256sum "$base" | cut -d' ' -f1) == 58357adcb7a98b2ecab476f4e48acc005ec56fbbfe47391d1a7d0c0b4c538a08 ]]
@@ -12,6 +12,10 @@ version=$(dpkg-deb -f "$2" Version | cut -d- -f1)
 [[ "$version" =~ ^[0-9]+[.][0-9]+[.][0-9]+$ ]]
 name=ZenTrust-$(dpkg-deb -f "$2" Version)
 [[ "$name" =~ ^ZenTrust-[0-9]+[.][0-9]+[.][0-9]+-[0-9]+$ ]]
+if [[ $# == 6 ]]; then
+    [[ "$6" =~ ^[1-9][0-9]*$ ]] || exit 2
+    name="$name-r$6"
+fi
 out=$PWD
 [[ ! -e "$out/$name.ova" && ! -e "$out/$name.sha256" ]]
 tmp=$(mktemp -d "$out/.ova.XXXXXXXX")
