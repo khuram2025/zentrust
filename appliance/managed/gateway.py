@@ -106,8 +106,11 @@ def validate(cfg, inventory, protected, leases=None):
         ports[name] = a
     routes = []
     for row in cfg["routes"]:
-        check(isinstance(row, dict) and set(row) == {"interface", "prefix", "via"} and
+        check(isinstance(row, dict) and set(row) in ({"interface", "prefix", "via"},
+                                                       {"interface", "prefix", "via", "network"}) and
               all(type(v) is str for v in row.values()), "Invalid route.")
+        if "network" in row:
+            check(re.fullmatch(r"[a-f0-9]{16}", row["network"]), "Choose a valid network.")
         a = ports.get(row["interface"])
         check(row["interface"] in ports, "Remove dependent routes before removing an interface.")
         dst = NET(row["prefix"])
@@ -196,12 +199,16 @@ def validate_local(cfg, starting=False):
     advertised = sql("SELECT DISTINCT unnest(approved_routes) FROM devices WHERE state='approved' AND id<>'"+device+"'")
     protected.extend(NET(n) for n in advertised.splitlines() if n != "0.0.0.0/0")
     leases = {p["name"]:p["addresses"][0] for p in inv
-              if p["role"]=="Gateway" and p["mode"]=="dhcp" and p["addresses"] and not starting}
+              if p["role"] in ("Gateway","Available") and p["mode"]=="dhcp" and p["addresses"] and not starting}
     ports = validate(cfg, allowed, protected, leases)
     if starting:
         op.atomic(LEASE_LIMITS,json.dumps([str(n) for n in protected]).encode())
     else:
         old = config()
+        scopes = {r["network"] for r in cfg["routes"] if r not in old["routes"] and "network" in r}
+        if scopes:
+            check(scopes <= set(sql("SELECT id FROM mesh_networks").splitlines()),
+                  "The selected network no longer exists. Refresh and select another network.")
         for route in cfg["routes"]:
             if route not in old["routes"]:
                 check(ports[route["interface"]] and any(enabled(p) and p["name"]==route["interface"]
@@ -231,6 +238,19 @@ def snapshot():
     op.atomic(STATUS,json.dumps(doc).encode(),0o644)
 
 
+def sync_scopes(cfg):
+    """Publish an exact allowlist before the node advertises any destination."""
+    if not (STATE/"enrolment.json").exists():
+        return
+    device = str(uuid.UUID(json.loads((STATE/"enrolment.json").read_bytes())["device_id"]))
+    active = {r["prefix"]: r.get("network", "") for r in active_routes(cfg)}
+    # Encode the document as hex so no user-provided SQL syntax reaches psql.
+    payload = json.dumps({device: active}).encode().hex()
+    sql("INSERT INTO settings(key,value) VALUES ('appliance_routes',"
+        "convert_from(decode('" + payload + "','hex'),'UTF8')::jsonb) "
+        "ON CONFLICT(key) DO UPDATE SET value = settings.value || excluded.value")
+
+
 def apply(req):
     check(not Path("/run/netplan/99-zt-management.yaml").exists(), "Finish the management address trial first.")
     old = config()
@@ -248,6 +268,18 @@ def apply(req):
         op.atomic(CONFIG,json.dumps(cfg).encode())
         if cfg["ports"]:
             run("systemctl","start",UNIT,timeout=50)
+        else:
+            sync_scopes(EMPTY)
+        requested = {r["interface"] for r in active_routes(cfg) if r not in old["routes"]}
+        leases = {p["name"] for p in cfg["ports"] if p["name"] in requested and dhcp(p)}
+        if leases:
+            for _ in range(30):
+                ready = {p["name"] for p in inventory(cfg) if p["role"]=="Gateway" and p["addresses"]}
+                if leases <= ready:
+                    break
+                time.sleep(0.5)
+            else:
+                raise Invalid("No compatible DHCP lease. Check the subnet and next hop.")
         if active_routes(cfg):
             for _ in range(24):
                 if op.ok("ip", "-n", NS, "link", "show", "zt0"):
@@ -256,12 +288,15 @@ def apply(req):
             else:
                 raise Invalid("Gateway tunnel unavailable.")
         snapshot()
-    except Exception:
+    except Exception as err:
         run("systemctl","stop",UNIT,timeout=35)
         op.atomic(CONFIG,json.dumps(old).encode())
         if old["ports"]:
             run("systemctl","start",UNIT,timeout=50)
-        raise Invalid("Could not start the gateway. Previous settings restored.") from None
+        else:
+            sync_scopes(EMPTY)
+        why = str(err) if isinstance(err, Invalid) else "Could not start the gateway."
+        raise Invalid(why + " Previous settings restored.") from None
 
 
 def down():
@@ -338,6 +373,7 @@ def up():
         if r["via"] and r["interface"] in static:
             ns("ip","route","add",r["prefix"],"via",r["via"],"dev",r["interface"],"proto","static")
     if not active_routes(cfg):
+        sync_scopes(cfg)
         return
     STATE.mkdir(mode=0o700,exist_ok=True)
     if not (STATE/"enrolment.json").exists():
@@ -346,7 +382,7 @@ def up():
                   "--name","Appliance gateway","--hours","1")
         ns(NODE,"--state-dir",str(STATE),"enrol","--controller","https://"+GATEWAY+":8443",
            "--pin",pin,"--name","appliance-gateway","--setup-key-stdin",data=key+"\n",timeout=20)
-    uuid.UUID(json.loads((STATE/"enrolment.json").read_bytes())["device_id"])
+    sync_scopes(cfg)
 
 
 def serve():

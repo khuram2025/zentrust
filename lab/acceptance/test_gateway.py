@@ -94,3 +94,29 @@ class GatewayTests(unittest.TestCase):
             inv.return_value = []
             with self.assertRaisesRegex(ValueError, "cannot be identified"):
                 gw.validate_local(self.cfg)
+
+    def test_scope_validation_and_storage(self):
+        import json
+        from unittest.mock import MagicMock
+        route = self.cfg["routes"][0]
+        for bad in ["", "*", "global", "A"*16, "0"*17, "1234;delete", None]:
+            route["network"] = bad
+            with self.assertRaises(ValueError):
+                self.validate()
+        node = MagicMock()
+        device = "00000000-0000-0000-0000-000000000001"
+        node.__truediv__.return_value.read_bytes.return_value = json.dumps({"device_id":device}).encode()
+        with patch.object(gw, "STATE", node), patch.object(gw, "sql") as query:
+            for scope in ["0123456789abcdef", None]:
+                if scope:
+                    route["network"] = scope
+                else:
+                    del route["network"]
+                self.validate()
+                gw.sync_scopes(self.cfg)
+                encoded = query.call_args.args[0].split("decode('")[1].split("'")[0]
+                self.assertEqual(json.loads(bytes.fromhex(encoded)), {device:{route["prefix"]:scope or ""}})
+            self.cfg["ports"][0]["enabled"] = False
+            gw.sync_scopes(self.cfg)
+            encoded = query.call_args.args[0].split("decode('")[1].split("'")[0]
+            self.assertEqual(json.loads(bytes.fromhex(encoded)), {device:{}})

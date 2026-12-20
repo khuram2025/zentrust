@@ -360,7 +360,20 @@ pub(crate) async fn request(
 // is usable only for explicit grants within that exact network. Retain isolation,
 // time, posture, JIT and identity restrictions in the normal compiler.
 pub(crate) fn views(snap: &db::Snapshot, inputs: &policy::Inputs) -> BTreeMap<Uuid, View> {
-    let mut base = zt_policy::compile(&inputs.rules, &inputs.devices);
+    let mut base =
+        zt_policy::compile_scoped(&inputs.rules, &inputs.devices, |source, gateway, prefix| {
+            // Only approved memberships in this transaction count. A wildcard
+            // rule or a manually assigned tag cannot expand a scoped route.
+            snap.appliance_routes.get(&gateway).is_none_or(|routes| {
+                routes.get(&prefix.to_string()).is_some_and(|scope| {
+                    scope.is_empty()
+                        || snap
+                            .networks
+                            .get(&source)
+                            .is_some_and(|nets| nets.contains_key(scope))
+                })
+            })
+        });
     let ids: BTreeSet<&String> = snap.adapters.values().flat_map(|v| v.keys()).collect();
     for id in ids {
         let selector = format!("network:{id}");

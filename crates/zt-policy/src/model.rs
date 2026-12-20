@@ -315,6 +315,16 @@ pub fn route_owners(devices: &[Device]) -> BTreeMap<Ipv4Net, Uuid> {
 /// at least one direction and no isolation rule separates them. Replies are
 /// not listed; the stateful filter allows them.
 pub fn compile(rules: &[Rule], devices: &[Device]) -> BTreeMap<Uuid, View> {
+    compile_scoped(rules, devices, |_, _, _| true)
+}
+
+/// Apply the gateway's distribution boundary before emitting either side
+/// of a grant. Pass the advertised prefix even for narrower service rules.
+pub fn compile_scoped(
+    rules: &[Rule],
+    devices: &[Device],
+    visible: impl Fn(Uuid, Uuid, Ipv4Net) -> bool,
+) -> BTreeMap<Uuid, View> {
     let mut out: BTreeMap<Uuid, View> = devices
         .iter()
         .filter(|d| d.active)
@@ -365,10 +375,10 @@ pub fn compile(rules: &[Rule], devices: &[Device]) -> BTreeMap<Uuid, View> {
         }
         // destinations: devices (their overlay address) and routed networks
         // (the gateway that serves them)
-        let mut dsts: Vec<(&Device, Ipv4Net)> = devices
+        let mut dsts: Vec<(&Device, Ipv4Net, Option<Ipv4Net>)> = devices
             .iter()
             .filter(|d| usable(d) && rule.dst.iter().any(|s| s.matches(d)))
-            .map(|d| (d, Ipv4Net::host(d.ip)))
+            .map(|d| (d, Ipv4Net::host(d.ip), None))
             .collect();
         for sel in &rule.dst {
             let Selector::Net(want) = sel else { continue };
@@ -390,11 +400,14 @@ pub fn compile(rules: &[Rule], devices: &[Device]) -> BTreeMap<Uuid, View> {
                 } else {
                     *route
                 };
-                dsts.push((g, net));
+                dsts.push((g, net, Some(*route)));
             }
         }
         for s in &srcs {
-            for (d, net) in &dsts {
+            for (d, net, route) in &dsts {
+                if route.is_some_and(|prefix| !visible(s.id, d.id, prefix)) {
+                    continue;
+                }
                 if s.id == d.id || isolated(s.id, d.id) {
                     continue;
                 }
@@ -603,6 +616,35 @@ mod tests {
         let views = compile(&[jit], &[a.clone(), b.clone(), db.clone()]);
         assert!(views[&a.id].peers.is_empty(), "grant is for b's user only");
         assert_eq!(views[&b.id].peers[&db.id].outbound[0].until, Some(9000));
+    }
+
+    #[test]
+    fn scoped_route_checks_both_peers_and_original_prefix() {
+        let a = dev(1, &[], &[]);
+        let b = dev(2, &[], &[]);
+        let mut gateway = dev(3, &[], &[]);
+        let private = "10.1.0.0/16".parse().unwrap();
+        let global = "10.2.0.0/16".parse().unwrap();
+        gateway.routes = vec![private, global];
+        let devices = [a.clone(), b.clone(), gateway.clone()];
+        for dst in ["net:10.0.0.0/8", "net:10.1.2.0/24"] {
+            let views =
+                compile_scoped(&[rule("*", dst, "tcp:443")], &devices, |src, gw, prefix| {
+                    gw == gateway.id && (src == a.id || prefix == global)
+                });
+            assert!(views[&a.id].peers.contains_key(&gateway.id));
+            if dst.ends_with("/8") {
+                assert_eq!(
+                    views[&b.id].peers[&gateway.id].routed_nets(gateway.ip),
+                    vec![global]
+                );
+                assert_eq!(views[&gateway.id].peers[&b.id].inbound.len(), 1);
+                assert_eq!(views[&gateway.id].peers[&b.id].inbound[0].net, global);
+            } else {
+                assert!(!views[&b.id].peers.contains_key(&gateway.id));
+                assert!(!views[&gateway.id].peers.contains_key(&b.id));
+            }
+        }
     }
 
     #[test]

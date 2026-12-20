@@ -67,6 +67,7 @@ export interface Device {
   signals: Signal[];
   advertised_routes: string[];
   approved_routes: string[];
+  appliance_routes?: Record<string, string>;
   dns_name: string | null;
 }
 

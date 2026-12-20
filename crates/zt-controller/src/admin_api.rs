@@ -649,6 +649,8 @@ pub(crate) struct DeviceView {
     signals: Vec<crate::signals::Signal>,
     advertised_routes: Vec<String>,
     approved_routes: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    appliance_routes: Option<BTreeMap<String, String>>,
     dns_name: Option<String>,
 }
 
@@ -685,6 +687,7 @@ pub(crate) async fn device_views(app: &App, rows: Vec<DeviceRow>) -> ApiResult<V
             posture_at: d.posture_at,
             advertised_routes: d.advertised_routes,
             approved_routes: d.approved_routes,
+            appliance_routes: snap.appliance_routes.get(&d.id).cloned(),
             id: d.id,
             user: d.user_id.and_then(|u| users.get(&u).cloned()),
             online: online.contains(&d.id),
