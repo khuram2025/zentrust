@@ -414,6 +414,43 @@ paths:
           description: Availability and optional schema 1 health report
         '403':
           description: Insufficient permissions
+  /api/v1/appliance/maintenance:
+    get:
+      summary: Read maintenance, routing and directory status with an interactive MFA session
+      x-zentrust-permission: admins
+      responses:
+        '200': {description: Current maintenance snapshot}
+        '403': {description: MFA owner session required}
+    post:
+      summary: Submit a local maintenance request with an interactive MFA session
+      x-zentrust-permission: admins
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [action]
+              properties:
+                action:
+                  type: string
+                  enum: [check, backup, install-core, install-os, configure-routing, register-controller, refresh-registration, disconnect-controller, fetch-agent]
+                activation: {type: string, writeOnly: true, pattern: '^[a-fA-F0-9]{32}$'}
+                routing: {type: object}
+                release: {type: string}
+                backup: {type: string}
+      responses:
+        '202': {description: Accepted for processing. Poll the maintenance snapshot for completion.}
+        '400': {description: Invalid request}
+        '403': {description: MFA owner session required}
+  /api/v1/appliance/backup:
+    get:
+      summary: Download the latest verified encrypted backup with an interactive MFA session
+      x-zentrust-permission: admins
+      responses:
+        '200': {description: Encrypted backup archive}
+        '403': {description: MFA owner session required}
   /api/overview:
     get:
       tags: [Devices]

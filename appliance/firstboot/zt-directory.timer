@@ -1,0 +1,8 @@
+[Unit]
+Description=Update the controller listing every minute
+[Timer]
+OnBootSec=60
+OnUnitActiveSec=60
+AccuracySec=5
+[Install]
+WantedBy=timers.target

@@ -1,0 +1,14 @@
+[Unit]
+Description=ZenTrust standalone directory heartbeat
+ConditionPathExists=/etc/zentrust/directory-enabled
+ConditionPathExists=!/etc/zentrust/ha-address
+After=network-online.target
+[Service]
+Type=oneshot
+UMask=0077
+ExecStart=/usr/bin/python3 -IB /usr/share/zentrust/appliance/managed/directory.py
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectHome=yes
+ProtectSystem=strict
+ReadWritePaths=/etc/zentrust /var/lib/zt-maintenance

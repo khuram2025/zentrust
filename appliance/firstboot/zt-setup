@@ -1,0 +1,382 @@
+#!/usr/bin/python3 -I
+"""Local bootstrap for a clean ZenTrust evaluation VM."""
+
+import getpass
+import ipaddress as ip
+import json
+import os
+import re
+import secrets
+import subprocess as sp
+import sys
+import tempfile
+from pathlib import Path
+
+MEDIA = Path("/opt/zentrust")
+ETC = Path("/etc/zentrust")
+STATE = Path("/var/lib/zt-maintenance")
+ISSUE = Path("/run/zt-console.issue")
+PLAN = Path("/etc/netplan/99-zt-management.yaml")
+
+
+def run(*args, **kw):
+    return sp.run(args, check=True, **kw)
+
+
+def out(*args):
+    return sp.check_output(args, text=True).strip()
+
+
+def put(file, text, mode=0o600):
+    with tempfile.NamedTemporaryFile(dir=file.parent, delete=False) as tmp:
+        os.fchmod(tmp.fileno(), mode)
+        tmp.write(text.encode())
+    os.replace(tmp.name, file)
+
+
+def first():
+    # Display the bootstrap secret only on the physical console before login.
+    shadow = sp.run(
+        ["getent", "shadow", "ztmaint"], text=True, capture_output=True, check=False
+    )
+    if shadow.returncode:
+        run("useradd", "-m", "-s", "/bin/bash", "-G", "sudo", "ztmaint")
+        shadow = sp.run(
+            ["getent", "shadow", "ztmaint"], text=True, capture_output=True, check=True
+        )
+    marker = Path("/var/lib/zt-console-initialized")
+    if not marker.exists() or shadow.stdout.split(":")[2] == "0":
+        phrase = secrets.token_hex(6)
+        run("chpasswd", input=("ztmaint:" + phrase + "\n").encode())
+        run("chage", "-d", "0", "ztmaint")
+        put(marker, "initialized\n")
+        put(
+            ISSUE,
+            "\n  ZenTrust   |   First start\n\n  Username   ztmaint\n  Temporary password   "
+            + phrase
+            + "\n\n  Enter the temporary password again when asked for your current password.\n  Set a new password, then follow the setup wizard. Password typing is hidden.\n\n",
+        )
+    else:
+        url = ETC / "directory-enabled"
+        text = (
+            "Web console   https://" + url.read_text().strip() + ":9443"
+            if url.exists()
+            else "Run sudo zt-setup after signing in."
+        )
+        put(ISSUE, "\n  ZenTrust   |   Maintenance login: ztmaint\n  " + text + "\n\n")
+
+
+def ask(label, default=""):
+    value = input(label + (" [" + default + "]" if default else "") + " > ").strip()
+    return value or default
+
+
+def address(s):
+    a = ip.IPv4Address(s)
+    if not any(
+        a in ip.ip_network(n) for n in ("10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16")
+    ):
+        raise ValueError("Use a private IPv4 address.")
+    return a
+
+
+def hosts():
+    return {
+        r["ifname"]: [
+            a["local"]
+            for a in r.get("addr_info", [])
+            if a["family"] == "inet" and a["scope"] == "global"
+        ]
+        for r in json.loads(out("ip", "-j", "addr"))
+        if re.fullmatch(r"(?:en|eth)[a-zA-Z0-9]{1,12}", r["ifname"])
+    }
+
+
+def choose():
+    ports = hosts()
+    print("\n1   Management interface")
+    for dev, ips in ports.items():
+        print(
+            f"    {dev:<12} {Path('/sys/class/net', dev, 'address').read_text().strip()}   {', '.join(ips) or 'No IPv4 address'}"
+        )
+    if not ports:
+        raise ValueError("Connect an Ethernet adapter first.")
+    dev = ask("Adapter", next(iter(ports)) if len(ports) == 1 else "")
+    if dev not in ports:
+        raise ValueError("Unknown adapter")
+    mode = ask(
+        "Use current DHCP reservation or static IPv4? (current/static)", "current"
+    )
+    if mode == "current":
+        if len(ports[dev]) != 1:
+            raise ValueError("Use static or check DHCP.")
+        return str(address(ports[dev][0]))
+    if mode != "static" or os.ttyname(0) != "/dev/tty1":
+        raise ValueError("Use the VM console for static addressing.")
+    interface = ip.IPv4Interface(ask("Static IPv4 / prefix (e.g. 192.168.50.10/24)"))
+    addr = address(str(interface.ip))
+    gateway = address(ask("IPv4 gateway"))
+    dns = ip.IPv4Address(ask("DNS server"))
+    subnet = interface.network
+    if (
+        gateway not in subnet
+        or gateway == addr
+        or any(
+            v in (subnet.network_address, subnet.broadcast_address)
+            for v in [addr, gateway]
+        )
+        or subnet.prefixlen < 8
+    ):
+        raise ValueError("Choose distinct usable hosts on one subnet.")
+    config = {
+        "network": {
+            "version": 2,
+            "ethernets": {
+                dev: {
+                    "dhcp4": False,
+                    "addresses": [str(interface)],
+                    "routes": [{"to": "default", "via": str(gateway)}],
+                    "nameservers": {"addresses": [str(dns)]},
+                }
+            },
+        }
+    }
+    old = PLAN.read_text() if PLAN.exists() else None
+    print("Apply", interface, "on", dev, "via", gateway, "DNS", dns)
+    if ask("Type APPLY to test for 90 seconds") != "APPLY":
+        raise ValueError("No changes.")
+    put(PLAN, json.dumps(config))
+    try:
+        run("netplan", "generate")
+        run("netplan", "try", "--timeout", "90")
+        if str(addr) not in hosts()[dev]:
+            raise ValueError("Address not active")
+    except BaseException:
+        if old is None:
+            PLAN.unlink(missing_ok=True)
+        else:
+            put(PLAN, old)
+        run("netplan", "apply")
+        raise
+    return str(addr)
+
+
+def setup():
+    if (ETC / "ha-address").exists():
+        raise ValueError("Use the HA workflow.")
+    if (ETC / "directory-enabled").exists():
+        print(
+            "Already provisioned. Open https://"
+            + (ETC / "directory-enabled").read_text().strip()
+            + ":9443"
+        )
+        return
+    if out("getent", "shadow", "ztmaint").split(":")[2] == "0":
+        raise ValueError("Change the ztmaint password on the VM console first.")
+    ISSUE.unlink(missing_ok=True)
+    print(
+        "\nZenTrust   /   Set up this appliance\nUse a private network and reserve the controller IP before enrollment."
+    )
+    STATE.mkdir(parents=True, exist_ok=True, mode=0o700)
+    plan = STATE / "setup-plan.json"
+    if not plan.exists():
+        addr = choose()
+        print("\n2   Administrator access")
+        workstation = str(address(ask("Management workstation IPv4 (SSH and HTTPS)")))
+        if workstation == addr:
+            raise ValueError("Enter your computer's address, not this VM.")
+        overlay = ip.IPv4Network(ask("Private device network", "10.246.0.0/24"))
+        address(str(overlay.network_address))
+        if (
+            overlay.prefixlen != 24
+            or ip.IPv4Address(addr) in overlay
+            or ip.IPv4Address(workstation) in overlay
+        ):
+            raise ValueError("Use a separate private /24.")
+        for r in json.loads(out("ip", "-j", "-4", "route")):
+            if r.get("dst", "default") != "default" and overlay.overlaps(
+                ip.IPv4Network(r["dst"], strict=False)
+            ):
+                raise ValueError("Mesh overlaps local routing.")
+        print(
+            "\n3   Review\n    Management https://"
+            + addr
+            + ":9443\n    Device API "
+            + addr
+            + ":8443\n    Trusted workstation "
+            + workstation
+            + "/32\n    Mesh "
+            + str(overlay)
+        )
+        print(
+            "SSH uses your changed ztmaint password only from the trusted workstation. Root login stays disabled."
+        )
+        if ask("Type INSTALL to configure the firewall and install") != "INSTALL":
+            raise ValueError("Installation cancelled.")
+        put(
+            plan,
+            json.dumps(
+                {"addr": addr, "workstation": workstation, "overlay": str(overlay)}
+            ),
+        )
+    values = json.loads(plan.read_bytes())
+    addr, workstation, mesh = [values[k] for k in ("addr", "workstation", "overlay")]
+    if not any(addr in values for values in hosts().values()):
+        raise ValueError("Restore the reserved management address before resuming.")
+    os.chdir(MEDIA)
+    run("sha256sum", "-c", "SHA256SUMS")
+    run(
+        "openssl",
+        "pkeyutl",
+        "-verify",
+        "-rawin",
+        "-pubin",
+        "-inkey",
+        "evaluation.pub",
+        "-sigfile",
+        "controller.sig",
+        "-in",
+        "controller.deb",
+    )
+    os.environ["DEBIAN_FRONTEND"] = "noninteractive"
+    if not (STATE / "setup-base").exists():
+        print(
+            "\n4   Installing signed software and Ubuntu dependencies. This may take several minutes.",
+            flush=True,
+        )
+        run("apt-get", "update", "-q")
+        run("apt-get", "install", "-y", "--no-install-recommends", "./controller.deb")
+        run("install", "-m", "0600", "controller.deb", STATE / "current.deb")
+        run(
+            "/usr/share/zentrust/appliance/install.sh",
+            "--skip-ssh-key-check",
+            "--name",
+            addr,
+            "--public-ip",
+            addr,
+            "--mgmt-net",
+            workstation + "/32",
+            "--overlay-net",
+            mesh,
+            "--console-mfa",
+            "on",
+        )
+        put(STATE / "setup-base", "ok")
+    ssh = Path("/etc/ssh/sshd_config")
+    original = ssh.read_text()
+    if "# ZenTrust management workstation" not in original:
+        put(
+            ssh,
+            original
+            + "\n# ZenTrust management workstation\nMatch User ztmaint Address "
+            + workstation
+            + "/32\n    AuthenticationMethods any\n    PasswordAuthentication yes\n",
+            0o644,
+        )
+        try:
+            run("/usr/sbin/sshd", "-t")
+        except BaseException:
+            put(ssh, original, 0o644)
+            raise
+    run("systemctl", "enable", "--now", "ssh.socket")
+    run("systemctl", "try-reload-or-restart", "ssh.service")
+    env = "ZT_DATABASE_URL=postgres:///zentrust?host=/var/run/postgresql"
+    if (
+        out(
+            "runuser",
+            "-u",
+            "postgres",
+            "--",
+            "psql",
+            "-XtA",
+            "-d",
+            "zentrust",
+            "-c",
+            "SELECT count(*) FROM users",
+        )
+        == "0"
+    ):
+        print(
+            "\n5   Choose a separate web password for admin. Use at least 12 characters."
+        )
+        while True:
+            pw = getpass.getpass("Web password: ")
+            if len(pw) >= 12 and pw == getpass.getpass("Confirm web password: "):
+                break
+            print("Try again. Check length and confirmation.")
+        run(
+            "runuser",
+            "-u",
+            "zentrust",
+            "--",
+            "env",
+            env,
+            "zt-controller",
+            "create-user",
+            "--username",
+            "admin",
+            "--role",
+            "owner",
+            input=(pw + "\n").encode(),
+        )
+    pin = out(
+        "runuser",
+        "-u",
+        "zentrust",
+        "--",
+        "env",
+        "ZT_TPM=" + ("device:/dev/tpmrm0" if Path("/dev/tpmrm0").exists() else ""),
+        "zt-controller",
+        "pin",
+        "--state-dir",
+        "/var/lib/zentrust",
+        "--name",
+        addr,
+    )
+    put(STATE / "device.pin", pin)
+    put(
+        ETC / "directory-state.json",
+        json.dumps({"connected": False, "address": addr}),
+        0o640,
+    )
+    run("chgrp", "zentrust", ETC / "directory-state.json")
+    put(ETC / "directory-enabled", addr, 0o644)
+    run("systemctl", "daemon-reload")
+    run("systemctl", "enable", "--now", "zt-maintenance.socket", "zt-directory.timer")
+    run("zt", "backup", "create", stdout=sp.DEVNULL)
+    run("zt", "health", stdout=sp.DEVNULL)
+    print(
+        "\nReady   https://"
+        + addr
+        + ":9443   |   Sign in as admin and enroll MFA.\nOpen Appliance to register. Use sudo zt-setup to show the URL."
+    )
+    run(
+        "openssl",
+        "x509",
+        "-in",
+        "/var/lib/zentrust/admin-tls.crt",
+        "-noout",
+        "-fingerprint",
+        "-sha256",
+    )
+    run("ssh-keygen", "-lf", "/etc/ssh/ssh_host_ed25519_key.pub")
+
+
+if __name__ == "__main__":
+    if os.geteuid() != 0:
+        raise SystemExit("Run sudo zt-setup")
+    try:
+        if sys.argv[1:] == ["first"]:
+            first()
+        elif len(sys.argv) == 1:
+            setup()
+        else:
+            raise ValueError("Unknown option.")
+    except (ValueError, sp.CalledProcessError, EOFError, KeyboardInterrupt) as e:
+        print(
+            "Setup stopped.",
+            str(e)
+            if isinstance(e, ValueError)
+            else "Check networking and retry with sudo zt-setup.",
+        )
+        sys.exit(1)

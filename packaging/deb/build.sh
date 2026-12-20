@@ -154,7 +154,7 @@ NFT
     if [ -f /etc/zentrust/routing.json ] && [ -x /usr/sbin/bird ]; then
       systemctl enable zt-routing.service zt-routing-refresh.timer >/dev/null
     fi
-    if [ -f /etc/zentrust/connector.json ]; then
+    if [ -f /etc/zentrust/connector.json ] || [ -f /etc/zentrust/directory-enabled ]; then
       systemctl enable --now zt-maintenance.socket >/dev/null
     fi
     # restart on upgrade; a fresh install starts once configured (install.sh)

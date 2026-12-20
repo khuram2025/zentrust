@@ -169,6 +169,21 @@ def perform(req, s, tmp):
     action = req["action"]
     ha = op.replication()
     s["ha"] = ha["role"] != "Standalone"
+    if action in (
+        "register-controller",
+        "refresh-registration",
+        "disconnect-controller",
+        "fetch-agent",
+    ):
+        import directory
+
+        op.require(
+            not s["ha"] and (op.ETC / "directory-enabled").is_file(),
+            "Standalone setup only",
+        )
+        message = directory.perform(action, req.get("activation"))
+        save(s, "ready", message)
+        return
     if action == "configure-routing":
         import route_change
 
@@ -290,7 +305,17 @@ def main():
         req = json.loads(data)
         op.require(
             req["action"]
-            in ("check", "backup", "install-os", "install-core", "configure-routing"),
+            in (
+                "check",
+                "backup",
+                "install-os",
+                "install-core",
+                "configure-routing",
+                "register-controller",
+                "refresh-registration",
+                "disconnect-controller",
+                "fetch-agent",
+            ),
             "Invalid action",
         )
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)

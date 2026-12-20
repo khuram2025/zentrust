@@ -1,6 +1,7 @@
 [Unit]
 Description=ZenTrust owner maintenance requests
-ConditionPathExists=/etc/zentrust/connector.json
+ConditionPathExists=|/etc/zentrust/connector.json
+ConditionPathExists=|/etc/zentrust/directory-enabled
 
 [Socket]
 ListenStream=/run/zt-maintenance.sock

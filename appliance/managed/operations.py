@@ -156,7 +156,7 @@ def health():
         "Controller service": active("zentrust-controller"),
         "PostgreSQL socket": ok("pg_isready", "-h", "/var/run/postgresql"),
         "Default-deny input firewall": "policy drop" in fw,
-        "SSH restricted to keys": all(x in ssh.splitlines() for x in
+        "SSH defaults to keys and denies root": all(x in ssh.splitlines() for x in
             ("passwordauthentication no", "permitrootlogin no", "authenticationmethods publickey")),
         "Controller AppArmor profile": "zt-controller (enforce)" in read(Path("/sys/kernel/security/apparmor/profiles")),
         "Linux audit service": active("auditd"),

@@ -1410,6 +1410,17 @@ async fn snapshot() -> ApiResult<serde_json::Value> {
 async fn maintenance_state(s: Session) -> ApiResult<Json<serde_json::Value>> {
     maintenance_owner(&s)?;
     let mut state = snapshot().await?;
+    let directory = "/etc/zentrust/directory-state.json";
+    if tokio::fs::metadata(directory)
+        .await
+        .is_ok_and(|m| m.len() <= 4096)
+    {
+        let raw = tokio::fs::read(directory)
+            .await
+            .map_err(|_| ApiError::conflict("Directory status unavailable"))?;
+        state["directory"] = serde_json::from_slice(&raw)
+            .map_err(|_| ApiError::conflict("Invalid directory state"))?;
+    }
     let path = "/etc/zentrust/routing-state.json";
     if tokio::fs::metadata(path)
         .await
@@ -1434,6 +1445,8 @@ struct Maintenance {
     backup: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     routing: Option<serde_json::Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    activation: Option<String>,
 }
 
 fn hash_string(value: &str) -> bool {
@@ -1446,6 +1459,9 @@ async fn maintenance(
     Json(req): Json<Maintenance>,
 ) -> ApiResult<StatusCode> {
     maintenance_owner(&s)?;
+    if req.activation.is_some() != (req.action == "register-controller") {
+        return Err(ApiError::conflict("Unexpected activation field"));
+    }
     if req.routing.is_some() && req.action != "configure-routing" {
         return Err(ApiError::new(
             StatusCode::BAD_REQUEST,
@@ -1453,6 +1469,16 @@ async fn maintenance(
         ));
     }
     match req.action.as_str() {
+        "register-controller"
+            if req.release.is_empty()
+                && req.backup.is_empty()
+                && req
+                    .activation
+                    .as_ref()
+                    .is_some_and(|v| v.len() == 32 && v.bytes().all(|c| c.is_ascii_hexdigit())) => {
+        }
+        "refresh-registration" | "disconnect-controller" | "fetch-agent"
+            if req.release.is_empty() && req.backup.is_empty() => {}
         "configure-routing"
             if hash_string(&req.release)
                 && req.backup.is_empty()

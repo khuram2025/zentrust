@@ -2,6 +2,7 @@ import { useEffect } from "react";
 import { api } from "../api";
 import { Err, Page, useLoad } from "../ui";
 import "./Appliance.css";
+import FirstStart from "./FirstStart";
 import Maintenance from "./Maintenance";
 import Routing, { type NetworkReport } from "./Routing";
 
@@ -37,6 +38,7 @@ export default function Appliance() {
     <Err msg={error} />
     {data && !data.available && <p>System monitoring is unavailable. Check the ZenTrust health timer on this controller.</p>}
     {r && <div className="zt-system">
+      <FirstStart/>
       <div className="zt-stamp"><strong>{r.os}</strong> · Kernel {r.kernel} · Sampled {new Date(r.time*1000).toLocaleString()}</div>
       {(stale || error) && <p role="alert">This report may be out of date. Check the appliance before maintenance.</p>}
       <section aria-label="System summary">
