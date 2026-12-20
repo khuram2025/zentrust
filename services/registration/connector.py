@@ -148,6 +148,15 @@ async def serve(cfg):
         asyncio.create_task(slot(cfg, ready))
         for _ in range(10 if cfg["mode"] == "nat" else 0)
     ]
+    if cfg.get("cloud"):
+        # Only Zentryc can accept a slot, and only during a valid signed heartbeat lease.
+        ready.set()
+        try:
+            await asyncio.gather(*tasks)
+        finally:
+            for task in tasks:
+                task.cancel()
+        return
     last = 0
     try:
         while True:

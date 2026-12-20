@@ -1,0 +1,301 @@
+"""Network directory and device-only rendezvous for standalone appliances."""
+import asyncio
+import hashlib
+import hmac
+import json
+import os
+import re
+import secrets
+import sqlite3
+import time
+from pathlib import Path
+from aiohttp import web, WSMsgType
+from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
+
+ROOT = Path(os.getenv("ZT_CLOUD_STATE", "/var/lib/zt-cloud"))
+def now():
+    return int(time.time())
+
+def digest(data):
+    return hashlib.sha256(data).hexdigest()
+
+def require(ok):
+    if not ok:
+        raise web.HTTPForbidden()
+
+def valid(s, size=16):
+    return isinstance(s,str) and len(s)==size and re.fullmatch("[a-f0-9]+",s)
+
+class Cloud:
+    def __init__(self, root=ROOT):
+        self.root=root
+        self.db=sqlite3.connect(root/"cloud.sqlite")
+        self.db.row_factory=sqlite3.Row
+        self.db.executescript("""
+        PRAGMA journal_mode=WAL;
+        CREATE TABLE IF NOT EXISTS tenants(
+          id TEXT PRIMARY KEY, public TEXT UNIQUE, pin TEXT UNIQUE, started INT, until INT,
+          seen INT DEFAULT 0, version TEXT, revoked INT DEFAULT 0, plan TEXT DEFAULT 'Trial',
+          traffic INT DEFAULT 0);
+        CREATE TABLE IF NOT EXISTS reports(tenant TEXT PRIMARY KEY,event TEXT,version TEXT,stamp INT);
+        CREATE TABLE IF NOT EXISTS networks(id TEXT PRIMARY KEY, tenant TEXT, live INT);
+        CREATE TABLE IF NOT EXISTS clients(id TEXT PRIMARY KEY, network TEXT, secret BLOB, version TEXT, seen INT);
+        CREATE TABLE IF NOT EXISTS proofs(who TEXT, nonce TEXT, expires INT, PRIMARY KEY(who,nonce));
+        CREATE INDEX IF NOT EXISTS expiry ON proofs(expires);
+        CREATE INDEX IF NOT EXISTS owner ON networks(tenant);
+        CREATE INDEX IF NOT EXISTS members ON clients(network);
+        """)
+        self.pool={}
+        self.sessions={}
+        self.traffic={}
+
+    def one(self,stmt,*args):
+        return self.db.execute(stmt,args).fetchone()
+
+    async def auth(self, r, station=False):
+        raw=await r.read()
+        h=r.headers
+        who,stamp,nonce,sig=[h.get("X-ZT-"+name,"") for name in ("ID","Time","Nonce","Proof")]
+        require(valid(who,32) and valid(nonce,32) and stamp.isdigit() and len(stamp)==10 and abs(now()-int(stamp))<=90)
+        msg="\n".join(("ZT1",who,stamp,nonce,r.method,r.path,digest(raw))).encode()
+        try:
+            body=json.loads(raw or b"{}")
+            require(isinstance(body,dict))
+            if station:
+                row=self.one("SELECT c.*,n.tenant FROM clients c JOIN networks n ON c.network=n.id WHERE c.id=? AND n.live=1",who)
+                require(row and valid(sig,64) and hmac.compare_digest(hmac.digest(row["secret"],msg,"sha256").hex(),sig))
+                tenant=row["tenant"]
+            else:
+                tenant=who
+                row=self.one("SELECT * FROM tenants WHERE id=?",tenant)
+                public=row["public"] if row else body.get("public")
+                require(valid(public,64) and digest(bytes.fromhex(public))[:32]==who and valid(sig,128))
+                Ed25519PublicKey.from_public_bytes(bytes.fromhex(public)).verify(bytes.fromhex(sig),msg)
+            with self.db:
+                self.db.execute("INSERT INTO proofs VALUES(?,?,?)",(who,nonce,now()+190))
+        except Exception:
+            raise web.HTTPForbidden() from None
+        if r.path!="/pulse":
+            require(self.active(tenant))
+        return tenant,row,body
+
+    def active(self,tenant):
+        return self.one("SELECT * FROM tenants WHERE id=? AND NOT revoked AND until>? AND seen>?",tenant,now(),now()-130)
+
+    async def pulse(self,r):
+        tenant,t,b=await self.auth(r)
+        nets=b.get("networks")
+        pin=b.get("pin")
+        version=b.get("version")
+        require(isinstance(nets,list) and len(nets)<=256 and all(valid(x) for x in nets))
+        require(isinstance(version,str) and re.fullmatch(r"[0-9.~-]{1,40}",version))
+        require(isinstance(pin,str) and re.fullmatch(r"sha256/[A-Za-z0-9+/]{43}=",pin))
+        with self.db:
+            if not t:
+                require((self.root/"public").exists() or (self.root/("allow-"+digest(pin.encode()))).exists())
+                require(not self.one("SELECT 1 FROM tenants WHERE pin=?",pin))
+                require(self.one("SELECT count(*) FROM tenants")[0]<10000)
+                self.db.execute("INSERT INTO tenants(id,public,pin,started,until) VALUES(?,?,?,?,?)",(tenant,b["public"],pin,now(),now()+15*86400))
+                t=self.one("SELECT * FROM tenants WHERE id=?",tenant)
+            require(t["pin"]==pin)
+            status="Revoked" if t["revoked"] else "Expired" if t["until"]<=now() else "Active"
+            enabled=status=="Active" and b.get("online") is True
+            self.db.execute("UPDATE tenants SET seen=?,version=? WHERE id=?",(now() if enabled else 0,version,tenant))
+            self.db.execute("UPDATE networks SET live=0 WHERE tenant=?",(tenant,))
+            if enabled:
+                capacity=4096-self.one("SELECT count(*) FROM networks WHERE tenant=?",tenant)[0]
+                for n in set(nets):
+                    if not self.one("SELECT 1 FROM networks WHERE id=?",n):
+                        if capacity<=0:
+                            continue
+                        capacity-=1
+                    self.db.execute("INSERT INTO networks VALUES(?,?,1) ON CONFLICT(id) DO UPDATE SET live=1 WHERE tenant=excluded.tenant",(n,tenant))
+            published=[x[0] for x in self.db.execute("SELECT id FROM networks WHERE tenant=? AND live=1",(tenant,))]
+        await self.expire()
+        return web.json_response(dict(id=tenant,plan=t["plan"],status=status,started=t["started"],until=t["until"],
+            networks=published,ready=len(self.pool.get(tenant,{})),clients=len({s[2] for s in self.sessions.values() if s[0]==tenant}),
+            traffic=t["traffic"],expires=now()+130 if enabled else 0))
+
+    async def join(self,r):
+        try:
+            b=await r.json()
+            net=b["network"]
+            version=b["version"]
+            require(valid(net) and isinstance(version,str) and re.fullmatch(r"[0-9.]{1,24}",version))
+        except Exception:
+            raise web.HTTPBadRequest() from None
+        n=self.one("SELECT * FROM networks WHERE id=? AND live=1",net)
+        t=n and self.active(n["tenant"])
+        require(t and self.pool.get(t["id"]))
+        require(self.one("SELECT count(*) FROM clients WHERE network=?",net)[0]<512)
+        who,key=secrets.token_hex(16),secrets.token_bytes(32)
+        with self.db:
+            self.db.execute("INSERT INTO clients VALUES(?,?,?,?,?)",(who,net,key,version,now()))
+        return web.json_response(dict(id=who,key=key.hex(),network=net,pin=t["pin"]))
+
+    async def resolve(self,r):
+        tenant,c,b=await self.auth(r,True)
+        require(b.get("network")==c["network"])
+        with self.db:
+            self.db.execute("UPDATE clients SET seen=? WHERE id=?",(now(),c["id"]))
+        raw=json.dumps(dict(network=c["network"],mode="nat",endpoint="/session",epoch=1,expires=now()+100,
+            pin_digest=digest(self.active(tenant)["pin"].encode()))).encode()
+        mac=hmac.digest(c["secret"],b"ZT1-response\n"+r.headers["X-ZT-Nonce"].encode()+b"\n"+raw,"sha256")
+        return web.Response(body=raw,content_type="application/json",headers={"X-ZT-Reply":mac.hex()})
+
+    async def ready(self,r):
+        tenant,_,_=await self.auth(r)
+        peers=self.pool.setdefault(tenant,{})
+        require(len(peers)<12 and sum(map(len,self.pool.values()))<2500)
+        ws=web.WebSocketResponse(heartbeat=20,compress=False,max_msg_size=131072)
+        await ws.prepare(r)
+        peers[ws]=None
+        try:
+            async for msg in ws:
+                client=peers.get(ws)
+                if not client or msg.type!=WSMsgType.BINARY:
+                    break
+                self.traffic[tenant]=self.traffic.get(tenant,0)+len(msg.data)
+                await client.send_bytes(msg.data)
+        finally:
+            client=peers.pop(ws,None)
+            if client:
+                await client.close()
+        return ws
+
+    async def session(self,r):
+        tenant,c,_=await self.auth(r,True)
+        pool=self.pool.get(tenant,{})
+        require(sum(s[2]==c["id"] for s in self.sessions.values())<6)
+        agent=next((w for w,v in pool.items() if v is None and not w.closed),None)
+        if agent is None:
+            raise web.HTTPServiceUnavailable()
+        ws=web.WebSocketResponse(heartbeat=20,compress=False,max_msg_size=131072)
+        pool[agent]=ws
+        self.sessions[ws]=(tenant,c["network"],c["id"])
+        try:
+            await ws.prepare(r)
+            await agent.send_str("agent")
+            first=True
+            async for msg in ws:
+                if msg.type!=WSMsgType.BINARY or (first and not msg.data.startswith(b"\x16\x03")):
+                    break
+                first=False
+                self.traffic[tenant]=self.traffic.get(tenant,0)+len(msg.data)
+                await agent.send_bytes(msg.data)
+        finally:
+            self.sessions.pop(ws,None)
+            await agent.close()
+        return ws
+
+    async def expire(self):
+        dead=set()
+        for ws,(tenant,net,_) in list(self.sessions.items()):
+            if not self.one("SELECT 1 FROM networks WHERE tenant=? AND id=? AND live=1",tenant,net):
+                dead.add(ws)
+        for tenant,peers in list(self.pool.items()):
+            if not self.active(tenant):
+                dead.update(peers)
+                if not peers:
+                    self.pool.pop(tenant,None)
+        if dead:
+            await asyncio.gather(*(w.close() for w in dead),return_exceptions=True)
+
+    async def watch(self,app):
+        async def tick():
+            while True:
+                await asyncio.sleep(8)
+                with self.db:
+                    self.db.execute("DELETE FROM proofs WHERE expires<?",(now(),))
+                    self.db.execute("DELETE FROM clients WHERE seen<?",(now()-90*86400,))
+                    for tenant,count in self.traffic.items():
+                        self.db.execute("UPDATE tenants SET traffic=traffic+? WHERE id=?",(count,tenant))
+                    self.traffic.clear()
+                await self.expire()
+        task=asyncio.create_task(tick())
+        yield
+        task.cancel()
+        await asyncio.gather(task,return_exceptions=True)
+        self.db.close()
+
+    async def report(self,r):
+        tenant,_,doc=await self.auth(r)
+        require(doc.get("event") in ("planned","applied","rolled-back","failed"))
+        version=doc.get("version")
+        require(isinstance(version,str) and re.fullmatch(r"[0-9.~-]{1,40}",version))
+        with self.db:
+            self.db.execute("INSERT OR REPLACE INTO reports VALUES(?,?,?,?)",
+                            (tenant,doc["event"],version,now()))
+        return web.json_response({"ok":True})
+
+    async def feed(self,r):
+        await self.auth(r)
+        name=r.match_info["name"]
+        if name not in ("release.json","release.sig","controller.deb"):
+            raise web.HTTPNotFound()
+        path=self.root/"stable"/name
+        if not path.is_file():
+            raise web.HTTPNotFound()
+        return web.FileResponse(path)
+
+    async def operator(self,r):
+        # Separate AF_UNIX listener, private group, kernel-verified web worker UID.
+        import socket
+        import struct
+        sock=r.transport.get_extra_info("socket")
+        require(sock.family==socket.AF_UNIX)
+        _,uid,_=struct.unpack("3i",sock.getsockopt(socket.SOL_SOCKET,socket.SO_PEERCRED,12))
+        require(uid==int(os.environ["ZT_PORTAL_UID"]))
+        if r.method=="POST":
+            b=await r.json()
+            tenant=b.get("id")
+            require(valid(tenant,32) and self.one("SELECT 1 FROM tenants WHERE id=?",tenant))
+            require(b.get("action") in ("revoke","restore","license"))
+            with self.db:
+                if b["action"]=="license":
+                    require(type(b.get("days")) is int and 1<=b["days"]<=366)
+                    self.db.execute("UPDATE tenants SET plan='Licensed',until=? WHERE id=?",
+                                    (now()+b["days"]*86400,tenant))
+                else:
+                    self.db.execute("UPDATE tenants SET revoked=?,seen=0 WHERE id=?",(int(b["action"]=="revoke"),tenant))
+                    self.db.execute("UPDATE networks SET live=0 WHERE tenant=?",(tenant,))
+            await self.expire()
+            return web.json_response({"ok":True})
+        rows=[]
+        for t in self.db.execute("SELECT id,version,started,until,seen,revoked,plan,traffic FROM tenants ORDER BY max(seen,started) DESC LIMIT 100"):
+            tenant=t["id"]
+            networks=[x[0] for x in self.db.execute("SELECT id FROM networks WHERE tenant=? AND live=1",(tenant,))]
+            versions=[x[0] for x in self.db.execute("SELECT DISTINCT c.version FROM clients c JOIN networks n ON n.id=c.network WHERE n.tenant=? AND c.seen>?",(tenant,now()-86400))]
+            report=self.one("SELECT event,version FROM reports WHERE tenant=?",tenant)
+            rows.append(dict(t,update=" ".join(report) if report else "",online=bool(self.active(tenant)),networks=networks,versions=versions,
+                             sockets=len(self.pool.get(tenant,{})),
+                             clients=len({s[2] for s in self.sessions.values() if s[0]==tenant})))
+        return web.json_response(rows)
+
+    async def admin_site(self,app):
+        if "ZT_PORTAL_UID" not in os.environ:
+            yield
+            return
+        path="/run/zt-cloud/operator.sock"
+        portal=web.Application(client_max_size=1024)
+        portal.add_routes([web.get("/fleet",self.operator),web.post("/fleet",self.operator)])
+        runner=web.AppRunner(portal,access_log=None)
+        await runner.setup()
+        await web.UnixSite(runner,path).start()
+        os.chown(path,-1,int(os.environ["ZT_PORTAL_GID"]))
+        os.chmod(path,0o660)
+        try:
+            yield
+        finally:
+            await runner.cleanup()
+
+    def app(self):
+        app=web.Application(client_max_size=8192)
+        app.cleanup_ctx.extend([self.watch,self.admin_site])
+        app.add_routes([web.post("/pulse",self.pulse),web.post("/report",self.report),web.post("/join",self.join),
+            web.post("/resolve",self.resolve),web.get("/ready",self.ready),web.get("/session",self.session),
+            web.get("/feed/controller/stable/{name}",self.feed)])
+        return app
+
+if __name__=="__main__":
+    web.run_app(Cloud().app(),path="/run/zt-cloud/service.sock",access_log=None)

@@ -1,4 +1,7 @@
 using System;
+using System.Text;
+using System.Net;
+using System.Security.Cryptography;
 using System.Diagnostics;
 using System.IO;
 using System.ServiceProcess;
@@ -47,12 +50,71 @@ class ConnectService : ServiceBase {
                !r.IdentityReference.Equals(admins))throw new UnauthorizedAccessException();
         }
     }
+    const string endpoint="https://zentryc.com/zt-cloud/v1";
+    static readonly UTF8Encoding utf=new UTF8Encoding(false);
+    static void SetStatus(string value) {
+        File.WriteAllText(Path.Combine(root,"join-status.txt"), value,utf);
+    }
+    static void Join(string network) {
+        if(!System.Text.RegularExpressions.Regex.IsMatch(network,@"\A[a-f0-9]{16}\z"))
+            throw new InvalidDataException();
+        ServicePointManager.SecurityProtocol=SecurityProtocolType.Tls12;
+        SetStatus("Looking up the network…");
+        var gateway=Path.Combine(root,"Gateway");
+        Directory.CreateDirectory(gateway);
+        var serializer=new JavaScriptSerializer { MaxJsonLength=4096 };
+        var req=(HttpWebRequest)WebRequest.Create(endpoint+"/join");
+        req.Method="POST";req.AllowAutoRedirect=false;req.Proxy=null;
+        req.ContentType="application/json";req.Timeout=12000;req.ReadWriteTimeout=12000;
+        byte[] body=utf.GetBytes(serializer.Serialize(new {network=network,version=BuildInfo.Version}));
+        using(var stream=req.GetRequestStream())stream.Write(body,0,body.Length);
+        Dictionary<string,string> cfg;
+        using(var res=req.GetResponse())
+        using(var stream=new StreamReader(res.GetResponseStream(),utf)) {
+            char[] buf=new char[4097];int n=stream.ReadBlock(buf,0,buf.Length);
+            if(n>=buf.Length)throw new InvalidDataException();
+            cfg=serializer.Deserialize<Dictionary<string,string>>(new string(buf,0,n));
+        }
+        if(cfg["network"]!=network || !System.Text.RegularExpressions.Regex.IsMatch(cfg["pin"],@"\Asha256/[A-Za-z0-9+/]{43}=\z")
+          || !System.Text.RegularExpressions.Regex.IsMatch(cfg["id"],@"\A[a-f0-9]{32}\z") || cfg["key"].Length!=64)
+            throw new InvalidDataException();
+        byte[] key=new byte[32];
+        for(int i=0;i<32;i++)key[i]=Convert.ToByte(cfg["key"].Substring(i*2,2),16);
+        File.WriteAllBytes(Path.Combine(gateway,"link.bin"),ProtectedData.Protect(key,null,DataProtectionScope.LocalMachine));
+        File.Delete(Path.Combine(gateway,"epoch"));
+        File.WriteAllText(Path.Combine(gateway,"link.json"),serializer.Serialize(new {
+            id=cfg["id"],network=network,url=endpoint,direct="",listen="41843",pin=cfg["pin"]
+        }),utf);
+        SetStatus("Verifying the controller and requesting approval…");
+        Process bridge=Launch("ZenTrust.AgentLink.exe","");
+        try {
+            if(bridge.WaitForExit(1200))throw new IOException();
+            var start=new ProcessStartInfo(Path.Combine(bin,"zt-node.exe"),
+                "--state-dir \""+root+"\" connect --bridge-port 41843 --bridge-pin "+cfg["pin"]){
+                UseShellExecute=false,CreateNoWindow=true,WorkingDirectory=bin,RedirectStandardInput=true};
+            using(var child=Process.Start(start)){
+                child.StandardInput.WriteLine(network);child.StandardInput.Close();
+                if(!child.WaitForExit(40000)){child.Kill();throw new System.TimeoutException();}
+                if(child.ExitCode!=0)throw new IOException();
+            }
+            SetStatus("Request sent. Ask your administrator to approve this device and its membership.");
+        } finally {Close(bridge);}
+    }
     void RunAgent() {
         while(!stop.WaitOne(0)) {
             Process link=null,node=null;
             try {
                 SecureProfile();
-                if(!File.Exists(Path.Combine(root,"enrolment.json"))) {stop.WaitOne(10000);continue;}
+                if(!File.Exists(Path.Combine(root,"enrolment.json"))) {
+                    var request=Path.Combine(root,"join.txt");
+                    if(File.Exists(request)){
+                        try {Join(File.ReadAllText(request,utf));}
+                        catch(WebException e){SetStatus("Unable to reach the network. Check discovery and HTTPS. ("+e.Status+")");}
+                        catch(Exception e){SetStatus("Join failed. Verify the ID and retry. ("+e.GetType().Name+")");}
+                        finally {File.Delete(request);}
+                    }
+                    stop.WaitOne(1500);continue;
+                }
                 link=Launch("ZenTrust.AgentLink.exe","");
                 if(stop.WaitOne(900)||link.HasExited)continue;
                 node=Launch("zt-node.exe","--state-dir \""+root+"\" --control-socket \\\\.\\pipe\\zt-connect up --tun-name ztp4 --port 41746 --port-mapping off --no-dns --no-auto-update");

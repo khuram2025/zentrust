@@ -351,23 +351,19 @@ def finalize(addr, activation="", deployment="standalone"):
               "ZT_TPM=" + ("device:/dev/tpmrm0" if Path("/dev/tpmrm0").exists() else ""),
               "zt-controller", "pin", "--state-dir", "/var/lib/zentrust", "--name", addr)
     put(STATE / "device.pin", pin)
-    put(ETC / "directory-state.json", json.dumps({"connected":False,"address":addr}), 0o640)
+    put(ETC / "directory-state.json", json.dumps({"connected":False,"address":addr,"cloud":deployment=="standalone"}), 0o640)
     run("chgrp", "zentrust", ETC / "directory-state.json")
     run("systemctl", "daemon-reload")
-    run("systemctl", "enable", "--now", "zt-maintenance.socket", "zt-directory.timer")
     run("zt", "backup", "create", stdout=sp.DEVNULL)
     run("zt", "health", stdout=sp.DEVNULL)
     put(ETC / "directory-enabled", addr, 0o644)
-    message = "Local setup complete. You can register later under Appliance."
+    run("systemctl", "enable", "--now", "zt-maintenance.socket", "zt-directory.timer")
     if deployment == "prepare-ha":
         message = "Local setup complete. HA requires a separate standby, witness and commissioning."
-    if activation:
-        try:
-            sys.path.insert(0, "/usr/share/zentrust/appliance/managed")
-            import directory
-            message = directory.perform("register-controller", activation)
-        except (Exception, SystemExit):
-            message = "Local setup complete. Registration was unavailable. Retry under Appliance."
+    else:
+        put(STATE / "cloud-mode", "enabled", 0o600)
+        run("systemctl", "start", "--no-block", "zt-directory.service")
+        message = "Setup complete. Follow registration and your 15-day trial under Settings."
     print("\n  Ready   https://" + addr + ":9443   |   Sign in as admin.\n  " + message)
     run("openssl", "x509", "-in", "/var/lib/zentrust/admin-tls.crt", "-noout", "-fingerprint", "-sha256")
     run("ssh-keygen", "-lf", "/etc/ssh/ssh_host_ed25519_key.pub")

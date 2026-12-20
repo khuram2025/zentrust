@@ -92,7 +92,39 @@ class ConnectClient : Form {
         l.Text=text;l.Bounds=new Rectangle(x,y,w,h);l.ForeColor=color;l.Font=new Font("Segoe UI",size,bold?FontStyle.Bold:FontStyle.Regular);
         Controls.Add(l);
     }
+    static void RequestJoin(string id){
+        id=id.Trim().ToLowerInvariant();
+        Require(System.Text.RegularExpressions.Regex.IsMatch(id,@"\A[0-9a-f]{16}\z"));
+        Require(Directory.Exists(root) && !File.Exists(Path.Combine(root,"enrolment.json")));
+        var dir=new DirectoryInfo(root);
+        Require((dir.Attributes&FileAttributes.ReparsePoint)==0);
+        var owner=dir.GetAccessControl().GetOwner(typeof(SecurityIdentifier));
+        Require(owner.Equals(new SecurityIdentifier(WellKnownSidType.LocalSystemSid,null))||
+                owner.Equals(new SecurityIdentifier(WellKnownSidType.BuiltinAdministratorsSid,null)));
+        string temp=Path.Combine(root,Guid.NewGuid().ToString("N"));
+        File.WriteAllText(temp,id,utf);
+        File.Move(temp,Path.Combine(root,"join.txt"));
+    }
+    readonly TextBox network=new TextBox();
+    readonly Button join=new Button();
+    void JoinControls(){
+        TextAt(new Label(),"Network ID",30,165,240,24,10,navy,true);
+        network.Bounds=new Rectangle(30,193,275,38);
+        network.Font=new Font("Consolas",14);network.MaxLength=16;
+        join.Text="Join network";join.Bounds=new Rectangle(320,191,196,36);
+        join.BackColor=blue;join.ForeColor=Color.White;join.FlatStyle=FlatStyle.Flat;
+        join.Font=new Font("Segoe UI",10,FontStyle.Bold);
+        Controls.Add(network);Controls.Add(join);
+        join.Click+=delegate{
+            try {RequestJoin(network.Text);join.Enabled=false;address.Text="Request queued…";}
+            catch(Exception){address.Text="Enter a 16-character network ID and check that the service is running.";}
+        };
+        AcceptButton=join;
+    }
     void RefreshState(){
+        bool enrolled=File.Exists(Path.Combine(root,"enrolment.json"));
+        network.Enabled=join.Enabled=!enrolled&&!File.Exists(Path.Combine(root,"join.txt"));
+        if(enrolled)try{network.Text=(string)Read(Path.Combine(gateway,"link.json"))["network"];}catch(Exception){}
         try {
             var path=Path.Combine(root,"status.json");
             var info=Read(path);
@@ -100,17 +132,18 @@ class ConnectClient : Form {
             state.Text=up?"Connected":"Waiting for connection";
             state.ForeColor=up?Color.FromArgb(0,123,101):navy;
             address.Text="Virtual IP    "+info["overlay_ip"]+"      •      Network    "+Read(Path.Combine(gateway,"link.json"))["network"];
-        } catch(Exception){state.Text="Ready for enrollment";address.Text="An administrator must provision this device profile.";}
+        } catch(Exception){state.Text=enrolled?"Awaiting connection":"Join a network";address.Text="Enter the network ID supplied by your administrator.";
+        try{address.Text=File.ReadAllText(Path.Combine(root,"join-status.txt"));}catch(IOException){}}
     }
     ConnectClient(){
         Text="ZenTrust Connect";ClientSize=new Size(585,340);BackColor=Color.White;
         FormBorderStyle=FormBorderStyle.FixedDialog;MaximizeBox=false;StartPosition=FormStartPosition.CenterScreen;
         TextAt(new Label(),"ZEN TRUST    /    NETWORK ACCESS",28,23,520,24,9,blue,true);
         TextAt(state,"Checking connection",27,60,540,47,22,navy,true);
-        TextAt(address,"",30,118,540,32,11,navy,false);
-        TextAt(new Label(),"Windows client and agent   "+BuildInfo.Version,30,180,510,30,12,navy,true);
-        TextAt(message,"Check the signed lab release before updating.",30,214,526,41,10,navy,false);
-        update.Text="Check for updates";update.Bounds=new Rectangle(30,264,196,42);
+        TextAt(address,"",30,109,520,53,11,navy,false);
+        TextAt(new Label(),"Windows client and agent   "+BuildInfo.Version,30,249,510,30,12,navy,true);
+        TextAt(message,"Check the signed lab release before updating.",30,285,526,41,10,navy,false);
+        update.Text="Check for updates";update.Bounds=new Rectangle(30,339,196,42);
         update.BackColor=blue;update.ForeColor=Color.White;update.FlatStyle=FlatStyle.Flat;update.Font=new Font("Segoe UI",10,FontStyle.Bold);
         Controls.Add(update);
         update.Click+=async delegate {
@@ -125,7 +158,7 @@ class ConnectClient : Form {
             } catch(Exception){message.Text="No verified update available. Check your connection or contact your administrator.";}
             finally{update.Enabled=true;}
         };
-        RefreshState();var timer=new Timer {Interval=4000};timer.Tick+=delegate{RefreshState();};timer.Start();
+        ClientSize=new Size(580,405);JoinControls();RefreshState();var timer=new Timer {Interval=4000};timer.Tick+=delegate{RefreshState();};timer.Start();
     }
     [STAThread] public static int Main(string[] args){
         ServicePointManager.SecurityProtocol=SecurityProtocolType.Tls12;
@@ -133,6 +166,7 @@ class ConnectClient : Form {
             Require(new WindowsPrincipal(WindowsIdentity.GetCurrent()).IsInRole(WindowsBuiltInRole.Administrator));
             Application.EnableVisualStyles();
             if(args.Length==0){Application.Run(new ConnectClient());return 0;}
+            if(args.Length==2&&args[0]=="--join"){RequestJoin(args[1]);return 0;}
             if(args[0]=="--self-test"){using(var ui=new ConnectClient()){ui.CreateControl();ui.RefreshState();return ui.state.Text=="Connected"?0:3;}}
             if(args[0]=="--check"){Check(false);return 0;}
             if(args[0]=="--apply"){var v=Check(true);if(v>Version.Parse(BuildInfo.Version))Apply(v);return 0;}

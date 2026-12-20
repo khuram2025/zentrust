@@ -7,7 +7,7 @@ const path="/v1/appliance/maintenance";
 type IP = {adapter:string;prefix:number;gateway:string;dns:string;until:number};
 type Managed = {request?:object;enrolled?:boolean;tenant?:string;network?:string;tunnel?:boolean;lease?:number;static?:IP;trial?:IP};
 type State={managed?:Managed;state:string;message?:string;directory?:{
- connected:boolean;seen?:number;id?:string;address:string;agent?:boolean;installed?:boolean;
+ cloud?:boolean;paused?:boolean;ready?:number;connected:boolean;seen?:number;id?:string;address:string;agent?:boolean;installed?:boolean;
 }};
 export default function FirstStart(){
  const {data:me}=useLoad(()=>api.get<Me>("/me"));
@@ -32,7 +32,7 @@ function Guide(){
  useEffect(()=>{if(data&&data.state!=="busy")setWait(false)},[data]);
  if(!d)return null;
  const busy=wait||data?.state==="busy";
- const fresh=d.connected&&Date.now()/1000-(d.seen??0)<210;
+ const fresh=d.connected&&Date.now()/1000-(d.seen??0)<(d.cloud?130:210);
  async function act(action:string,profile?:object){
   setWait(true);setError("");
   try{
@@ -45,16 +45,16 @@ function Guide(){
    <span data-ready={fresh}>{fresh?"Registered":d.connected?"Check connection":"Local only"}</span></header>
   <div className="zt-steps">
    <article><strong>1 · Zentryc directory</strong>
-   {d.connected?<><p>Controller <code>{d.id}</code><br/>Last check-in {new Date((d.seen??0)*1000).toLocaleString()}</p>
+   {d.cloud?<><p>{d.paused?"Cloud paused":fresh?"Registered automatically":"Connecting to Zentryc…"}</p><a href="/settings?tab=cloud">Cloud connectivity</a></>:<>   {d.connected?<><p>Controller <code>{d.id}</code><br/>Last check-in {new Date((d.seen??0)*1000).toLocaleString()}</p>
     <button disabled={busy} onClick={()=>act("refresh-registration")}>Check connection</button>{" "}
     <button className="ghost" disabled={busy||m?.enrolled} title={m?.enrolled?"Leave managed services first":""} onClick={()=>{if(confirm("Remove this directory entry? You will need a new activation code to register again."))act("disconnect-controller")}}>Disconnect</button></>:<>
     <p>Use the one-time code on your <a href="https://zentryc.com/zentrust/downloads/appliance/" target="_blank" rel="noreferrer">download receipt</a>. Zentryc receives your device API address, TLS pin, version and check-in time.</p>
     <label>Activation code<input autoComplete="off" spellCheck={false} type="password" value={code} placeholder="32 characters" onChange={e=>setCode(e.target.value)}/></label>
-    <button disabled={busy||!/^[0-9a-f]{32}$/i.test(code.trim())} onClick={()=>act("register-controller")}>Register controller</button></>}
+    <button disabled={busy||!/^[0-9a-f]{32}$/i.test(code.trim())} onClick={()=>act("register-controller")}>Register controller</button></>}</>}
    </article>
-   <article><strong>2 · Connect a device</strong><p>Device API <code>{d.address}:8443</code>. Devices need a route to this address. Directory registration does not open a tunnel.</p>
+   <article><strong>2 · Connect a device</strong>{d.cloud?<><p>Enable discovery in your network and enter the ID in ZenTrust Connect.</p><a href="/devices">Review devices</a></>:<><p>Device API <code>{d.address}:8443</code>. Devices need a route to this address. Directory registration does not open a tunnel.</p>
     {d.installed?<a className="button" href="/devices">Open devices</a>:d.agent&&fresh?<button disabled={busy} onClick={()=>{if(confirm("Install the approved lab MSI into the download catalog? The controller will restart briefly."))act("fetch-agent")}}>Enable Windows download</button>:<a href="https://zentryc.com/zentrust/downloads/windows/" target="_blank" rel="noreferrer">Request Windows agent</a>}
-    <p>Create a <a href="/setup-keys">setup key</a> and approve the device in <a href="/devices">Devices</a>.</p></article>
+    <p>Create a <a href="/setup-keys">setup key</a> and approve the device in <a href="/devices">Devices</a>.</p></>}</article>
    <article><strong>3 · Control access</strong><p>Assign approved devices to a <a href="/networks">network</a>. Set required software in <a href="/device-health">Health policies</a>.</p>
     <a href="/access-rules">Configure access rules</a><p><a href="/simulator">Test policy decisions</a> before enforcing them.</p></article>
   </div>
@@ -75,6 +75,8 @@ function Guide(){
        <button type="submit" disabled={busy}>Test static settings</button>
       </form></details>}
    </article>
+   {d.cloud?<><article><strong>Managed services</strong><p>Stable channel · Signed updates</p><a href="/settings?tab=updates">Updates</a> · <a href="/settings?tab=license">License</a></article>
+   <article><strong>Outbound NAT tunnel</strong><p>{fresh&&d.ready?"Connected":d.paused?"Paused":"Waiting for lease"}</p><a href="/settings?tab=cloud">View status</a></article></>:<>
    <article><strong>Managed services</strong>
     {m?.enrolled?<><p>Signed OTA · Lab channel<br/>Tenant <code>{m.tenant}</code></p>
       <p>Use Software updates to check, back up and install. Updates require your confirmation.</p>
@@ -94,7 +96,7 @@ function Guide(){
     <p>Only approved agents can reach the device API through Zentryc. Management access remains private.</p>
     {m?.network&&<p>Discovery network <code>{m.network}</code></p>}
     <button disabled={busy||!m?.enrolled||left>0} onClick={()=>act(m?.tunnel?"stop-tunnel":"start-tunnel")}>{m?.tunnel?"Stop tunnel":"Enable tunnel"}</button>
-   </article>
+   </article></>}
   </div>
   <div aria-live="polite">{busy?"Contacting appliance…":error||(data?.state==="failed"?"Action failed. Check the network settings, registration and approval expiry.":"")}</div>
  </section>

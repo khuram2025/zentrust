@@ -9,7 +9,7 @@
     <WixVariable Id="WixUILicenseRtf" Value="$(var.BinDir)\notice.rtf" />
     <WixVariable Id="WixUIBannerBmp" Value="$(var.BinDir)\Banner.bmp" />
     <WixVariable Id="WixUIDialogBmp" Value="$(var.BinDir)\Dialog.bmp" />
-    <Property Id="WIXUI_EXITDIALOGOPTIONALTEXT" Value="Open ZenTrust Connect to check your network and updates. A managed device profile is required." />
+    <Property Id="WIXUI_EXITDIALOGOPTIONALTEXT" Value="Open ZenTrust Connect to check your network and updates. Enter your network ID to request access." />
     <StandardDirectory Id="ProgramFiles64Folder">
       <Directory Id="APP" Name="ZenTrust Connect">
         <Component Id="Service" Bitness="always64">

@@ -135,8 +135,13 @@ class AgentLink {
             var cfg=new JavaScriptSerializer().Deserialize<Dictionary<string,string>>(File.ReadAllText(Path.Combine(dir,"link.json")));
             id=cfg["id"];network=cfg["network"];baseUri=cfg["url"];directAddress=cfg["direct"];listen=int.Parse(cfg["listen"]);
             if(!baseUri.StartsWith("https://",StringComparison.Ordinal))return 2;
-            var enrol=new JavaScriptSerializer().Deserialize<Dictionary<string,object>>(File.ReadAllText(Path.Combine(dir,"..","enrolment.json")));
-            pin=Hash((string)enrol["pin"]);
+            if(!File.Exists(Path.Combine(dir,"..","enrolment.json"))){
+                if(baseUri!="https://zentryc.com/zt-cloud/v1")return 2;
+                pin=Hash(cfg["pin"]);
+            } else {
+                var enrol=new JavaScriptSerializer().Deserialize<Dictionary<string,object>>(File.ReadAllText(Path.Combine(dir,"..","enrolment.json")));
+                pin=Hash((string)enrol["pin"]);
+            }
             key=ProtectedData.Unprotect(File.ReadAllBytes(Path.Combine(dir,"link.bin")),null,DataProtectionScope.LocalMachine);
             high=File.Exists(Path.Combine(dir,"epoch"))?long.Parse(File.ReadAllText(Path.Combine(dir,"epoch"))):1;
             if(args.Length==1&&args[0]=="check"){Console.WriteLine("Verified "+Resolve().GetAwaiter().GetResult());return 0;}

@@ -25,7 +25,7 @@ dl{display:grid;grid-template-columns:auto 1fr;gap:12px}dd{text-align:right;marg
 #err{color:#b12d26;margin:10px 0;min-height:20px}#step{font-size:12px;font-weight:650;letter-spacing:1px;color:#0560c6}
 [hidden]{display:none!important}@media(max-width:700px){article{display:block}aside{display:none}form{padding:23px;min-height:460px}main{margin:22px auto}header span{font-size:11px}}
 </style></head>
-<body><header><svg viewBox="0 0 40 40" aria-hidden="true"><path d="M20 1L36 7V19Q35 31 20 39Q5 31 4 19V7Z" fill="#066bd8"/><path d="M12 12H28L13 26H28" fill="none" stroke="white" stroke-width="3.5"/></svg><strong>ZenTrust</strong><span>Appliance setup &nbsp; / &nbsp; 0.0.38</span></header>
+<body><header><svg viewBox="0 0 40 40" aria-hidden="true"><path d="M20 1L36 7V19Q35 31 20 39Q5 31 4 19V7Z" fill="#066bd8"/><path d="M12 12H28L13 26H28" fill="none" stroke="white" stroke-width="3.5"/></svg><strong>ZenTrust</strong><span>Appliance setup &nbsp; / &nbsp; 0.0.39</span></header>
 <main><article><aside aria-label="Setup progress"></aside>
 <form id="wizard" novalidate>
 <div id="step"></div>
@@ -48,9 +48,9 @@ dl{display:grid;grid-template-columns:auto 1fr;gap:12px}dd{text-align:right;marg
 <section hidden><h1>Deployment and registration</h1>
 <label for="mode">Deployment</label><select id="mode"><option value="standalone">Standalone appliance</option><option value="prepare-ha">Prepare for high availability</option></select>
 <p id="explain"></p>
-<div id="registration"><label for="activation">Zentryc registration code (optional)</label><input id="activation" autocomplete="off" maxlength="32" placeholder="32 characters from the download receipt">
-<small>Registration shares the controller ID, management address, version and TLS pin with Zentryc. Leave blank for offline use. You can register later under Appliance.</small></div></section>
-<section hidden><h1>Review and finish</h1><p>Verify your management access. Select Back to edit these settings.</p><dl id="summary" class="info"></dl><p>Updates and remote agent connectivity require separate enrollment.</p></section>
+<div id="registration"><strong>Automatic registration · 15-day full trial</strong>
+<p>After setup, the appliance contacts Zentryc over HTTPS. It shares a public identity, device TLS pin, version and discovery-enabled network IDs. You can pause cloud access in Settings. Offline installations retry when connected.</p></div></section>
+<section hidden><h1>Review and finish</h1><p>Verify your management access. Select Back to edit these settings.</p><dl id="summary" class="info"></dl><p>Only discovery-enabled networks accept join requests. Confirm each device before granting access.</p></section>
 <section hidden><h1>ZenTrust is ready</h1><p id="result"></p><p>Verify the new web certificate fingerprint on the VM console and sign in as <strong>admin</strong>. Create your first device subnet under Networks → New network.</p><a id="open">Open web console</a></section>
 <div id="err" role="alert"></div><footer><button type="button" id="back" hidden>Back</button><button id="next">Pair browser</button></footer>
 </form></article><p>ZenTrust &nbsp; · &nbsp; Local setup over HTTPS</p></main>
@@ -65,13 +65,13 @@ function render(){
  $('step').textContent='STEP '+(page+1)+' OF 7';$('err').textContent='';
  $('back').hidden=page<2;$('next').textContent=page===0?'Pair browser':page===5?'Finish setup':'Continue';
  document.querySelector('footer').hidden=page===6;
- if(page===5)details('summary',{'Web console':info.addr+':9443','Administrator':'admin','MFA':$('mfa').checked?'Required':'Optional','Trusted source':info.client,'Extra access':$('allow').value.trim()||'None','SSH':$('ssh').checked?'This computer':'Disabled','Registration':settings().activation?'Register now':'Later','Deployment':$('mode').selectedOptions[0].textContent});
+ if(page===5)details('summary',{'Web console':info.addr+':9443','Administrator':'admin','MFA':$('mfa').checked?'Required':'Optional','Trusted source':info.client,'Extra access':$('allow').value.trim()||'None','SSH':$('ssh').checked?'This computer':'Disabled','Registration':$('mode').value==='standalone'?'Automatic · 15 days':'Deferred for HA','Deployment':$('mode').selectedOptions[0].textContent});
  sections[page].querySelector('input,select,a')?.focus();
 }
 function details(id,values){
  const root=$(id);root.replaceChildren();for(const [name,value] of Object.entries(values)){const dt=document.createElement('dt'),dd=document.createElement('dd');dt.textContent=name;dd.textContent=value;root.append(dt,dd)}
 }
-function settings(){return {password:$('pw').value,mfa:$('mfa').checked,ssh:$('ssh').checked,allow:$('allow').value,activation:$('mode').value==='standalone'?$('activation').value.trim().toLowerCase():'',deployment:$('mode').value}}
+function settings(){return {password:$('pw').value,mfa:$('mfa').checked,ssh:$('ssh').checked,allow:$('allow').value,activation:'',deployment:$('mode').value}}
 async function send(path,data){
  let r=await fetch(path,{method:'POST',headers:{'Content-Type':'application/json','X-Setup':session},body:JSON.stringify(data)});
  let resp=await r.json();if(!r.ok)throw Error(resp.error||'Check the setup code or restart pairing on the console.');return resp;
@@ -90,10 +90,9 @@ $('wizard').onsubmit=async e=>{
    $('client').textContent='Your management computer  •  '+info.client;
   }
   if(page===1&&($('pw').value.trim()!==$('pw').value||$('pw').value!==$('repeat').value))throw Error('Make both passwords match and remove spaces at the beginning or end.');
-  if(page===4&&settings().activation&&!/^[a-f0-9]{32}$/.test(settings().activation))throw Error('Check your receipt code or leave it blank.');
   if(page===5){
     $('next').textContent='Applying settings…';
-    const r=await send('/finish',settings());$('pw').value=$('repeat').value=$('activation').value='';session='';
+    const r=await send('/finish',settings());$('pw').value=$('repeat').value='';session='';
     $('result').textContent=r.message;$('open').href='https://'+info.addr+':9443/';
   }
   page++;render()

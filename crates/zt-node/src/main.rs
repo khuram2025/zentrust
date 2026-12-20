@@ -73,7 +73,13 @@ enum Cmd {
     /// Request network membership from the enrolled controller.
     Join { network_id: String },
     /// Join with an ID or a private invitation read from standard input.
-    Connect,
+    Connect {
+        /// Verify an ID through the managed loopback bridge, using the directory pin.
+        #[arg(long)]
+        bridge_pin: Option<String>,
+        #[arg(long, requires = "bridge_pin")]
+        bridge_port: Option<u16>,
+    },
     /// Join the mesh.
     Up {
         /// Local UDP port (0 picks one).
@@ -922,7 +928,10 @@ async fn cli(args: Args) -> Result<()> {
             println!("installed {} {}", m.product, m.version);
             Ok(())
         }
-        Cmd::Connect => {
+        Cmd::Connect {
+            bridge_pin,
+            bridge_port,
+        } => {
             let mut line = String::new();
             std::io::stdin().lock().read_line(&mut line)?;
             let raw = line
@@ -966,7 +975,18 @@ async fn cli(args: Args) -> Result<()> {
                     }
                 );
             } else {
-                let (url, pin) = control::resolve(&keys.identity_secret, &network_id).await?;
+                let (url, pin) = if let Some(pin) = bridge_pin {
+                    anyhow::ensure!(
+                        pin.starts_with("sha256/") && pin.len() <= 100,
+                        "Invalid bridge pin"
+                    );
+                    (
+                        format!("https://127.0.0.1:{}", bridge_port.unwrap_or(41843)),
+                        pin.clone(),
+                    )
+                } else {
+                    control::resolve(&keys.identity_secret, &network_id).await?
+                };
                 let auth = EnrolMethod::Network {
                     network_id,
                     invitation,

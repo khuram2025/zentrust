@@ -190,7 +190,7 @@ def perform(req, s, tmp):
             not s["ha"] and (op.ETC / "directory-enabled").is_file(),
             "Standalone setup only",
         )
-        if action == "disconnect-controller":
+        if action == "disconnect-controller" and not (op.STATE / "cloud-mode").exists():
             op.require(not (op.ETC/"connector.json").exists(), "Leave managed services first")
         message = directory.perform(action, req.get("activation"))
         save(s, "ready", message)
@@ -330,7 +330,18 @@ def main():
             ),
             "Invalid action",
         )
-        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        # A registration heartbeat briefly shares this lock. Stay within the
+        # controller's eight second acknowledgement deadline and never queue
+        # an install beyond the lifetime of its requesting connection.
+        deadline = time.monotonic() + 5
+        while True:
+            try:
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                break
+            except BlockingIOError:
+                if time.monotonic() >= deadline:
+                    return
+                time.sleep(0.1)
         s = json.loads(op.read(STATUS, "{}"))
         if (op.STATE / "routing-request.json").is_file() and req["action"] != "check":
             op.require(

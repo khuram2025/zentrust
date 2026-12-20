@@ -1,4 +1,23 @@
-# Standalone enrollment in 0.0.38-1
+# Standalone enrollment in 0.0.39
+
+Import a new OVA per controller. Do not duplicate a configured VM. Completing setup in standalone mode creates a controller-specific Ed25519 key. Only its public identity, TLS pin, discovery-enabled network IDs, controller and client versions and operational metadata go to the directory. Existing HA and manually enrolled systems retain their provisioning.
+
+## Trial and updates
+
+The first successful registration starts one full 15-day trial per controller identity. Neither rebooting nor pausing resets it. Confirm the ID, check-in time and expiry under **Settings**. The controller retries every 30 seconds. Allow outbound DNS, time synchronization and HTTPS with WebSockets on TCP 443. A stale lease expires after 130 seconds. After expiry or revocation, hosted discovery, remote device connections and stable feed checks stop. Local administration and recovery remain available. Existing peer sessions may remain until policy expiry.
+
+Use **Updates** to check the signed stable feed. Confirm the target is a standalone system, download the encrypted backup, verify the saved copy and confirm the release. Never use a standalone-only package for rolling HA. A heartbeat refreshes the reported version.
+
+## Joining a network
+
+1. Choose a non-overlapping subnet per network and enable discovery under **Enrollment**. Wait for the 16-character ID to appear under **Settings → Cloud connectivity**. An unpublished or conflicting ID must be resolved before handing it out.
+2. Install ZenTrust Connect 0.0.39 on an approved Windows lab machine. Use the correct publisher and verify the MSI hash. Existing profiles are preserved. In a new profile, enter the ID and select **Join network**. No administrator password or public management port is involved.
+3. Verify device identity under **Devices**, especially when machines share names. Approve the device and the network membership separately. Review reported posture and give only the access required.
+4. Check the virtual address, applied policy and actual peer traffic. The hosted outbound connection carries the pinned device API. Peer traffic needs a working direct UDP path or a separately configured compatible relay. A successful registration alone does not establish peer reachability.
+
+Use **Disconnect** to suspend the hosted path. Use **Reconnect** to restore a valid registration. Turning off discovery withdraws the hosted route for that network, including existing remote users. Review that impact first.
+
+## Legacy enrollment in 0.0.38-1
 
 The standalone wizard enrolls authorized pilot appliances on the lab channel. Stable channel provisioning is handled by the release operator. Stable sequence 19 targets standalone controllers. The designated HA lab pair remains on sequence 18 for 0.0.37-3. Existing appliances keep their login accounts and passwords after an update. The setup account applies to fresh imports of the new OVA. Keep an administrator at the VMware console until the browser and any enabled SSH access work from the selected management workstation. Use a fresh import and a unique identity for each instance. HA pairs use their existing managed configuration.
 

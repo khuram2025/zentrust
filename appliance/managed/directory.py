@@ -36,7 +36,7 @@ def contact(doc, package=False):
             json.dumps(doc).encode(),
             {
                 "Content-Type": "application/json",
-                "User-Agent": "ZenTrust-Appliance/0.0.38",
+                "User-Agent": "ZenTrust-Appliance/0.0.39",
             },
         )
         r = c.getresponse()
@@ -58,6 +58,9 @@ def perform(action, activation=None):
     op.require(
         ENABLED.is_file() and not (op.ETC / "ha-address").exists(), "Standalone only"
     )
+    import automatic
+    if automatic.MODE.is_file():
+        return automatic.update(action, publish)
     addr = op.read(ENABLED)
     view = json.loads(op.read(VIEW, "{}"))
     if not IDENTITY.exists():
@@ -149,5 +152,8 @@ if __name__ == "__main__":
             sys.exit(0)
         import standalone
         standalone.refresh()
-        if IDENTITY.exists() and json.loads(op.read(VIEW, "{}")).get("connected"):
+        import automatic
+        if automatic.MODE.exists():
+            automatic.update("heartbeat", publish)
+        elif IDENTITY.exists() and json.loads(op.read(VIEW, "{}")).get("connected"):
             perform("refresh-registration")

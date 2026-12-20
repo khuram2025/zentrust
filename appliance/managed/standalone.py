@@ -34,7 +34,7 @@ def publish(data):
 
 def refresh():
     data = json.loads(op.read(VIEW, "{}"))
-    if data.get("tunnel"):
+    if data.get("tunnel") and op.read(MARKER) != "cloud-v1":
         data["lease"] = int(op.read(READY, "0"))
         publish(data)
 
@@ -163,6 +163,7 @@ def perform(action, profile):
         return static(action, profile, state)
     op.require(not TRIAL.exists(), "Finish the network trial")
     directory = json.loads(op.read(op.ETC/"directory-state.json", "{}"))
+    op.require(not (op.STATE / "cloud-mode").exists(), "Use cloud settings")
     if action in ("prepare-managed", "enroll-managed"):
         op.require(directory.get("connected") and time.time()-directory["seen"] < 210
                    and not CONFIG.exists() and not MARKER.exists(), "Register first")

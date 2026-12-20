@@ -1414,7 +1414,7 @@ async fn maintenance_state(s: Session) -> ApiResult<Json<serde_json::Value>> {
     let directory = "/etc/zentrust/directory-state.json";
     if tokio::fs::metadata(directory)
         .await
-        .is_ok_and(|m| m.len() <= 4096)
+        .is_ok_and(|m| m.len() <= 16384)
     {
         let raw = tokio::fs::read(directory)
             .await
