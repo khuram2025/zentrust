@@ -1,0 +1,12 @@
+[Unit]
+Description=Refresh ZenTrust interface and route inventory
+ConditionPathExists=/etc/zentrust/directory-enabled
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/python3 -IB /usr/share/zentrust/appliance/managed/gateway.py snapshot
+NoNewPrivileges=yes
+ProtectHome=yes
+ProtectSystem=full
+ReadWritePaths=/etc/zentrust
+TimeoutStartSec=15

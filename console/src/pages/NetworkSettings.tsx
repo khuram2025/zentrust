@@ -78,7 +78,7 @@ export function Routing({config,devices,rules,id,canRule}:{config:Fabric;devices
  const routes=devices.flatMap(d=>Array.from(new Set([...d.advertised_routes,...d.approved_routes])).map(net=>({d,net})));
  return <>
   <section className="sec-box net-config">
-   <div className="sec-line"><h2>Routing and gateways</h2><a href="/topology">Live topology →</a></div>
+   <div className="sec-line"><h2>Routing and gateways</h2><a href={"/settings?tab=routing&network="+id}>Appliance routing table →</a><a href="/topology">Live topology →</a></div>
    <p className="muted">Gateway candidates are shared across the controller. Only approved advertisements with an active access rule carry traffic. An exit route also needs explicit client selection.</p>
    <div className="sec-scroll"><table><thead><tr><th>Destination</th><th>Gateway</th><th>Advertisement</th><th>Approval</th><th>Network rules</th><th/></tr></thead>
    <tbody>
@@ -89,7 +89,7 @@ export function Routing({config,devices,rules,id,canRule}:{config:Fabric;devices
       <td>{canRule&&<a href={"/access-rules?network="+id+"&route="+encodeURIComponent(net)}>Create policy</a>}</td>
     </tr>)}
    </tbody></table></div>
-   {!routes.length&&<p className="empty">No gateways have advertised routes. Use a Linux gateway to advertise a private subnet or an exit route.</p>}
+   {!routes.length&&<p className="empty">No advertised routes. Configure a dedicated appliance interface or an external subnet gateway first.</p>}
   </section>
   <section className="sec-box net-config"><h2>Relay candidates</h2>
    <p className="muted">Agents probe trusted relays and prefer a responsive, low-latency path when direct communication is unavailable.</p>
