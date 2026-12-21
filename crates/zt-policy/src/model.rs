@@ -322,9 +322,10 @@ pub const DEFAULT_ROUTE_PRIORITY: i32 = 100;
 /// administrator's priority, then a connected gateway, then the lowest id.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct OwnerRank {
-    /// The gateway may not carry traffic now (not connected, no recent
-    /// heartbeat, or recovering within its hold-down).
-    pub ineligible: bool,
+    /// 0: eligible to carry traffic. 1: connected but not eligible (no
+    /// recent heartbeat, or recovering within its hold-down), still a
+    /// better fallback than 2: not connected.
+    pub ineligible: u8,
     /// 0 for a route scoped to one of the source's networks, 1 for a
     /// global route.
     pub scope: u8,
@@ -342,7 +343,7 @@ impl OwnerRank {
     /// gateways picks the same owner as [`route_owners`].
     pub fn plain(gw: &Device) -> Self {
         Self {
-            ineligible: !gw.online,
+            ineligible: if gw.online { 0 } else { 2 },
             scope: 0,
             priority: DEFAULT_ROUTE_PRIORITY,
             offline: !gw.online,
@@ -370,7 +371,12 @@ pub fn rank_owners(
     let mut out: Vec<(&Device, Option<OwnerRank>)> = devices
         .iter()
         .filter(|d| d.routes.contains(&route))
-        .map(|d| (d, serves(d, &route).then(|| rank(source, d, route)).flatten()))
+        .map(|d| {
+            (
+                d,
+                serves(d, &route).then(|| rank(source, d, route)).flatten(),
+            )
+        })
         .collect();
     out.sort_by_key(|(d, r)| (r.is_none(), *r, d.id));
     out
@@ -815,7 +821,11 @@ mod tests {
             g.routes = vec!["10.1.0.0/16".parse().unwrap()];
         }
         let r = rule("group:eng", "net:10.1.0.0/16", "any");
-        for online in [[false, false, false, false], [false, true, true, false], [true; 4]] {
+        for online in [
+            [false, false, false, false],
+            [false, true, true, false],
+            [true; 4],
+        ] {
             for (g, on) in gws.iter_mut().zip(online) {
                 g.online = on;
             }
@@ -846,23 +856,35 @@ mod tests {
             compile_ranked(&r, &devices, |_, g, _| {
                 let i = usize::from(g.id == gw2.id);
                 Some(OwnerRank {
-                    ineligible: down[i],
+                    ineligible: u8::from(down[i]),
                     priority: prio[i],
                     ..OwnerRank::plain(g)
                 })
             })
         };
         // no priority: lowest id, as before
-        assert_eq!(via(&with([100, 100], [false, false]), &a, "10.1.2.0/24"), [gw1.id]);
+        assert_eq!(
+            via(&with([100, 100], [false, false]), &a, "10.1.2.0/24"),
+            [gw1.id]
+        );
         // a lower number wins
         let v = with([100, 10], [false, false]);
         assert_eq!(via(&v, &a, "10.1.2.0/24"), [gw2.id]);
-        assert!(v[&gw2.id].peers.contains_key(&a.id), "the gateway gets the inbound side");
+        assert!(
+            v[&gw2.id].peers.contains_key(&a.id),
+            "the gateway gets the inbound side"
+        );
         assert!(!v[&gw1.id].peers.contains_key(&a.id));
         // the preferred gateway is not eligible: the next one serves
-        assert_eq!(via(&with([100, 10], [false, true]), &a, "10.1.2.0/24"), [gw1.id]);
+        assert_eq!(
+            via(&with([100, 10], [false, true]), &a, "10.1.2.0/24"),
+            [gw1.id]
+        );
         // nothing eligible: priority still orders the fallbacks
-        assert_eq!(via(&with([100, 10], [true, true]), &a, "10.1.2.0/24"), [gw2.id]);
+        assert_eq!(
+            via(&with([100, 10], [true, true]), &a, "10.1.2.0/24"),
+            [gw2.id]
+        );
     }
 
     #[test]
@@ -875,7 +897,12 @@ mod tests {
             g.routes = vec!["10.1.0.0/16".parse().unwrap()];
             g.online = true;
         }
-        let devices = [member.clone(), outsider.clone(), global.clone(), scoped.clone()];
+        let devices = [
+            member.clone(),
+            outsider.clone(),
+            global.clone(),
+            scoped.clone(),
+        ];
         let r = [rule("group:eng", "net:10.1.0.0/16", "any")];
         let rank = |src: Uuid, g: &Device, _| {
             if g.id == scoped.id {

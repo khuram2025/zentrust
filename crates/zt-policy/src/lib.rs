@@ -15,8 +15,8 @@ mod net;
 mod port;
 
 pub use model::{
-    Action, DEFAULT_ROUTE_PRIORITY, Device, Grant, OwnerRank, PeerAccess, Rule, Selector, View, compile,
-    compile_ranked, compile_scoped, rank_owners, route_owners,
+    Action, DEFAULT_ROUTE_PRIORITY, Device, Grant, OwnerRank, PeerAccess, Rule, Selector, View,
+    compile, compile_ranked, compile_scoped, rank_owners, route_owners,
 };
 pub use net::Ipv4Net;
 pub use port::{Port, Proto};
