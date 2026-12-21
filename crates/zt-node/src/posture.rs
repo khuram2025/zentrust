@@ -230,6 +230,14 @@ fn output(program: &str, args: &[&str]) -> Option<String> {
         .stderr(std::process::Stdio::null())
         .spawn()
         .ok()?;
+    // Read while the program runs: one that writes more than the pipe holds
+    // would otherwise wait for a reader until the time limit.
+    let mut stdout = child.stdout.take()?;
+    let reader = std::thread::spawn(move || {
+        let mut out = Vec::new();
+        let _ = std::io::Read::read_to_end(&mut stdout, &mut out);
+        out
+    });
     let deadline = std::time::Instant::now() + Duration::from_secs(20);
     loop {
         match child.try_wait() {
@@ -244,8 +252,23 @@ fn output(program: &str, args: &[&str]) -> Option<String> {
             }
         }
     }
-    let out = child.wait_with_output().ok()?;
-    Some(String::from_utf8_lossy(&out.stdout).into_owned())
+    let out = reader.join().ok()?;
+    Some(String::from_utf8_lossy(&out).into_owned())
+}
+
+#[test]
+fn output_larger_than_a_pipe_is_read_in_full() {
+    let started = std::time::Instant::now();
+    let out = if cfg!(windows) {
+        output(
+            "powershell",
+            &["-NoProfile", "-NonInteractive", "-Command", "'x' * 300000"],
+        )
+    } else {
+        output("sh", &["-c", "head -c 300000 /dev/zero | tr '\\0' x"])
+    };
+    assert_eq!(out.expect("output").trim().len(), 300_000);
+    assert!(started.elapsed() < Duration::from_secs(15));
 }
 
 fn os_version(
@@ -1569,8 +1592,11 @@ mod tests {
             base64::engine::general_purpose::STANDARD.encode(&der)
         );
         let store = windows_store("CurrentUser");
+        // Windows also files a self-signed certificate under the
+        // intermediate authorities; leave neither copy behind
         ps(&format!(
-            "Remove-Item -Force -LiteralPath Cert:\\CurrentUser\\My\\{thumb}"
+            "Remove-Item -Force -LiteralPath Cert:\\CurrentUser\\My\\{thumb}; \
+             Remove-Item -Force -LiteralPath Cert:\\CurrentUser\\CA\\{thumb} -ErrorAction SilentlyContinue"
         ));
         let (found, inter) = store.expect("store read");
         let (ok, d) = judge_certificates(&ca, &found, &inter, rustls_pki_types::UnixTime::now());
