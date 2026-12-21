@@ -105,7 +105,16 @@ async fn member_statuses_path_policy_route_settings_and_quarantine_steps() {
         let n = a
             .ok("POST", "/api/networks", Some(json!({ "name": name })))
             .await;
-        nets.push(n["id"].as_str().unwrap().to_string());
+        let id = n["id"].as_str().unwrap().to_string();
+        // the explanations below are about rules alone, without the
+        // network default that new networks start with
+        a.ok(
+            "PUT",
+            &format!("/api/networks/{id}/firewall/default"),
+            Some(json!({ "members_can_reach": false })),
+        )
+        .await;
+        nets.push(id);
     }
     let (red, blue) = (nets[0].clone(), nets[1].clone());
     let laptop = add_device(&pool, 1, "laptop", results(true, false), &[&red], &[]).await;

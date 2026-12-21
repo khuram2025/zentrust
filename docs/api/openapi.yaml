@@ -778,6 +778,11 @@ paths:
     post:
       tags: [Networks]
       summary: Create a network
+      description: >-
+        A new network starts with "members can reach each other" on: its
+        approved members reach each other without a rule until an
+        administrator turns it off (PUT /api/networks/{id}/firewall/default).
+        It starts with no members, not discoverable and without auto join.
       x-zentrust-permission: groups
       requestBody:
         required: true
@@ -1368,7 +1373,13 @@ paths:
     put:
       tags: [Firewall]
       summary: Turn the network's "members can reach each other" default on or off
-      description: Off (the default) keeps default deny between members.
+      description: >-
+        On lets approved members reach each other on every port without a
+        rule, as in ZeroTier; deny and isolation rules, quarantine and a
+        health requirement still take precedence. Off keeps default deny
+        between members. Networks created through the API or the command
+        line start with it on; networks that existed before the upgrade to
+        schema 19 keep it off until an administrator turns it on.
       x-zentrust-permission: rules
       parameters:
         - { in: path, name: id, required: true, schema: { type: string } }

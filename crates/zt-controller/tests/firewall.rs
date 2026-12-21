@@ -182,6 +182,53 @@ async fn rule_sets_deny_health_defaults_and_explain() {
     )
     .await;
 
+    // a network made through the API starts with members able to reach each
+    // other, with no rule, and only its members
+    for net in [&red, &blue] {
+        let (s, r) = a
+            .call("GET", &format!("/api/networks/{net}/firewall"), None)
+            .await;
+        assert_eq!(s, 200, "{r}");
+        assert_eq!(r["members_can_reach"], true, "{r}");
+        assert_eq!(r["default_rule"]["enabled"], true, "{r}");
+    }
+    let created: Value = sqlx::query_scalar(
+        "SELECT detail::jsonb FROM audit_log WHERE action = 'network.create' AND target = $1",
+    )
+    .bind(&red)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(created["members_can_reach"], true, "{created}");
+    let e = a.explain(laptop, red_db, "tcp", Some(22)).await;
+    assert_eq!(
+        decision(&e),
+        (
+            true,
+            "allow".into(),
+            Some(firewall::default_id(&red).to_string())
+        ),
+        "{e}"
+    );
+    assert_eq!(e["decided_by"], "network_default");
+    assert!(decision(&a.explain(blue_laptop, blue_db, "tcp", Some(22)).await).0);
+    assert!(!decision(&a.explain(laptop, blue_db, "tcp", Some(22)).await).0);
+    assert!(!decision(&a.explain(laptop, wiki, "tcp", Some(22)).await).0);
+    // turning it off closes that; the rest of this test starts from off
+    for net in [&red, &blue] {
+        let (s, e) = a
+            .call(
+                "PUT",
+                &format!("/api/networks/{net}/firewall/default"),
+                Some(json!({ "members_can_reach": false })),
+            )
+            .await;
+        assert_eq!(s, 204, "{e}");
+    }
+    let e = a.explain(laptop, red_db, "tcp", Some(22)).await;
+    assert_eq!(decision(&e), (false, "default_deny".into(), None), "{e}");
+    assert!(!decision(&a.explain(blue_laptop, blue_db, "tcp", Some(22)).await).0);
+
     // the global section and a network's rule set
     let web = a
         .create(
@@ -373,6 +420,78 @@ async fn rule_sets_deny_health_defaults_and_explain() {
         a.call("DELETE", &format!("/api/rules/{deny22}"), None)
             .await
             .0,
+        204
+    );
+    // so does an isolation rule
+    let split = a
+        .create(
+            &red_rules,
+            json!({ "name": "split", "action": "isolate", "src": ["tag:laptop"], "dst": ["tag:db"] }),
+        )
+        .await;
+    let e = a.explain(laptop, red_db, "tcp", Some(22)).await;
+    assert_eq!(
+        decision(&e),
+        (false, "isolate".into(), Some(split.to_string())),
+        "{e}"
+    );
+    assert_eq!(
+        a.call("DELETE", &format!("/api/rules/{split}"), None)
+            .await
+            .0,
+        204
+    );
+    // and a quarantine
+    let quarantine = format!("/api/devices/{laptop}/quarantine");
+    assert_eq!(
+        a.call("POST", &quarantine, Some(json!({ "reason": "test" })))
+            .await
+            .0,
+        204
+    );
+    let e = a.explain(laptop, red_db, "tcp", Some(22)).await;
+    assert!(!decision(&e).0, "{e}");
+    assert_eq!(e["steps"][0]["effect"], "quarantined", "{e}");
+    assert_eq!(
+        a.call("POST", &format!("/api/devices/{laptop}/release"), None)
+            .await
+            .0,
+        204
+    );
+    // and a health requirement that blocks the network for at-risk members
+    let (s, gate) = a
+        .call(
+            "POST",
+            "/api/health-profiles",
+            Some(json!({ "name": "Patched", "checks": [{ "check": "patch", "severity": "warning" }] })),
+        )
+        .await;
+    assert_eq!(s, 201, "{gate}");
+    let red_health = format!("/api/networks/{red}/health");
+    let (s, e) = a
+        .call(
+            "PUT",
+            &red_health,
+            Some(json!({ "profile_id": gate["id"], "on_at_risk": "block_network" })),
+        )
+        .await;
+    assert_eq!(s, 204, "{e}");
+    let e = a.explain(laptop, red_db, "tcp", Some(22)).await;
+    assert!(!decision(&e).0, "the at-risk laptop is blocked in red: {e}");
+    assert!(
+        !decision(&a.explain(red_db, laptop, "tcp", Some(22)).await).0,
+        "nor can red members reach it there"
+    );
+    assert_eq!(a.call("DELETE", &red_health, None).await.0, 204);
+    assert!(decision(&a.explain(laptop, red_db, "tcp", Some(22)).await).0);
+    assert_eq!(
+        a.call(
+            "DELETE",
+            &format!("/api/health-profiles/{}", gate["id"].as_str().unwrap()),
+            None
+        )
+        .await
+        .0,
         204
     );
     assert_eq!(
@@ -648,6 +767,15 @@ async fn counters_flow_log_rate_limit_retention_and_cap() {
         .call("POST", "/api/networks", Some(json!({ "name": "Red" })))
         .await;
     let red = n["id"].as_str().unwrap().to_string();
+    // these counters are about rules and the default deny: no network default
+    let (s, e) = a
+        .call(
+            "PUT",
+            &format!("/api/networks/{red}/firewall/default"),
+            Some(json!({ "members_can_reach": false })),
+        )
+        .await;
+    assert_eq!(s, 204, "{e}");
     let laptop = add_device(
         &pool,
         Uuid::new_v4(),
@@ -1064,6 +1192,25 @@ async fn upgrades_from_schema_18_and_20_keep_every_rule_and_its_effect() {
     assert_eq!(reach, 0, "no network default turns on");
     let after20 = compiled(&pool).await;
     assert_eq!(after20, before, "same compiled access after the upgrade");
+    // a network created after the upgrade starts on; the old ones stay off
+    let owner = zt_controller::create_user(&db20, "owner", "correct horse 123", Some("owner"))
+        .await
+        .unwrap();
+    let cookie = testing::session_cookie(&ctl.app, owner).await;
+    let (s, n) = testing::admin_call(
+        &ctl,
+        "POST",
+        "/api/networks",
+        Some(&cookie),
+        Some(json!({ "name": "After upgrade" })),
+    )
+    .await;
+    assert_eq!(s, 200, "{n}");
+    let on: Vec<String> = sqlx::query_scalar("SELECT id FROM mesh_networks WHERE members_reach")
+        .fetch_all(&pool)
+        .await
+        .unwrap();
+    assert_eq!(on, vec![n["id"].as_str().unwrap().to_string()]);
     ctl.abort();
 
     // schema 18: 0019 and 0020 both apply on start

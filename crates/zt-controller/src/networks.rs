@@ -268,14 +268,16 @@ async fn create_network(
         let overlay = overlay.ok_or_else(|| ApiError::bad("Missing transport range"))?;
         crate::fabric::check_pool(&mut tx, "", pool, overlay).await?;
     }
-    let net = sqlx::query_as("INSERT INTO mesh_networks(id,name,description,created_at,pool) VALUES($1,$2,$3,$4,$5) RETURNING id,name,description,created_at,pool")
+    // A network made here starts with "members can reach each other" on, as in
+    // ZeroTier. Networks that existed before the switch keep it off (migration 0019).
+    let net = sqlx::query_as("INSERT INTO mesh_networks(id,name,description,created_at,pool,members_reach) VALUES($1,$2,$3,$4,$5,true) RETURNING id,name,description,created_at,pool")
         .bind(&id).bind(input.name.trim()).bind(input.description.trim()).bind(now()).bind(pool).fetch_one(&mut *tx).await?;
     audit::append(
         &mut tx,
         actor,
         "network.create",
         &id,
-        json!({"name":input.name,"pool":pool}),
+        json!({"name":input.name,"pool":pool,"members_can_reach":true}),
     )
     .await?;
     tx.commit().await?;
