@@ -177,6 +177,50 @@ impl Rule {
     }
 }
 
+/// A device's health in one network, judged against the network's health
+/// profile. Ordered from best to worst, so the worst of several is the
+/// maximum.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum HealthStatus {
+    /// Every check of the profile that applies passes (or is still within
+    /// its grace period).
+    Healthy,
+    /// A warning check fails.
+    AtRisk,
+    /// The device has not reported a fresh result for a check of the
+    /// profile. Worse than at risk: a missing report may hide a failing
+    /// critical check.
+    Unknown,
+    /// A critical check fails.
+    Unhealthy,
+}
+
+impl HealthStatus {
+    /// The name used in the API and in maps.
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            HealthStatus::Healthy => "healthy",
+            HealthStatus::AtRisk => "at_risk",
+            HealthStatus::Unknown => "unknown",
+            HealthStatus::Unhealthy => "unhealthy",
+        }
+    }
+}
+
+/// What a device may still do through a network whose health requirement
+/// it does not meet. Only access the device has because it is a member of
+/// that network is limited: rules that select the network
+/// (`network:ID`) and gateway routes scoped to it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum NetworkLimit {
+    /// Only remediation rules apply through the network.
+    RemediationOnly,
+    /// Nothing applies through the network.
+    Blocked,
+}
+
 /// What policy needs to know about a device.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Device {
@@ -201,6 +245,28 @@ pub struct Device {
     /// Connected to the controller now. When several gateways serve the
     /// same route, a connected one is preferred.
     pub online: bool,
+    /// Health per network ID, for networks that have a health profile.
+    /// The compiler does not read it yet; rules that need a health status
+    /// will.
+    pub health: BTreeMap<String, HealthStatus>,
+    /// Networks (by ID) through which the device's access is limited
+    /// because it does not meet their health requirement.
+    pub network_limits: BTreeMap<String, NetworkLimit>,
+    /// For a gateway: routes that serve only members of one network, with
+    /// that network's ID. A source limited in that network does not reach
+    /// them.
+    pub route_scopes: BTreeMap<Ipv4Net, String>,
+}
+
+impl Device {
+    /// Whether a rule may use the device's membership of network `id`.
+    pub fn network_allows(&self, id: &str, remediation: bool) -> bool {
+        match self.network_limits.get(id) {
+            None => true,
+            Some(NetworkLimit::RemediationOnly) => remediation,
+            Some(NetworkLimit::Blocked) => false,
+        }
+    }
 }
 
 impl Default for Device {
@@ -216,6 +282,9 @@ impl Default for Device {
             posture_ok: BTreeSet::new(),
             routes: Vec::new(),
             online: false,
+            health: BTreeMap::new(),
+            network_limits: BTreeMap::new(),
+            route_scopes: BTreeMap::new(),
         }
     }
 }
@@ -358,11 +427,21 @@ pub fn compile_scoped(
         .filter(|r| r.enabled && r.action == Action::Allow && !r.ports.is_empty())
     {
         let usable = |d: &Device| d.active && (rule.remediation || !d.quarantined);
+        // a network selector covers a member only while its health allows
+        let side = |sel: &[Selector], d: &Device| {
+            sel.iter().any(|s| {
+                s.matches(d)
+                    && match s {
+                        Selector::Network(id) => d.network_allows(id, rule.remediation),
+                        _ => true,
+                    }
+            })
+        };
         let srcs: Vec<&Device> = devices
             .iter()
             .filter(|d| {
                 usable(d)
-                    && rule.src.iter().any(|s| s.matches(d))
+                    && side(&rule.src, d)
                     && rule.for_user.is_none_or(|u| d.user == Some(u))
                     && rule
                         .require_posture
@@ -377,7 +456,7 @@ pub fn compile_scoped(
         // (the gateway that serves them)
         let mut dsts: Vec<(&Device, Ipv4Net, Option<Ipv4Net>)> = devices
             .iter()
-            .filter(|d| usable(d) && rule.dst.iter().any(|s| s.matches(d)))
+            .filter(|d| usable(d) && side(&rule.dst, d))
             .map(|d| (d, Ipv4Net::host(d.ip), None))
             .collect();
         for sel in &rule.dst {
@@ -406,6 +485,14 @@ pub fn compile_scoped(
         for s in &srcs {
             for (d, net, route) in &dsts {
                 if route.is_some_and(|prefix| !visible(s.id, d.id, prefix)) {
+                    continue;
+                }
+                // a route scoped to a network the source may not use now
+                if route.is_some_and(|prefix| {
+                    d.route_scopes
+                        .get(&prefix)
+                        .is_some_and(|scope| !s.network_allows(scope, rule.remediation))
+                }) {
                     continue;
                 }
                 if s.id == d.id || isolated(s.id, d.id) {
@@ -590,6 +677,110 @@ mod tests {
         a.quarantined = false;
         let views = compile(&rules, &[a.clone(), web.clone(), patch]);
         assert!(views[&a.id].peers.contains_key(&web.id));
+    }
+
+    #[test]
+    fn network_limits_withhold_only_that_networks_grants() {
+        let red = "00000000000000aa";
+        let blue = "00000000000000bb";
+        let mut laptop = dev(1, &["eng"], &[]);
+        laptop.tags = [format!("network:{red}"), format!("network:{blue}")].into();
+        let mut red_srv = dev(2, &[], &["red-srv"]);
+        red_srv.tags.insert(format!("network:{red}"));
+        let mut blue_srv = dev(3, &[], &["blue-srv"]);
+        blue_srv.tags.insert(format!("network:{blue}"));
+        let wiki = dev(4, &[], &["wiki"]);
+        let patch = dev(5, &[], &["patch"]);
+        let mut red_fix = rule(&format!("network:{red}"), "tag:patch", "tcp:443");
+        red_fix.remediation = true;
+        let rules = vec![
+            rule(&format!("network:{red}"), &format!("network:{red}"), "tcp:22"),
+            rule(&format!("network:{blue}"), &format!("network:{blue}"), "tcp:22"),
+            rule("group:eng", "tag:wiki", "tcp:443"),
+            red_fix,
+        ];
+        let all = |l: &Device| {
+            compile(
+                &rules,
+                &[
+                    l.clone(),
+                    red_srv.clone(),
+                    blue_srv.clone(),
+                    wiki.clone(),
+                    patch.clone(),
+                ],
+            )
+        };
+        let reach = |l: &Device| -> BTreeSet<Uuid> {
+            all(l)[&l.id].peers.keys().copied().collect()
+        };
+        let every: BTreeSet<Uuid> = [red_srv.id, blue_srv.id, wiki.id, patch.id].into();
+        assert_eq!(reach(&laptop), every);
+
+        // blocked in red: red grants go, blue and global ones stay
+        laptop
+            .network_limits
+            .insert(red.into(), NetworkLimit::Blocked);
+        assert_eq!(reach(&laptop), [blue_srv.id, wiki.id].into());
+        assert!(
+            !all(&laptop)[&red_srv.id].peers.contains_key(&laptop.id),
+            "a blocked member is not a destination in that network either"
+        );
+        assert!(!laptop.quarantined);
+
+        // remediation only in red: red's remediation rule applies again
+        laptop
+            .network_limits
+            .insert(red.into(), NetworkLimit::RemediationOnly);
+        assert_eq!(reach(&laptop), [blue_srv.id, wiki.id, patch.id].into());
+
+        // a limit in a network the rule does not use changes nothing
+        laptop.network_limits.clear();
+        laptop
+            .network_limits
+            .insert("00000000000000cc".into(), NetworkLimit::Blocked);
+        assert_eq!(reach(&laptop), every);
+    }
+
+    #[test]
+    fn network_limits_cover_scoped_gateway_routes() {
+        let red = "00000000000000aa";
+        let mut a = dev(1, &["eng"], &[]);
+        let mut gw = dev(2, &[], &["gw"]);
+        let scoped: Ipv4Net = "10.9.0.0/16".parse().unwrap();
+        let global: Ipv4Net = "10.8.0.0/16".parse().unwrap();
+        gw.routes = vec![scoped, global];
+        gw.route_scopes.insert(scoped, red.into());
+        let mut fix = rule("*", "net:10.9.1.0/24", "tcp:443");
+        fix.remediation = true;
+        let rules = [rule("group:eng", "net:10.0.0.0/8", "any"), fix];
+        let nets = |a: &Device| {
+            compile(&rules, &[a.clone(), gw.clone()])[&a.id]
+                .peers
+                .get(&gw.id)
+                .map(|p| p.routed_nets(gw.ip))
+                .unwrap_or_default()
+        };
+        let fix_net: Ipv4Net = "10.9.1.0/24".parse().unwrap();
+        assert_eq!(nets(&a), vec![global, scoped, fix_net]);
+        a.network_limits.insert(red.into(), NetworkLimit::Blocked);
+        assert_eq!(nets(&a), vec![global]);
+        a.network_limits
+            .insert(red.into(), NetworkLimit::RemediationOnly);
+        assert_eq!(
+            nets(&a),
+            vec![global, fix_net],
+            "only the remediation rule's part of the scoped route"
+        );
+    }
+
+    #[test]
+    fn health_status_orders_from_best_to_worst() {
+        use HealthStatus::*;
+        assert!(Healthy < AtRisk && AtRisk < Unknown && Unknown < Unhealthy);
+        assert_eq!([AtRisk, Unhealthy, Healthy].into_iter().max(), Some(Unhealthy));
+        assert_eq!(serde_json::to_value(AtRisk).unwrap(), "at_risk");
+        assert_eq!(AtRisk.as_str(), "at_risk");
     }
 
     #[test]
