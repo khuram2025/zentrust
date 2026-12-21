@@ -281,6 +281,7 @@ pub struct ActiveGrant {
 }
 
 /// Everything policy compilation needs, read in one transaction.
+#[derive(Default)]
 pub struct Snapshot {
     pub devices: BTreeMap<Uuid, DeviceRow>,
     pub groups_of: BTreeMap<Uuid, BTreeSet<String>>,
@@ -296,6 +297,8 @@ pub struct Snapshot {
     pub split_dns: BTreeMap<String, crate::networks::Resolvers>,
     /// Dedicated gateways have an explicit list of active prefixes. Empty scope means global.
     pub appliance_routes: BTreeMap<Uuid, BTreeMap<String, String>>,
+    /// Route priorities, network scopes and gateway health (`crate::routing`).
+    pub routing: crate::routing::Routing,
 }
 
 pub async fn snapshot(db: &PgPool) -> sqlx::Result<Snapshot> {
@@ -350,6 +353,7 @@ pub async fn snapshot(db: &PgPool) -> sqlx::Result<Snapshot> {
         sqlx::query_as("SELECT device_id, attribute, value, source, at FROM device_signals")
             .fetch_all(&mut *tx)
             .await?;
+    let routing = crate::routing::Routing::load(&mut *tx).await?;
     tx.commit().await?;
     let mut signals = crate::signals::Signals::new();
     for (d, attribute, value, source, at) in signal_rows {
@@ -405,6 +409,7 @@ pub async fn snapshot(db: &PgPool) -> sqlx::Result<Snapshot> {
         networks,
         appliance_routes,
         adapters,
+        routing,
     })
 }
 

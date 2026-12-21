@@ -94,6 +94,7 @@ pub(crate) async fn simulate(
 ) -> ApiResult<Json<Value>> {
     s.require(Perm::View)?;
     let mut snap = db::snapshot(&app.db).await?;
+    crate::routing::overlay(&app, &mut snap);
     let interval = db::settings(&app.db).await?.posture_interval_secs;
     let online = app.hub.connected().await.into_iter().collect();
     let t = now();

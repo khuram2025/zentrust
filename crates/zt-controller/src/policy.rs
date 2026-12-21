@@ -508,6 +508,7 @@ mod tests {
             adapters: Default::default(),
             appliance_routes: Default::default(),
             split_dns: Default::default(),
+            routing: Default::default(),
         }
     }
 

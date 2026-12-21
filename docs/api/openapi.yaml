@@ -63,6 +63,7 @@ tags:
   - name: Sign-in
   - name: Self-service
   - name: Devices
+  - name: Routes
   - name: Users and groups
   - name: Access rules
   - name: Posture
@@ -559,6 +560,112 @@ paths:
                 approved: { type: array, items: { type: string, examples: ["10.20.0.0/16", "0.0.0.0/0"] } }
       responses:
         "204": { description: Approved }
+  /api/routes:
+    get:
+      tags: [Routes]
+      summary: Every subnet route in one shape - appliance routes, device routes and exit gateways
+      description: |
+        Each route of each gateway with its destination, gateway, scope
+        (`global` or `network`), mode (`nat` or `routed`), priority (lower
+        is preferred, default 100), approval (`approved`, `pending`,
+        `rejected`, `draft`), live state (`active`, `standby`, `held`,
+        `offline`, `withdrawn`, `paused`, `not_approved`,
+        `gateway_unavailable`, `draft`) and where it is managed
+        (`appliance` or `device`). Appliance drafts are listed but never
+        reach clients.
+      x-zentrust-permission: view
+      responses:
+        "200": { description: "`{routes: [...], default_priority: 100}`", content: { application/json: { schema: { type: object } } } }
+  /api/routes/settings:
+    put:
+      tags: [Routes]
+      summary: Set a route's priority, and limit a device's route to one network
+      description: |
+        Among eligible gateways (connected, with a recent heartbeat, not in
+        their recovery hold-down) a member of a network uses that network's
+        route before a global one, then the lowest priority number, then a
+        connected gateway, then the lowest id. Appliance routes take their
+        network in the appliance routing table, not here.
+      x-zentrust-permission: setup_keys
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [gateway, prefix]
+              properties:
+                gateway: { type: string, format: uuid }
+                prefix: { type: string, examples: ["10.20.0.0/16"] }
+                priority: { type: [integer, "null"], minimum: 0, maximum: 1000 }
+                network: { type: [string, "null"], description: Network id; null for global }
+      responses:
+        "204": { description: Saved; devices get new maps }
+        "400": { description: Invalid prefix, priority or network }
+        "409": { description: Appliance routes take their network on the appliance }
+  /api/networks/{id}/routes:
+    get:
+      tags: [Routes]
+      summary: Routes a network's members see, marked own, inherited or overridden
+      x-zentrust-permission: view
+      parameters:
+        - { in: path, name: id, required: true, schema: { type: string } }
+      responses:
+        "200": { description: "`{network, routes: [{..., relation, overridden_by}]}`", content: { application/json: { schema: { type: object } } } }
+  /api/devices/{id}/effective-routes:
+    get:
+      tags: [Routes]
+      summary: Routes a device receives and why - scope, chosen gateway, losing candidates and granting rules
+      x-zentrust-permission: view
+      parameters: [{ $ref: "#/components/parameters/Id" }]
+      responses:
+        "200": { description: "Status per destination: `granted`, `no_rule`, `no_gateway` or `self`", content: { application/json: { schema: { type: object } } } }
+  /api/route-approvals:
+    get:
+      tags: [Routes]
+      summary: Routes waiting for approval across devices and the appliance, for a shared approvals inbox
+      x-zentrust-permission: view
+      responses:
+        "200": { description: "`{items: [...]}` with approve and reject actions", content: { application/json: { schema: { type: object } } } }
+  /api/route-approvals/approve:
+    post:
+      tags: [Routes]
+      summary: Approve one route a gateway advertises
+      description: |
+        The same checks as `PUT /api/devices/{id}/routes`. Route approval is
+        not subject to two-person approval.
+      x-zentrust-permission: setup_keys
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [gateway, prefix]
+              properties:
+                gateway: { type: string, format: uuid }
+                prefix: { type: string }
+      responses:
+        "204": { description: Approved }
+        "409": { description: The gateway no longer offers the route }
+  /api/route-approvals/reject:
+    post:
+      tags: [Routes]
+      summary: Decline an advertised route so it leaves the inbox; approving it later clears this
+      x-zentrust-permission: setup_keys
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [gateway, prefix]
+              properties:
+                gateway: { type: string, format: uuid }
+                prefix: { type: string }
+      responses:
+        "204": { description: Rejected }
+        "409": { description: Already approved, or no longer offered }
   /api/users:
     get:
       tags: [Users and groups]
