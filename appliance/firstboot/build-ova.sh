@@ -29,6 +29,9 @@ mkdir "$tmp/deps"
 cp -- "$6"/*.deb "$tmp/deps/"
 cp -- "$src"/{zt-setup,pairing.py,setup.html,profile.sh,cloud.cfg,console.conf,zt-directory.service,zt-directory.timer,template.ovf.in} "$tmp/"
 cd "$tmp"
+# Stamp the browser wizard from the same package revision as the OVF.
+grep -q '@VERSION@' setup.html
+sed -i "s/@VERSION@/${name#ZenTrust-}/g" setup.html
 sha256sum controller.deb pairing.py setup.html deps/*.deb >SHA256SUMS
 openssl pkeyutl -verify -rawin -pubin -inkey evaluation.pub -sigfile controller.sig -in controller.deb
 qemu-img convert -f vmdk -O raw "$base" scratch.raw

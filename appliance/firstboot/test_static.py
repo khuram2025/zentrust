@@ -42,7 +42,7 @@ class NetworkTrial(unittest.TestCase):
         self.assertFalse(self.plan.exists())
         self.assertEqual(self.trial.stat().st_mode & 0o777, 0o600)
         self.run.assert_any_call("netplan", "generate", umask=0o022)
-        self.run.assert_any_call("netplan", "apply", umask=0o022)
+        self.run.assert_any_call("netplan", "apply", umask=0o022, timeout=30)
         self.active.return_value = True
         app.static("static-confirm", None, self.data)
         self.assertFalse(self.trial.exists())
