@@ -5,11 +5,10 @@ import "./network-settings.css";
 
 export type Fabric={pool:string;addresses:Record<string,string>;auto_join:boolean;discoverable:boolean;invitations:number;relays:string[]};
 
-export function NetworkTabs({tab,select,id}:{tab:string;select:(s:string)=>void;id:string}){
+export function NetworkTabs({tab,select}:{tab:string;select:(s:string)=>void}){
  return <nav className="net-tabs" aria-label="Network sections">
   {[["overview","Overview"],["members","Members"],["ip","IP management"],["dns","DNS"],["routing","Routing"],["access","Access rules"],["enrollment","Enrollment"]].map(([value,label])=>
     <button key={value} className="ghost" aria-current={tab===value?"page":undefined} onClick={()=>select(value)}>{label}</button>)}
-  <a href={"/health-checks?network="+id}>Health policies</a><a href={"/activity?q="+id}>Activity</a>
  </nav>
 }
 

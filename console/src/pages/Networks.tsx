@@ -111,13 +111,15 @@ function Detail({id, canEdit, canRule,canKeys}: Permissions & {id: string}) {
   const related = rules.data?.filter(r => r.src.includes(selector) || r.dst.includes(selector));
   return <Page title={data?.network.name ?? "Network"} actions={<>
     <a href="/networks">All networks</a>
+    <a href={"/health-checks?network="+id}>Health checks</a>
+    <a href={"/activity?q="+id}>Activity</a>
     <button className="ghost" onClick={() => {reload(); devices.reload(); rules.reload();fabric.reload();}}>Refresh</button>
     {canEdit && data && <button onClick={() => edit(true)}>Edit network</button>}
   </>}>
     <Err msg={error ?? devices.error ?? rules.error ?? fabric.error ?? err} />
     {data && <>
       {editing && <Editor network={data.network} cancel={() => edit(false)} saved={() => {edit(false); reload();}} />}
-      <NetworkTabs tab={tab} select={tab=>change({tab})} id={id}/>
+      <NetworkTabs tab={tab} select={tab=>change({tab})}/>
       <div className="sec">
       {tab==="overview"&&<>
       <div className="row wrap">
