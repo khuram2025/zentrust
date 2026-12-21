@@ -181,7 +181,8 @@ export default function Devices({ canEdit, canTag, canRule, canUpdate }: { canUp
                     <button className="danger" onClick={() => confirmAction({ title: `Revoke ${d.name}?`, body: "The device loses all access at once.", action: "Revoke", danger: true })
                       .then(async (ok) => ok && run(() => api.post(`/devices/${d.id}/revoke`)))}>Revoke</button>
                   ) : (
-                    <button className="ghost" onClick={() => run(() => api.del(`/devices/${d.id}`))}>Remove</button>
+                    <button className="ghost" onClick={() => confirmAction({ title: `Remove ${d.name}?`, body: "The revoked device and its record are deleted from the controller.", action: "Remove", danger: true })
+                      .then(async (ok) => ok && run(() => api.del(`/devices/${d.id}`)))}>Remove</button>
                   )}
                 </RowMenu>}
               </td>
