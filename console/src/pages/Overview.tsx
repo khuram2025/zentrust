@@ -24,11 +24,15 @@ export default function Overview() {
   const devices=security.devices.filter(d=>d.state!=="revoked");
   const approved=devices.filter(n=>n.state==="approved");
   const online=approved.filter(n=>n.online);
-  const alerts=devices.filter(n=>!n.online || !!n.quarantine || n.state==="pending" || n.health.some(c=>!c.ok));
+  // Being offline alone is normal for laptops and needs no action; a check counts once it has failed.
+  const alerts=devices.filter(n=>!!n.quarantine || n.state==="pending" || n.health.some(c=>c.ok===false));
   const networks=[...new Set(approved.flatMap(n=>Object.keys(n.networks||{})))];
-  const categories=[
+  // with no checks applying to any device, "0 compliant" would read as a failure
+  const unchecked=approved.every(n=>!n.health.length);
+  const categories:{title:string;icon:string;rows:typeof devices;info:string;count?:string}[]=[
     {title:"Devices",icon:"devices",rows:devices,info:online.length+" online · "+devices.filter(n=>n.state==="pending").length+" pending"},
-    {title:"Compliant",icon:"posture",rows:approved.filter(n=>status(n)==="Compliant"),info:approved.filter(n=>!n.health.length).length+" without checks"},
+    {title:"Compliant",icon:"posture",rows:approved.filter(n=>status(n)==="Compliant"),...(unchecked?{count:"—",info:"No health checks configured"}:
+      {info:approved.filter(n=>!n.health.length).length+" without checks"})},
     {title:"Quarantined",icon:"lock",rows:approved.filter(n=>n.quarantine),info:"Restricted devices"},
     {title:"Alerts",icon:"audit",rows:alerts,info:"Devices needing attention"}
   ];
@@ -40,7 +44,7 @@ export default function Overview() {
     {security.data && <div className="sec">
       <div className="sec-cards">{categories.map(c=><button key={c.title} className="ghost" aria-pressed={c===selected}
         onClick={()=>change({show:c.title,q:""})}><div><Icon name={c.icon} size={18}/>{c.title}</div>
-        <b>{c.rows.length}</b><span>{c.info}</span></button>)}</div>
+        <b>{c.count??c.rows.length}</b><span>{c.info}</span></button>)}</div>
       <section className="sec-box">
         <div className="sec-line"><h2>Network health</h2><a href="/firewall">Firewall matrix →</a></div>
         {[...networks,""].map(id=>{
