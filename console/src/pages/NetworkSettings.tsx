@@ -9,7 +9,7 @@ export function NetworkTabs({tab,select,id}:{tab:string;select:(s:string)=>void;
  return <nav className="net-tabs" aria-label="Network sections">
   {[["overview","Overview"],["members","Members"],["ip","IP management"],["dns","DNS"],["routing","Routing"],["access","Access rules"],["enrollment","Enrollment"]].map(([value,label])=>
     <button key={value} className="ghost" aria-current={tab===value?"page":undefined} onClick={()=>select(value)}>{label}</button>)}
-  <a href={"/device-health?network="+id}>Health policies</a><a href={"/audit-trail?q="+id}>Activity</a>
+  <a href={"/health-checks?network="+id}>Health policies</a><a href={"/activity?q="+id}>Activity</a>
  </nav>
 }
 
@@ -88,7 +88,7 @@ export function Routing({config,devices,rules,id,canRule}:{config:Fabric;devices
     {routes.map(({d,net})=><tr key={d.id+net}><td>{net}{net==="0.0.0.0/0"&&" · Exit"}{d.appliance_routes&&<small className="muted">{d.appliance_routes[net]?" · This network":" · Inherited"}</small>}</td>
       <td><a href={"/devices?device="+d.id+"&tab=settings"}>{d.name}</a></td><td>{!d.advertised_routes.includes(net)?"Withdrawn":d.online?"Online":"Offline"}</td>
       <td>{d.approved_routes.includes(net)?"Approved":"Pending"}</td><td>{rules.filter(r=>r.enabled&&r.src.includes("network:"+id)&&r.dst.includes("net:"+net)).length} exact matches</td>
-      <td>{canRule&&<a href={"/access-rules?network="+id+"&route="+encodeURIComponent(net)}>Create policy</a>}</td>
+      <td>{canRule&&<a href={"/firewall-rules?network="+id+"&route="+encodeURIComponent(net)}>Create policy</a>}</td>
     </tr>)}
    </tbody></table></div>
    {!routes.length&&<p className="empty">No advertised routes. Configure a dedicated appliance interface or an external subnet gateway first.</p>}

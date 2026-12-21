@@ -57,23 +57,38 @@ const PAGES: { id: PageId; path: string; label: string; admin: boolean }[] = [
   { id: "networks", path: "/networks", label: "Networks", admin: true },
   { id: "devices", path: "/devices", label: "Devices", admin: true },
   { id: "users", path: "/users", label: "Users and groups", admin: true },
-  { id: "rules", path: "/access-rules", label: "Access rules", admin: true },
+  { id: "rules", path: "/firewall-rules", label: "Access rules", admin: true },
   { id: "simulator",path:"/simulator",label:"Policy simulator",admin:true },
   { id: "recovery",path:"/recovery",label:"Remediation",admin:true },
-  { id: "posture", path: "/device-health", label: "Health policies", admin: true },
+  { id: "posture", path: "/health-checks", label: "Health policies", admin: true },
   { id: "requests", path: "/access-requests", label: "Access requests", admin: true },
   { id: "changes", path: "/pending-changes", label: "Pending changes", admin: true },
   { id: "keys", path: "/setup-keys", label: "Setup keys", admin: true },
   { id: "updates", path: "/client-updates", label: "Client updates", admin: true },
   { id: "lock", path: "/network-lock", label: "Network lock", admin: true },
   { id: "tokens", path: "/api-tokens", label: "API tokens", admin: true },
-  { id: "audit", path: "/audit-trail", label: "Activity logs", admin: true },
+  { id: "audit", path: "/activity", label: "Activity logs", admin: true },
   { id: "settings", path: "/settings", label: "Settings", admin: true },
   { id: "appliance", path: "/system", label: "Appliance", admin: true },
   { id: "mine", path: "/my-devices", label: "My devices", admin: false },
   { id: "access", path: "/request-access", label: "Request access", admin: false },
   { id: "account", path: "/account", label: "Sign-in and passkeys", admin: false },
 ];
+
+/** Adds `query` to `path`, keeping what `path` already carries. */
+function withQuery(path: string, query: URLSearchParams) {
+  const [base, own = ""] = path.split("?");
+  const next = new URLSearchParams(own);
+  query.forEach((v, k) => { if (!next.has(k)) next.set(k, v); });
+  return base + (next.size ? "?" + next : "");
+}
+
+// Retired and renamed addresses: bookmarks and links keep working, with their query string.
+const MOVED: Partial<Record<string, (q: URLSearchParams) => string>> = {
+  "/access-rules": (q) => withQuery("/firewall-rules", q),
+  "/device-health": (q) => withQuery("/health-checks", q),
+  "/audit-trail": (q) => withQuery("/activity", q),
+};
 
 // where a thin line splits the rail: policy, then the appliance, then one's own things
 const SPLIT: PageId[] = ["rules", "keys", "mine"];
@@ -144,21 +159,25 @@ export default function App() {
 
 function Console({ me, logout }: { me: Me; logout: () => void }) {
   const [wide, setWide] = useState(() => localStorage.getItem(WIDE) !== "0");
-  const path = useLocation().pathname;
+  const { pathname: path, params } = useLocation();
+  const moved = MOVED[path.replace(/\/+$/, "")];
   const visible = PAGES.filter((p) => (p.admin ? !!me.role : true));
   // Match only routes available to this session, including on direct entry.
   const active = visible.find((p) => p.path === path.replace(/\/+$/, "")) ?? visible[0];
-  const page = active.id;
+  // nothing renders for an old address while it moves to the new one
+  const page = moved ? null : active.id;
 
   // Every link to a console page, not only the rail, opens without reloading the console.
-  useEffect(() => followLinks((p) => p === "/" || PAGES.some((x) => x.path === p)), []);
+  useEffect(() => followLinks((p) => p === "/" || p in MOVED || PAGES.some((x) => x.path === p)), []);
 
   useEffect(() => {
+    // An old address goes to its new home, without adding a Back step.
+    if (moved) return navigate(moved(params), true);
     // Normalize the root, unknown paths and unavailable pages without adding a Back step.
     if (path !== active.path) navigate(active.path, true);
     document.title = active.label + " · ZenTrust";
     return () => { document.title = "ZenTrust"; };
-  }, [active, path]);
+  }, [active, path, moved, params]);
 
   const name = me.display_name || me.username;
   const toggle = () => {

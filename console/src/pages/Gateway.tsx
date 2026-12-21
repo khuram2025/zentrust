@@ -203,17 +203,17 @@ export default function Gateway({routes}:{routes:boolean}){
           <div><strong>{r.prefix}</strong><p>{r.mode==="routed"?"Routed":"NAT"} · {r.interface} · {r.via?"Via "+r.via:"Directly connected"}</p></div>
           <span className={"gw-badge"+(r.network?" private":"")}>{r.network?(owner?.name||"Missing network")+" only":inherited?"Inherited · Appliance":"All networks"}</span>
           <div><b>{paused?"Paused · port disabled":!live?"Waiting for gateway":approved?"Approved":"Pending approval"}</b>
-          <p>{grants.map(q=><a key={q.id} href={"/access-rules?edit="+q.id}>{q.name} · {q.status} </a>)}{!grants.length&&"No exact grants"}</p></div>
+          <p>{grants.map(q=><a key={q.id} href={"/firewall-rules?edit="+q.id}>{q.name} · {q.status} </a>)}{!grants.length&&"No exact grants"}</p></div>
           <footer>
             {inherited?<a href={routeUrl}>Manage globally →</a>:<>
               <button className="ghost" disabled={locked||(!approved&&(!live||!!r.network&&!owner))} onClick={()=>approve(r.prefix,!approved)}>{approved?"Withdraw":"Approve route"}</button>
               <button className="ghost" disabled={locked} onClick={()=>open("edit",r)}>Edit</button>
               <button className="ghost gw-delete" disabled={locked} onClick={()=>open("delete",r)}>Delete</button>
             </>}
-            {approved&&live&&(!r.network||owner)&&!scopeMissing&&<a href={"/access-rules?route="+encodeURIComponent(r.prefix)+(target?"&network="+target:"")}>Create access rule →</a>}
+            {approved&&live&&(!r.network||owner)&&!scopeMissing&&<a href={"/firewall-rules?route="+encodeURIComponent(r.prefix)+(target?"&network="+target:"")}>Create access rule →</a>}
           </footer></article>
       })}
-      {!!visible.length&&<p>Approve the route, then review <a href="/access-rules">access rules</a>. Broader grants can also apply within the route scope. Withdraw approval before editing or deleting an active route. Access rules are managed separately. <a href="/firewall">Check effective access →</a></p>}
+      {!!visible.length&&<p>Approve the route, then review <a href="/firewall-rules">access rules</a>. Broader grants can also apply within the route scope. Withdraw approval before editing or deleting an active route. Access rules are managed separately. <a href="/firewall">Check effective access →</a></p>}
       {gateway&&<a href={deviceUrl+gateway.id+"&tab=settings"}>Gateway device settings →</a>}
     </div>
     <h3>Appliance IPv4 table</h3>

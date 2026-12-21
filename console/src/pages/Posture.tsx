@@ -419,7 +419,7 @@ export default function Posture({ canEdit }: { canEdit: boolean }) {
            {open===c.name&&results.map(({n,r})=><div className="sec-result" key={n.id}>
              <a href={"/devices?device="+n.id+"&tab=health"}>{n.name}</a> <State value={r.ok==null?"Waiting":r.ok?"Passed":"Failed"}/><div>{r.detail}</div>
            </div>)}
-           {open===c.name&&<a href={"/audit-trail?q="+encodeURIComponent(c.name)}>View history</a>}
+           {open===c.name&&<a href={"/activity?q="+encodeURIComponent(c.name)}>View history</a>}
           </td>
           <td>{canEdit&&<div className="row wrap">
            <button className="ghost" onClick={()=>{setEditing(c.name);setInventoryFor("");setDraft(toDraft(c))}}>Edit</button>

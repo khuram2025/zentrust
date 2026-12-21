@@ -69,7 +69,7 @@ export default function Overview() {
         <tbody>{visible.map(n=><tr key={n.id}>
           <td><DeviceName node={n}/></td><td><State value={n.online?"Online":"Offline"}/></td>
           <td><State value={status(n)}/></td><td>{n.health.length?n.health.filter(h=>h.ok).length+" / "+n.health.length:"—"}</td>
-          <td><Issues node={n}/></td><td><a href={"/audit-trail?q="+n.id}>Activity</a></td>
+          <td><Issues node={n}/></td><td><a href={"/activity?q="+n.id}>Activity</a></td>
         </tr>)}</tbody>
       </table></div>
       {!visible.length&&<p className="empty">No matching devices.</p>}

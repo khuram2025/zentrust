@@ -43,7 +43,7 @@ async function explain(question:string,model:Intent,s:Snapshot,n:Node,b:Node|und
     return [{ok:r.ok,line:a.name+" · "+(c.spec.kind==="software"?c.spec.name:"Agent")+" · "+(r.ok?"Pass":r.ok===null?"Waiting":"Fail")+" · "+(r.detail||"No report")+" · minimum "+(c.spec.min||"installed")}];
    }));
    return answer(needs("software check",entries.filter(x=>!x.ok).length),entries.map(x=>x.line),
-    "These results compare against configured minimums. Review publisher advisories separately for patch currency.","/device-health","Review requirements");
+    "These results compare against configured minimums. Review publisher advisories separately for patch currency.","/health-checks","Review requirements");
   }
   case "C":return answer(n.name+" · "+(pair?.state||"No peer selected"),[
     "Direct round trip · "+(pair?.rtt||"unavailable"),
@@ -58,7 +58,7 @@ async function explain(question:string,model:Intent,s:Snapshot,n:Node,b:Node|und
   case "E":{
    const events=await api.get<AuditEntry[]>("/audit?category=access,device&limit=10&search="+n.id);
    return answer(n.name+" · Recent activity",events.map(e=>"#"+e.seq+" · "+when(e.at)+" · "+e.action),
-    "Investigate repeated isolation or unexpected grants. Controller events cannot establish unusual traffic volume.","/audit-trail?q="+n.id,"Inspect evidence");
+    "Investigate repeated isolation or unexpected grants. Controller events cannot establish unusual traffic volume.","/activity?q="+n.id,"Inspect evidence");
   }
   case "F":{
    if(!/quarantin|isolat/i.test(question))return answer("Preview a policy",["Select a rule, health requirement or device in the simulator."],"Compare proposed permissions before saving changes.","/simulator","Open simulator");

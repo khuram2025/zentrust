@@ -432,7 +432,7 @@ export default function DeviceDetail(props: DeviceProps & {canRule: boolean; err
           {Date.now()/1000 - inv.collected_at > 7200 && <strong className="dd-bad"> · Report overdue</strong>}
         </div>}
         {tab === "health" && <div className="dd-box">
-          <div className="dd-title"><h2>Health checks</h2><div className="row wrap"><a href={"/recovery?device="+d.id}>Remediation</a><a href="/device-health">Manage checks</a></div></div>
+          <div className="dd-title"><h2>Health checks</h2><div className="row wrap"><a href={"/recovery?device="+d.id}>Remediation</a><a href="/health-checks">Manage checks</a></div></div>
           <p className="muted">Last agent report · {stamp(d.posture_at)}</p>
           {editable && <div className="row wrap">{osCheck}{agentCheck}
             {win && <button className="link" onClick={() => navigate("software")}>Check installed software</button>}</div>}
@@ -441,7 +441,7 @@ export default function DeviceDetail(props: DeviceProps & {canRule: boolean; err
             <div><strong>{c.name}</strong><div className="muted">{c.source} · {c.scoped ? "This device" : c.network_id ? (access.data?.networks?.[c.network_id] || "Network") : "Shared"}{c.required && " · Required"}</div></div>
             <div><Badge kind={c.ok == null ? "pending" : c.ok ? "approved" : "revoked"}>{c.ok == null ? "Awaiting report" : c.ok ? "Passed" : "Failed"}</Badge>
               <div>{c.detail}</div></div>
-            {editable && <a href={"/access-rules?" + (c.network_id ? "network="+c.network_id : "device="+d.id) + "&check=" + encodeURIComponent(c.name)}>Create access rule</a>}
+            {editable && <a href={"/firewall-rules?" + (c.network_id ? "network="+c.network_id : "device="+d.id) + "&check=" + encodeURIComponent(c.name)}>Create access rule</a>}
           </div>)}
           <Signals d={d}/>
         </div>}

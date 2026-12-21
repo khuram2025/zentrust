@@ -178,11 +178,11 @@ function Detail({id, canEdit, canRule,canKeys}: Permissions & {id: string}) {
       {(tab==="overview"||tab==="access")&&<section className="sec-box">
       <div className="network-heading"><h2>Network access</h2>
         <a href={"/firewall?src=network:"+id+"&dst=network:"+id}>View firewall matrix</a>{" · "}
-        {canRule && <><a href={"/device-health?network="+id}>Network health policies</a>{" · "}<a href={"/access-rules?network=" + id}>Create policy</a></>}
+        {canRule && <><a href={"/health-checks?network="+id}>Network health policies</a>{" · "}<a href={"/firewall-rules?network=" + id}>Create policy</a></>}
       </div>
       <p>Choose mesh peers, a routed subnet or an internet exit in the policy editor. Review gateway availability in the <a href={"/settings?tab=routing&network="+id}>network routing table</a>.</p>
       {related?.length ? <div className="sec-scroll"><table><thead><tr><th>Rule</th><th>From</th><th>To</th><th>Ports</th><th>Health checks</th></tr></thead>
-        <tbody>{related.map(r => <tr key={r.id}><td>{canRule?<a href={"/access-rules?edit="+r.id}>{r.name}</a>:r.name} · {r.enabled ? r.action : "Disabled"}</td><td>{r.src.map(describe).join(", ")}</td><td>{r.dst.map(describe).join(", ")}</td><td>{r.ports.join(", ")}</td><td>{r.require_posture?.join(", ") || "—"}</td></tr>)}</tbody>
+        <tbody>{related.map(r => <tr key={r.id}><td>{canRule?<a href={"/firewall-rules?edit="+r.id}>{r.name}</a>:r.name} · {r.enabled ? r.action : "Disabled"}</td><td>{r.src.map(describe).join(", ")}</td><td>{r.dst.map(describe).join(", ")}</td><td>{r.ports.join(", ")}</td><td>{r.require_posture?.join(", ") || "—"}</td></tr>)}</tbody>
       </table></div> : <p className="muted">No rules reference this network directly.</p>}
       </section>}
       </div>

@@ -62,12 +62,12 @@ function RecoveryPanel({node:n,checks,canEdit,reload,time}:{node:Node;checks:Pos
    {n.quarantine&&<div className="sec-preview sec-caution">{n.quarantine}</div>}
    <div className="ops-note" role="status">{pending?"Waiting for the agent to report.":request&&completed?.[0]===request?"Recheck complete · "+when(completed[1]):request?"No matching response yet. Refresh the result or retry after 90 seconds.":completed?"Last recheck · "+when(completed[1]):"Last agent report · "+when(n.reported)}</div>
    <div className="sec-scroll"><table><thead><tr><th>Check</th><th>Result</th><th>Evidence</th><th>Next action</th></tr></thead>
-   <tbody>{n.health.map(c=><tr key={c.name}><td><a href={"/device-health?q="+encodeURIComponent(c.name)}>{c.name}</a><div className="small muted">{c.required?"Required":"Reporting"} · {c.source}</div></td>
+   <tbody>{n.health.map(c=><tr key={c.name}><td><a href={"/health-checks?q="+encodeURIComponent(c.name)}>{c.name}</a><div className="small muted">{c.required?"Required":"Reporting"} · {c.source}</div></td>
     <td><State value={c.ok==null?"Waiting":c.ok?"Passed":"Failed"}/></td>
     <td>{c.detail||"No fresh evidence"}</td><td>{c.ok?"None":advice(checks.find(h=>h.name===c.name))}</td></tr>)}</tbody></table></div>
     {!available&&<div className="ops-note">Immediate checks need an online 0.0.29+ agent with applicable checks.</div>}
   </section>
-  <section className="sec-box"><div className="sec-line"><h2>Automatic recovery</h2><a href={"/audit-trail?q="+n.id}>Review activity →</a></div>
+  <section className="sec-box"><div className="sec-line"><h2>Automatic recovery</h2><a href={"/activity?q="+n.id}>Review activity →</a></div>
    <div className="ops-note">Agents on 0.0.29+ retry failed checks after at most 60 seconds, plus evaluation time. A fresh pass restores eligible grants once all requirements are met. Administrative quarantine stays in force until an administrator releases it.</div>
    <div className="row wrap"><a href={"/topology?device="+n.id}>Check mesh paths</a><a href={"/devices?device="+n.id+"&tab=settings"}>Device settings</a></div>
   </section>

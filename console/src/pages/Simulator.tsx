@@ -51,7 +51,7 @@ export default function Simulator({canEdit}:{canEdit:boolean}){
    (checks.data||[]).filter(c=>!c.required).map(c=>[c.name,c.name]);
  const item=choices.find(c=>c[0]===value)?.[0]||choices[0]?.[0]||"";
  const scenario={kind,[kind==="quarantine"?"device":kind==="toggle"?"id":"name"]:item};
- return <Page title="Policy simulator" actions={canEdit&&<a className="button" href="/access-rules">Preview a rule draft →</a>}>
+ return <Page title="Policy simulator" actions={canEdit&&<a className="button" href="/firewall-rules">Preview a rule draft →</a>}>
   <Err msg={security.error||checks.error||rules.error}/>
   <div className="sec"><div className="sec-box">
    <div className="sec-line"><h2>What would change?</h2><div className="sec-segment">

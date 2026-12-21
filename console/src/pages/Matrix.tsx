@@ -43,7 +43,7 @@ export default function Matrix({canEdit}:{canEdit:boolean}){
    <div className="sec-line"><div className="sec-segment">
      {["Networks","Devices"].map((title,i)=><button className="ghost" key={title} aria-pressed={deviceMode===!!i}
        onClick={()=>change({mode:i?"devices":"",src:"",dst:"",q:"",offset:"",col:""})}>{title}</button>)}
-    </div><a href="/access-rules">Manage access rules →</a></div>
+    </div><a href="/firewall-rules">Manage access rules →</a></div>
    <section className="sec-box">
     <div className="sec-line"><h2>Source ↓ &nbsp; Destination →</h2><span className="small muted">Effective permissions · Approved devices</span></div>
     {zones.length>windowSize&&<div className="row wrap">{["offset","col"].map((key,i)=><label key={key}>{i?"Columns":"Rows"}
@@ -66,7 +66,7 @@ export default function Matrix({canEdit}:{canEdit:boolean}){
    </section>
    {src&&dst&&pair&&<section className="sec-box">
      <div className="sec-line"><h2>{src.name} → {dst.name}</h2>
-      {canEdit&&src.key!=="ungrouped"&&dst.key!=="ungrouped"&&<a className="button" href={"/access-rules?"+new URLSearchParams({from:src.key,to:dst.key})}>Create rule</a>}
+      {canEdit&&src.key!=="ungrouped"&&dst.key!=="ungrouped"&&<a className="button" href={"/firewall-rules?"+new URLSearchParams({from:src.key,to:dst.key})}>Create rule</a>}
      </div>
      <div className="sec-scroll"><table><thead><tr><th>Source</th><th>Destination</th><th>Effective access</th><th>Health conditions</th></tr></thead>
       <tbody>{pair.pairs.map(({from,to,grants})=><tr key={from.id+to.id}><td><DeviceName node={from}/></td><td><DeviceName node={to}/></td>
@@ -74,7 +74,7 @@ export default function Matrix({canEdit}:{canEdit:boolean}){
         <span className="sec-state red">Blocked</span>}</td>
        <td>{[from,to].filter(n=>n.quarantine).map(n=><div key={n.id}>{n.name} · {n.quarantine}</div>)}
        {!from.quarantine&&!to.quarantine&&(from.health.filter(h=>!h.ok).map(h=>h.name).join(", ")||(grants.length?"No failing source checks":"No applicable grant"))}
-       <div><a href={"/audit-trail?category=access&q="+from.id}>Access history</a></div></td>
+       <div><a href={"/activity?category=access&q="+from.id}>Access history</a></div></td>
       </tr>)}</tbody></table></div>
    </section>}
    <div className="sec-line"><h2>{pair?"Related access rules":"All access rules"} · {rows.length}</h2>

@@ -439,7 +439,7 @@ export function RoutingTable({ objects, rules, canEdit }: { objects: Objects; ru
                 <td>
                   Direct or relay<small>Agent selects the path</small>
                 </td>
-                <td>{canEdit && <a href={"/access-rules?tab=routing&to=device:" + d.id}>Create policy</a>}</td>
+                <td>{canEdit && <a href={"/firewall-rules?tab=routing&to=device:" + d.id}>Create policy</a>}</td>
               </tr>
             ))}
             {result.map(({ d, cidr, state }) => (
@@ -475,7 +475,7 @@ export function RoutingTable({ objects, rules, canEdit }: { objects: Objects; ru
                 </td>
                 <td>
                   {canEdit && (
-                    <a href={"/access-rules?tab=routing&route=" + encodeURIComponent(cidr)}>Create policy</a>
+                    <a href={"/firewall-rules?tab=routing&route=" + encodeURIComponent(cidr)}>Create policy</a>
                   )}
                 </td>
               </tr>
