@@ -87,18 +87,47 @@ function initials(name: string): string {
 
 export default function App() {
   const [me, setMe] = useState<Me | null | undefined>(undefined);
+  // failed session checks in a row that were not a 401; the session stays as it was
+  const [failures, setFailures] = useState(0);
 
   const refresh = () =>
     api
       .get<Me>("/me")
-      .then(setMe)
-      .catch((e) => (e instanceof ApiError && e.status === 401 ? setMe(null) : setMe(null)));
+      .then((m) => {
+        setMe(m);
+        setFailures(0);
+      })
+      .catch((e) => {
+        // Only the controller saying "not signed in" ends the session. A restart,
+        // a proxy error or a dropped connection is retried instead.
+        if (e instanceof ApiError && e.status === 401) {
+          setMe(null);
+          setFailures(0);
+        } else setFailures((n) => n + 1);
+      });
 
   useEffect(() => {
     refresh();
   }, []);
 
-  if (me === undefined) return <div className="center">Loading…</div>;
+  useEffect(() => {
+    if (!failures) return;
+    const timer = window.setTimeout(refresh, Math.min(30, 3 * failures) * 1000);
+    return () => window.clearTimeout(timer);
+  }, [failures]);
+
+  if (me === undefined)
+    return (
+      <div className="center">
+        {failures ? (
+          <div className="banner warn" role="status">
+            Controller unreachable, retrying… <button className="ghost" onClick={refresh}>Retry now</button>
+          </div>
+        ) : (
+          "Loading…"
+        )}
+      </div>
+    );
   if (me === null) return <Login onSignedIn={setMe} />;
   // a second factor is needed when the console requires one, and always for
   // a user who has an authenticator
