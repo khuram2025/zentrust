@@ -168,6 +168,8 @@ table.compact th, table.compact td { padding: 5px 10px 5px 8px; }
 table.compact td.mono { word-break: break-word; }
 .row-actions { text-align: right; white-space: nowrap; }
 .row-actions button { margin-left: 6px; height: 28px; padding: 0 10px; }
+.row-menu { display: inline-flex; flex-direction: column; align-items: flex-end; vertical-align: top; }
+.row-menu-list { display: flex; flex-direction: column; gap: 4px; margin-top: 4px; }
 td input, td select { height: 28px; }
 td.reason { max-width: 320px; white-space: pre-wrap; }
 

@@ -1,5 +1,5 @@
 import { status, type Client } from "./Updates";
-import { useState, useEffect } from "react";
+import { ReactNode, useState, useEffect, useRef } from "react";
 import { api, Device, when } from "../api";
 import { act, Badge, confirmAction, Err, FilterGroup, Page, Search, useLoad } from "../ui";
 
@@ -21,6 +21,31 @@ const HEALTH: [string, string, (d: Device) => boolean][] = [
   ["failing", "Failing a check", failing],
   ["routes", "Routes waiting", (d) => d.advertised_routes.some((r) => !d.approved_routes.includes(r))],
 ];
+
+/** Rarely needed, consequential row actions, kept apart from everyday ones until asked for. */
+function RowMenu({ label, children }: { label: string; children: ReactNode }) {
+  const [open, setOpen] = useState(false);
+  const box = useRef<HTMLDivElement>(null);
+  useEffect(() => {
+    if (!open) return;
+    const away = (e: Event) => { if (!box.current?.contains(e.target as Node)) setOpen(false); };
+    const key = (e: KeyboardEvent) => { if (e.key === "Escape") setOpen(false); };
+    document.addEventListener("mousedown", away);
+    document.addEventListener("focusin", away);
+    document.addEventListener("keydown", key);
+    return () => {
+      document.removeEventListener("mousedown", away);
+      document.removeEventListener("focusin", away);
+      document.removeEventListener("keydown", key);
+    };
+  }, [open]);
+  return (
+    <div className="row-menu" ref={box}>
+      <button type="button" className="ghost" aria-label={label} title={label} aria-expanded={open} onClick={() => setOpen(!open)}>⋯</button>
+      {open && <div className="row-menu-list" onClick={() => setOpen(false)}>{children}</div>}
+    </div>
+  );
+}
 
 type Installer = { version: string; size: number; sha256: string; lab_only: boolean };
 
@@ -127,7 +152,7 @@ export default function Devices({ canEdit, canTag, canRule, canUpdate }: { canUp
             const last=client?.connection?.last;
             const label=updateStatus(d,client);
             return (
-            <tr key={d.id} className={open === d.id ? "on" : ""}>
+            <tr key={d.id}>
               <td>
 
                 <a href={"/devices?device=" + d.id}>{d.name}</a>
@@ -151,13 +176,14 @@ export default function Devices({ canEdit, canTag, canRule, canUpdate }: { canUp
                     title={!d.online?"Connect the device first":!client.connection?.enabled?"Install Windows Connect 0.0.46 or later":last && Date.now()/1000-last.at<60?"Wait a minute before checking again":"Update from Zentryc"}
                     onClick={()=>request(client)}>{sending===d.id?"Sending…":"Update"}</button>}
                 {canEdit && d.state === "pending" && <button onClick={() => run(() => api.post(`/devices/${d.id}/approve`))}>Approve</button>}
-                {canEdit && d.state !== "revoked" && (
-                  <button className="danger" onClick={() => confirmAction({ title: `Revoke ${d.name}?`, body: "The device loses all access at once.", action: "Revoke", danger: true })
-                    .then(async (ok) => ok && run(() => api.post(`/devices/${d.id}/revoke`)))}>Revoke</button>
-                )}
-                {canEdit && d.state === "revoked" && (
-                  <button className="ghost" onClick={() => run(() => api.del(`/devices/${d.id}`))}>Remove</button>
-                )}
+                {canEdit && <RowMenu label={"More actions for " + d.name}>
+                  {d.state !== "revoked" ? (
+                    <button className="danger" onClick={() => confirmAction({ title: `Revoke ${d.name}?`, body: "The device loses all access at once.", action: "Revoke", danger: true })
+                      .then(async (ok) => ok && run(() => api.post(`/devices/${d.id}/revoke`)))}>Revoke</button>
+                  ) : (
+                    <button className="ghost" onClick={() => run(() => api.del(`/devices/${d.id}`))}>Remove</button>
+                  )}
+                </RowMenu>}
               </td>
             </tr>
           );})}
