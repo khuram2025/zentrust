@@ -24,7 +24,8 @@
 //! last (`hub::recompute` stores it here), and then:
 //!
 //! - adds the record's count to that rule's hit counter (`rule_hits`; the
-//!   default deny counts under the nil id), and
+//!   default deny counts under the nil id, also when an allow rule named
+//!   the connection but a condition such as health failed), and
 //! - writes a `flow_log` row when that rule has logging on, or, with
 //!   `log_default_denies`, when nothing allowed the connection.
 //!
@@ -433,11 +434,19 @@ pub async fn ingest(
         };
         let Some(src) = src else { continue };
         let ex = c.explain(src, r.dst, proto, r.port, Some(r.allowed), gateway);
-        let rule = ex.decision.rule();
+        // only an allow, deny or isolate rule decides; a rule whose
+        // condition failed (or that no gateway serves) did not, so nothing
+        // allowed the connection: it counts as the default deny
+        let rule = match ex.decision {
+            Decision::Allow { rule } | Decision::Deny { rule } | Decision::Isolate { rule } => {
+                Some(rule)
+            }
+            _ => None,
+        };
         *hits.entry(rule.unwrap_or(Uuid::nil())).or_default() += i64::from(r.count);
         let deciding = rule.and_then(|id| c.rules.iter().find(|x| x.id == id));
         let log = match deciding {
-            Some(x) => x.log && !matches!(ex.decision, Decision::Condition { .. }),
+            Some(x) => x.log,
             None => !r.allowed && cfg.log_default_denies,
         };
         if !log {
