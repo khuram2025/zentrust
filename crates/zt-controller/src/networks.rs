@@ -334,6 +334,7 @@ async fn remove(
             "Remove the network health checks first.",
         ));
     }
+    crate::fabric::ensure_unbound(&mut tx, &id).await?;
     if sqlx::query("DELETE FROM mesh_networks WHERE id=$1")
         .bind(&id)
         .execute(&mut *tx)

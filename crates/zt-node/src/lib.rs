@@ -28,6 +28,7 @@ pub mod path;
 pub mod portmap;
 pub mod posture;
 pub mod report;
+pub mod routed;
 pub mod tray;
 pub mod updater;
 pub mod winlock;

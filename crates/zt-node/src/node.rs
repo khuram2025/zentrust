@@ -298,6 +298,8 @@ fn unix_now() -> u64 {
 
 struct Runtime {
     cfg: NodeConfig,
+    routed: crate::routed::Routes,
+    returns: HashMap<Ipv4Addr, Ipv4Addr>,
     sock: Arc<UdpSocket>,
     wg_secret: StaticSecret,
     wg_public: Key32,
@@ -351,6 +353,11 @@ struct Runtime {
 
 /// Starts a node and returns its handle.
 pub async fn spawn(cfg: NodeConfig) -> Result<NodeHandle> {
+    spawn_gateway(cfg, Default::default()).await
+}
+
+/// Start the managed gateway with its locally validated subnet scopes.
+pub async fn spawn_gateway(cfg: NodeConfig, routed: crate::routed::Routes) -> Result<NodeHandle> {
     let sock = UdpSocket::bind(cfg.listen)
         .await
         .with_context(|| format!("binding UDP {}", cfg.listen))?;
@@ -406,6 +413,8 @@ pub async fn spawn(cfg: NodeConfig) -> Result<NodeHandle> {
         rate_limiter: Arc::new(RateLimiter::new(&PublicKey::from(wg_public.0), 100)),
         index_table: IndexTable::from_os_rng(),
         cfg,
+        routed,
+        returns: HashMap::new(),
         sock,
         wg_secret,
         wg_public,
@@ -1019,7 +1028,15 @@ impl Runtime {
                 {
                     match self.filter.inbound(&key, ip, now) {
                         Ok(()) => {
-                            let _ = self.to_os.send(ip.to_vec()).await;
+                            let mut packet = ip.to_vec();
+                            if !self
+                                .routed
+                                .route_from_peer(&peer.info, &self.returns, &mut packet)
+                            {
+                                self.filtered += 1;
+                                return;
+                            }
+                            let _ = self.to_os.send(packet).await;
                         }
                         Err(why) => {
                             self.filtered += 1;
@@ -1038,7 +1055,11 @@ impl Runtime {
         }
     }
 
-    async fn on_os_packet(&mut self, pkt: Vec<u8>) {
+    async fn on_os_packet(&mut self, mut pkt: Vec<u8>) {
+        if !self.routed.to_peer(&self.returns, &mut pkt) {
+            self.filtered += 1;
+            return;
+        }
         let Some(dst) = ipv4_dst(&pkt) else {
             return; // no IPv6 in the overlay yet
         };
@@ -1082,6 +1103,7 @@ impl Runtime {
 
     fn clear_peers(&mut self) {
         self.connect_session = None;
+        self.returns.clear();
         self.peers.clear();
         self.by_id.clear();
         self.routes.clear();
@@ -1206,6 +1228,7 @@ impl Runtime {
                     .map(|g| (g.net, g.ports.clone()))
                     .collect()
             };
+        self.returns.clear();
         let mut extra_routes: Vec<Ipv4Net> = Vec::new();
         for info in &map.peers {
             if info.wg_key == self.wg_public {
@@ -1265,6 +1288,7 @@ impl Runtime {
                     inbound: live(&info.inbound),
                 },
             );
+            self.routed.register(info, &mut self.returns);
             self.by_id.insert(info.id, info.wg_key);
             self.peers.insert(info.wg_key, peer);
         }

@@ -59,7 +59,15 @@ async fn join_full(
     exit_node: Option<&str>,
 ) -> TestNode {
     join_opts(
-        ctl, name, key, relay_only, routes, updater, exit_node, false,
+        ctl,
+        name,
+        key,
+        relay_only,
+        routes,
+        updater,
+        exit_node,
+        false,
+        Default::default(),
     )
     .await
 }
@@ -74,6 +82,7 @@ async fn join_opts(
     updater: Option<zt_node::updater::UpdaterConfig>,
     exit_node: Option<&str>,
     edge_udp_blocked: bool,
+    plan: zt_node::routed::Routes,
 ) -> TestNode {
     let keys = DeviceKeys::generate();
     let url = format!("https://localhost:{}", ctl.device_addr.port());
@@ -88,20 +97,23 @@ async fn join_opts(
     )
     .await
     .expect("enrolment");
-    let h = node::spawn(NodeConfig {
-        name: name.into(),
-        listen: "127.0.0.1:0".parse().unwrap(),
-        wg_secret: keys.wg_secret,
-        disco_secret: keys.disco_secret,
-        advertise_local: true,
-        relay_only,
-        edge_udp_blocked,
-        status_file: None,
-        lock_file: None,
-        exit_node: exit_node.map(str::to_string),
-        port_mapping: zt_node::portmap::PortMapping::Off,
-        lockdown: Vec::new(),
-    })
+    let h = node::spawn_gateway(
+        NodeConfig {
+            name: name.into(),
+            listen: "127.0.0.1:0".parse().unwrap(),
+            wg_secret: keys.wg_secret,
+            disco_secret: keys.disco_secret,
+            advertise_local: true,
+            relay_only,
+            edge_udp_blocked,
+            status_file: None,
+            lock_file: None,
+            exit_node: exit_node.map(str::to_string),
+            port_mapping: zt_node::portmap::PortMapping::Off,
+            lockdown: Vec::new(),
+        },
+        plan,
+    )
     .await
     .unwrap();
     tokio::spawn(control::relay_stream(
@@ -360,7 +372,18 @@ async fn relay_over_tls_when_udp_is_blocked() {
     let k = testing::setup_key(&ctl.app, &["lab"], true).await;
     testing::add_rule(&ctl.app, &["tag:lab"], &["tag:lab"], &["any"]).await;
     let mut a = join(&ctl, "a", &k, true).await;
-    let mut b = join_opts(&ctl, "b", &k, true, vec![], None, None, true).await;
+    let mut b = join_opts(
+        &ctl,
+        "b",
+        &k,
+        true,
+        vec![],
+        None,
+        None,
+        true,
+        Default::default(),
+    )
+    .await;
     let t0 = std::time::Instant::now();
     let mut st = b.h.status.clone();
     timeout(Duration::from_secs(60), async {
@@ -502,6 +525,7 @@ async fn expired_map_fails_closed() {
         name: "p".into(),
         wg_key: zt_wire::Key32([9; 32]),
         disco_key: zt_wire::Key32([8; 32]),
+        network_sources: Default::default(),
         overlay_ip: "100.64.0.2".parse().unwrap(),
         allowed_ips: vec!["100.64.0.2/32".parse().unwrap()],
         outbound: vec![],
@@ -867,6 +891,15 @@ async fn verified_membership_is_scoped_and_withdraws_the_adapter() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn gateway_reaches_networks_behind_it() {
+    gateway_round_trip(false).await;
+}
+
+#[tokio::test]
+async fn routed_gateway_uses_approved_member_address() {
+    gateway_round_trip(true).await;
+}
+
+async fn gateway_round_trip(routed: bool) {
     logs();
     let Some(db) = testing::fresh_database().await else {
         return;
@@ -889,7 +922,22 @@ async fn gateway_reaches_networks_behind_it() {
     .await;
     let lan: zt_policy::Ipv4Net = "10.9.0.0/24".parse().unwrap();
     let mut a = join(&ctl, "a", &ck, false).await;
-    let mut gw = join_with(&ctl, "gw", &gk, false, vec![lan]).await;
+    let plan = if routed {
+        sql(
+            &ctl,
+            &format!("UPDATE mesh_networks SET pool='10.201.0.0/24' WHERE id='{id}'"),
+        )
+        .await;
+        zt_node::routed::Routes::parse(
+            r#"{"10.9.0.0/24":["f0123456789abcde","10.201.0.0/24"]}"#,
+            &[lan],
+            "100.64.0.0/10".parse().unwrap(),
+        )
+        .unwrap()
+    } else {
+        Default::default()
+    };
+    let mut gw = join_opts(&ctl, "gw", &gk, false, vec![lan], None, None, false, plan).await;
     let host: Ipv4Addr = "10.9.0.5".parse().unwrap();
     wait_status(&gw.h, "gw up", |s| s.state == MeshState::Up).await;
     sleep(Duration::from_secs(1)).await;
@@ -904,6 +952,14 @@ async fn gateway_reaches_networks_behind_it() {
             .unwrap()
     );
     let gw_id = gw.enr.device_id;
+    if routed {
+        sql(&ctl,&format!("INSERT INTO settings(key,value) VALUES ('appliance_routes',jsonb_build_object('{gw_id}',jsonb_build_object('10.9.0.0/24','{id}'::text)))")).await;
+        sql(
+            &ctl,
+            &format!("UPDATE mesh_members SET address='10.201.0.8' WHERE network_id='{id}'"),
+        )
+        .await;
+    }
     sql(
         &ctl,
         &format!("UPDATE devices SET approved_routes = '{{10.9.0.0/24}}' WHERE id = '{gw_id}'"),
@@ -939,6 +995,36 @@ async fn gateway_reaches_networks_behind_it() {
         "a routes the LAN into the mesh"
     );
     // a reaches a host behind the gateway, and the host's reply comes back
+    if routed {
+        let member: Ipv4Addr = "10.201.0.8".parse().unwrap();
+        eventually("member IP on LAN",async || {
+            a.h.from_os.send(ping(a.ip(),host,b"probe")).await.unwrap();
+            matches!(timeout(Duration::from_secs(1),gw.h.to_os.recv()).await, Ok(Some(p)) if p[12..16]==member.octets() && p[16..20]==host.octets())
+        }).await;
+        gw.h.from_os
+            .send(ping(host, member, b"probe"))
+            .await
+            .unwrap();
+        let p = timeout(Duration::from_secs(2), a.h.to_os.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(p[12..16], host.octets());
+        assert_eq!(p[16..20], a.ip().octets());
+        sql(
+            &ctl,
+            &format!("DELETE FROM mesh_members WHERE network_id='{id}'"),
+        )
+        .await;
+        wait_status(&a.h, "membership removed", |s| !s.networks.contains_key(id)).await;
+        a.h.from_os
+            .send(ping(a.ip(), host, b"probe"))
+            .await
+            .unwrap();
+        not_delivered(&mut gw).await;
+        ctl.abort();
+        return;
+    }
     eventually("ping through the gateway", async || {
         reaches(&a, &mut gw, host).await
     })

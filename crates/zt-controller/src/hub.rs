@@ -436,6 +436,20 @@ pub async fn recompute(app: &App) -> anyhow::Result<Option<i64>> {
                 wg_key: p.wg(),
                 disco_key: p.disco(),
                 overlay_ip: p.ip(),
+                network_sources: snap
+                    .appliance_routes
+                    .get(id)
+                    .into_iter()
+                    .flat_map(|routes| routes.iter())
+                    .filter_map(|(prefix, scope)| {
+                        let net = prefix.parse::<Ipv4Net>().ok()?;
+                        if scope.is_empty() || !acc.inbound.iter().any(|g| g.net.overlaps(&net)) {
+                            return None;
+                        }
+                        let (addr, pool) = snap.adapters.get(pid)?.get(scope)?;
+                        pool.contains(*addr).then(|| (scope.clone(), *addr))
+                    })
+                    .collect(),
                 allowed_ips,
                 outbound: acc.outbound.clone(),
                 inbound: acc.inbound.clone(),

@@ -6,16 +6,16 @@ import { Err, isPending } from "../ui";
 import "./Gateway.css";
 
 export type Port = { name:string; mac:string; address:string; mode?:"dhcp"|"static"; enabled?:boolean };
-export type Route = { interface:string; prefix:string; via:string; network?:string };
+export type Route = { interface:string; prefix:string; via:string; network?:string; mode?:"nat"|"routed" };
 export type Config = { ports:Port[]; routes:Route[]; drafts?:Route[] };
 export type Link = { name:string; mac:string; addresses:string[]; up:boolean; enabled:boolean; mtu:number; role:string; mode:"dhcp"|"static"|"none"; primary:boolean; gateway:string };
 export type Snapshot = {
-  config:Config; revision:string; time:number; interfaces:Link[];
+  overlay?:string; config:Config; revision:string; time:number; interfaces:Link[];
   table:(Route & {scope:string; source:string; metric:number})[];
   truncated:boolean; device?:string; standalone:boolean; state:string;
 };
 export type Maintenance = {state:string; message?:string; gateway?:Snapshot; managed?:{trial?:{until:number};static?:{dns:string}};directory?:{address:string}};
-export type Network = {id:string;name:string};
+export type Network = {id:string;name:string;pool?:string};
 const endpoint="/v1/appliance/maintenance";
 const params=new URLSearchParams(location.search);
 const routeUrl="/settings?tab=routing";
@@ -130,12 +130,12 @@ export default function Gateway({routes}:{routes:boolean}){
   }
   function open(mode:Edit["mode"],original?:Route,nic=candidates[0],draftIndex?:number){
     if(!g)return;
-    const initial=original||{interface:nic.name,prefix:connected(nic),via:"",network:selected||undefined};
+    const initial=original||{interface:nic.name,prefix:connected(nic),via:"",mode:"routed" as const,network:selected||undefined};
     edit({mode,original,initial,revision:g.revision,draftIndex});notify("");request(null);
   }
   const preferred=candidates.find(n=>n.name===requested);
   const editor=editing||(preferred&&g&&!reason?{mode:"create" as const,revision:g.revision,initial:{
-    interface:preferred.name,prefix:connected(preferred),via:"",network:selected||undefined
+    interface:preferred.name,prefix:connected(preferred),via:"",mode:"routed" as const,network:selected||undefined
   }}:undefined);
   function close(){edit(undefined);request(null);notify("")}
   async function submit(config:Config,summary:string,id?:string,draftOnly=false){
@@ -179,7 +179,7 @@ export default function Gateway({routes}:{routes:boolean}){
         withdraw={prefix=>approve(prefix,false)} submit={submit}/>}
       {cfg.drafts?.map((d,i)=>selected&&d.network!==selected?null:
         <article className="gw-row gw-draft" key={"draft:"+i}>
-          <div><strong>{d.prefix}</strong><p>{d.interface} · {d.via?"Via "+d.via:"No next hop set"}</p></div>
+          <div><strong>{d.prefix}</strong><p>{d.mode==="nat"?"NAT":"Routed"} · {d.interface} · {d.via?"Via "+d.via:"No next hop set"}</p></div>
           <span className="gw-badge">{d.network?(networks.find(n=>n.id===d.network)?.name||"Missing network")+" only":"All networks"}</span>
           <b>Draft · Not published</b>
           <footer><button className="ghost" disabled={locked} onClick={()=>open("edit",d,undefined,i)}>Edit draft</button>
@@ -195,7 +195,7 @@ export default function Gateway({routes}:{routes:boolean}){
         const inherited=!!selected&&!r.network;
         const target=r.network||selected;
         return <article className="gw-row" key={r.prefix}>
-          <div><strong>{r.prefix}</strong><p>{r.interface} · {r.via?"Via "+r.via:"Directly connected"}</p></div>
+          <div><strong>{r.prefix}</strong><p>{r.mode==="routed"?"Routed":"NAT"} · {r.interface} · {r.via?"Via "+r.via:"Directly connected"}</p></div>
           <span className={"gw-badge"+(r.network?" private":"")}>{r.network?(owner?.name||"Missing network")+" only":inherited?"Inherited · Appliance":"All networks"}</span>
           <div><b>{paused?"Paused · port disabled":!live?"Waiting for gateway":approved?"Approved":"Pending approval"}</b>
           <p>{grants.map(q=><a key={q.id} href={"/access-rules?edit="+q.id}>{q.name} · {q.status} </a>)}{!grants.length&&"No exact grants"}</p></div>

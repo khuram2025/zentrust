@@ -36,6 +36,23 @@ pub(crate) async fn lock(tx: &mut Tx<'_>, id: &str) -> ApiResult<String> {
         .ok_or_else(ApiError::not_found)
 }
 
+/// A running appliance binds its return routes to these network pools.
+pub(crate) async fn ensure_unbound(tx: &mut Tx<'_>, id: &str) -> ApiResult<()> {
+    let bound: bool = sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM settings s, jsonb_each(s.value) AS gw,
+        jsonb_each_text(gw.value) AS route WHERE s.key='appliance_routes' AND route.value=$1)",
+    )
+    .bind(id)
+    .fetch_one(&mut **tx)
+    .await?;
+    if bound {
+        return Err(ApiError::conflict(
+            "Remove the network's appliance routes first.",
+        ));
+    }
+    Ok(())
+}
+
 fn validate_pool(pool: &str, overlay: Ipv4Net) -> ApiResult<Ipv4Net> {
     let net = pool
         .parse::<Ipv4Net>()
@@ -163,6 +180,7 @@ pub(crate) async fn configure(
         check_pool(&mut tx, &id, pool, app.cfg.overlay_net).await?;
     }
     if old != pool {
+        ensure_unbound(&mut tx, &id).await?;
         sqlx::query("UPDATE mesh_members SET address=NULL WHERE network_id=$1")
             .bind(&id)
             .execute(&mut *tx)

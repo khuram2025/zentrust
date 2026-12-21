@@ -440,7 +440,20 @@ async fn run_up(args: &Args, o: UpOpts, stop: impl std::future::Future<Output = 
         // the LAN lockdown is reported once it is in place, below
         lockdown: lockdown::in_force(false, kill_switch),
     };
-    let mut handle = node::spawn(cfg).await?;
+    let managed = std::env::var_os("ZT_APPLIANCE_ROUTED").is_some();
+    let plan = match std::env::var("ZT_APPLIANCE_ROUTED") {
+        Ok(json) => zt_node::routed::Routes::parse(&json, &advertise_routes, overlay_net)?,
+        Err(std::env::VarError::NotPresent) => Default::default(),
+        Err(e) => return Err(e.into()),
+    };
+    let gateway = !advertise_routes.is_empty();
+    if gateway {
+        anyhow::ensure!(
+            os::enable_gateway(tun_name, overlay_net, &advertise_routes, &plan) || !managed,
+            "could not configure gateway forwarding or return routes"
+        );
+    }
+    let mut handle = node::spawn_gateway(cfg, plan).await?;
     let udp_port = handle.status.borrow().local_addr.map_or(port, |a| a.port());
     if lan_lockdown {
         if !lockdown::lan_on(tun_name, udp_port) {
@@ -491,10 +504,6 @@ async fn run_up(args: &Args, o: UpOpts, stop: impl std::future::Future<Output = 
             "could not set up routing through the exit gateway \
              (Linux and Windows only, needs CAP_NET_ADMIN or an administrator); not starting"
         );
-    }
-    let gateway = !advertise_routes.is_empty();
-    if gateway {
-        os::enable_gateway(tun_name, overlay_net, &advertise_routes);
     }
     // keep operating system routes and split DNS in step with the map
     let mut routes_rx = handle.routes.clone();

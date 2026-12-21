@@ -306,6 +306,9 @@ pub struct MapPeer {
     pub disco_key: Key32,
     /// Peer overlay address.
     pub overlay_ip: Ipv4Addr,
+    /// Approved network addresses for this appliance gateway. These never grant access.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub network_sources: std::collections::BTreeMap<String, Ipv4Addr>,
     /// Source addresses the peer may use inside the tunnel.
     pub allowed_ips: Vec<Ipv4Net>,
     /// What this device may open towards the peer.
@@ -782,6 +785,7 @@ mod tests {
                 name: "db".into(),
                 wg_key: Key32([2; 32]),
                 disco_key: Key32([3; 32]),
+                network_sources: Default::default(),
                 overlay_ip: "100.64.0.2".parse().unwrap(),
                 allowed_ips: vec!["100.64.0.2/32".parse().unwrap()],
                 outbound: vec![Access {

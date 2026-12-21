@@ -50,7 +50,55 @@ def sql(query):
 
 
 def config():
-    return json.loads(op.read(CONFIG, json.dumps(EMPTY)))
+    cfg = json.loads(op.read(CONFIG, json.dumps(EMPTY)))
+    # Published before source selection existed. Keep forwarding on upgrade.
+    for row in cfg["routes"]:
+        row.setdefault("mode", "nat")
+    return cfg
+
+
+def normalize_modes(cfg, old):
+    if isinstance(cfg, dict) and isinstance(cfg.get("routes"), list):
+        for row in cfg["routes"]:
+            if isinstance(row, dict) and "mode" not in row:
+                previous = next((r for r in old["routes"] if r["prefix"] == row.get("prefix")), None)
+                row["mode"] = previous.get("mode", "nat") if previous else "routed"
+
+
+def route_fields(row):
+    fields = {"interface", "prefix", "via"}
+    return (isinstance(row, dict) and fields <= set(row) <= fields | {"network", "mode"}
+            and all(type(v) is str for v in row.values())
+            and row.get("mode", "routed") in ("routed", "nat"))
+
+
+def routed_plan(cfg):
+    rows = [r for r in active_routes(cfg) if r.get("mode", "routed") == "routed"]
+    pools = {}
+    if any(r.get("network") for r in rows):
+        pools = dict(line.split("|", 1) for line in sql(
+            "SELECT id,pool FROM mesh_networks WHERE pool<>''").splitlines())
+    plan = {}
+    for r in rows:
+        network = r.get("network")
+        if not network:
+            plan[r["prefix"]] = None
+            continue
+        check(network in pools, "Configure a client IPv4 pool for routed mode or choose NAT.")
+        pool = NET(pools[network])
+        check(addr_ok(pool) and 16 <= pool.prefixlen <= 29, "Invalid client pool.")
+        plan[r["prefix"]] = [network, str(pool)]
+    return plan
+
+
+def forward_rules(cfg, plan, overlay):
+    lines = []
+    for r in active_routes(cfg):
+        scope = plan.get(r["prefix"])
+        source = NET(scope[1] if scope else overlay)
+        lines.append('iifname "zt0" oifname "%s" ip saddr %s ip daddr %s accept' %
+                     (r["interface"], source, r["prefix"]))
+    return "\n".join(lines)
 
 
 def revision(cfg):
@@ -78,9 +126,7 @@ def validate_drafts(rows):
     check(isinstance(rows, list) and len(rows) <= 8, "Save up to eight draft routes.")
     seen = set()
     for row in rows:
-        fields = {"interface", "prefix", "via"}
-        check(isinstance(row, dict) and set(row) in (fields, fields | {"network"}) and
-              all(type(v) is str for v in row.values()) and
+        check(route_fields(row) and
               re.fullmatch(r"(?:en|eth)[a-zA-Z0-9]{1,12}", row["interface"]) and
               ("network" not in row or re.fullmatch(r"[a-f0-9]{16}", row["network"])),
               "Invalid draft interface or network.")
@@ -127,9 +173,7 @@ def validate(cfg, inventory, protected, leases=None):
         ports[name] = a
     routes = []
     for row in cfg["routes"]:
-        check(isinstance(row, dict) and set(row) in ({"interface", "prefix", "via"},
-                                                       {"interface", "prefix", "via", "network"}) and
-              all(type(v) is str for v in row.values()), "Invalid route.")
+        check(route_fields(row), "Invalid route or source mode.")
         if "network" in row:
             check(re.fullmatch(r"[a-f0-9]{16}", row["network"]), "Choose a valid network.")
         a = ports.get(row["interface"])
@@ -217,7 +261,7 @@ def validate_local(cfg, starting=False):
                   for p in cfg["ports"] for n in inv if n["primary"]),
           "The primary management port cannot be disabled or reassigned.")
     protected = [NET(json.loads((op.STATE/"setup-plan.json").read_bytes())["overlay"])]
-    protected.extend(NET(a) for a in sql("SELECT pool FROM mesh_networks WHERE pool IS NOT NULL").splitlines())
+    protected.extend(NET(a) for a in sql("SELECT pool FROM mesh_networks WHERE pool<>'' ").splitlines())
     replacing = {p.get("name") for p in cfg.get("ports", []) if isinstance(p,dict)}
     protected.extend(NET(r["dst"], strict=False) for r in routes() if r.get("dst") not in (None,"default")
                      and r.get("dev") != HOST and r.get("dev") not in replacing)
@@ -228,6 +272,7 @@ def validate_local(cfg, starting=False):
     leases = {p["name"]:p["addresses"][0] for p in inv
               if p["role"] in ("Gateway","Available") and p["mode"]=="dhcp" and p["addresses"] and not starting}
     ports = validate(cfg, allowed, protected, leases)
+    routed_plan(cfg)
     if starting:
         op.atomic(LEASE_LIMITS,json.dumps([str(n) for n in protected]).encode())
     else:
@@ -257,7 +302,7 @@ def snapshot():
                               scope={None:"System",NS:"Gateway","zt-routing":"Transit"}[scope]))
     node = json.loads(op.read(STATE/"enrolment.json", "{}"))
     status = json.loads(op.read(STATE/"status.json", "{}"))
-    doc = dict(config=cfg, revision=revision(cfg), time=int(time.time()), interfaces=inventory(cfg),
+    doc = dict(overlay=json.loads(op.read(op.STATE/"setup-plan.json", "{}")).get("overlay"), config=cfg, revision=revision(cfg), time=int(time.time()), interfaces=inventory(cfg),
                table=table[:128], truncated=len(table)>128, device=node.get("device_id"),
                standalone=(op.ETC/"standalone").exists() and not (op.ETC/"ha-address").exists(),
                state="Off" if not any(map(enabled,cfg["ports"])) else "Stopped" if not active else "Ready" if not active_routes(cfg) else
@@ -283,6 +328,7 @@ def apply(req):
     old = config()
     check(req["release"] == revision(old), "Routing changed in another session. Refresh and review.")
     cfg = req["routing"]
+    normalize_modes(cfg, old)
     check(cfg != old, "No routing changes.")
     # Drafts never enter the forwarding table, DHCP handler or controller
     # allowlist. Updating only drafts must not restart an active tunnel.
@@ -381,8 +427,8 @@ def up():
     ns("ip","link","set",LINK,"up")
     ns("ip","route","add",controller+"/32","via",GATEWAY,"dev",LINK)
     # Only allow traffic between the authenticated tunnel and its configured LAN.
-    forward = "\n".join('iifname "zt0" oifname "%s" ip daddr %s accept' %
-                        (r["interface"],r["prefix"]) for r in active_routes(cfg))
+    overlay = json.loads((op.STATE/"setup-plan.json").read_bytes())["overlay"]
+    forward = forward_rules(cfg, routed_plan(cfg), overlay)
     ns("nft","-f","-",data=f"""table inet zt_gateway_guard {{
  chain input {{ type filter hook input priority -20; policy drop;
   iifname "lo" accept
@@ -434,6 +480,7 @@ def serve():
           "--relay-only","--port-mapping","off","--no-dns","--no-auto-update"]
     for row in active_routes(cfg):
         args.extend(["--advertise-route",row["prefix"]])
+    os.environ["ZT_APPLIANCE_ROUTED"] = json.dumps(routed_plan(cfg), separators=(",", ":"))
     os.execvp("ip",["ip","netns","exec",NS]+args)
 
 

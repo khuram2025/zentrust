@@ -38,8 +38,8 @@ export default function RouteEditor({edit,g,ports,networks,busy,locked,approved,
   const el=useRef<HTMLDialogElement>(null);
   useEffect(()=>{const dlg=el.current!;dlg.showModal();return()=>dlg.close()},[]);
   const {original,initial,mode}=edit;
-  const [draft,set]=useState(initial);
   const offline=edit.draftIndex!==undefined;
+  const [draft,set]=useState<Route>({...initial,mode:initial.mode??(original&&!offline?"nat":"routed")});
   const [remote,viaRouter]=useState(!!initial.via||(offline&&initial.prefix!==connected(ports.find(p=>p.name===initial.interface))));
   const [dirty,touch]=useState(false);
   const deleting=mode==="delete";
@@ -53,6 +53,11 @@ export default function RouteEditor({edit,g,ports,networks,busy,locked,approved,
   const offlink=!!dst&&!!lan&&(dst.start<lan.start||dst.end>lan.end);
   const via=ip(draft.via);
   const network=networks.find(n=>n.id===draft.network);
+  const sourcePool=draft.network?network?.pool:g.overlay;
+  const gatewayIp=port?.addresses[0]?.split("/")[0];
+  const sourceHint=draft.mode==="nat"
+    ?"The firewall sees the gateway address ("+(gatewayIp||"interface IPv4")+"). No client return route is needed."
+    :"The firewall sees each client's "+(draft.network?"network":"tunnel")+" IP. On the LAN router, route "+(sourcePool||"the client subnet")+" back via "+(gatewayIp||"this interface's IPv4 address")+". Allow that source in the firewall policy.";
   const target=draft.network?(network?.name||draft.network)+" only":"all current and future networks";
   const needsWithdrawal=!offline&&original&&approved.includes(original.prefix);
   const changed=g.revision!==edit.revision;
@@ -67,6 +72,7 @@ export default function RouteEditor({edit,g,ports,networks,busy,locked,approved,
   const issue=changed?"Routing changed in another session. Close this form and review the latest routes.":
     deleting?"":!port||!lan?"Choose an enabled interface with an IPv4 address.":
     draft.network&&!network?"Select an existing network.":
+    draft.mode==="routed"&&draft.network&&!sourcePool?"Configure a network IPv4 pool or choose NAT.":
     !dst&&correction?"Check the destination. Did you mean "+correction.prefix+"?":
     !dst?"Enter an IPv4 network or host, for example 172.20.8.0/24 or 172.20.8.2/32.":
     dst.addr!==dst.start?"Use the network address "+dst.prefix+".":
@@ -84,7 +90,7 @@ export default function RouteEditor({edit,g,ports,networks,busy,locked,approved,
   const invalidDraft=changed||!port||!dst||dst.addr!==dst.start||!!draft.network&&!network||remote&&!!draft.via&&via===undefined;
   function storeDraft(){
     if(invalidDraft||locked||busy)return;
-    const item:Route={interface:draft.interface,prefix:draft.prefix,via:remote?draft.via:""};
+    const item:Route={interface:draft.interface,mode:draft.mode,prefix:draft.prefix,via:remote?draft.via:""};
     if(draft.network)item.network=draft.network;
     submit({...cfg,drafts:[...rest,item]},"Save "+item.prefix+" as a draft?",item.network||"",true);
   }
@@ -100,12 +106,12 @@ export default function RouteEditor({edit,g,ports,networks,busy,locked,approved,
       return;
     }
     if(!port)return;
-    const next:Route={interface:port.name,prefix:draft.prefix,via:remote?draft.via:""};
+    const next:Route={interface:port.name,mode:draft.mode,prefix:draft.prefix,via:remote?draft.via:""};
     if(draft.network)next.network=draft.network;
     const newPorts=adopt?[...cfg.ports,{name:port.name,mac:port.mac,enabled:true,mode:"dhcp" as const,address:""}]:cfg.ports;
     const move=adopt?"Move "+port.name+" to the isolated gateway and replace its current system address and routes?\n\n":"";
     const updated=original&&!offline?cfg.routes.map(r=>r.prefix===original.prefix?next:r):[...routes,next];
-    submit({...cfg,ports:newPorts,routes:updated,...(offline?{drafts:rest}:{})},move+(original&&!offline?"Update ":"Publish ")+draft.prefix+" via "+port.name+" for "+target+"? Check route approval and access rules after saving.",draft.network||"");
+    submit({...cfg,ports:newPorts,routes:updated,...(offline?{drafts:rest}:{})},move+(original&&!offline?"Update ":"Publish ")+draft.prefix+" via "+port.name+" for "+target+" in "+(draft.mode==="nat"?"NAT":"routed")+" mode? "+sourceHint+" Check route approval and access rules after saving.",draft.network||"");
   }
   return <dialog ref={el} className="gw-editor" aria-label={title} onCancel={e=>{e.preventDefault();if(!busy)close()}}>
     <form onSubmit={e=>{e.preventDefault();apply()}}>
@@ -127,6 +133,11 @@ export default function RouteEditor({edit,g,ports,networks,busy,locked,approved,
           {!port&&<option value={draft.interface} disabled>Choose an enabled port</option>}
           {ports.map(n=><option key={n.mac} value={n.name}>{n.name} · {n.addresses[0]}{n.role==="Available"?" · Assign to gateway":""}</option>)}</select></label>
         {adopt&&<p className="gw-assignment">Publishing assigns {port.name} to the isolated gateway and renews DHCP. Its existing system routes will be replaced.</p>}
+        <label>Source address<select value={draft.mode} onChange={e=>patch({mode:e.target.value==="nat"?"nat":"routed"})}>
+          <option value="routed">Routed · client IP (default)</option>
+          <option value="nat">NAT · gateway IP</option>
+        </select></label>
+        <p className="gw-notice">{sourceHint}</p>
         <div className="gw-tabs" role="group" aria-label="Route type">
           <button type="button" className="ghost" aria-pressed={!remote} onClick={()=>{viaRouter(false);patch({prefix:connected(port),via:""})}}>Directly connected</button>
           <button type="button" className="ghost" aria-pressed={remote} onClick={()=>{if(!remote){viaRouter(true);patch({prefix:draft.prefix===connected(port)?"":draft.prefix})}}}>Via router</button>

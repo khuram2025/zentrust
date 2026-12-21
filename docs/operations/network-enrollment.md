@@ -22,6 +22,12 @@ An empty pool preserves shared addressing. To assign per-network IPv4 addresses,
 
 Independent virtual interfaces use the host routing table. Duplicate CIDRs and overlapping pools are rejected. No separate VRF is created. The original transport address still follows all applicable rules. Review broad and cross-network rules when establishing isolation.
 
+On a standalone controller, new **Client routes** use **Routed** mode by default. For a route scoped to one network, the appliance forwards each authorized member's assigned network IP. It maps replies back to the authenticated tunnel IP. The network needs an IPv4 pool. A missing or ambiguous address blocks forwarding. An all-networks route uses the shared tunnel subnet and each client's tunnel IP.
+
+Before approval, add a return route on the LAN router for the indicated client subnet via the gateway's LAN address. Allow the required traffic from that subnet in downstream firewall policies. Reserve the gateway address if it uses DHCP. Use **NAT** when a return route is unavailable. Downstream systems then see the gateway interface IP. Access rules still apply in both modes.
+
+Existing published routes keep NAT on upgrade. To switch a route, prepare the return path, withdraw approval, edit **Source address**, save and approve again. This interrupts access briefly. Test a new session and check the source in the destination logs. To revert, repeat with NAT. Remove dependent appliance routes before changing a network pool or deleting the network.
+
 On a Linux gateway, advertise an authorized prefix with `--advertise-route`. Approve it under the gateway's device settings. Choose **Routing** on the intended network and create an explicit rule to the subnet. Multiple gateways advertising the same prefix use the existing online-first election. Gateway approvals are controller-wide. The network source selector scopes access to the route. For an exit gateway, advertise and approve the default route and explicitly select the gateway with `--exit-node` on the client. Validate the return path and firewall on an isolated network first.
 
 Configure additional relays using repeated `--edge-public` values on the controller and run each edge with the controller's **public** map verification key. Agents register and probe up to sixteen signed candidates and select a responding endpoint by round-trip time. A direct path is preferred. If UDP fails, the existing TLS fallback uses the controller. Independent fault tolerance requires separate hosts and networks.

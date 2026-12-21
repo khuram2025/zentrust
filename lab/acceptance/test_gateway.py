@@ -20,6 +20,36 @@ class GatewayTests(unittest.TestCase):
     def validate(self):
         return gw.validate(self.cfg, self.inv, self.protected)
 
+    def test_upgrade_and_new_default(self):
+        import json
+        with patch.object(gw.op, "read", return_value=json.dumps(self.cfg)):
+            previous = gw.config()
+        self.assertEqual(gw.routed_plan(previous), {})
+        self.cfg["routes"].append(dict(interface="ens2", prefix="172.20.8.0/24", via=""))
+        gw.normalize_modes(self.cfg, previous)
+        self.assertEqual([r["mode"] for r in self.cfg["routes"]], ["nat", "routed"])
+        self.assertEqual(gw.routed_plan(self.cfg), {"172.20.8.0/24": None})
+        self.cfg["routes"][0]["mode"] = "auto"
+        with self.assertRaises(gw.Invalid):
+            self.validate()
+        with self.assertRaises(gw.Invalid):
+            gw.validate_drafts(self.cfg["routes"])
+
+    def test_scoped_sources_mixed_with_nat(self):
+        route = self.cfg["routes"][0]
+        route.update(network="0123456789abcdef", mode="routed")
+        self.cfg["routes"].append(dict(interface="ens2", prefix="172.20.8.0/24", via="", mode="nat"))
+        self.validate()
+        with patch.object(gw, "sql", return_value=""):
+            with self.assertRaisesRegex(gw.Invalid, "IPv4 pool"):
+                gw.routed_plan(self.cfg)
+        with patch.object(gw, "sql", return_value="0123456789abcdef|10.201.0.0/24"):
+            plan = gw.routed_plan(self.cfg)
+        self.assertEqual(plan, {route["prefix"]: [route["network"], "10.201.0.0/24"]})
+        rules = gw.forward_rules(self.cfg, plan, "100.64.0.0/10")
+        self.assertIn("ip saddr 10.201.0.0/24 ip daddr 172.20.9.0/24", rules)
+        self.assertIn("ip saddr 100.64.0.0/10 ip daddr 172.20.8.0/24", rules)
+
     def test_valid_direct_and_remote(self):
         self.cfg["routes"].append(dict(interface="ens2", prefix="172.20.8.0/24", via=""))
         self.assertIn("ens2", self.validate())
@@ -133,7 +163,9 @@ class GatewayTests(unittest.TestCase):
              patch.object(gw, "run") as run:
             edit = deepcopy(self.cfg)
             edit["routes"][0]["network"] = "0123456789abcdef"
-            for new in [edit, dict(self.cfg, routes=[])]:
+            mode_change = deepcopy(self.cfg)
+            mode_change["routes"][0]["mode"] = "routed"
+            for new in [edit, mode_change, dict(self.cfg, routes=[])]:
                 with self.assertRaisesRegex(gw.Invalid, "another session"):
                     gw.apply(dict(release="stale", routing=new))
                 with self.assertRaisesRegex(gw.Invalid, "Withdraw"):
@@ -151,6 +183,7 @@ class GatewayTests(unittest.TestCase):
 
     def test_draft_lifecycle_does_not_touch_forwarding(self):
         row = dict(interface="ens2", prefix="172.20.7.2/32", via="")
+        self.cfg["routes"][0]["mode"] = "nat"
         configs = [self.cfg, dict(self.cfg, drafts=[row]),
                    dict(self.cfg, drafts=[dict(row, network="0123456789abcdef")]), self.cfg]
         with patch.object(gw.op,"ETC") as etc, patch.object(gw, "snapshot"), \
