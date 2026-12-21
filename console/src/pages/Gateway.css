@@ -1,6 +1,6 @@
-.gw{max-width:1180px;color:#1a324b;line-height:1.5}
+.gw{color:#1a324b;line-height:1.5}
 .gw h2,.gw h3,.gw p{margin:0}
-.gw h2{font-size:20px}
+.gw h2{font-size:15px}
 .gw h3{font-size:16px}
 .gw p,.gw dt,.gw-meta,.gw footer span{color:#5a6e83;font-size:13px}
 .gw header,.gw footer,.gw-meta,.gw-row,.gw strong,.gw-link{display:flex;align-items:center;flex-wrap:wrap;gap:12px}

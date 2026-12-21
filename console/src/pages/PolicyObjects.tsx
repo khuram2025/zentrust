@@ -410,7 +410,7 @@ export function RoutingTable({ canEdit }: { canEdit: boolean }) {
           {peers.length} mesh peers · {result.length} gateway routes
         </span>
         <span>
-          Reachability depends on the firewall rules. <a href="/firewall-rules?tab=reach">Check effective access</a>
+          Reachability depends on the firewall rules. <a href="/policy?tab=reach">Check effective access</a>
         </span>
       </div>
       {ip.trim() && !validNet(target) && <div className="error">Enter a valid IPv4 address or aligned subnet.</div>}
@@ -437,14 +437,14 @@ export function RoutingTable({ canEdit }: { canEdit: boolean }) {
                   <small>{d.os}</small>
                 </td>
                 <td>
-                  <span className={"pf-state " + (d.quarantine ? "block" : d.online ? "good" : "")}>
+                  <span className={"badge " + (d.quarantine ? "revoked" : d.online ? "approved" : "")}>
                     {d.quarantine ? "Quarantined" : d.online ? "Online" : "Offline"}
                   </span>
                 </td>
                 <td>
                   Direct or relay<small>Client selects the path</small>
                 </td>
-                <td>{canEdit && <a href={"/firewall-rules?to=device:" + d.id}>Create rule</a>}</td>
+                <td>{canEdit && <a href={"/policy?to=device:" + d.id}>Create rule</a>}</td>
               </tr>
             ))}
             {result.map(({ d, cidr, state }) => (
@@ -458,7 +458,7 @@ export function RoutingTable({ canEdit }: { canEdit: boolean }) {
                   <small>{d.ip}</small>
                 </td>
                 <td>
-                  <span className={"pf-state " + (state === "Ready" ? "good" : "")}>{state}</span>
+                  <span className={"badge " + (state === "Ready" ? "approved" : "")}>{state}</span>
                   {state === "Ready" && (
                     <small>
                       {objects.routes.find((r) => r.cidr === cidr && r.state === "Ready")?.d.id === d.id
@@ -480,7 +480,7 @@ export function RoutingTable({ canEdit }: { canEdit: boolean }) {
                 </td>
                 <td>
                   {canEdit && (
-                    <a href={"/firewall-rules?route=" + encodeURIComponent(cidr)}>Create rule</a>
+                    <a href={"/policy?route=" + encodeURIComponent(cidr)}>Create rule</a>
                   )}
                 </td>
               </tr>

@@ -1,4 +1,4 @@
-import {Err,Page} from "../ui";
+import { Err, Page, Empty } from "../ui";
 import {when} from "../api";
 import {Icon} from "../icons";
 import {DeviceName,Node,Refresh,useParams,useSecurity} from "./security";
@@ -28,7 +28,7 @@ export default function Topology(){
  const selected=targets.find(n=>n.id===params.get("peer"))||targets[0];
  const t=data?.at||0;
  const paths=targets.map(n=>({n,...link(source,n,t)}));
- return <Page title="Live topology" actions={<Refresh time={t} reload={reload}/>}>
+ return <Page title="Topology" actions={<Refresh time={t} reload={reload}/>}>
   <Err msg={error}/>
   {data&&source?<div className="sec">
    <div className="sec-line">
@@ -49,7 +49,7 @@ export default function Topology(){
     <div className="sec-line small muted"><span>Direct latency uses authenticated discovery probes. A relay selection alone does not confirm delivery.</span></div>
    </section>
    {selected&&<section className="sec-box">
-    <div className="sec-line"><h2>{source.name} ↔ {selected.name}</h2><a href={"/firewall-rules?tab=reach&mode=devices&src=device:"+source.id+"&dst=device:"+selected.id}>Inspect permissions</a></div>
+    <div className="sec-line"><h2>{source.name} ↔ {selected.name}</h2><a href={"/policy?tab=reach&mode=devices&src=device:"+source.id+"&dst=device:"+selected.id}>Inspect permissions</a></div>
     <div className="sec-scroll"><table><thead><tr><th>Reporting endpoint</th><th>Path</th><th>Round trip</th><th>Last handshake</th><th>Sent</th><th>Received</th></tr></thead>
     <tbody>{[source,selected].map(a=>{
      const {sample,state,rtt}=link(a,a===source?selected:source,t);
@@ -66,6 +66,6 @@ export default function Topology(){
         <td>{n===source?"This device":nets.map(g=>g.net+" · "+g.ports.join(", ")).join(" / ")||"No subnet grant"}</td></tr>
      })}</tbody></table></div>
    </section>
-  </div>:<p>{data?"No approved devices":"Loading topology…"}</p>}
+  </div>:data?<Empty title="No approved devices yet" action={<a className="button" href="/devices">Open devices</a>}>Topology shows how each device reaches its peers: direct or through a relay, with round-trip times. Approve a device to see it here.</Empty>:<p>Loading topology…</p>}
  </Page>;
 }

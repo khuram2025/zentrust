@@ -1,4 +1,4 @@
-import { KeyboardEvent as KeyEvent, ReactNode, useCallback, useEffect, useRef, useState } from "react";
+import { createContext, KeyboardEvent as KeyEvent, ReactNode, useCallback, useContext, useEffect, useRef, useState } from "react";
 import { Icon } from "./icons";
 
 export function useLoad<T>(load: () => Promise<T>, deps: unknown[] = []) {
@@ -21,23 +21,106 @@ export function Err({ msg }: { msg: string | null }) {
   return msg ? <div className="error" role="alert">{msg}</div> : null;
 }
 
-/** A page; `filters` go in a column on the left, `panel` slides in on the right. */
-export function Page({ title, actions, filters, panel, children }: {
-  title: string; actions?: ReactNode; filters?: ReactNode; panel?: ReactNode; children: ReactNode;
+/**
+ * Where a page is shown. A section with tabs gives its title, description and tab bar, and the page
+ * inside it adds its actions and content. Inside another page's tab (`embedded`), a page is only content.
+ */
+type Frame = { title?: string; description?: ReactNode; tabs?: ReactNode; tab?: string; embedded?: boolean };
+const FrameContext = createContext<Frame | null>(null);
+export function InFrame({ frame, children }: { frame: Frame; children: ReactNode }) {
+  return <FrameContext.Provider value={frame}>{children}</FrameContext.Provider>;
+}
+
+/**
+ * The one page layout: a header with the title, a one-line description and the primary actions on the right,
+ * then the section's tabs, then the content. `filters` go in a column on the left, `panel` slides in on the right.
+ */
+export function Page({ title, description, actions, filters, panel, children }: {
+  title: string; description?: ReactNode; actions?: ReactNode; filters?: ReactNode; panel?: ReactNode; children: ReactNode;
 }) {
+  const frame = useContext(FrameContext);
+  // a sub-view of a tab (such as "Edit rule") names itself under the tab bar
+  const sub = frame?.tab !== undefined && title !== frame.tab;
+  if (frame?.embedded)
+    return (
+      <div className="embedded">
+        {(sub || actions) && <header className="sub-head">{sub ? <h2>{title}</h2> : <span />}<div className="actions">{actions}</div></header>}
+        {filters && <div className="embedded-filters">{filters}</div>}
+        {children}
+        {panel}
+      </div>
+    );
+  const heading = frame?.title ?? title;
+  const line = description ?? frame?.description;
   return (
     <div className="view">
       {filters && <aside className="filters" aria-label="Filters">{filters}</aside>}
       <section className="page">
         <header className="page-head">
-          <h1>{title}</h1>
+          <div className="page-title"><h1>{heading}</h1>{line && <p>{line}</p>}</div>
           <div className="actions">{actions}</div>
         </header>
+        {frame?.tabs}
+        {frame && sub && <h2 className="sub-title">{title}</h2>}
         {children}
       </section>
       {panel}
     </div>
   );
+}
+
+/**
+ * The one tab bar. Tabs are buttons on the same page; the caller keeps the selected tab in the address.
+ * Arrow keys move between tabs.
+ */
+export function Tabs({ label, tabs, current, select }: {
+  label: string; tabs: [string, ReactNode][]; current: string; select: (id: string) => void;
+}) {
+  const key = (e: KeyEvent<HTMLDivElement>) => {
+    if (e.key !== "ArrowRight" && e.key !== "ArrowLeft") return;
+    const items = [...e.currentTarget.querySelectorAll<HTMLButtonElement>("button[role=tab]")];
+    const at = items.indexOf(document.activeElement as HTMLButtonElement);
+    if (at < 0) return;
+    e.preventDefault();
+    items[(at + (e.key === "ArrowRight" ? 1 : items.length - 1)) % items.length].focus();
+  };
+  return (
+    <div className="tabs" role="tablist" aria-label={label} onKeyDown={key}>
+      {tabs.map(([id, text]) => (
+        <button key={id} type="button" role="tab" aria-selected={current === id} onClick={() => current !== id && select(id)}>{text}</button>
+      ))}
+    </div>
+  );
+}
+
+/** What an empty page is for, and the first thing to do on it. */
+export function Empty({ title, children, action }: { title: string; children?: ReactNode; action?: ReactNode }) {
+  return (
+    <div className="empty-state" role="status">
+      <strong>{title}</strong>
+      {children && <p>{children}</p>}
+      {action && <div className="row">{action}</div>}
+    </div>
+  );
+}
+
+/** The row of search and filters above a list. */
+export function Toolbar({ children }: { children: ReactNode }) {
+  return <div className="toolbar">{children}</div>;
+}
+
+/** The one table: rows sized by the density setting; a wide table scrolls inside its own box, never the page. */
+export function Table({ children, className }: { children: ReactNode; className?: string }) {
+  return <div className="table-wrap"><table className={className}>{children}</table></div>;
+}
+
+/** Row density, kept per browser: compact unless the person chose comfortable. */
+const DENSITY = "zt-density";
+export type Density = "compact" | "comfortable";
+export function useDensity(): [Density, (d: Density) => void] {
+  const [d, set] = useState<Density>(() => (localStorage.getItem(DENSITY) === "comfortable" ? "comfortable" : "compact"));
+  useEffect(() => { document.documentElement.dataset.density = d; }, [d]);
+  return [d, (next) => { localStorage.setItem(DENSITY, next); set(next); }];
 }
 
 /** Details of the selected row, over the right edge of the page. Escape closes it. */

@@ -2,7 +2,7 @@ import { DraftPreview } from "./DraftPreview";
 import { useSecurity, useParams, State } from "./security";
 import { useState } from "react";
 import { api, CheckSpec, PostureCheck } from "../api";
-import { act, Badge, confirmAction, Err, isPending, Page, PendingNote, splitList, useLoad } from "../ui";
+import { act, Badge, confirmAction, Empty, Err, isPending, Page, PendingNote, splitList, Table, Toolbar, useLoad } from "../ui";
 
 type Kind = CheckSpec["kind"];
 
@@ -212,11 +212,12 @@ function describe(s: CheckSpec): string {
   }
 }
 
-export default function Posture({ canEdit }: { canEdit: boolean }) {
+/** Health checks; `fixedNetwork` shows the checks that apply to one network: its own and the global ones. */
+export default function Posture({ canEdit, fixedNetwork }: { canEdit: boolean; fixedNetwork?: string }) {
   const { data, error, reload } = useLoad(() => api.get<PostureCheck[]>("/posture-checks"));
   const [err, setErr] = useState<string | null>(null);
   const {params,change}=useParams();
-  const network=params.get("network")||"";
+  const network=fixedNetwork||params.get("network")||"";
   const fleet=useSecurity();
   const networks=useLoad(()=>api.get<{id:string;name:string}[]>("/networks"));
   const [open,setOpen]=useState("");
@@ -237,20 +238,18 @@ export default function Posture({ canEdit }: { canEdit: boolean }) {
   const eligible=fleet.devices.filter(n=>n.state==="approved"&&(!draft?.device_id||n.id===draft.device_id)&&(!draft?.network_id||n.networks?.[draft.network_id])&&
     (!draft?.platforms.length||draft.platforms.some(p=>n.os.toLowerCase().includes(p))));
   const scope=(c:PostureCheck)=>c.device_id?fleet.devices.find(n=>n.id===c.device_id)?.name||c.device_id:c.network_id?networks.data?.find(n=>n.id===c.network_id)?.name||c.network_id:"All devices";
-  const filtered=data?.filter(c=>(!network||network===c.network_id)&&(!["Required","Reporting"].includes(params.get("mode")||"")||c.required===(params.get("mode")==="Required"))&&
+  const filtered=data?.filter(c=>(!network||network===c.network_id||(!!fixedNetwork&&!c.network_id&&!c.device_id))&&(!["Required","Reporting"].includes(params.get("mode")||"")||c.required===(params.get("mode")==="Required"))&&
    [c.name,c.description,scope(c),describe(c.spec)].join(" ").toLowerCase().includes((params.get("q")||"").toLowerCase()));
   return (
     <Page title="Health checks" actions={canEdit && !draft && <button onClick={() => {setEditing(null);setInventoryFor("");setDraft({...empty,network_id:network||undefined});}}>New check</button>}>
       <Err msg={error||err||fleet.error||networks.error}/>
       {!draft&&<div className="sec">
-       <div className="sec-line">
+       <Toolbar>
         <div className="sec-segment">{["All","Required","Reporting"].map(mode=><button key={mode} className="ghost" aria-pressed={(params.get("mode")||"All")===mode} onClick={()=>change({mode})}>{mode}</button>)}</div>
-        <div className="row wrap">
          <input type="search" aria-label="Search checks" placeholder="Search checks" value={params.get("q")||""} onChange={e=>change({q:e.target.value},true)}/>
-         <select aria-label="Network scope" value={network} onChange={e=>change({network:e.target.value})}><option value="">All scopes</option>
-          {networks.data?.map(n=><option key={n.id} value={n.id}>{n.name}</option>)}</select>
-        </div>
-       </div>
+         {!fixedNetwork&&<select aria-label="Network scope" value={network} onChange={e=>change({network:e.target.value})}><option value="">All scopes</option>
+          {networks.data?.map(n=><option key={n.id} value={n.id}>{n.name}</option>)}</select>}
+       </Toolbar>
        <p className="muted">Client checks run {fleet.data?"every "+fleet.data.interval/60+" minutes":"periodically"} and on rule changes. Required failures quarantine a device across the mesh. Reporting checks can also be used as access conditions.</p>
       </div>}
       <PendingNote show={pending} />
@@ -406,7 +405,7 @@ export default function Posture({ canEdit }: { canEdit: boolean }) {
           </div>
         </form>
       )}
-      {!draft&&<div className="sec-scroll"><table>
+      {!draft&&data&&!data.length?<Empty title="No health checks yet" action={canEdit&&<button onClick={()=>{setEditing(null);setInventoryFor("");setDraft({...empty,network_id:network||undefined});}}>New check</button>}>Health checks test each device, such as its firewall, disk encryption or EDR. A required check quarantines a device that fails it; a reporting check can be a condition in a firewall rule.</Empty>:!draft&&<><Table>
        <thead><tr><th>Check</th><th>Requirement</th><th>Scope</th><th>Results</th><th/></tr></thead>
        <tbody>{filtered?.map(c=>{
          const results=fleet.devices.filter(n=>n.state==="approved").flatMap(n=>n.health.filter(r=>r.name===c.name).map(r=>({n,r})));
@@ -423,7 +422,7 @@ export default function Posture({ canEdit }: { canEdit: boolean }) {
            {open===c.name&&results.map(({n,r})=><div className="sec-result" key={n.id}>
              <a href={"/devices?device="+n.id+"&tab=health"}>{n.name}</a> <State value={r.ok==null?"Waiting":r.ok?"Passed":"Failed"}/><div>{r.detail}</div>
            </div>)}
-           {open===c.name&&<a href={"/activity?q="+encodeURIComponent(c.name)}>View history</a>}
+           {open===c.name&&<a href={"/monitor?tab=activity&q="+encodeURIComponent(c.name)}>View history</a>}
           </td>
           <td>{canEdit&&<div className="row wrap">
            <button className="ghost" onClick={()=>{setEditing(c.name);setInventoryFor("");setDraft(toDraft(c))}}>Edit</button>
@@ -432,7 +431,7 @@ export default function Posture({ canEdit }: { canEdit: boolean }) {
              .then(async ok=>ok&&run(()=>api.del("/posture-checks/"+c.name)))}>Delete</button>
           </div>}</td></tr>
        })}</tbody>
-      </table>{filtered&&!filtered.length&&<p className="empty">No matching checks.</p>}</div>}
+      </Table>{filtered&&!filtered.length&&<p className="empty">No matching checks.</p>}</>}
     </Page>
   );
 }

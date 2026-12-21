@@ -1,7 +1,4 @@
-.settings-tabs{display:flex;gap:1.25rem;flex-wrap:wrap;border-bottom:1px solid #dce3ec;margin:0 0 24px}
-.settings-tabs a{font-weight:550;color:#526477;text-decoration:none;padding:.85rem .15rem;border-bottom:2px solid transparent}
-.settings-tabs a[aria-current],.settings-tabs a:hover{color:#0669cf;border-color:#087ef4}
-.cloud-settings{max-width:850px;padding:22px 26px;border:1px solid #dfe5ed;border-radius:12px;background:#fff;color:#21374d;line-height:1.55}
+.cloud-settings{max-width:var(--form-max);padding:22px 26px;border:1px solid #dfe5ed;border-radius:12px;background:#fff;color:#21374d;line-height:1.55}
 .cloud-settings header,.cloud-settings dl div{display:flex;justify-content:space-between;align-items:center;gap:1rem}
 .cloud-settings header h2{margin:0}.cloud-settings header span{border-radius:16px;padding:3px 12px;background:#eef3f8;font-size:13px}
 .cloud-settings header span[data-live=true]{background:#def7ef;color:#08674c}
@@ -11,4 +8,4 @@
 .cloud-settings progress{width:100%;height:10px;accent-color:#0a85ef}
 .cloud-settings li{margin:9px 0}
 .cloud-settings code{display:inline-block;margin-right:10px}
-@media(max-width:600px){.cloud-settings dl div{display:block}.cloud-settings dd{text-align:left}.settings-tabs{gap:.5rem}}
+@media(max-width:600px){.cloud-settings dl div{display:block}.cloud-settings dd{text-align:left}}

@@ -1,6 +1,6 @@
 import { ReactNode, useEffect, useRef, useState } from "react";
 import { api, deadline, Device, PostureCheck, when } from "../api";
-import { act, Badge, Err, isPending, PendingNote, Search, splitList, useLoad } from "../ui";
+import { act, Badge, Err, isPending, PendingNote, Search, splitList, Tabs, useLoad } from "../ui";
 import { Icon } from "../icons";
 import { navigate as go, useLocation } from "../nav";
 import { DraftPreview } from "./DraftPreview";
@@ -180,7 +180,7 @@ function HealthChecks({ d, checks, networks, canEdit, canRule, reload, tools }: 
     <div className="dd-title"><h2>Health checks · {checks.filter((c) => c.ok).length} of {checks.length} passed</h2>
       <div className="row wrap">
         {canEdit && <button onClick={recheck} disabled={!available || busy || pending || cooldown}>{busy || pending ? "Checking…" : "Recheck now"}</button>}
-        <a href="/health-checks">Manage checks</a></div></div>
+        <a href="/policy?tab=health">Manage checks</a></div></div>
     <Err msg={error || security.error || specs.error} />
     <p className="muted" role="status">{pending ? "Waiting for the client to report." : request && completed?.[0] === request ? "Recheck complete · " + when(completed[1])
       : request ? "No matching response yet. Refresh the result or retry after 90 seconds." : completed ? "Last recheck · " + when(completed[1]) : "Last client report · " + stamp(d.posture_at)}</p>
@@ -189,15 +189,15 @@ function HealthChecks({ d, checks, networks, canEdit, canRule, reload, tools }: 
     {!checks.length ? <p>No applicable checks reported.</p> : <div className="dd-scroll"><table>
       <thead><tr><th>Check</th><th>Result</th><th>Evidence</th><th>Next action</th>{canRule && <th />}</tr></thead>
       <tbody>{checks.map((c) => <tr key={c.name}>
-        <td><a href={"/health-checks?q=" + encodeURIComponent(c.name)}>{c.name}</a>
+        <td><a href={"/policy?tab=health&q=" + encodeURIComponent(c.name)}>{c.name}</a>
           <div className="muted small">{c.required ? "Required" : "Reporting"} · {c.source} · {c.scoped ? "This device" : c.network_id ? (networks[c.network_id] || "Network") : "Shared"}</div></td>
         <td><Badge kind={c.ok == null ? "pending" : c.ok ? "approved" : "revoked"}>{c.ok == null ? "Awaiting report" : c.ok ? "Passed" : "Failed"}</Badge></td>
         <td>{c.detail || "No fresh evidence"}</td>
         <td>{c.ok ? "None" : advice(specs.data?.find((s) => s.name === c.name))}</td>
-        {canRule && <td><a href={"/firewall-rules?" + (c.network_id ? "network=" + c.network_id : "device=" + d.id) + "&check=" + encodeURIComponent(c.name)}>Create firewall rule</a></td>}
+        {canRule && <td><a href={"/policy?" + (c.network_id ? "network=" + c.network_id : "device=" + d.id) + "&check=" + encodeURIComponent(c.name)}>Create firewall rule</a></td>}
       </tr>)}</tbody></table></div>}
     <p className="muted small">Clients 0.0.29 and later retry failed checks within about a minute. A fresh pass restores eligible access once every requirement is met; a quarantine set by an administrator stays until it is released.
-      {" "}<a href={"/activity?q=" + d.id}>Review activity</a> · <a href={"/topology?device=" + d.id}>Check mesh paths</a></p>
+      {" "}<a href={"/monitor?tab=activity&q=" + d.id}>Review activity</a> · <a href={"/monitor?tab=topology&device=" + d.id}>Check mesh paths</a></p>
   </>;
 }
 
@@ -457,13 +457,9 @@ export default function DeviceDetail(props: DeviceProps & {canRule: boolean; err
           }}>{copied || "Copy ID"}</button></details>
       </aside>
       <section className="dd-body">
-        <nav aria-label="Device sections">{tabs.map(([id,label,icon]) =>
-          <a key={id} href={link(id)} aria-current={tab === id ? "page" : undefined} onClick={e => {
-            if (!e.ctrlKey && !e.metaKey && !e.shiftKey && !e.altKey) {e.preventDefault(); navigate(id);}
-          }}><Icon name={icon} size={17} />{label}
-            {id === "software" && inv && <small>{inv.software.length}</small>}
-            {id === "health" && !!failures && <small className="dd-bad">{failures}</small>}
-          </a>)}</nav>
+        <Tabs label="Device sections" current={tab} select={navigate} tabs={tabs.map(([id,label]) => [id, <>{label}
+          {id === "software" && inv && <small className="count">{inv.software.length}</small>}
+          {id === "health" && !!failures && <small className="count">{failures}</small>}</>])} />
         <PendingNote show={pending} />
         {notice && <div role="status" className="dd-notice">{notice}</div>}
         {tab === "overview" && <>

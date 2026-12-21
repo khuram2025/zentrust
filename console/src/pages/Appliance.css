@@ -8,7 +8,7 @@
 .zt-maint article { min-width:0; overflow-wrap:anywhere; }
 .zt-maint button { margin:3px 6px 3px 0; }
 .zt-maint button:disabled { opacity:0.55; cursor:not-allowed; }
-.zt-system { max-width: 1200px; padding: 16px 20px 32px; color: var(--text); }
+.zt-system { padding: 4px 0 32px; color: var(--text); }
 .zt-system section { display: grid; grid-template-columns: repeat(auto-fit,minmax(190px,1fr)); gap: 12px; margin: 20px 0 26px; }
 .zt-system article { border: 1px solid var(--line); border-radius: 12px; padding: 17px; font-size: 12px; }
 .zt-ha { display: flex; flex-wrap: wrap; align-items: center; gap: 10px 24px; padding: 14px 16px; background: var(--field); border-radius: 10px; margin-bottom: 22px; }

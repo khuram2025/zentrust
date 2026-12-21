@@ -1,7 +1,7 @@
 import { requestUpdate, status, UpdateSummary, type Client, type UpdateFeed } from "./Updates";
 import { ReactNode, useState, useEffect, useRef } from "react";
 import { api, Device, when } from "../api";
-import { act, Badge, confirmAction, Err, FilterGroup, Page, Search, useLoad } from "../ui";
+import { act, Badge, confirmAction, Err, FilterGroup, Page, Search, useLoad, Empty } from "../ui";
 
 import DeviceDetail from "./DeviceDetail";
 import { useLocation } from "../nav";
@@ -175,7 +175,7 @@ export default function Devices({ canEdit, canTag, canRule, canUpdate }: { canUp
           {sending==="selected" ? "Sendingâ€¦" : "Update selected" + (chosen.length ? " (" + chosen.length + ")" : "")}</button>
         <span className="muted small">Select online Windows clients to update them from Zentryc together.</span>
       </div>}
-      <div className="sec-scroll"><table>
+      {(!data || shown.length > 0) && <div className="sec-scroll"><table>
         <thead>
           <tr>{canUpdate && <th aria-label="Select for update" />}<th>Name</th><th>Version</th><th>Status</th><th>Owner or tags</th><th>Address</th><th>State</th><th>Last seen</th><th style={{textAlign:"right"}}>Actions</th></tr>
         </thead>
@@ -224,9 +224,9 @@ export default function Devices({ canEdit, canTag, canRule, canUpdate }: { canUp
             </tr>
           );})}
         </tbody>
-      </table></div>
+      </table></div>}
       {data && shown.length === 0 && (
-        <p className="empty">{data.length ? "No devices match these filters." : "No devices yet. Create a setup key or ask a user to enroll."}</p>
+        (data.length ? <p className="empty">No devices match these filters.</p> : <Empty title="No devices yet" action={<a className="button" href="/devices?tab=keys">Create a setup key</a>}>Devices appear here once they enroll: install Windows Connect and sign in, or enroll a server with a setup key. New devices wait here for approval.</Empty>)
       )}
       {feed.data && <UpdateSummary data={feed.data} canEdit={canUpdate} reload={feed.reload} />}
     </Page>

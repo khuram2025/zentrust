@@ -44,14 +44,14 @@ export default function CloudSettings({tab}:{tab:string}){
   return <section className="cloud-settings">
     <header><h2>{tab==="license"?"License details":tab==="cloud"?"Cloud connectivity":"Controller setup"}</h2>
       <span data-live={!!live}>{state}</span></header>
-    {!d?.cloud&&<p>This controller uses {data.ha?"high availability":"local or managed provisioning"}. Open <a href="/system">Appliance</a> for its configuration.</p>}
+    {!d?.cloud&&<p>This controller uses {data.ha?"high availability":"local or managed provisioning"}. Open <a href="/system">System status</a> for its configuration.</p>}
     {tab==="controller"&&<>
       {rows({"Management address":d?.address||location.hostname,"Deployment":data.ha?"High availability":"Standalone","Controller ID":d?.id||"Pending","Installed version":d?.version||"See Appliance","Last check-in":date(d?.seen)})}
       <h3>Set up your first connection</h3>
       <ol><li>Create a <a href="/networks">network</a> and choose its device subnet.</li>
         <li>Enable discovery under Enrollment. Wait for the ID to appear under Cloud connectivity.</li>
         <li>Enter the ID in ZenTrust Connect. Verify and approve the request in <a href="/devices">Devices</a> and approve the network membership.</li></ol>
-      <a href="/settings?tab=interfaces">Management address and interfaces →</a> · <a href="/system">Appliance status →</a></>}
+      <a href="/system?tab=interfaces">Management address and interfaces →</a> · <a href="/system">System status →</a></>}
     {tab==="cloud"&&d?.cloud&&<>
       {rows({"Service":"zentryc.com · outbound TCP 443","Client tunnel":active&&d.ready?"Connected · WSS":d.paused?"Paused":"Waiting for lease",
         "Tunnel slots":live?d.ready||0:0,"Connected clients":live?d.clients||0:0,"Device API transfer":((d.traffic||0)/1048576).toFixed(2)+" MiB",

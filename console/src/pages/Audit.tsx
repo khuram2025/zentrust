@@ -1,6 +1,6 @@
 import {Fragment,useEffect,useState} from "react";
 import {api,AuditEntry,Device,Rule,User,when} from "../api";
-import {Err,Page,Panel} from "../ui";
+import {Empty,Err,Page,Panel,Table,Toolbar} from "../ui";
 import {useParams} from "./security";
 
 const groups=[
@@ -89,7 +89,7 @@ function details(e:AuditEntry,names:Names){
  const rows=Object.entries(d);
  return rows.length?rows.map(([k,v])=>words(k)+": "+value(v,names)).join(" · "):"—";
 }
-export default function Audit(){
+export default function Audit({scope}:{scope?:string}){
  const {params,change}=useParams();
  const names=useNames();
  const q=params.get("q")||"",category=params.get("category")||"",days=Number(params.get("days"))||0;
@@ -109,7 +109,7 @@ export default function Audit(){
     if(loading)return;
     loading=true;
     try{
-      const search=new URLSearchParams({search:q,category,limit:"51"});
+      const search=new URLSearchParams({search:scope||q,category,limit:"51"});
       if(days)search.set("since",String(Math.floor(Date.now()/1000)-days*86400));
       if(before)search.set("before",String(before));
       const rows=await api.get<AuditEntry[]>("/audit?"+search);
@@ -119,7 +119,7 @@ export default function Audit(){
    };
    const t=setTimeout(load,180),timer=setInterval(()=>{if(!before&&!document.hidden)void load()},10000);
    return ()=>{live=false;clearTimeout(t);clearInterval(timer)};
- },[q,category,days,before,rev]);
+ },[q,category,days,before,rev,scope]);
  useEffect(()=>{setPages([])},[q,category,days]);
  async function verify(){
   try{
@@ -142,26 +142,24 @@ export default function Audit(){
   <Err msg={error}/>
   {verified&&<p className={verified.startsWith("Intact")?"ok":"error"}>{verified}</p>}
   <div className="sec">
-   <div className="sec-line">
-    <div className="row wrap">
+   <Toolbar>
      <input type="search" aria-label="Search activity" placeholder="Device, rule, actor or detail" value={q} onChange={e=>change({q:e.target.value},true)}/>
      <select aria-label="Activity category" value={category} onChange={e=>change({category:e.target.value})}>{groups.map(([id,title])=><option key={id} value={id}>{title}</option>)}</select>
      <select aria-label="Time range" value={days} onChange={e=>change({days:e.target.value})}>
       <option value="0">All time</option><option value="1">24 hours</option><option value="7">7 days</option><option value="30">30 days</option>
      </select>
      <button className="link" onClick={()=>change({category:"",days:"",q:""})}>Clear</button>
-    </div>
-    <button className="ghost" onClick={()=>setRev(rev+1)}>Refresh</button>
-   </div>
+     <button className="ghost" onClick={()=>setRev(rev+1)}>Refresh</button>
+   </Toolbar>
    <div className="small muted">Controller events and changes to effective permissions · Select an event for the full record.</div>
-   <div className="sec-scroll"><table className="compact"><thead><tr><th>When</th><th>Event</th><th>Actor</th><th>Target</th><th>Details</th></tr></thead>
-   <tbody>{events.slice(0,50).map(e=><tr key={e.seq}>
+   <Table><thead><tr><th>When</th><th>Event</th><th>Actor</th><th>Target</th><th>Details</th></tr></thead>
+   <tbody>{events.slice(0,50).filter(e=>!scope||!q||JSON.stringify(e).toLowerCase().includes(q.toLowerCase())).map(e=><tr key={e.seq}>
     <td>{when(e.at)}</td><td><button className="link" title={e.action} onClick={()=>setEntry(e)}>{label(e.action)}</button>
      <div className="small muted"><code>{e.action}</code></div></td>
     <td title={e.actor}>{names(e.actor)}</td>
     <td title={String((e.detail as {device?:string})?.device||e.target||"")}>{names(String((e.detail as {device?:string})?.device||e.target||"—"))}</td>
-    <td>{clip(details(e,names))}</td></tr>)}</tbody></table></div>
-    {!events.length&&<p className="empty">{busy?"Loading events…":"No events match these filters."}</p>}
+    <td>{clip(details(e,names))}</td></tr>)}</tbody></Table>
+    {!events.length&&(busy?<p className="empty">Loading events…</p>:q||category||days?<p className="empty">No events match these filters.</p>:<Empty title="No activity yet">Sign-ins, device enrollment, rule changes and access decisions appear here as they happen.</Empty>)}
     <div className="sec-line">
      <button className="ghost" disabled={busy||!pages.length} onClick={()=>setPages(pages.slice(0,-1))}>Newer</button>
      <span>Page {pages.length+1}</span>

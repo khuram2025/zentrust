@@ -1,6 +1,6 @@
 import { useState } from "react";
 import { api, ApiToken, when } from "../api";
-import { act, Badge, Err, Page, Secret, useLoad } from "../ui";
+import { act, Badge, Err, Page, Secret, useLoad, Empty, Table } from "../ui";
 
 const ROLES = ["auditor", "helpdesk", "policy_admin", "network_admin", "owner"];
 
@@ -49,7 +49,7 @@ export default function ApiTokens({ canEdit }: { canEdit: boolean }) {
           <button disabled={!nt.name}>Create token</button>
         </form>
       )}
-      <table>
+      {!!data?.length && <Table>
         <thead><tr><th>Name</th><th>Role</th><th>Created by</th><th>Last used</th><th>Expires</th><th /></tr></thead>
         <tbody>
           {(data ?? []).map((t) => {
@@ -68,7 +68,8 @@ export default function ApiTokens({ canEdit }: { canEdit: boolean }) {
             );
           })}
         </tbody>
-      </table>
+      </Table>}
+      {data && !data.length && <Empty title="No API tokens yet">Create a token for a script, a CI job or an infrastructure-as-code tool. It has its own role and always expires.</Empty>}
     </Page>
   );
 }

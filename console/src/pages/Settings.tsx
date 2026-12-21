@@ -5,7 +5,6 @@ import { api, LdapConfig, OidcConfig, SamlConfig, Settings as S, SiemConfig } fr
 import { LdapFields, LdapSync, newLdap } from "./Ldap";
 import { RoutingTable } from "./PolicyObjects";
 import { act, Err, isPending, Page, PendingNote, splitList, useLoad } from "../ui";
-import { useLocation } from "../nav";
 
 const newSiem: SiemConfig = { host: "", port: 6514, tls: true, ca_pem: null };
 
@@ -40,17 +39,22 @@ function newOidc(): OidcConfig {
   };
 }
 
-export default function Settings({ canEdit, canRule }: { canEdit: boolean; canRule: boolean }) {
-  const tab=useLocation().params.get("tab")||"general";
-  const tabs={general:"General",controller:"Controller setup",interfaces:"Interfaces",routing:"Routing table",cloud:"Cloud connectivity",updates:"Updates",license:"License"};
-  return <>
-    <nav className="settings-tabs" aria-label="Settings">
-      {Object.entries(tabs).map(([id,label])=><a href={"/settings?tab="+id} key={id} aria-current={tab===id?"page":undefined}>{label}</a>)}
-    </nav>
-    {tab==="general"||!Object.keys(tabs).includes(tab)?<General canEdit={canEdit}/>:<Page title="Settings">{tab==="interfaces"||tab==="routing"?<><Gateway key={tab} routes={tab==="routing"}/>{tab==="routing"&&<div className="pf"><RoutingTable canEdit={canRule}/></div>}</>:<CloudSettings tab={tab}/>}</Page>}
-  </>;
+/** A System tab served by the appliance services: interfaces, controller setup, cloud, updates and license. */
+export function ApplianceTab({ tab, title }: { tab: string; title: string }) {
+  return <Page title={title}>{tab === "interfaces" ? <Gateway routes={false} /> : <CloudSettings tab={tab} />}</Page>;
 }
-function General({ canEdit }: { canEdit:boolean }) {
+
+/** The one home for routes: appliance and network routes, gateways and exit nodes, and the route lookup. */
+export function RoutingPage({ canRule }: { canRule: boolean }) {
+  return <Page title="Routing" description="Routes to subnets and the internet: which gateway carries them, their approval, and the rules that use them.">
+    <Gateway routes />
+    <div className="pf"><RoutingTable canEdit={canRule} /></div>
+  </Page>;
+}
+
+/** The settings form; `part` picks the general settings or how people sign in. Saving sends the whole form. */
+export function General({ canEdit, part }: { canEdit: boolean; part: "general" | "signin" }) {
+  const title = part === "general" ? "General" : "Sign-in";
   const { data, error, reload } = useLoad(() => api.get<S>("/settings"));
   const [s, setS] = useState<S | null>(null);
   const [err, setErr] = useState<string | null>(null);
@@ -62,7 +66,7 @@ function General({ canEdit }: { canEdit:boolean }) {
     setSaved(true);
     reload();
   });
-  if (!s) return <Page title="Settings"><Err msg={error} /></Page>;
+  if (!s) return <Page title={title}><Err msg={error} /></Page>;
   const hours = (v: number) => Math.round((v / 3600) * 10) / 10;
   const set = (p: Partial<S>) => {
     setSaved(false);
@@ -79,11 +83,12 @@ function General({ canEdit }: { canEdit:boolean }) {
   const off = !canEdit;
 
   return (
-    <Page title="Settings">
+    <Page title={title}>
       <Err msg={error ?? err} />
       {saved && <div className="ok">Saved.</div>}
       <PendingNote show={pending} />
       <form className="settings" onSubmit={(e) => { e.preventDefault(); run(() => api.put("/settings", s)); }}>
+        {part === "general" && <>
         <fieldset>
           <legend>Devices</legend>
           <label className="check">
@@ -136,6 +141,8 @@ function General({ canEdit }: { canEdit:boolean }) {
           </label>
         </fieldset>
 
+        </>}
+        {part === "signin" && <>
         <fieldset>
           <legend>Single sign-on (OpenID Connect)</legend>
           <label className="check">
@@ -227,8 +234,9 @@ function General({ canEdit }: { canEdit:boolean }) {
           </label>
           {ldap && <LdapFields l={ldap} set={setLdap} off={off} />}
         </fieldset>}
+        </>}
 
-        <fieldset>
+        {part === "general" && <fieldset>
           <legend>SIEM forwarding</legend>
           <label className="check">
             <input type="checkbox" disabled={off} checked={!!siem} onChange={(e) => set({ siem: e.target.checked ? newSiem : null })} />
@@ -251,9 +259,9 @@ function General({ canEdit }: { canEdit:boolean }) {
               )}
             </>
           )}
-        </fieldset>
+        </fieldset>}
 
-        <fieldset>
+        {part === "signin" && <fieldset>
           <legend>Console sign-in</legend>
           <label className="check">
             <input type="checkbox" disabled={off} checked={s.require_mfa_for_console} onChange={(e) => set({ require_mfa_for_console: e.target.checked })} />
@@ -269,8 +277,9 @@ function General({ canEdit }: { canEdit:boolean }) {
             Minimum password length
             <input type="number" min={8} max={128} disabled={off} value={s.min_password_length} onChange={(e) => set({ min_password_length: Number(e.target.value) })} />
           </label>
-        </fieldset>
+        </fieldset>}
 
+        {part === "general" && <>
         <fieldset>
           <legend>Change approval</legend>
           <label className="check">
@@ -297,11 +306,12 @@ function General({ canEdit }: { canEdit:boolean }) {
             <input disabled={off} value={s.lockdown_kill_switch.join(", ")} placeholder="*" onChange={(e) => set({ lockdown_kill_switch: splitList(e.target.value) })} />
           </label>
         </fieldset>
+        </>}
 
         {canEdit && <button>Save settings</button>}
         {!canEdit && <p className="muted">Only owners change settings.</p>}
       </form>
-      <LdapSync canRun={canEdit} settings={data} />
+      {part === "signin" && <LdapSync canRun={canEdit} settings={data} />}
     </Page>
   );
 }

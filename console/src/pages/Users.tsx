@@ -19,7 +19,7 @@ export default function Users({ me }: { me: Me }) {
   const admins = can(me, "admins");
 
   return (
-    <Page title="Users and groups">
+    <Page title="Users" description="People who sign in, their roles, and the groups that rules name.">
       <Err msg={users.error ?? groups.error ?? err} />
       {secret && <Secret label={`Temporary password for ${secret.who}. They choose their own at first sign-in.`} value={secret.pw} onDone={() => setSecret(null)} />}
       {can(me, "users") && (

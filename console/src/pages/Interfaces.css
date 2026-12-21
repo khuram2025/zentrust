@@ -21,7 +21,7 @@
 .interfaces .if-find input{padding:8px 10px 8px 34px;margin:0;border:1px solid #dee3e9;border-radius:8px;width:238px;font-size:13px}
 .if-scroll{overflow:auto}
 .if-box table{margin:0;border:0;width:100%;border-collapse:collapse;white-space:nowrap}
-.if-box :is(th,td){position:static;text-align:left;padding:16px 14px;border:0;border-bottom:1px solid var(--line);vertical-align:middle;font-size:13px}
+.if-box :is(th,td){position:static;text-align:left;padding:var(--cell-y) var(--cell-x);border:0;border-bottom:1px solid var(--line);vertical-align:middle;font-size:13px}
 .if-box th{background:#f8f9fb;border-top:1px solid var(--line);font-size:12px;padding-block:11px;text-transform:none;color:#576477;letter-spacing:0;font-weight:550}
 .if-box tr>:first-child{padding-left:18px}
 .if-box tr>:last-child{text-align:right}
