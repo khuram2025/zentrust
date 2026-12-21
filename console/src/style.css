@@ -103,6 +103,10 @@ fieldset.filter label { clear: both; min-height: 28px; color: var(--text); }
 .panel th { position: static; }
 .panel input:not([type="checkbox"]) { background: #fff; border-color: #dfe1e4; }
 .panel input:not([type="checkbox"]):focus { border-color: var(--blue); }
+dialog.confirm { width: min(440px, calc(100% - 32px)); border: 1px solid var(--line); border-radius: 6px; padding: 4px 18px 16px; color: var(--text); box-shadow: 0 8px 30px #00000029; }
+dialog.confirm::backdrop { background: #1a1d2133; }
+dialog.confirm h2 { margin: 14px 0 8px; }
+dialog.confirm .row { justify-content: flex-end; margin-top: 16px; }
 
 /* controls */
 button, a.button {

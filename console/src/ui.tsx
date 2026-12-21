@@ -1,4 +1,4 @@
-import { ReactNode, useCallback, useEffect, useState } from "react";
+import { KeyboardEvent as KeyEvent, ReactNode, useCallback, useEffect, useRef, useState } from "react";
 import { Icon } from "./icons";
 
 export function useLoad<T>(load: () => Promise<T>, deps: unknown[] = []) {
@@ -125,6 +125,77 @@ export function splitList(s: string): string[] {
 /** Whether an answer says the change waits for a second administrator. */
 export function isPending(r: unknown): r is { pending: string; message: string } {
   return typeof r === "object" && r !== null && "pending" in r;
+}
+
+/** What a confirmation asks: `body` says what the action affects, `action` labels the button that goes ahead. */
+export type Question = { title: string; body: ReactNode; action: string; danger?: boolean };
+type Asking = Question & { done: (ok: boolean) => void };
+let ask: ((q: Asking) => void) | null = null;
+
+/**
+ * Asks before a consequential action, in place of window.confirm. Resolves true only
+ * when the person chooses the action; Cancel, Escape or a second question resolve false.
+ */
+export function confirmAction(q: Question): Promise<boolean> {
+  return new Promise((done) => (ask ? ask({ ...q, done }) : done(false)));
+}
+
+/** The one confirmation dialog; mounted once next to the app. Focus stays inside and starts on Cancel. */
+export function ConfirmHost() {
+  const [q, setQ] = useState<Asking | null>(null);
+  const current = useRef<Asking | null>(null);
+  const box = useRef<HTMLDialogElement>(null);
+  const cancel = useRef<HTMLButtonElement>(null);
+  const finish = (ok: boolean) => {
+    const c = current.current;
+    current.current = null;
+    setQ(null);
+    c?.done(ok);
+  };
+  useEffect(() => {
+    ask = (next) => {
+      current.current?.done(false);
+      current.current = next;
+      setQ(next);
+    };
+    return () => { ask = null; };
+  }, []);
+  useEffect(() => {
+    const d = box.current;
+    if (!q || !d) return;
+    const back = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+    if (!d.open) d.showModal();
+    cancel.current?.focus();
+    return () => {
+      if (d.open) d.close();
+      back?.focus();
+    };
+  }, [q]);
+  const key = (e: KeyEvent<HTMLDialogElement>) => {
+    if (e.key === "Escape") {
+      // handled here so an open side panel underneath does not also close
+      e.preventDefault();
+      e.stopPropagation();
+      finish(false);
+    } else if (e.key === "Tab") {
+      const items = [...e.currentTarget.querySelectorAll<HTMLElement>("button:not(:disabled), [href], input, select, textarea")];
+      const first = items[0], last = items[items.length - 1];
+      if (e.shiftKey && document.activeElement === first) { e.preventDefault(); last?.focus(); }
+      else if (!e.shiftKey && document.activeElement === last) { e.preventDefault(); first?.focus(); }
+    }
+  };
+  if (!q) return null;
+  return (
+    <dialog ref={box} className="confirm" aria-labelledby="confirm-title" aria-describedby="confirm-body"
+      onKeyDown={key} onCancel={(e) => { e.preventDefault(); finish(false); }}>
+      <h2 id="confirm-title">{q.title}</h2>
+      <div id="confirm-body">{q.body}</div>
+      <div className="row">
+        <button ref={cancel} type="button" className="ghost" onClick={() => finish(false)}>Cancel</button>
+        <button type="button" className={q.danger ? "danger" : undefined} onClick={() => finish(true)}>{q.action}</button>
+      </div>
+    </dialog>
+  );
 }
 
 export function PendingNote({ show }: { show: boolean }) {

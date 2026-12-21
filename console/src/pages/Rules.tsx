@@ -1,7 +1,7 @@
 import { DraftPreview } from "./Simulator";
 import { useState } from "react";
 import { api, Day, DAYS, minutesText, PostureCheck, Rule, RuleBody, Window, when } from "../api";
-import { Search, Badge, Err, isPending, Page, PendingNote, splitList, useLoad } from "../ui";
+import { Search, Badge, confirmAction, Err, isPending, Page, PendingNote, splitList, useLoad } from "../ui";
 
 import { Icon } from "../icons";
 import { useParams } from "./security";
@@ -411,8 +411,12 @@ export default function Rules({ canEdit }: { canEdit: boolean }) {
                                   className="link"
                                   disabled={saving}
                                   onClick={() =>
-                                    confirm("Delete policy “" + r.name + "”?") &&
-                                    run(() => api.del("/rules/" + r.id), "Policy deleted.")
+                                    confirmAction({
+                                      title: "Delete policy “" + r.name + "”?",
+                                      body: "The policy is removed and stops applying to the devices it covers.",
+                                      action: "Delete policy",
+                                      danger: true,
+                                    }).then(async (ok) => ok && run(() => api.del("/rules/" + r.id), "Policy deleted."))
                                   }
                                 >
                                   Delete

@@ -1,6 +1,6 @@
 import { useState, useEffect } from "react";
 import { api,type Me } from "../api";
-import { useLoad } from "../ui";
+import { confirmAction, useLoad } from "../ui";
 import "./FirstStart.css";
 
 const path="/v1/appliance/maintenance";
@@ -47,13 +47,13 @@ function Guide(){
    <article><strong>1 · Zentryc directory</strong>
    {d.cloud?<><p>{d.paused?"Cloud paused":fresh?"Registered automatically":"Connecting to Zentryc…"}</p><a href="/settings?tab=cloud">Cloud connectivity</a></>:<>   {d.connected?<><p>Controller <code>{d.id}</code><br/>Last check-in {new Date((d.seen??0)*1000).toLocaleString()}</p>
     <button disabled={busy} onClick={()=>act("refresh-registration")}>Check connection</button>{" "}
-    <button className="ghost" disabled={busy||m?.enrolled} title={m?.enrolled?"Leave managed services first":""} onClick={()=>{if(confirm("Remove this directory entry? You will need a new activation code to register again."))act("disconnect-controller")}}>Disconnect</button></>:<>
+    <button className="ghost" disabled={busy||m?.enrolled} title={m?.enrolled?"Leave managed services first":""} onClick={async()=>{if(await confirmAction({title:"Disconnect from the Zentryc directory?",body:"This directory entry is removed. You will need a new activation code to register again.",action:"Disconnect",danger:true}))act("disconnect-controller")}}>Disconnect</button></>:<>
     <p>Use the one-time code on your <a href="https://zentryc.com/zentrust/downloads/appliance/" target="_blank" rel="noreferrer">download receipt</a>. Zentryc receives your device API address, TLS pin, version and check-in time.</p>
     <label>Activation code<input autoComplete="off" spellCheck={false} type="password" value={code} placeholder="32 characters" onChange={e=>setCode(e.target.value)}/></label>
     <button disabled={busy||!/^[0-9a-f]{32}$/i.test(code.trim())} onClick={()=>act("register-controller")}>Register controller</button></>}</>}
    </article>
    <article><strong>2 · Connect a device</strong>{d.cloud?<><p>Enable discovery in your network and enter the ID in ZenTrust Connect.</p><a href="/devices">Review devices</a></>:<><p>Device API <code>{d.address}:8443</code>. Devices need a route to this address. Directory registration does not open a tunnel.</p>
-    {d.installed?<a className="button" href="/devices">Open devices</a>:d.agent&&fresh?<button disabled={busy} onClick={()=>{if(confirm("Install the approved lab MSI into the download catalog? The controller will restart briefly."))act("fetch-agent")}}>Enable Windows download</button>:<a href="https://zentryc.com/zentrust/downloads/windows/" target="_blank" rel="noreferrer">Request Windows agent</a>}
+    {d.installed?<a className="button" href="/devices">Open devices</a>:d.agent&&fresh?<button disabled={busy} onClick={async()=>{if(await confirmAction({title:"Enable the Windows download?",body:"The approved lab MSI is installed into the download catalog. The controller will restart briefly.",action:"Enable download"}))act("fetch-agent")}}>Enable Windows download</button>:<a href="https://zentryc.com/zentrust/downloads/windows/" target="_blank" rel="noreferrer">Request Windows agent</a>}
     <p>Create a <a href="/setup-keys">setup key</a> and approve the device in <a href="/devices">Devices</a>.</p></>}</article>
    <article><strong>3 · Control access</strong><p>Assign approved devices to a <a href="/networks">network</a>. Set required software in <a href="/device-health">Health policies</a>.</p>
     <a href="/access-rules">Configure access rules</a><p><a href="/simulator">Test policy decisions</a> before enforcing them.</p></article>
@@ -80,14 +80,14 @@ function Guide(){
    <article><strong>Managed services</strong>
     {m?.enrolled?<><p>Signed OTA · Lab channel<br/>Tenant <code>{m.tenant}</code></p>
       <p>Use Software updates to check, back up and install. Updates require your confirmation.</p>
-      <button className="ghost" disabled={busy||left>0} onClick={()=>{if(confirm("Stop the tunnel and remove update enrollment? A new signed approval will be required."))act("leave-managed")}}>Leave managed services</button></>:
+      <button className="ghost" disabled={busy||left>0} onClick={async()=>{if(await confirmAction({title:"Leave managed services?",body:"The tunnel stops and update enrollment is removed. A new signed approval will be required.",action:"Leave managed services",danger:true}))act("leave-managed")}}>Leave managed services</button></>:
      <><p>Register first. Save the public request for your operator and import the signed approval within five minutes. Your private key stays on the appliance.</p>
       <button disabled={!fresh||busy||left>0} onClick={()=>act("prepare-managed")}>Prepare enrollment</button>
       {m?.request&&<><p><a download="zentrust-request.json" href={"data:application/json;charset=utf-8,"+encodeURIComponent(JSON.stringify(m.request))}>Download request</a></p>
       <label>Import signed approval<input type="file" accept=".json" disabled={busy||!fresh||left>0} onChange={async e=>{
         const file=e.target.files?.[0];e.target.value="";if(!file)return;
         try{if(file.size>4096)throw Error();const spec=JSON.parse(await file.text());
-        if(confirm("Enroll in signed lab updates for this controller?"))await act("enroll-managed",spec)}
+        if(await confirmAction({title:"Enroll in signed lab updates?",body:"This controller will receive signed lab updates.",action:"Enroll"}))await act("enroll-managed",spec)}
         catch{setError("Choose the signed approval JSON supplied by your operator.")}
       }}/></label></>}</>}
    </article>

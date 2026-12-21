@@ -1,6 +1,6 @@
 import { useEffect, useState } from "react";
 import { api, when } from "../api";
-import { act, Badge, Err, Page, useLoad } from "../ui";
+import { act, Badge, confirmAction, Err, Page, useLoad } from "../ui";
 
 interface Release {
   sha256: string;
@@ -61,7 +61,11 @@ export default function Updates({ canEdit }: { canEdit: boolean }) {
     return () => window.clearInterval(timer);
   }, [reload]);
   async function update(client: Client) {
-    if (!window.confirm(`Ask ${client.name} (${client.ip}) to update from zentryc.com? A new release may briefly disconnect this device.`)) return;
+    if (!await confirmAction({
+      title: `Update ${client.name}?`,
+      body: `${client.name} (${client.ip}) is asked to update from zentryc.com. A new release may briefly disconnect this device.`,
+      action: "Update",
+    })) return;
     setSending(client.id);
     try {
       await run(() => api.post("/updates/portal/" + client.id));

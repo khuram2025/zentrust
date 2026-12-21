@@ -1,7 +1,7 @@
 import { useSecurity, useParams, State } from "./security";
 import { useState } from "react";
 import { api, CheckSpec, PostureCheck } from "../api";
-import { act, Badge, Err, isPending, Page, PendingNote, splitList, useLoad } from "../ui";
+import { act, Badge, confirmAction, Err, isPending, Page, PendingNote, splitList, useLoad } from "../ui";
 
 type Kind = CheckSpec["kind"];
 
@@ -424,7 +424,8 @@ export default function Posture({ canEdit }: { canEdit: boolean }) {
           <td>{canEdit&&<div className="row wrap">
            <button className="ghost" onClick={()=>{setEditing(c.name);setInventoryFor("");setDraft(toDraft(c))}}>Edit</button>
            <button className="ghost" onClick={()=>{setEditing(null);setInventoryFor("");setDraft({...toDraft(c),name:"",required:false})}}>Duplicate</button>
-           <button className="danger" onClick={()=>confirm("Delete check "+c.name+"?")&&run(()=>api.del("/posture-checks/"+c.name))}>Delete</button>
+           <button className="danger" onClick={()=>confirmAction({title:"Delete check "+c.name+"?",body:"Devices are no longer evaluated against this check.",action:"Delete check",danger:true})
+             .then(async ok=>ok&&run(()=>api.del("/posture-checks/"+c.name)))}>Delete</button>
           </div>}</td></tr>
        })}</tbody>
       </table>{filtered&&!filtered.length&&<p className="empty">No matching checks.</p>}</div>}

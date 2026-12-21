@@ -1,6 +1,6 @@
 import { useState } from "react";
 import { AccessRequest, api, Me, requestState, when } from "../api";
-import { act, Badge, Err, Page, useLoad } from "../ui";
+import { act, Badge, confirmAction, Err, Page, useLoad } from "../ui";
 
 const KIND: Record<string, string> = {
   pending: "pending",
@@ -57,7 +57,8 @@ export default function Requests({ me, canDecide }: { me: Me; canDecide: boolean
                     </>
                   )}
                   {canDecide && s === "approved" && (
-                    <button className="danger" onClick={() => confirm("End this access now?") && run(() => api.post(`/requests/${r.id}/revoke`))}>End now</button>
+                    <button className="danger" onClick={() => confirmAction({ title: "End this access now?", body: "The access granted by this request ends immediately.", action: "End access", danger: true })
+                      .then(async (ok) => ok && run(() => api.post(`/requests/${r.id}/revoke`)))}>End now</button>
                   )}
                 </td>
               </tr>

@@ -2,7 +2,7 @@ import Interfaces from "./Interfaces";
 import { useEffect, useState } from "react";
 import RouteEditor, {connected, type Edit} from "./ClientRouteEditor";
 import { api, ApiError, Device, Rule } from "../api";
-import { Err, isPending } from "../ui";
+import { confirmAction, Err, isPending } from "../ui";
 import { navigate, useLocation } from "../nav";
 import "./Gateway.css";
 
@@ -65,7 +65,7 @@ export default function Gateway({routes}:{routes:boolean}){
   async function save(config:Config,summary:string,draftOnly=false){
     const comparable=(c:Config)=>JSON.stringify(c,["ports","routes","drafts","name","mac","address","mode","enabled","interface","prefix","via","network"]);
     if(g&&comparable(g.config)===comparable(config)){notify("No changes to save.");return}
-    if(!g||locked||(!draftOnly&&!confirm(summary+"\n\nThe gateway will restart. Active routed connections may briefly pause. Management stays separate.")))return;
+    if(!g||locked||(!draftOnly&&!await confirmAction({title:summary,body:"The gateway will restart. Active routed connections may briefly pause. Management stays separate.",action:"Apply"})))return;
     saving(true);fail("");notify("");
     try{
       await api.post(endpoint,{action:"configure-gateway",release:g.revision,routing:config});
@@ -83,7 +83,8 @@ export default function Gateway({routes}:{routes:boolean}){
     finally{saving(false);refresh()}
   }
   async function approve(prefix:string,enabled:boolean){
-    if(!gateway||locked||!confirm((enabled?"Approve ":"Withdraw ")+prefix+" on this gateway? Existing access policies may take effect immediately."))return;
+    if(!gateway||locked||!await confirmAction({title:(enabled?"Approve ":"Withdraw ")+prefix+" on this gateway?",
+      body:"Existing access policies may take effect immediately.",action:enabled?"Approve route":"Withdraw route",danger:!enabled}))return;
     saving(true);
     try{
       const approved=gateway.approved_routes.filter(n=>n!==prefix);

@@ -1,7 +1,7 @@
 import { status, type Client } from "./Updates";
 import { useState, useEffect } from "react";
 import { api, Device, when } from "../api";
-import { act, Badge, Err, FilterGroup, Page, Search, useLoad } from "../ui";
+import { act, Badge, confirmAction, Err, FilterGroup, Page, Search, useLoad } from "../ui";
 
 import DeviceDetail from "./DeviceDetail";
 import { useLocation } from "../nav";
@@ -63,7 +63,7 @@ export default function Devices({ canEdit, canTag, canRule, canUpdate }: { canUp
     return ()=>clearInterval(timer);
   },[open,reload,feed.reload]);
   async function request(c:Client){
-    if(!confirm("Update "+c.name+" from zentryc.com? A new release may briefly disconnect the device."))return;
+    if(!await confirmAction({title:"Update "+c.name+"?",body:"The device updates from zentryc.com. A new release may briefly disconnect it.",action:"Update"}))return;
     send(c.id);
     try {
       await run(async()=>{
@@ -152,7 +152,8 @@ export default function Devices({ canEdit, canTag, canRule, canUpdate }: { canUp
                     onClick={()=>request(client)}>{sending===d.id?"Sending…":"Update"}</button>}
                 {canEdit && d.state === "pending" && <button onClick={() => run(() => api.post(`/devices/${d.id}/approve`))}>Approve</button>}
                 {canEdit && d.state !== "revoked" && (
-                  <button className="danger" onClick={() => confirm(`Revoke ${d.name}? It loses all access at once.`) && run(() => api.post(`/devices/${d.id}/revoke`))}>Revoke</button>
+                  <button className="danger" onClick={() => confirmAction({ title: `Revoke ${d.name}?`, body: "The device loses all access at once.", action: "Revoke", danger: true })
+                    .then(async (ok) => ok && run(() => api.post(`/devices/${d.id}/revoke`)))}>Revoke</button>
                 )}
                 {canEdit && d.state === "revoked" && (
                   <button className="ghost" onClick={() => run(() => api.del(`/devices/${d.id}`))}>Remove</button>

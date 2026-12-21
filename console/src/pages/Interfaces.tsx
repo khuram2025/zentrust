@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState } from "react";
 import type { Config, Link, Maintenance, Port, Snapshot } from "./Gateway";
+import { confirmAction } from "../ui";
 import "./Interfaces.css";
 
 type Props = {
@@ -136,7 +137,7 @@ function PortPanel({editor,g,data,blocked,busy,save,manage,withPort,message,clos
     if(disabled)return;
     submit(true);
     if(n.primary){
-      if(!confirm("Test the management address for 90 seconds? The browser may briefly disconnect."))return;
+      if(!await confirmAction({title:"Test the management address?",body:"The new settings are tried for 90 seconds. The browser may briefly disconnect.",action:"Start test"}))return;
       if(await manage("static-trial",mode==="dhcp"?{mode}:{prefix:Number(prefix),gateway,dns}))close();
       return;
     }

@@ -1,6 +1,6 @@
 import {useState} from "react";
 import {Device,Rule,api,when} from "../api";
-import {Err} from "../ui";
+import {confirmAction,Err} from "../ui";
 import "./network-settings.css";
 
 export type Fabric={pool:string;addresses:Record<string,string>;auto_join:boolean;discoverable:boolean;invitations:number;relays:string[]};
@@ -29,7 +29,7 @@ export function NetworkSettings({id,tab,config,devices,canConfigure,canInvite,re
   try{await fn()}catch(e){err((e as Error).message)}finally{wait(false)}
  }
  const save=()=>action(async()=>{
-   if(config.pool&&pool!==config.pool&&!confirm("Reassign network addresses and reconnect the affected adapters?"))return;
+   if(config.pool&&pool!==config.pool&&!await confirmAction({title:"Change the address pool?",body:"Every member of this network gets a new address and its adapter reconnects.",action:"Reassign addresses",danger:true}))return;
    await api.put(path+"/fabric",{pool:pool.trim(),auto_join:auto,discoverable:discover});reload();
  });
  const submit=canConfigure&&<button disabled={busy||!changed} onClick={save}>Apply changes</button>;
@@ -67,7 +67,7 @@ export function NetworkSettings({id,tab,config,devices,canConfigure,canInvite,re
     <p>Membership invitations expire after 15 minutes. Share privately with the intended recipient. The device still requires approval.</p>
     {canInvite&&<div className="row wrap">
      <button disabled={busy} onClick={()=>action(async()=>{show(await api.post<{link:string;expires:number}>(path+"/invitations",{}));copy(false)})}>Create invitation</button>
-     <button className="ghost" disabled={busy||!(invitation||config.invitations)} onClick={()=>action(async()=>{if(confirm("Cancel all unused invitations for this network?")){await api.del(path+"/invitations");show(null);reload()}})}>Cancel outstanding</button>
+     <button className="ghost" disabled={busy||!(invitation||config.invitations)} onClick={()=>action(async()=>{if(await confirmAction({title:"Cancel outstanding invitations?",body:"All unused invitations for this network stop working.",action:"Cancel invitations",danger:true})){await api.del(path+"/invitations");show(null);reload()}})}>Cancel outstanding</button>
     </div>}
     {invitation&&<div className="net-id"><span>Private invitation · Expires {when(invitation.expires)}</span><button className="ghost" onClick={()=>action(async()=>{await navigator.clipboard.writeText(invitation.link);copy(true)})}>{copied?"Copied":"Copy invitation"}</button></div>}
   </section>

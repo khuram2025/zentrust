@@ -1,6 +1,6 @@
 import { useEffect, useState } from "react";
 import { api } from "../api";
-import { useLoad, Err } from "../ui";
+import { useLoad, Err, confirmAction } from "../ui";
 import Maintenance from "./Maintenance";
 import "./CloudSettings.css";
 
@@ -28,7 +28,8 @@ export default function CloudSettings({tab}:{tab:string}){
   const active=live&&d?.status==="Active"&&remaining>0;
   const state=d?.paused?"Paused":live?"Registered":d?.connected?"Heartbeat overdue":d?.cloud?"Waiting for Zentryc":"Local";
   async function command(action:string){
-    if(action==="disconnect-controller"&&!confirm("Pause cloud discovery, remote agent connections and cloud update checks? Your trial clock continues."))return;
+    if(action==="disconnect-controller"&&!await confirmAction({title:"Pause cloud connectivity?",
+      body:"Cloud discovery, remote agent connections and cloud update checks pause. Your trial clock continues.",action:"Pause",danger:true}))return;
     setProblem("");setBusy(true);
     try{await api.post(endpoint,{action});reload()}
     catch{setProblem("Could not start the action. Check your owner session and try again.")}

@@ -1,6 +1,6 @@
 import { useState } from "react";
 import { api, can, Group, Me, Role, User } from "../api";
-import { act, Badge, Err, Page, Secret, splitList, useLoad } from "../ui";
+import { act, Badge, confirmAction, Err, Page, Secret, splitList, useLoad } from "../ui";
 
 const ROLES: (Role | "")[] = ["", "owner", "network_admin", "policy_admin", "helpdesk", "auditor"];
 
@@ -76,7 +76,8 @@ export default function Users({ me }: { me: Me }) {
           <li key={g.name}>
             <Badge kind="group">group:{g.name}</Badge>
             {(g.scim || g.ldap) && g.display_name && <span className="muted small"> {g.display_name} ({g.ldap ? "LDAP" : "directory"})</span>}
-            {can(me, "groups") && <button className="x" title="Delete group" onClick={() => confirm(`Delete group ${g.name}?`) && run(() => api.del(`/groups/${encodeURIComponent(g.name)}`))}>×</button>}
+            {can(me, "groups") && <button className="x" title="Delete group" onClick={() => confirmAction({ title: `Delete group ${g.name}?`, body: "Rules that name this group stop matching its members.", action: "Delete group", danger: true })
+              .then(async (ok) => ok && run(() => api.del(`/groups/${encodeURIComponent(g.name)}`)))}>×</button>}
           </li>
         ))}
       </ul>
@@ -116,9 +117,11 @@ function UserRow({ u, me, onChange, setErr, setSecret }: {
         {manage && u.id !== me.id && (
           <>
             <button className="ghost" onClick={() => run(async () => { const r = await api.post<{ temporary_password: string }>(`/users/${u.id}/reset-password`); setSecret({ who: u.username, pw: r.temporary_password }); })}>Reset password</button>
-            {u.totp_enabled && <button className="ghost" onClick={() => confirm(`Reset ${u.username}'s authenticator?`) && run(() => api.post(`/users/${u.id}/reset-mfa`))}>Reset MFA</button>}
+            {u.totp_enabled && <button className="ghost" onClick={() => confirmAction({ title: `Reset ${u.username}'s authenticator?`, body: "Their current authenticator stops working and they set up a new one.", action: "Reset MFA", danger: true })
+              .then(async (ok) => ok && run(() => api.post(`/users/${u.id}/reset-mfa`)))}>Reset MFA</button>}
             <button className="ghost" onClick={() => run(() => api.patch(`/users/${u.id}`, { disabled: !u.disabled }))}>{u.disabled ? "Enable" : "Disable"}</button>
-            <button className="danger" onClick={() => confirm(`Delete ${u.username} and all their devices?`) && run(() => api.del(`/users/${u.id}`))}>Delete</button>
+            <button className="danger" onClick={() => confirmAction({ title: `Delete ${u.username}?`, body: "The user and all their devices are deleted.", action: "Delete user", danger: true })
+              .then(async (ok) => ok && run(() => api.del(`/users/${u.id}`)))}>Delete</button>
           </>
         )}
       </td>

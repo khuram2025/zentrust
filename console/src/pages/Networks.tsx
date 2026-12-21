@@ -4,7 +4,7 @@ import {useParams} from "./security";
 import { navigate, useLocation } from "../nav";
 import { useEffect, useState } from "react";
 import { api, Device, Rule, when } from "../api";
-import { act, Badge, Err, Page, useLoad } from "../ui";
+import { act, Badge, confirmAction, Err, Page, useLoad } from "../ui";
 
 type Network = { id: string; name: string; description: string; pool: string; created_at: number };
 type Member = { device_id: string; requested_at: number; approved: boolean };
@@ -167,7 +167,9 @@ function Detail({id, canEdit, canRule,canKeys}: Permissions & {id: string}) {
             <td>{when(m.requested_at)}</td>
             <td className="row-actions">{canEdit && <>
               {d?.state==="pending"?<a href={"/devices?device="+d.id}>Review device</a>:!m.approved && <button onClick={() => approve(m.device_id)}>Approve</button>}
-              <button className="ghost" onClick={() => confirm("Remove this membership or request?") && run(() => api.del(path + "/members/" + m.device_id))}>{m.approved ? "Remove" : "Reject"}</button>
+              <button className="ghost" onClick={() => confirmAction({ title: (m.approved ? "Remove " : "Reject ") + (d?.name ?? m.device_id) + "?",
+                body: m.approved ? "The device leaves this network." : "The request to join this network is rejected.", action: m.approved ? "Remove" : "Reject", danger: true })
+                .then(async (ok) => ok && run(() => api.del(path + "/members/" + m.device_id)))}>{m.approved ? "Remove" : "Reject"}</button>
             </>}</td>
           </tr>;
         })}</tbody>
@@ -184,8 +186,8 @@ function Detail({id, canEdit, canRule,canKeys}: Permissions & {id: string}) {
       </table></div> : <p className="muted">No rules reference this network directly.</p>}
       </section>}
       </div>
-      {tab==="overview"&&canEdit && <button style={{marginTop:32}} className="danger" onClick={() => confirm("Delete this network and all its memberships?") &&
-        act(setErr, () => navigate("/networks"))(() => api.del(path))}>Delete network</button>}
+      {tab==="overview"&&canEdit && <button style={{marginTop:32}} className="danger" onClick={() => confirmAction({ title: "Delete " + data.network.name + "?", body: "The network and all its memberships are deleted.", action: "Delete network", danger: true })
+        .then(async (ok) => ok && act(setErr, () => navigate("/networks"))(() => api.del(path)))}>Delete network</button>}
     </>}
   </Page>;
 }
