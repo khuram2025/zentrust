@@ -31,6 +31,7 @@ pub mod metrics;
 pub mod networks;
 pub mod oidc;
 mod operations;
+mod paths;
 pub mod policy;
 pub mod ratelimit;
 pub mod saml;

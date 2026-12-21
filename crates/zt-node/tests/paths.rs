@@ -16,6 +16,7 @@ use zt_wire::control::EnrolMethod;
 struct TestNode {
     h: NodeHandle,
     enr: Enrolment,
+    control: tokio::task::AbortHandle,
 }
 
 async fn join(ctl: &zt_controller::Running, name: &str, key: &str, relay_only: bool) -> TestNode {
@@ -48,7 +49,7 @@ async fn join(ctl: &zt_controller::Running, name: &str, key: &str, relay_only: b
     })
     .await
     .unwrap();
-    tokio::spawn(control::run(
+    let control = tokio::spawn(control::run(
         enr.clone(),
         keys.identity_secret,
         h.candidates.clone(),
@@ -57,8 +58,9 @@ async fn join(ctl: &zt_controller::Running, name: &str, key: &str, relay_only: b
         None,
         vec![],
         None,
-    ));
-    TestNode { h, enr }
+    ))
+    .abort_handle();
+    TestNode { h, enr, control }
 }
 
 fn path_of(n: &TestNode, peer: &str) -> Option<String> {
@@ -141,7 +143,8 @@ async fn path_reports_reach_the_controller() {
         let oa = observation(&sec, ida);
         let oc = observation(&sec, idc);
         // loopback: STUN sees the socket's own address; no port mapping
-        let want_net = json!({"nat":"no_nat","nat_evidence":1,"port_mapping":"none","public_family":"ipv4"});
+        let want_net =
+            json!({"nat":"no_nat","nat_evidence":1,"port_mapping":"none","public_family":"ipv4"});
         if oa["net"] != want_net || oc["net"] != want_net {
             return Some(format!("net {} / {}", oa["net"], oc["net"]));
         }
@@ -164,6 +167,102 @@ async fn path_reports_reach_the_controller() {
             return Some(format!("c to a {ca}"));
         }
         None
+    })
+    .await;
+
+    // the read models: every pair, the ratio, one device's paths
+    eventually("path read models", async || {
+        let (s, mesh) = testing::admin_call(&ctl, "GET", "/api/paths", Some(&cookie), None).await;
+        if s != 200 {
+            return Some(format!("status {s}"));
+        }
+        let want =
+            json!({"pairs":3,"direct":1,"relay":2,"mixed":0,"unknown":0,"direct_ratio":1.0/3.0});
+        if mesh["summary"] != want {
+            return Some(format!("summary {}", mesh["summary"]));
+        }
+        let pair = |x: uuid::Uuid, y: uuid::Uuid| {
+            mesh["pairs"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|p| {
+                    (p["a"] == json!(x) && p["b"] == json!(y))
+                        || (p["a"] == json!(y) && p["b"] == json!(x))
+                })
+                .cloned()
+                .unwrap_or(Value::Null)
+        };
+        let ab = pair(ida, idb);
+        if ab["state"] != json!("direct") || ab["policy"] != json!("automatic") {
+            return Some(format!("a-b {ab}"));
+        }
+        let bc = pair(idb, idc);
+        if bc["state"] != json!("relay") {
+            return Some(format!("b-c {bc}"));
+        }
+        if mesh["devices"][ida.to_string()]["net"]["nat"] != json!("no_nat") {
+            return Some(format!("devices {}", mesh["devices"]));
+        }
+        let path = format!("/api/paths/devices/{ida}");
+        let (s, dev) = testing::admin_call(&ctl, "GET", &path, Some(&cookie), None).await;
+        if s != 200 {
+            return Some(format!("device status {s}"));
+        }
+        let peer = |id: uuid::Uuid| {
+            dev["peers"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|p| p["peer"] == json!(id))
+                .cloned()
+                .unwrap_or(Value::Null)
+        };
+        let (pb, pc) = (peer(idb), peer(idc));
+        if pb["state"] != json!("direct")
+            || pb["rtt_us"].as_u64().is_none()
+            || pb["name"] != json!("b")
+        {
+            return Some(format!("a's path to b {pb}"));
+        }
+        if pc["state"] != json!("relay")
+            || !["probing", "no_response"].contains(&pc["relay_reason"].as_str().unwrap_or(""))
+            || pc["reported_policy"] != json!("automatic")
+        {
+            return Some(format!("a's path to c {pc}"));
+        }
+        if dev["net"]["public_family"] != json!("ipv4") {
+            return Some(format!("a's net {}", dev["net"]));
+        }
+        None
+    })
+    .await;
+    let missing = format!("/api/paths/devices/{}", uuid::Uuid::new_v4());
+    assert_eq!(
+        testing::admin_call(&ctl, "GET", &missing, Some(&cookie), None)
+            .await
+            .0,
+        404
+    );
+    assert_eq!(
+        testing::admin_call(&ctl, "GET", "/api/paths", None, None)
+            .await
+            .0,
+        401,
+        "a session is required"
+    );
+    // c goes away: a and b see it as offline at the controller
+    c.control.abort();
+    c.h.abort();
+    eventually("c offline", async || {
+        let path = format!("/api/paths/devices/{idb}");
+        let (_, dev) = testing::admin_call(&ctl, "GET", &path, Some(&cookie), None).await;
+        let pc = dev["peers"]
+            .as_array()
+            .and_then(|p| p.iter().find(|p| p["peer"] == json!(idc)).cloned())
+            .unwrap_or(Value::Null);
+        (pc["online"] != json!(false) || pc["relay_reason"] != json!("peer_offline"))
+            .then(|| format!("{pc}"))
     })
     .await;
     ctl.abort();

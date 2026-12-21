@@ -1290,8 +1290,74 @@ paths:
       tags: [Audit and settings]
       summary: Current device health and directional mesh permissions
       x-zentrust-permission: view
+      description: >-
+        The compiled part is shared by all viewers and rebuilt only after a change to policy,
+        memberships, device state, health results or route approvals (or at most 10 seconds
+        later, for health evidence that ages out). Live path observations are merged per request.
       responses:
         "200": { description: Snapshot of devices, applicable checks, memberships and compiled peer grants }
+  /api/paths:
+    get:
+      tags: [Devices]
+      summary: Path state of every allowed device pair, overall and per network
+      description: >-
+        Each pair carries what both devices last reported (direct or relay, round trip, the
+        reason for the relay as the controller reads it, the policy the device enforces), the
+        networks both are members of and the path policy the controller sends for the pair.
+        `summary.direct_ratio` is direct pairs over pairs with a known state. Reports older
+        than 30 seconds or from disconnected devices count as unknown.
+      x-zentrust-permission: view
+      responses:
+        "200":
+          description: Pairs, summaries, networks and each device's network report
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  at: { type: integer }
+                  summary: { $ref: "#/components/schemas/PathSummary" }
+                  networks:
+                    type: array
+                    items:
+                      type: object
+                      properties:
+                        id: { type: string }
+                        name: { type: string }
+                        policy: { $ref: "#/components/schemas/PathPolicy" }
+                        members: { type: integer }
+                        summary: { $ref: "#/components/schemas/PathSummary" }
+                  devices:
+                    type: object
+                    additionalProperties:
+                      type: object
+                      properties:
+                        name: { type: string }
+                        online: { type: boolean }
+                        agent: { type: string }
+                        reported: { type: [integer, "null"] }
+                        net: { oneOf: [{ $ref: "#/components/schemas/NetReport" }, { type: "null" }] }
+                  pairs:
+                    type: array
+                    items:
+                      type: object
+                      properties:
+                        a: { type: string, format: uuid }
+                        b: { type: string, format: uuid }
+                        state: { type: string, enum: [direct, relay, mixed, unknown] }
+                        a_side: { $ref: "#/components/schemas/PathSide" }
+                        b_side: { $ref: "#/components/schemas/PathSide" }
+                        networks: { type: array, items: { type: string } }
+                        policy: { $ref: "#/components/schemas/PathPolicy" }
+  /api/paths/devices/{id}:
+    get:
+      tags: [Devices]
+      summary: One device's network report and its path to every allowed peer
+      x-zentrust-permission: view
+      parameters: [{ $ref: "#/components/parameters/Id" }]
+      responses:
+        "200": { description: "Device with `net` and `peers` (state, rtt_us, relay_reason, reported_policy, policy, networks, handshake_secs, tx, rx)" }
+        "404": { description: No such device }
   /api/audit:
     get:
       tags: [Audit and settings]
@@ -1386,6 +1452,40 @@ components:
             properties:
               error: { type: string }
   schemas:
+    PathPolicy:
+      type: string
+      enum: [automatic, direct_preferred, relay_only]
+      description: >-
+        automatic: start on the relay, go direct once an authenticated probe answers.
+        direct_preferred: as automatic, keeping learned peer addresses for 5 minutes instead of 1
+        and probing alternative addresses every 5 seconds instead of 15 while direct.
+        relay_only: never send on or probe a direct path. A pair in several networks gets the
+        most restrictive (relay_only, then automatic, then direct_preferred).
+    PathSummary:
+      type: object
+      properties:
+        pairs: { type: integer }
+        direct: { type: integer }
+        relay: { type: integer }
+        mixed: { type: integer }
+        unknown: { type: integer }
+        direct_ratio: { type: number, description: Absent when no pair has a known state }
+    PathSide:
+      type: object
+      properties:
+        direct: { type: boolean }
+        rtt_us: { type: integer }
+        relay_reason:
+          type: string
+          enum: [policy_relay_only, local_relay_only, udp_blocked, no_candidates, probing, direct_lost, no_response, symmetric_nat_suspected, peer_offline, symmetric_nat_both, unknown]
+        policy: { $ref: "#/components/schemas/PathPolicy" }
+    NetReport:
+      type: object
+      properties:
+        nat: { type: string, enum: [no_nat, endpoint_independent, endpoint_dependent, unknown] }
+        nat_evidence: { type: integer, description: Relays at distinct addresses that answered STUN recently }
+        port_mapping: { type: string, enum: [none, pending, failed, pcp, nat_pmp, upnp, unknown] }
+        public_family: { type: string, enum: [ipv4, ipv6] }
     Role:
       type: string
       enum: [owner, network_admin, policy_admin, helpdesk, auditor]

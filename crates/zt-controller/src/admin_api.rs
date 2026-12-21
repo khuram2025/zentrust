@@ -295,6 +295,7 @@ pub fn router(app: Arc<App>) -> Router {
         .merge(crate::tokens::routes())
         .merge(crate::changes::routes())
         .merge(crate::ldap::routes())
+        .merge(crate::paths::routes())
         .layer(middleware::from_fn(guard))
         .with_state(app);
     Router::new().nest("/api", api)

@@ -50,6 +50,11 @@ pub struct Hub {
     dirty: Notify,
     next_conn: AtomicU64,
     serial: AtomicU64,
+    /// Increases with every change that can affect policy or what the
+    /// console shows about it; cached read models compare it.
+    generation: AtomicU64,
+    /// The compiled security snapshot that console viewers share.
+    pub(crate) security: crate::security::Cache,
 }
 
 impl Default for Hub {
@@ -172,6 +177,31 @@ impl Hub {
         }).collect()
     }
 
+    /// What each connected device last reported about its paths: when,
+    /// its samples for peers its current map holds, and its own network.
+    pub(crate) async fn link_reports(&self) -> BTreeMap<Uuid, crate::paths::Reported> {
+        let all = self.conns.lock().await;
+        all.iter()
+            .filter(|(_, c)| c.observation.at > 0)
+            .map(|(id, c)| {
+                let o = &c.observation;
+                (
+                    *id,
+                    crate::paths::Reported {
+                        at: o.at,
+                        samples: o
+                            .samples
+                            .iter()
+                            .filter(|s| c.peers.contains(&s.peer))
+                            .map(|s| (s.peer, s.clone()))
+                            .collect(),
+                        net: o.net,
+                    },
+                )
+            })
+            .collect()
+    }
+
     pub(crate) async fn request_check(&self, id: Uuid) -> Option<Uuid> {
         let mut all = self.conns.lock().await;
         let c = all.get_mut(&id)?;
@@ -216,12 +246,30 @@ impl Hub {
             dirty: Notify::new(),
             next_conn: AtomicU64::new(1),
             serial: AtomicU64::new(micros),
+            generation: AtomicU64::new(1),
+            security: crate::security::Cache::default(),
         }
     }
 
     /// Something that can change maps happened.
     pub fn mark_dirty(&self) {
+        self.invalidate();
         self.dirty.notify_one();
+    }
+
+    /// Cached read models are stale; maps are not affected.
+    pub fn invalidate(&self) {
+        self.generation.fetch_add(1, Ordering::SeqCst);
+    }
+
+    /// The current generation of policy inputs (see [Hub::invalidate]).
+    pub fn generation(&self) -> u64 {
+        self.generation.load(Ordering::SeqCst)
+    }
+
+    /// How many times the security snapshot was compiled for the console.
+    pub fn security_builds(&self) -> u64 {
+        self.security.builds()
     }
 
     /// Number of connected devices.
@@ -561,6 +609,10 @@ pub async fn recompute(app: &App) -> anyhow::Result<Option<i64>> {
         conn.expires_at = expires_at;
         conn.peers = peer_ids;
         conn.told_pending = false;
+    }
+    if !gone.is_empty() {
+        // these devices are offline now
+        app.hub.invalidate();
     }
     for id in gone {
         conns.remove(&id);
