@@ -361,7 +361,7 @@ export default function Rules({ canEdit }: { canEdit: boolean }) {
                           <td>
                             <strong>{r.name}</strong>
                             <small>
-                              {policyPath(r.dst)} · Order {r.position}
+                              {policyPath(r.dst)}
                             </small>
                             <Badge kind={STATUS[r.status][0]}>{STATUS[r.status][1]}</Badge>
                           </td>
@@ -855,24 +855,8 @@ function RuleForm(props: {
               </div>
             </details>
           )}
-          <details>
-            <summary>
-              Advanced <span>Order {d.position}</span>
-            </summary>
-            <div className="pf-extra">
-              <label>
-                Display order
-                <input
-                  type="number"
-                  min={-2147483648}
-                  max={2147483647}
-                  value={d.position}
-                  onChange={(e) => set({ position: Number(e.target.value) })}
-                />
-              </label>
-              <small>Order controls the list. Isolation takes precedence over every allow policy.</small>
-            </div>
-          </details>
+          {/* The stored position only sorts the list and is saved unchanged; it never decides access. */}
+          <small>Isolation takes precedence over every allow policy.</small>
         </section>
       </div>
       <aside className="pf-side" aria-label="Policy summary">
