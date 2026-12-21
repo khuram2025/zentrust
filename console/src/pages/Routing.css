@@ -6,7 +6,7 @@
 .zt-route-list { overflow-x:auto; margin-top:12px; border:1px solid var(--line); border-radius:12px; }
 .page .zt-system .zt-route-list table { min-width:600px; margin:0; table-layout:auto; font-variant-numeric:tabular-nums; }
 .zt-system .zt-route-list :is(td,th):last-child { width:auto; }
-.zt-system .zt-route-list :is(td,th) { padding:12px 16px; white-space:nowrap; }
+.zt-system .zt-route-list :is(td,th) { padding:var(--cell-y) var(--cell-x); white-space:nowrap; }
 @media(max-width:560px){.zt-switch button {font-size:12px; padding:6px;}}
 
 .zt-system .zt-route-list th { position:static; background:var(--field); }

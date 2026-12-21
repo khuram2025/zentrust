@@ -6,7 +6,7 @@
 .sec-line { display:flex; flex-wrap:wrap; align-items:center; justify-content:space-between; gap:10px; }
 .sec-scroll { overflow:auto; min-width:0; }
 .sec-scroll th { position:static; }
-.sec-scroll td { max-width:390px; overflow-wrap:anywhere; padding-top:11px; padding-bottom:11px; }
+.sec-scroll td { max-width:390px; overflow-wrap:anywhere; }
 .sec-scroll td:first-child { min-width:138px; }
 .sec-scroll input[type=search],.sec input[type=search] { min-width:214px; max-width:100%; }
 .sec-state { display:inline-flex; font-size:12px; border-radius:14px; gap:5px; align-items:center; padding:1px 9px; font-weight:500; white-space:nowrap; }

@@ -1,11 +1,11 @@
 .page.device-detail { background:#f6f7f9; padding:0 clamp(12px,2.4vw,40px) 40px; }
-.dd-wrap { max-width:1340px; margin:auto; }
+.dd-wrap { margin:0; }
 .dd-title, .dd-meter > div, .dd-status, .dd-top button, .dd-target, .dd-dialog footer { display:flex; align-items:center; gap:10px; }
 .dd-title, .dd-meter > div { justify-content:space-between; flex-wrap:wrap; }
 .dd-top { padding:17px 0; font-size:14px; }
 .dd-top span { margin:0 8px; color:#9199a6; }
 .dd-grid { display:grid; grid-template-columns:clamp(262px,23vw,318px) minmax(0,1fr); align-items:start; gap:20px; }
-.dd-box, .dd-body nav { background:white; border:1px solid #e4e7eb; box-shadow:0 1px 2px #15254406; border-radius:12px; padding:20px 23px; min-width:0; }
+.dd-box { background:white; border:1px solid #e4e7eb; box-shadow:0 1px 2px #15254406; border-radius:12px; padding:20px 23px; min-width:0; }
 .device-detail strong,.device-detail dd,.dd-dialog strong { font-weight:500; color:var(--ink); }
 .device-detail h1,.device-detail h2,.dd-dialog h2 { color:var(--ink); margin:0; font-size:15px; font-weight:600; line-height:24px; }
 .device-detail h1 { font-size:19px; margin:9px 0 4px; }
@@ -22,10 +22,6 @@
 .dd-profile summary { cursor:pointer; color:var(--link); }
 .dd-profile code { font-size:12px; }
 .dd-body { display:grid; grid-template-columns:minmax(0,1fr); gap:15px; }
-.dd-body nav { display:flex; gap:4px; padding:5px; overflow:auto; scrollbar-width:thin; }
-.dd-body nav a { display:flex; flex:1; align-items:center; justify-content:center; padding:10px; border-radius:8px; gap:7px; font-weight:500; text-decoration:none; color:var(--text); white-space:nowrap; }
-.dd-body nav a:hover { background:var(--field); }
-.dd-body nav a[aria-current] { color:var(--blue-dark); background:#eaf3ff; }
 .dd-body small { background:#eef1f6; border-radius:5px; padding:0 5px; line-height:17px; }
 .dd-summary { display:grid; grid-template-columns:repeat(3,1fr); padding:10px 7px; }
 .dd-summary button.ghost { border:0; height:auto; display:flex; justify-content:center; align-items:center; gap:12px; padding:9px 4px; font-size:12px; color:var(--text); text-align:left; white-space:normal; }
@@ -42,7 +38,7 @@
 .device-detail table { min-width:600px; }
 .device-detail th { position:static; }
 .device-detail th .link { color:var(--text); font-size:12px; font-weight:500; }
-.device-detail td { overflow-wrap:anywhere; padding-top:12px; padding-bottom:12px; }
+.device-detail td { overflow-wrap:anywhere; }
 .device-detail .dd-version { overflow-wrap:normal; word-break:normal; max-width:180px; overflow:auto; }
 .device-detail td:last-child .link,.device-detail td:nth-child(4) { white-space:nowrap; }
 .dd-body .row { gap:12px; }
@@ -74,8 +70,6 @@
   .dd-summary { padding:6px; }
   .dd-summary button svg { display:none; }
   .dd-summary strong { font-size:13px; }
-  .dd-body nav { flex-wrap:wrap; }
-  .dd-body nav a { padding:6px; font-size:12px; }
   .dd-health > div { margin-bottom:6px; }
   .dd-meters { gap:14px; }
 }
