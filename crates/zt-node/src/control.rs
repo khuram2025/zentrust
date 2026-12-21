@@ -405,7 +405,7 @@ pub async fn run(
     enr: Enrolment,
     identity: [u8; 32],
     mut candidates: watch::Receiver<Vec<SocketAddr>>,
-    links: watch::Receiver<Vec<zt_wire::control::LinkSample>>,
+    links: watch::Receiver<zt_wire::control::LinkReport>,
     out: mpsc::Sender<Update>,
     cache: Option<PathBuf>,
     routes: Vec<Ipv4Net>,
@@ -544,7 +544,7 @@ async fn session(
     enr: &Enrolment,
     identity: &[u8; 32],
     candidates: &mut watch::Receiver<Vec<SocketAddr>>,
-    links: &watch::Receiver<Vec<zt_wire::control::LinkSample>>,
+    links: &watch::Receiver<zt_wire::control::LinkReport>,
     out: &mpsc::Sender<Update>,
     cache: &Option<PathBuf>,
     last_serial: &mut Option<u64>,
@@ -676,7 +676,7 @@ async fn session(
                         portal=Some((request,at,Some(status)));
                     }
                 }
-                let msg=DeviceMsg::Links{samples:links.borrow().clone()};
+                let msg={let l=links.borrow();DeviceMsg::Links{samples:l.samples.clone(),net:l.net}};
                 sink.send(Message::Text(serde_json::to_string(&msg)?.into())).await?;
             }
             _ = tokio::time::sleep_until(posture.due), if !posture.checks.is_empty() || requested.is_some() => {

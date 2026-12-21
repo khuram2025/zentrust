@@ -18,6 +18,8 @@ const SOURCES: &[(&str, &str)] = &[
     ("saml", include_str!("../src/saml.rs")),
     ("routing", include_str!("../src/routing.rs")),
     ("health_api", include_str!("../src/health_api.rs")),
+    ("paths", include_str!("../src/paths.rs")),
+    ("events", include_str!("../src/events.rs")),
 ];
 
 const METHODS: &[&str] = &["get", "post", "put", "patch", "delete"];

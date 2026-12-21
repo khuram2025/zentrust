@@ -214,7 +214,7 @@ pub struct NodeHandle {
     /// This node's candidate addresses, for the control client to publish.
     pub candidates: watch::Receiver<Vec<SocketAddr>>,
     /// Latest authenticated path observations for the control stream.
-    pub links: watch::Receiver<Vec<zt_wire::control::LinkSample>>,
+    pub links: watch::Receiver<zt_wire::control::LinkReport>,
     /// Updates from the controller.
     pub control: mpsc::Sender<Update>,
     /// Networks outside the overlay that peers route for this device. The
@@ -334,7 +334,13 @@ struct Runtime {
     /// public address may have changed).
     stun_soon: bool,
     register_soon: bool,
-    links_tx: watch::Sender<Vec<zt_wire::control::LinkSample>>,
+    links_tx: watch::Sender<zt_wire::control::LinkReport>,
+    /// Recent STUN answers by relay address: when, and the public address
+    /// the relay saw. Every relay's answer counts here, for the NAT type.
+    stun_answers: HashMap<SocketAddr, (Instant, SocketAddr)>,
+    /// The router port mapping task runs, and whether it has answered.
+    portmap_on: bool,
+    portmap_answered: bool,
     cand_tx: watch::Sender<Vec<SocketAddr>>,
     status_tx: watch::Sender<Status>,
     routes_tx: watch::Sender<Vec<Ipv4Net>>,
@@ -389,7 +395,7 @@ pub async fn spawn_gateway(cfg: NodeConfig, routed: crate::routed::Routes) -> Re
     let local_addr = sock.local_addr()?;
 
     let first_local = local_candidates(&cfg, local_addr);
-    let (links_tx, links) = watch::channel(Vec::new());
+    let (links_tx, links) = watch::channel(zt_wire::control::LinkReport::default());
     let (cand_tx, cand_rx) = watch::channel(first_local.clone());
     let (map_tx, map_rx) = watch::channel(None);
     let portmap = if cfg.relay_only {
@@ -414,6 +420,7 @@ pub async fn spawn_gateway(cfg: NodeConfig, routed: crate::routed::Routes) -> Re
     let (want_stream_tx, want_stream_rx) = watch::channel(false);
     let (stream_ev_tx, stream_ev_rx) = mpsc::channel(1024);
 
+    let portmap_on = portmap.is_some();
     let rt = Runtime {
         rate_limiter: Arc::new(RateLimiter::new(&PublicKey::from(wg_public.0), 100)),
         index_table: IndexTable::from_os_rng(),
@@ -443,6 +450,9 @@ pub async fn spawn_gateway(cfg: NodeConfig, routed: crate::routed::Routes) -> Re
         stun_soon: false,
         register_soon: false,
         links_tx,
+        stun_answers: HashMap::new(),
+        portmap_on,
+        portmap_answered: false,
         cand_tx,
         status_tx,
         routes_tx,
@@ -565,6 +575,7 @@ impl Runtime {
             tokio::select! {
                 m = mapping_changed(&mut mapped_rx) => match m {
                     Some(m) => {
+                        self.portmap_answered = true;
                         if self.mapped != m {
                             self.mapped = m;
                             self.refresh_candidates();
@@ -781,6 +792,7 @@ impl Runtime {
                     }
                     self.replies
                         .insert(from, (now, now.saturating_duration_since(sent)));
+                    self.stun_answers.insert(from, (now, mapped));
                     self.udp_heard = now;
                     if self.edge() != Some(from) {
                         return;
@@ -851,7 +863,14 @@ impl Runtime {
             return;
         };
         let path_probe = matches!(msg, DiscoMsg::Ping { .. } | DiscoMsg::Pong { .. });
-        if path_probe && (self.cfg.relay_only || relayed.is_some()) {
+        // Under a relay-only policy the peer's probes get no answer and
+        // teach no address, so the peer cannot pull traffic onto a direct
+        // path, whatever its own client does.
+        let relay_only_peer = self
+            .peers
+            .get(&key)
+            .is_some_and(|p| p.path.policy() == zt_wire::control::PathPolicy::RelayOnly);
+        if path_probe && (self.cfg.relay_only || relayed.is_some() || relay_only_peer) {
             return;
         }
         match msg {
@@ -1245,7 +1264,7 @@ impl Runtime {
                 warn!(peer = %info.name, "peer not signed by a network lock key; ignored");
                 continue;
             }
-            let peer = match keep.remove(&info.wg_key) {
+            let mut peer = match keep.remove(&info.wg_key) {
                 Some(mut p) => {
                     p.info = info.clone();
                     p
@@ -1271,6 +1290,14 @@ impl Runtime {
                     }
                 }
             };
+            if peer.path.set_policy(info.path_policy) {
+                info!(peer = %info.name, policy = info.path_policy.as_str(), "path policy");
+            }
+            if info.path_policy == zt_wire::control::PathPolicy::RelayOnly {
+                // forget every direct address of this peer: WireGuard from
+                // them is no longer accepted, and nothing is sent to them
+                self.by_addr.retain(|_, k| *k != info.wg_key);
+            }
             for net in &info.allowed_ips {
                 if net.prefix_len() == 0 {
                     // an exit gateway: used only when chosen by name
@@ -1334,6 +1361,7 @@ impl Runtime {
         if edge_changed {
             self.probes.clear();
             self.replies.clear();
+            self.stun_answers.clear();
             self.stun_soon = true;
             self.register_soon = true;
         }
@@ -1427,7 +1455,58 @@ impl Runtime {
         self.cand_tx.send_replace(c);
     }
 
+    /// This node's network situation, from recent STUN answers of every
+    /// relay and the port mapping task. No addresses leave in it.
+    fn net_report(&self, now: Instant) -> zt_wire::control::NetReport {
+        use zt_wire::control::{IpFamily, PortMapState};
+        let fresh = self.probe_interval() * 2 + Duration::from_secs(2);
+        let answers: Vec<(SocketAddr, SocketAddr)> = self
+            .stun_answers
+            .iter()
+            .filter(|(_, (at, _))| now.saturating_duration_since(*at) < fresh)
+            .map(|(relay, (_, mapped))| (*relay, *mapped))
+            .collect();
+        let mut local = self.local_cands.clone();
+        if let Ok(l) = self.sock.local_addr()
+            && !l.ip().is_unspecified()
+            && !local.contains(&l)
+        {
+            local.push(l);
+        }
+        let (nat, nat_evidence) = crate::path::classify_nat(&local, &answers);
+        let port_mapping = match (&self.mapped, self.portmap_on, self.portmap_answered) {
+            (Some(m), _, _) => match m.protocol {
+                "pcp" => PortMapState::Pcp,
+                "nat-pmp" => PortMapState::NatPmp,
+                "upnp" => PortMapState::Upnp,
+                _ => PortMapState::Unknown,
+            },
+            (None, false, _) => PortMapState::None,
+            (None, true, false) => PortMapState::Pending,
+            (None, true, true) => PortMapState::Failed,
+        };
+        zt_wire::control::NetReport {
+            nat,
+            nat_evidence,
+            port_mapping,
+            public_family: self.reflexive.map(|r| {
+                if r.is_ipv4() {
+                    IpFamily::Ipv4
+                } else {
+                    IpFamily::Ipv6
+                }
+            }),
+        }
+    }
+
     fn publish_status(&mut self, now: Instant) {
+        let net = self.net_report(now);
+        let ctx = crate::path::ReasonContext {
+            local_relay_only: self.cfg.relay_only,
+            udp_blocked: self.stream_tx.is_some() || *self.want_stream.borrow(),
+            nat: net.nat,
+        };
+        let local_relay_only = self.cfg.relay_only;
         let mut links = Vec::with_capacity(self.peers.len().min(1024));
         let mut peers: Vec<PeerStatus> = self
             .peers
@@ -1436,6 +1515,11 @@ impl Runtime {
                 let (hs, tx, rx, _, _) = p.tunn.stats();
                 let path = p.path.path(now);
                 if links.len() < 1024 {
+                    let policy = if local_relay_only {
+                        zt_wire::control::PathPolicy::RelayOnly
+                    } else {
+                        p.path.policy()
+                    };
                     links.push(zt_wire::control::LinkSample {
                         peer: p.info.id,
                         direct: matches!(path, Path::Direct(_)),
@@ -1443,6 +1527,8 @@ impl Runtime {
                         handshake_secs: hs.map(|d| d.as_secs()),
                         tx: tx as u64,
                         rx: rx as u64,
+                        relay_reason: p.path.relay_reason(now, ctx),
+                        policy: Some(policy),
                     });
                 }
                 PeerStatus {
@@ -1456,7 +1542,10 @@ impl Runtime {
                 }
             })
             .collect();
-        self.links_tx.send_replace(links);
+        self.links_tx.send_replace(zt_wire::control::LinkReport {
+            samples: links,
+            net: Some(net),
+        });
         peers.sort_by(|a, b| a.name.cmp(&b.name));
         let status = Status {
             name: self.cfg.name.clone(),
