@@ -192,7 +192,8 @@ pub(crate) async fn record(
     snap: &db::Snapshot,
     views: &BTreeMap<Uuid, zt_policy::View>,
     quarantine: &BTreeMap<Uuid, String>,
-) -> sqlx::Result<()> {
+) -> sqlx::Result<Vec<(Uuid, &'static str)>> {
+    let mut changes = Vec::new();
     let mut tx = pool.begin().await?;
     let previous: BTreeMap<Uuid, Value> = sqlx::query_as(
         "SELECT device_id,decision FROM security_state ORDER BY device_id FOR UPDATE",
@@ -247,7 +248,9 @@ pub(crate) async fn record(
                 .filter(|k| before.contains_key(*k) && before.get(*k) != after.get(*k))
                 .collect(),
         );
+        changes.push((*id, action));
         audit::append(&mut tx,&Actor::System,action,&id.to_string(),json!({"device":d.name,"reason":quarantine.get(id).map(String::as_str).or(prior),"added":added,"removed":removed,"modified":modified,"peer_count":after.len()})).await?;
     }
-    tx.commit().await
+    tx.commit().await?;
+    Ok(changes)
 }

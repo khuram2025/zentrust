@@ -1323,6 +1323,25 @@ paths:
         later, for health evidence that ages out). Live path observations are merged per request.
       responses:
         "200": { description: Snapshot of devices, applicable checks, memberships and compiled peer grants }
+  /api/events:
+    get:
+      tags: [Devices]
+      summary: Live updates as a server-sent event stream
+      description: >-
+        text/event-stream. The first event is `hello` (current snapshot generation, pending
+        approval counts, heartbeat and lifetime in seconds). Then one event per change, named by
+        its type: device_online, device_offline {device}; path_changed {device, peer, direct};
+        policy_changed {device}; health_changed {device, quarantined}; approval_pending
+        {devices, members, requests}; snapshot_invalidated {generation}. Events carry only ids
+        and counts: refetch the read model they point to. A client more than 256 events behind
+        gets `resync` {missed} and should refetch everything. A comment line is sent every 15
+        seconds; the stream ends after 300 seconds and the client reconnects (EventSource does
+        this by itself), which checks the session again. At most 64 streams run at once.
+      x-zentrust-permission: view
+      responses:
+        "200": { description: The event stream }
+        "401": { description: No session }
+        "503": { description: Too many open streams }
   /api/paths:
     get:
       tags: [Devices]

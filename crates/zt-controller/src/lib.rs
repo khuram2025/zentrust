@@ -20,6 +20,7 @@ pub mod changes;
 pub mod db;
 pub mod device_api;
 pub mod error;
+pub mod events;
 pub mod fabric;
 pub mod httpc;
 pub mod hub;
@@ -235,6 +236,7 @@ async fn start_inner(cfg: Config, bound_edge: Option<UdpSocket>) -> Result<Runni
     });
     let mut tasks = vec![
         tokio::spawn(hub::run(app.clone())),
+        tokio::spawn(events::run(app.clone())),
         tokio::spawn(siem::run(app.clone())),
         tokio::spawn(ldap::run_loop(app.clone())),
         tokio::spawn(server::serve(
