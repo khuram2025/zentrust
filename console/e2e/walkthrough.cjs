@@ -615,9 +615,16 @@ let failing; // the page to capture when a step fails
   await profileRow.locator('.badge:text-is("Warning")').waitFor();
   await profileRow.locator('text=after 30 min').waitFor();
   await p.screenshot({ path: S('20-health-profiles'), fullPage: true });
-  // the network requires it; members show their health under it
+  // the network requires it; members show their health under it, from one read and no per-device calls
+  const perDevice = [];
+  const watchHealth = (r) => { if (/^\/api\/devices\/[^/]+\/health$/.test(new URL(r.url()).pathname)) perDevice.push(r.url()); };
+  p.on('request', watchHealth);
+  const noRequirement = p.waitForResponse((r) => new URL(r.url()).pathname === '/api/networks/' + N + '/health', { timeout: 15000 });
   await go('/networks?id=' + N + '&tab=health');
   await selected('Network sections', 'Health');
+  if ((await (await noRequirement).json()) !== null) throw new Error('a new network has a health requirement');
+  await p.waitForSelector('text=No health profile is required, so members are not judged here.');
+  if (await p.locator('h2:text-is("Members now")').count()) throw new Error('members judged without a requirement');
   const requirement = p.locator('form[aria-label="Health requirement"]');
   await requirement.locator('label:has-text("Required profile") select').selectOption({ label: 'Baseline' });
   // stricter for at-risk members than for unhealthy ones is refused before it is sent
@@ -629,6 +636,10 @@ let failing; // the page to capture when a step fails
   await p.waitForSelector('text=Health requirement saved.');
   const memberHealth = p.locator('table:has(th:text-is("Next change")) tr', { has: p.locator('a:text-is("lab-laptop")') });
   await memberHealth.locator('.badge').waitFor();
+  await p.locator('table:has(th:text-is("Next change")) tr', { has: p.locator('a:text-is("lab-desktop")') }).locator('.badge').waitFor();
+  await p.waitForSelector('.facts-line:has-text("Judged")');
+  p.off('request', watchHealth);
+  if (perDevice.length) throw new Error('network health tab asked per device: ' + perDevice.length);
   await p.screenshot({ path: S('21-network-health'), fullPage: true });
   await go('/devices?device=' + laptop + '&tab=health');
   await p.waitForSelector('h2:text-is("Health by network")');
@@ -697,9 +708,12 @@ let failing; // the page to capture when a step fails
     await box.waitFor();
     return [await box.locator('.verdict .badge').textContent(), (await box.locator('.verdict > span:not(.badge)').textContent()).trim()];
   };
-  // with the default off, no rule allows the pair
+  // with the default off, no rule allows the pair; the quarantined source is a notice, never a rule
   let why = await explain(22);
   if (why.join() !== 'Blocked,No rule allows it') throw new Error('explain with the default off: ' + why);
+  await p.waitForSelector('[aria-label="Explanation"] .quarantine-note:has-text("fails required posture: firewall-on")');
+  if (await p.locator('[aria-label="Explanation"] ol.steps li:has(strong:text-is("Quarantine"))').count()) throw new Error('quarantine listed as a rule');
+  await p.screenshot({ path: S('25-explain-quarantine-notice'), fullPage: true });
   await go('/networks?id=' + N + '&tab=firewall');
   await p.click('input[aria-label="Members can reach each other"]');
   await p.waitForSelector('text=Members can now reach each other.');
@@ -708,6 +722,8 @@ let failing; // the page to capture when a step fails
   why = await explain(22);
   if (why.join() !== 'Blocked,Quarantine') throw new Error('explain a quarantined source: ' + why);
   await p.waitForSelector('[aria-label="Explanation"] li:has-text("the device is quarantined")');
+  await p.waitForSelector('[aria-label="Explanation"] .quarantine-note');
+  if (await p.locator('[aria-label="Explanation"] ol.steps li:has(strong:text-is("Quarantine"))').count()) throw new Error('quarantine listed as a rule');
   await p.screenshot({ path: S('25-explain-condition'), fullPage: true });
   const fw = (await call('GET', '/posture-checks')).body.find((c) => c.name === 'firewall-on');
   const relaxed = await call('PUT', '/posture-checks/firewall-on', { network_id: fw.network_id, device_id: fw.device_id, name: fw.name,
@@ -750,13 +766,20 @@ let failing; // the page to capture when a step fails
   console.log('flow log ok');
 
   // paths: the network's path policy on Members, the pairs under Monitor, a device's own paths
+  const policyRead = p.waitForResponse((r) => new URL(r.url()).pathname === '/api/networks/' + N + '/path-policy' && r.request().method() === 'GET', { timeout: 15000 });
   await go('/networks?id=' + N + '&tab=members');
+  if ((await (await policyRead).json()).policy !== 'automatic') throw new Error('path policy read');
   await p.waitForSelector('th:text-is("Paths")');
   const pathPolicy = p.locator('form[aria-label="Path policy"]');
   await pathPolicy.locator('select[aria-label="Path policy"]').selectOption('relay_only');
   await pathPolicy.locator('button:text-is("Save path policy")').click();
   await pathPolicy.locator('text=Saved.').waitFor();
   await p.waitForFunction(() => document.querySelector('select[aria-label="Path policy"]').value === 'relay_only');
+  // read back from the network's own path policy after a reload
+  const policyAgain = p.waitForResponse((r) => new URL(r.url()).pathname === '/api/networks/' + N + '/path-policy' && r.request().method() === 'GET', { timeout: 15000 });
+  await p.reload();
+  if ((await (await policyAgain).json()).policy !== 'relay_only') throw new Error('path policy not kept');
+  await p.waitForFunction(() => document.querySelector('select[aria-label="Path policy"]')?.value === 'relay_only');
   await p.screenshot({ path: S('29-network-members'), fullPage: true });
   await go('/monitor?tab=paths&network=' + N);
   await p.waitForSelector('[aria-label="Path summary"]:has-text("Relay only")');
@@ -766,6 +789,19 @@ let failing; // the page to capture when a step fails
   await p.waitForSelector('h2:text-is("Routes")');
   await p.screenshot({ path: S('31-device-access'), fullPage: true });
   console.log('paths ok');
+
+  // a network created or deleted elsewhere shows in the list by its live event, without a reload
+  await nav('Networks');
+  await p.waitForSelector('main a:text-is("Lab")');
+  await p.evaluate(() => { window.__ztSameDocument = true; });
+  const branch = await call('POST', '/networks', { name: 'Branch', description: '' });
+  if (branch.status !== 200) throw new Error('create network: ' + branch.status);
+  await p.waitForSelector('main a:text-is("Branch")', { timeout: 10000 });
+  const gone = await call('DELETE', '/networks/' + branch.body.id);
+  if (gone.status >= 300) throw new Error('delete network: ' + gone.status);
+  await p.waitForSelector('main a:text-is("Branch")', { state: 'detached', timeout: 10000 });
+  if (!(await p.evaluate(() => window.__ztSameDocument === true))) throw new Error('the network list reloaded the page');
+  console.log('network list live ok');
 
   // routes: no gateway offers one in this setup, so priority and scope edits cannot be exercised here
   await nav('Routing');
@@ -938,6 +974,42 @@ let failing; // the page to capture when a step fails
   await p.waitForSelector('.live-state.live', { timeout: 30000 });
   errs.splice(beforeLive);
   console.log('live reconnect ok');
+  // A planned end (bye, lifetime) reconnects at once and stays live; a shutdown end shows reconnecting.
+  // The real stream ends after 300 s, so the first stream after a reload is replaced by a short one that
+  // says hello and bye; the next connection goes to the controller.
+  const plannedEnd = async (reason) => {
+    let opened = 0, release;
+    const gate = new Promise((r) => { release = r; });
+    await p.route('**/api/events', async (route) => {
+      if (++opened > 1) return route.continue();
+      await gate;
+      await route.fulfill({ status: 200, headers: { 'content-type': 'text/event-stream', 'cache-control': 'no-cache' },
+        body: 'event: hello\ndata: {"generation":0,"pending":{"devices":0,"members":0,"requests":0,"routes":0}}\n\nevent: bye\ndata: {"reason":"' + reason + '"}\n\n' });
+    });
+    const mark = errs.length;
+    await p.reload();
+    await p.waitForSelector('.live-state.connecting');
+    await p.evaluate(() => {
+      window.__liveStates = [];
+      const el = document.querySelector('.live-state');
+      new MutationObserver(() => window.__liveStates.push(el.className)).observe(el, { attributes: true, attributeFilter: ['class'] });
+    });
+    release();
+    await p.waitForFunction(() => window.__liveStates.length > 0);
+    for (let i = 0; i < 100 && opened < 2; i++) await new Promise((r) => setTimeout(r, 100));
+    await p.waitForSelector('.live-state.live', { timeout: 30000 });
+    await new Promise((r) => setTimeout(r, 500));
+    const states = await p.evaluate(() => window.__liveStates);
+    await p.unroute('**/api/events');
+    errs.splice(mark);
+    return { opened, states };
+  };
+  const lifetime = await plannedEnd('lifetime');
+  if (lifetime.opened < 2) throw new Error('no reconnect after a planned end');
+  if (lifetime.states.some((s) => /reconnecting|polling/.test(s))) throw new Error('a planned end showed as a failure: ' + lifetime.states.join(', '));
+  const shutdown = await plannedEnd('shutdown');
+  if (!shutdown.states.some((s) => /reconnecting/.test(s))) throw new Error('a shutdown end did not show reconnecting: ' + shutdown.states.join(', '));
+  console.log('live planned end ok');
 
   // the only expected error is the 401 from /api/me before signing in
   const unexpected = errs.filter((e) => !e.includes('status of 401'));
