@@ -51,7 +51,7 @@ export default function CloudSettings({tab}:{tab:string}){
       <ol><li>Create a <a href="/networks">network</a> and choose its device subnet.</li>
         <li>Enable discovery under Enrollment. Wait for the ID to appear under Cloud connectivity.</li>
         <li>Enter the ID in ZenTrust Connect. Verify and approve the request in <a href="/devices">Devices</a> and approve the network membership.</li></ol>
-      <a href="/system">Management IP and appliance tools →</a></>}
+      <a href="/settings?tab=interfaces">Management address and interfaces →</a> · <a href="/system">Appliance status →</a></>}
     {tab==="cloud"&&d?.cloud&&<>
       {rows({"Service":"zentryc.com · outbound TCP 443","Agent tunnel":active&&d.ready?"Connected · WSS":d.paused?"Paused":"Waiting for lease",
         "Tunnel slots":live?d.ready||0:0,"Connected clients":live?d.clients||0:0,"Device API transfer":((d.traffic||0)/1048576).toFixed(2)+" MiB",

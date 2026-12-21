@@ -3,7 +3,6 @@ import { api } from "../api";
 import { Err, Page, useLoad } from "../ui";
 import "./Appliance.css";
 import FirstStart from "./FirstStart";
-import Maintenance from "./Maintenance";
 import Routing, { type NetworkReport } from "./Routing";
 
 interface Report {
@@ -56,7 +55,9 @@ export default function Appliance() {
         <span>TPM {r.tpm ? "present" : "absent"}</span>
       </div>}
       {r.network && <Routing net={r.network} primary={r.ha?.role === "Primary"} />}
-      <Maintenance refresh={reload} />
+      <div className="zt-tools"><h2>Software updates</h2>
+        <a href="/settings?tab=updates">Check, back up and install in Settings · Updates</a>
+      </div>
       <h2>Security and availability <small>{checks.filter(([,ok]) => ok).length} of {checks.length} passed</small></h2>
       <table><thead><tr><th>Control</th><th>Last observation</th></tr></thead>
         <tbody>{checks.map(([name,ok]) => <tr key={name}><td>{name}</td>
