@@ -20,7 +20,6 @@ import Posture from "./pages/Posture";
 import Requests from "./pages/Requests";
 import MyAccess from "./pages/MyAccess";
 import Account from "./pages/Account";
-import Updates from "./pages/Updates";
 import NetworkLock from "./pages/NetworkLock";
 import Changes from "./pages/Changes";
 
@@ -35,7 +34,6 @@ type PageId =
   | "requests"
   | "changes"
   | "keys"
-  | "updates"
   | "lock"
   | "tokens"
   | "audit"
@@ -56,7 +54,6 @@ const PAGES: { id: PageId; path: string; label: string; admin: boolean }[] = [
   { id: "requests", path: "/access-requests", label: "Access requests", admin: true },
   { id: "changes", path: "/pending-changes", label: "Pending changes", admin: true },
   { id: "keys", path: "/setup-keys", label: "Setup keys", admin: true },
-  { id: "updates", path: "/client-updates", label: "Client updates", admin: true },
   { id: "lock", path: "/network-lock", label: "Network lock", admin: true },
   { id: "tokens", path: "/api-tokens", label: "API tokens", admin: true },
   { id: "audit", path: "/activity", label: "Activity logs", admin: true },
@@ -87,6 +84,7 @@ const MOVED: Partial<Record<string, (q: URLSearchParams) => string>> = {
     rest.delete("device");
     return withQuery(device ? "/devices?" + new URLSearchParams({ device, tab: "health" }) : "/devices?attention=1", rest);
   },
+  "/client-updates": (q) => withQuery("/devices", q),
   "/access-rules": (q) => withQuery("/firewall-rules", q),
   "/device-health": (q) => withQuery("/health-checks", q),
   "/audit-trail": (q) => withQuery("/activity", q),
@@ -228,7 +226,6 @@ function Console({ me, logout }: { me: Me; logout: () => void }) {
         {page === "users" && <Users me={me} />}
         {page === "rules" && <Rules canEdit={can(me, "rules")} />}
         {page === "keys" && <SetupKeys canEdit={can(me, "keys")} />}
-        {page === "updates" && <Updates canEdit={can(me, "admins")} />}
         {page === "lock" && <NetworkLock canEdit={can(me, "admins")} />}
         {page === "tokens" && <ApiTokens canEdit={can(me, "admins")} />}
         {page === "audit" && <Audit />}

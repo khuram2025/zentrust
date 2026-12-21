@@ -1,4 +1,4 @@
-import { status, type Client } from "./Updates";
+import { requestUpdate, status, UpdateSummary, type Client, type UpdateFeed } from "./Updates";
 import { ReactNode, useState, useEffect, useRef } from "react";
 import { api, Device, when } from "../api";
 import { act, Badge, confirmAction, Err, FilterGroup, Page, Search, useLoad } from "../ui";
@@ -84,8 +84,9 @@ export default function Devices({ canEdit, canTag, canRule, canUpdate }: { canUp
   const wanted = params.get("attention") === "1";
   const [picked, setPicked] = useState<Record<string, string[]>>(() => (wanted ? { Health: ["attention"] } : {}) as Record<string, string[]>);
   useEffect(() => { if (wanted) setPicked((p) => ({ ...p, Health: ["attention"] })); }, [wanted]);
-  const feed = useLoad(() => api.get<{clients:Client[]}>("/updates"));
+  const feed = useLoad(() => api.get<UpdateFeed>("/updates"));
   const [sending,send] = useState("");
+  const [chosen,choose] = useState<string[]>([]);
   const [requests,setRequests] = useState<Record<string,{version:string;at:number}>>({});
   const clients = new Map(feed.data?.clients.map(c=>[c.id,c]));
   const run = act(setErr, () => {reload();feed.reload();});
@@ -99,8 +100,28 @@ export default function Devices({ canEdit, canTag, canRule, canUpdate }: { canUp
     send(c.id);
     try {
       await run(async()=>{
-        await api.post("/updates/portal/"+c.id);
+        await requestUpdate(c.id);
         setRequests(old=>({...old,[c.id]:{version:c.version,at:Date.now()}}));
+      });
+    } finally {send("");}
+  }
+  // online Windows clients that can take an update request now
+  const updatable = (d:Device) => {
+    const c = clients.get(d.id), last = c?.connection?.last;
+    return !!c && d.state==="approved" && d.online && !!c.connection?.enabled && !(last && Date.now()/1000-last.at<60);
+  };
+  async function requestSelected(){
+    const targets = (data ?? []).filter(d => chosen.includes(d.id) && updatable(d)).map(d => clients.get(d.id)!);
+    if(!targets.length || !await confirmAction({title:"Update "+targets.length+(targets.length===1?" device?":" devices?"),
+      body:targets.map(c=>c.name).join(", ")+". Each device updates from zentryc.com. A new release may briefly disconnect it.",action:"Update"}))return;
+    send("selected");
+    try {
+      await run(async()=>{
+        for (const c of targets) {
+          await requestUpdate(c.id);
+          setRequests(old=>({...old,[c.id]:{version:c.version,at:Date.now()}}));
+        }
+        choose([]);
       });
     } finally {send("");}
   }
@@ -149,9 +170,14 @@ export default function Devices({ canEdit, canTag, canRule, canUpdate }: { canUp
       }
     >
       <Err msg={error ?? err ?? feed.error} />
+      {canUpdate && <div className="row wrap device-bulk">
+        <button disabled={!chosen.some(id => shown.some(d => d.id === id && updatable(d))) || !!sending} onClick={requestSelected}>
+          {sending==="selected" ? "Sendingâ€¦" : "Update selected" + (chosen.length ? " (" + chosen.length + ")" : "")}</button>
+        <span className="muted small">Select online Windows clients to update them from Zentryc together.</span>
+      </div>}
       <div className="sec-scroll"><table>
         <thead>
-          <tr><th>Name</th><th>Version</th><th>Status</th><th>Owner or tags</th><th>Address</th><th>State</th><th>Last seen</th><th style={{textAlign:"right"}}>Actions</th></tr>
+          <tr>{canUpdate && <th aria-label="Select for update" />}<th>Name</th><th>Version</th><th>Status</th><th>Owner or tags</th><th>Address</th><th>State</th><th>Last seen</th><th style={{textAlign:"right"}}>Actions</th></tr>
         </thead>
         <tbody>
           {shown.map((d) => {
@@ -160,13 +186,15 @@ export default function Devices({ canEdit, canTag, canRule, canUpdate }: { canUp
             const label=updateStatus(d,client);
             return (
             <tr key={d.id}>
+              {canUpdate && <td>{updatable(d) && <input type="checkbox" aria-label={"Select " + d.name + " for update"} checked={chosen.includes(d.id)}
+                onChange={e => choose(e.target.checked ? [...chosen, d.id] : chosen.filter(x => x !== d.id))} />}</td>}
               <td>
 
                 <a href={"/devices?device=" + d.id}>{d.name}</a>
                 <div className="muted small">{d.os}</div>
               </td>
               <td><code>{d.client_version || "—"}</code>
-                {label && label!=="Ready" && <div role="status" className="small muted" style={{maxWidth:180}}>{label}</div>}
+                {label && <div role="status" className="small muted" style={{maxWidth:180}}>{label}{last && " Â· requested " + when(last.at)}</div>}
               </td>
               <td style={{whiteSpace:"nowrap"}}><span className={d.online?"dot on":"dot"} />{d.online?"Online":"Offline"}</td>
               <td>{d.user ?? d.tags.map((t) => <Badge key={t} kind="tag">tag:{t}</Badge>)}</td>
@@ -200,6 +228,7 @@ export default function Devices({ canEdit, canTag, canRule, canUpdate }: { canUp
       {data && shown.length === 0 && (
         <p className="empty">{data.length ? "No devices match these filters." : "No devices yet. Create a setup key or ask a user to enrol."}</p>
       )}
+      {feed.data && <UpdateSummary data={feed.data} canEdit={canUpdate} reload={feed.reload} />}
     </Page>
   );
 }
