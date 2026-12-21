@@ -65,6 +65,18 @@ export const ROUTE_APPROVAL: Record<RouteView["approval"], string> = {
 };
 
 /** What decided a connection, in the flow log and in explanations. */
+/**
+ * A network's default ("Members can reach each other"), as a short state: open between members on every
+ * port, or only where a rule allows it.
+ */
+export const MEMBERS_REACH = {
+  title: "Between members",
+  on: "Open",
+  off: "Rules only",
+  onHelp: "Members can reach each other on every port.",
+  offHelp: "Members reach each other only where a rule allows it.",
+};
+
 /** How a gateway forwards a route's traffic; null (unknown) shows as a dash. */
 export const ROUTE_MODE: Record<"nat" | "routed", [text: string, help: string]> = {
   nat: ["NAT", "The gateway sends traffic from its own address on the destination network."],

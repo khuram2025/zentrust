@@ -9,11 +9,21 @@ import Posture from "./Posture";
 import Audit from "./Audit";
 import {useParams} from "./security";
 import { navigate, useLocation } from "../nav";
-import { ReactNode, useEffect, useState } from "react";
+import { ReactNode, useEffect, useRef, useState } from "react";
 import { api, Device, PostureCheck, Rule, when } from "../api";
 import { act, Badge, confirmAction, Empty, Err, InFrame, Page, Table, Tabs, useLoad } from "../ui";
+import { MEMBERS_REACH } from "../words";
 
-type Network = { id: string; name: string; description: string; pool: string; created_at: number };
+/** `members_can_reach`: the network's default rule ("Members can reach each other"). */
+type Network = { id: string; name: string; description: string; pool: string; created_at: number; members_can_reach?: boolean };
+
+/** Open or rules only between members, compact; the switch itself is on the Firewall tab. */
+function Reach({ on }: { on: boolean | undefined }) {
+  if (on === undefined) return null;
+  return <Badge kind={on ? "approved" : ""}>
+    <span title={on ? MEMBERS_REACH.onHelp : MEMBERS_REACH.offHelp}>{on ? MEMBERS_REACH.on : MEMBERS_REACH.off}</span>
+  </Badge>;
+}
 type Member = { device_id: string; requested_at: number; approved: boolean };
 type Permissions = { canKeys:boolean; canEdit: boolean; canRule: boolean };
 
@@ -40,7 +50,10 @@ function Editor({ network, cancel, saved, canPool }: {
   const [description, setDescription] = useState(network?.description ?? "");
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
-  return <form className="card rule-editor" onSubmit={async e => {
+  // what a new network starts with depends on two-person approval: the controller decides, this says it first
+  const settings = useLoad(() => network ? Promise.resolve(null) : api.get<{ two_person_approval: boolean }>("/settings"));
+  const twoPerson = settings.data?.two_person_approval;
+  return <form className="card rule-editor" aria-label={network ? "Edit network" : "New network"} onSubmit={async e => {
     e.preventDefault();
     setBusy(true);
     try {
@@ -67,6 +80,9 @@ function Editor({ network, cancel, saved, canPool }: {
       </div>
     </div>}
     {!network && !canPool && <p className="muted">An administrator who may edit firewall rules can assign a dedicated subnet in IP management.</p>}
+    {!network && twoPerson !== undefined && <p className="muted start-note">{twoPerson
+      ? "Members reach each other only where a rule allows it, because two-person approval is on."
+      : "Members will be able to reach each other on every port. You can turn this off on the network's Firewall tab."}</p>}
     <Err msg={error} />
     <div className="row">
       <button disabled={!name.trim() || (withPool && !pool.trim()) || busy}>{network ? "Save changes" : "Create network"}</button>
@@ -84,12 +100,12 @@ function List({canEdit,canRule}: Permissions) {
     {create && <Editor canPool={canRule} cancel={() => setCreate(false)} saved={() => setCreate(false)} />}
     <Err msg={error} />
     {data && (data.length ? <Table>
-      <thead><tr><th>Network</th><th>Network ID</th><th>Device subnet</th><th>Description</th><th>Created</th></tr></thead>
+      <thead><tr><th>Network</th><th>Network ID</th><th>Device subnet</th><th>{MEMBERS_REACH.title}</th><th>Description</th><th>Created</th></tr></thead>
       <tbody>{data.map(n => <tr key={n.id}>
         <td><a href={"/networks?id=" + n.id}>{n.name}</a></td>
-        <td><code>{n.id}</code></td><td><code>{n.pool || "Shared"}</code></td><td>{n.description}</td><td>{when(n.created_at)}</td>
+        <td><code>{n.id}</code></td><td><code>{n.pool || "Shared"}</code></td><td><Reach on={n.members_can_reach} /></td><td>{n.description}</td><td>{when(n.created_at)}</td>
       </tr>)}</tbody>
-    </Table> : !create && <Empty title="No networks yet" action={canEdit && <button onClick={() => setCreate(true)}>New network</button>}>A network groups devices, gives them addresses and is what firewall rules, health checks and routes are set for. Creating one leaves existing device access unchanged.</Empty>)}
+    </Table> : !create && <Empty title="No networks yet" action={canEdit && <button onClick={() => setCreate(true)}>New network</button>}>A network groups devices, gives them addresses and is what firewall rules, health checks and routes are set for. Creating one changes no access until devices join it; its members can then reach each other unless two-person approval is on.</Empty>)}
   </Page>;
 }
 
@@ -110,6 +126,9 @@ function Detail({id, canEdit, canRule, canKeys}: Permissions & {id: string}) {
   useEffect(() => { if (tab !== asked && OLD_TABS[asked]) change({tab}, true); }, [tab, asked]);
   const fabric = useLoad(() => api.get<Fabric>(path + "/fabric"), [id]);
   const {data, error, reload} = useLoad(() => api.get<{network: Network; dns: Record<string, string>; members: Member[]}>(path), [id]);
+  // back on the overview after the Firewall tab: its default may have changed there
+  const lastTab = useRef(tab);
+  useEffect(() => { if (tab === "overview" && lastTab.current !== tab) reload(); lastTab.current = tab; }, [tab]);
   const devices = useLoad(() => api.get<Device[]>("/devices"));
   const rules = useLoad(() => api.get<Rule[]>("/rules"));
   const checks = useLoad(() => api.get<PostureCheck[]>("/posture-checks"));
@@ -154,6 +173,9 @@ function Detail({id, canEdit, canRule, canKeys}: Permissions & {id: string}) {
           <button className="ghost stat" onClick={() => change({tab: "health"})}><strong>{ownChecks?.length ?? 0}</strong>Health checks</button>
           <button className="ghost stat" onClick={() => change({tab: "addressing"})}><strong>{fabric.data?.pool || "Shared"}</strong>Address pool</button>
         </div>
+        <p className="facts-line members-reach">{MEMBERS_REACH.title}: <Reach on={data.network.members_can_reach} />
+          <span>{data.network.members_can_reach ? MEMBERS_REACH.onHelp : MEMBERS_REACH.offHelp}</span>
+          <a href={"/networks?id=" + id + "&tab=firewall"}>Change on the Firewall tab</a></p>
         <section className="sec-box">
           <h2>Needs attention</h2>
           {waiting.length || quarantined.length || failing.length ? <ul className="attention">

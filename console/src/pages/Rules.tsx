@@ -259,7 +259,7 @@ export default function Rules({ canEdit, network }: { canEdit: boolean; network?
     if (!net) return;
     if (!on && !(await confirmAction({
       title: "Stop members reaching each other?",
-      body: "Members of this network can then reach each other only where a rule of its own allows it.",
+      body: "Members of this network can then reach each other only where a rule allows it.",
       action: "Turn off", danger: true,
     }))) return;
     run(() => api.put("/networks/" + net.network_id + "/firewall/default", { members_can_reach: on }),
@@ -381,7 +381,8 @@ export default function Rules({ canEdit, network }: { canEdit: boolean; network?
                 title={scope ? "No rules for this network yet" : "No firewall rules yet"}
                 action={canEdit && <button onClick={create}>Create rule</button>}
               >
-                Everything is denied until a rule allows it. A rule says which devices, users or networks may reach which others, on
+                Everything is denied until a rule allows it, except between members of a network where "Members can reach
+                each other" is on. A rule says which devices, users or networks may reach which others, on
                 which services, and under which conditions.
               </Empty>
             ) : (
@@ -413,7 +414,7 @@ export default function Rules({ canEdit, network }: { canEdit: boolean; network?
                   <span>
                     {visible.length} of {rules.data?.length ?? 0} rules{scope ? " in " + netName(scope) : " for all networks"}
                   </span>
-                  <span>Default deny · Deny and isolation take precedence over allow · Listed in saved order, which does not affect access</span>
+                  <span>{net ? (net.members_can_reach ? "Members can reach each other, then default deny" : "Default deny") : "Default deny, except where a network lets its members reach each other"} · Deny and isolation take precedence over allow · Listed in saved order, which does not affect access</span>
                 </div>
                 <FirewallCaveat hits={hits.data} />
                 {!scope && hits.data && <p className="caveat">Connections no rule allowed: {hitText(hits.data.default_deny.hits, hits.data.default_deny.last_hit_at)}</p>}
