@@ -49,24 +49,26 @@ export function MemberPath({ paths, network, device }: { paths: Paths | null; ne
 }
 
 /** A network's path policy: how its members reach each other. */
-export function PathPolicyForm({ id, paths, canEdit, saved }: { id: string; paths: Paths | null; canEdit: boolean; saved: () => void }) {
-  const current = paths?.networks.find((n) => n.id === id)?.policy ?? "automatic";
+export function PathPolicyForm({ id, canEdit, saved }: { id: string; canEdit: boolean; saved: () => void }) {
+  const read = useLoad(() => api.get<{ network: string; policy: PathPolicy }>("/networks/" + id + "/path-policy"), [id]);
+  useLive(["policy_changed"], read.reload);
+  const current = read.data?.policy ?? "automatic";
   const [choice, choose] = useState<PathPolicy | null>(null);
   const [err, setErr] = useState<string | null>(null);
   const [ok, say] = useState(false);
   const v = choice ?? current;
-  const run = act(setErr, () => { choose(null); say(true); saved(); });
+  const run = act(setErr, () => { choose(null); say(true); read.reload(); saved(); });
   return (
     <form className="inline-form" aria-label="Path policy" onSubmit={(e) => { e.preventDefault(); if (choice && choice !== current) run(() => api.put("/networks/" + id + "/path-policy", { policy: choice })); }}>
       <label>How members connect
-        <select aria-label="Path policy" value={v} disabled={!canEdit || !paths} onChange={(e) => { say(false); choose(e.target.value as PathPolicy); }}>
+        <select aria-label="Path policy" value={v} disabled={!canEdit || !read.data} onChange={(e) => { say(false); choose(e.target.value as PathPolicy); }}>
           {(Object.keys(PATH_POLICY) as PathPolicy[]).map((p) => <option key={p} value={p}>{PATH_POLICY[p][0]}</option>)}
         </select>
       </label>
       {canEdit && <button disabled={!choice || choice === current}>Save path policy</button>}
       <small className="muted">{PATH_POLICY[v][1]} Older clients ignore it.</small>
       {ok && <span className="ok" role="status">Saved.</span>}
-      <Err msg={err} />
+      <Err msg={err || read.error} />
     </form>
   );
 }

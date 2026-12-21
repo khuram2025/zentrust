@@ -263,7 +263,8 @@ export interface ExplainStep {
   name: string;
   action: RuleAction;
   network: string | null;
-  effect: "allows" | "denies" | "isolates" | "not_applied";
+  /** `quarantined` marks the source's quarantine, listed first; it is not a rule (its id is all zeros). */
+  effect: "allows" | "denies" | "isolates" | "not_applied" | "quarantined";
   side?: string;
   unmet?: Unmet;
   reason?: string;
@@ -307,6 +308,21 @@ export interface NetworkRequirement {
   profile: string | null;
   on_unhealthy: Consequence;
   on_at_risk: Consequence;
+  /** When the member statuses were judged. */
+  at: number;
+  members: MemberHealth[];
+}
+
+/** One approved member's health in a network that requires a profile. */
+export interface MemberHealth {
+  device: string;
+  name: string;
+  state: string;
+  status: HealthStatus;
+  consequence: Consequence;
+  failing: { name: string; severity: Severity; outcome: "fail" | "unknown"; detail?: string; failing_since: number | null;
+    grace_until: number | null; in_grace: boolean; counts: boolean }[];
+  next_change: number | null;
 }
 
 export interface CheckState {
@@ -363,7 +379,7 @@ export interface RouteView {
   scope: "global" | "network";
   network: string | null;
   network_name: string | null;
-  mode: string | null;
+  mode: "nat" | "routed" | null;
   priority: number;
   priority_set: boolean;
   approval: "approved" | "pending" | "rejected" | "draft";

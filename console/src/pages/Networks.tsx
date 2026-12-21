@@ -76,7 +76,9 @@ function Editor({ network, cancel, saved, canPool }: {
 }
 
 function List({canEdit,canRule}: Permissions) {
-  const {data, error} = useLoad(() => api.get<Network[]>("/networks"));
+  const {data, error, reload} = useLoad(() => api.get<Network[]>("/networks"));
+  // a network created, renamed or deleted anywhere shows without a reload
+  useLive(["network_changed"], reload);
   const [create, setCreate] = useState(false);
   return <Page title="Networks" description="Group devices on the encrypted mesh. Approve join requests and choose which connections each network can make." actions={canEdit && !create && <button onClick={() => setCreate(true)}>New network</button>}>
     {create && <Editor canPool={canRule} cancel={() => setCreate(false)} saved={() => setCreate(false)} />}
@@ -113,7 +115,7 @@ function Detail({id, canEdit, canRule, canKeys}: Permissions & {id: string}) {
   const checks = useLoad(() => api.get<PostureCheck[]>("/posture-checks"));
   const paths = usePaths();
   // members coming online, asking to join or changing health show without a refresh
-  useLive(["device_online", "device_offline", "approval_pending", "health_changed"], () => { reload(); devices.reload(); });
+  useLive(["device_online", "device_offline", "approval_pending", "health_changed", "network_changed"], () => { reload(); devices.reload(); });
   const [editing, edit] = useState(false);
   const [err, setErr] = useState<string | null>(null);
   const [copied, setCopied] = useState(false);
@@ -177,7 +179,7 @@ function Detail({id, canEdit, canRule, canKeys}: Permissions & {id: string}) {
         {canEdit && <div><button className="danger" onClick={() => confirmAction({ title: "Delete " + data.network.name + "?", body: "The network and all its memberships are deleted.", action: "Delete network", danger: true })
           .then(async (ok) => ok && act(setErr, () => navigate("/networks"))(() => api.del(path)))}>Delete network</button></div>}
       </>}
-      {tab === "members" && <PathPolicyForm id={id} paths={paths.data} canEdit={canEdit && canRule} saved={paths.reload} />}
+      {tab === "members" && <PathPolicyForm id={id} canEdit={canEdit && canRule} saved={paths.reload} />}
       {tab === "members" && <section className="sec-box">
         <h2>Members · {approved.length} approved</h2>
         {canEdit && !!available?.length && <div className="row wrap">
@@ -219,7 +221,7 @@ function Detail({id, canEdit, canRule, canKeys}: Permissions & {id: string}) {
       {tab === "routing" && embedded(label, <NetworkRoutes id={id} />)}
       {tab === "firewall" && embedded(label, <Rules canEdit={canRule} network={id} />)}
       {tab === "health" && embedded(label, <>
-        <NetworkHealthPanel id={id} canEdit={canRule} members={memberDevices.map(d => ({id: d.id, name: d.name}))} />
+        <NetworkHealthPanel id={id} canEdit={canRule} />
         <Posture canEdit={canRule} fixedNetwork={id} />
       </>)}
       {tab === "enrollment" && fabric.data && <NetworkSettings key={"enrollment" + JSON.stringify(fabric.data)} tab="enrollment" id={id} config={fabric.data} devices={devices.data || []} canConfigure={canRule && canEdit} canInvite={canEdit && canKeys} reload={fabric.reload} />}

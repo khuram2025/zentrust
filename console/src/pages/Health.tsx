@@ -141,12 +141,11 @@ function ProfileForm({ draft, usable, busy, cancel, submit }: {
 }
 
 /** Network, Health: the profile the network requires, what happens to members that fall short, and each member now. */
-export function NetworkHealthPanel({ id, members, canEdit }: { id: string; members: { id: string; name: string }[]; canEdit: boolean }) {
+export function NetworkHealthPanel({ id, canEdit }: { id: string; canEdit: boolean }) {
+  // one read: the requirement with every approved member's status under it (null when nothing is required)
   const req = useLoad(() => api.get<NetworkRequirement | null>("/networks/" + id + "/health"), [id]);
   const profiles = useLoad(() => api.get<HealthProfile[]>("/health-profiles"));
-  const memberKey = members.map((m) => m.id).join();
-  const status = useLoad(() => Promise.all(members.map((m) => api.get<DeviceHealth>("/devices/" + m.id + "/health").catch(() => null))), [memberKey]);
-  useLive(["health_changed", "policy_changed", "device_online", "device_offline"], status.reload);
+  useLive(["health_changed", "policy_changed", "device_online", "device_offline", "approval_pending"], req.reload);
   const [form, setForm] = useState<{ profile_id: string; on_at_risk: Consequence; on_unhealthy: Consequence } | null>(null);
   const [err, setErr] = useState<string | null>(null);
   const out = useOutcome();
@@ -155,7 +154,7 @@ export function NetworkHealthPanel({ id, members, canEdit }: { id: string; membe
     : { profile_id: "", on_at_risk: "warn" as Consequence, on_unhealthy: "block_network" as Consequence });
   const changed = !!form && (!current || form.profile_id !== current.profile_id || form.on_at_risk !== current.on_at_risk || form.on_unhealthy !== current.on_unhealthy);
   const order = ORDER.indexOf(f.on_unhealthy) < ORDER.indexOf(f.on_at_risk);
-  const run = act(setErr, (r) => { out.done(r, "Health requirement saved."); setForm(null); req.reload(); status.reload(); profiles.reload(); });
+  const run = act(setErr, (r) => { out.done(r, "Health requirement saved."); setForm(null); req.reload(); profiles.reload(); });
   return (
     <Page title="Health requirement" description="The health profile members of this network must meet, and what happens to those that do not.">
       <Err msg={req.error || profiles.error || err} />
@@ -197,26 +196,27 @@ export function NetworkHealthPanel({ id, members, canEdit }: { id: string; membe
           {!profiles.data?.length && canEdit && <p className="muted">Create a profile first under <a href="/policy?tab=health">Policy, Health checks</a>.</p>}
         </form>
       ) : null}
-      {current === null && !canEdit && <p className="muted">This network requires no health profile.</p>}
-      <h2 className="sub-title">Members now</h2>
-      {members.length ? (
-        <Table>
-          <thead><tr><th>Member</th><th>Health</th><th>What applies</th><th>Checks that fail or do not report</th><th>Next change</th></tr></thead>
-          <tbody>{members.map((m, i) => {
-            const h = status.data?.[i]?.networks.find((n) => n.network_id === id);
-            const bad = h?.checks.filter((c) => c.outcome === "fail" || c.outcome === "unknown") ?? [];
-            return (
-              <tr key={m.id}>
-                <td><a href={"/devices?device=" + m.id + "&tab=health"}>{m.name}</a></td>
-                <td>{!status.data ? "…" : h ? <Badge kind={HEALTH[h.status][0]}>{HEALTH[h.status][1]}</Badge> : <span className="muted">No profile required</span>}</td>
-                <td>{h ? CONSEQUENCE[h.consequence] : ""}</td>
-                <td>{bad.map((c) => <div key={c.name}>{c.name}{c.in_grace && <span className="muted small"> · in grace until {when(c.grace_until)}</span>}{c.outcome === "unknown" && <span className="muted small"> · not reported</span>}</div>)}</td>
-                <td>{h?.next_change ? when(h.next_change) : ""}</td>
+      {current && <>
+        <h2 className="sub-title">Members now</h2>
+        <p className="facts-line">Judged {ago(current.at)}</p>
+        {current.members.length ? (
+          <Table>
+            <thead><tr><th>Member</th><th>Health</th><th>What applies</th><th>Checks that fail or do not report</th><th>Next change</th></tr></thead>
+            <tbody>{current.members.map((m) => (
+              <tr key={m.device}>
+                <td><a href={"/devices?device=" + m.device + "&tab=health"}>{m.name}</a>{m.state !== "approved" && <span className="muted small"> · {m.state}</span>}</td>
+                <td><Badge kind={HEALTH[m.status][0]}>{HEALTH[m.status][1]}</Badge></td>
+                <td>{CONSEQUENCE[m.consequence]}</td>
+                <td>{m.failing.map((c) => <div key={c.name} title={c.detail}>{c.name}
+                  {c.in_grace && <span className="muted small"> · in grace until {when(c.grace_until)}</span>}
+                  {c.outcome === "unknown" && <span className="muted small"> · not reported</span>}</div>)}</td>
+                <td>{m.next_change ? when(m.next_change) : ""}</td>
               </tr>
-            );
-          })}</tbody>
-        </Table>
-      ) : <p className="muted">No members yet.</p>}
+            ))}</tbody>
+          </Table>
+        ) : <p className="muted">No approved members yet.</p>}
+      </>}
+      {current === null && <p className="muted">No health profile is required, so members are not judged here. Each device's own checks are on its Health tab.</p>}
     </Page>
   );
 }
