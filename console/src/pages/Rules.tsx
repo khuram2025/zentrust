@@ -1,7 +1,9 @@
 import { DraftPreview } from "./DraftPreview";
 import { useState } from "react";
-import { api, Day, DAYS, minutesText, PostureCheck, Rule, RuleBody, Window, when } from "../api";
+import { api, Day, DAYS, FirewallHits, minutesText, NetworkFirewall, PostureCheck, Rule, RuleAction, RuleBody, Window, when } from "../api";
 import { Search, Badge, confirmAction, Empty, Err, isPending, Page, PendingNote, splitList, Toolbar, useLoad } from "../ui";
+import { actionBadge, FirewallCaveat, hitText } from "./Firewall";
+import { HEALTH } from "../words";
 
 import { Icon } from "../icons";
 import { useParams } from "./security";
@@ -25,7 +27,11 @@ type Draft = {
   ports: string;
   enabled: boolean;
   position: number;
-  action: "allow" | "isolate";
+  action: RuleAction;
+  /** The network whose rule set holds the rule; null for the global rules. */
+  network: string | null;
+  log: boolean;
+  minHealth: "" | "healthy" | "at_risk";
   scheduled: boolean;
   tz: string;
   windows: Window[];
@@ -49,6 +55,9 @@ const empty: Draft = {
   enabled: true,
   position: 0,
   action: "allow",
+  network: null,
+  log: false,
+  minHealth: "",
   scheduled: false,
   tz: localTz,
   windows: [{ days: ["sun", "mon", "tue", "wed", "thu"], start: "08:00", end: "17:00" }],
@@ -77,6 +86,8 @@ function fromLocalInput(s: string): number | null {
 }
 
 function toBody(d: Draft): RuleBody {
+  // conditions belong to allow rules; deny and isolation rules take none
+  const allow = d.action === "allow";
   return {
     name: d.name,
     enabled: d.enabled,
@@ -85,14 +96,17 @@ function toBody(d: Draft): RuleBody {
     dst: splitList(d.dst).map((v) => (/^\d+[.\d]*\/\d+$/.test(v) ? "net:" + v : v)),
     ports: d.action === "isolate" ? ["any"] : splitList(d.ports),
     action: d.action,
+    network: d.network,
+    log: d.log,
+    min_health: allow && d.network && d.minHealth ? d.minHealth : null,
     schedule: d.scheduled ? { tz: d.tz, windows: d.windows } : null,
     valid_from: fromLocalInput(d.from),
     valid_until: fromLocalInput(d.until),
-    require_posture: d.action === "isolate" ? [] : d.posture,
-    remediation: d.action === "isolate" ? false : d.remediation,
-    requestable: d.action === "isolate" ? false : d.requestable,
+    require_posture: allow ? d.posture : [],
+    remediation: allow ? d.remediation : false,
+    requestable: allow ? d.requestable : false,
     max_request_minutes: d.maxMinutes,
-    mfa_max_age_minutes: d.action === "allow" && d.mfaFresh ? Math.round(d.mfaHours * 60) : null,
+    mfa_max_age_minutes: allow && d.mfaFresh ? Math.round(d.mfaHours * 60) : null,
   };
 }
 
@@ -105,6 +119,9 @@ function toDraft(r: Rule): Draft {
     enabled: r.enabled,
     position: r.position,
     action: r.action,
+    network: r.network ?? null,
+    log: !!r.log,
+    minHealth: r.min_health ?? "",
     scheduled: !!r.schedule,
     tz: r.schedule?.tz ?? localTz,
     windows: r.schedule?.windows ?? empty.windows,
@@ -157,9 +174,13 @@ function policyPath(dst: string[]) {
   return nets.includes(exitNet) ? "Internet exit" : "Subnet";
 }
 
-/** Firewall rules; `network` shows only the rules that name that network, and new rules start from it. */
+/**
+ * Firewall rules: the global rules, or one network's rule set (`network`, or the rule set chosen on the
+ * page) with its "members can reach each other" default. Hit counts come from devices that report.
+ */
 export default function Rules({ canEdit, network }: { canEdit: boolean; network?: string }) {
-  const rules = useLoad(() => api.get<Rule[]>("/rules"));
+  // the fields a network's default rule leaves out
+  const BUILTIN = { require_posture: [], schedule: null, valid_from: null, valid_until: null, remediation: false, requestable: false, max_request_minutes: 60, mfa_max_age_minutes: null, position: 0 };
   const objects = useObjects();
   const checks = useLoad(() => api.get<PostureCheck[]>("/posture-checks"));
   const { params, change } = useParams();
@@ -170,18 +191,31 @@ export default function Rules({ canEdit, network }: { canEdit: boolean; network?
   const [q, query] = useState("");
   const [status, filter] = useState("");
   const [path, via] = useState("");
-  const [chosen, limit] = useState("");
-  const scope = network || chosen;
+  // on the Policy page the rule set is in the address (`set`), so a link can open a network's rules
+  const scope = network || params.get("set") || "";
+  const set = useLoad(
+    () => (scope ? api.get<NetworkFirewall>("/networks/" + scope + "/firewall") : api.get<{ rules: Rule[] }>("/firewall/global")),
+    [scope],
+  );
+  // every rule, so a link to edit one opens it from any rule set
+  const all = useLoad(() => api.get<Rule[]>("/rules"));
+  const hits = useLoad(() => api.get<FirewallHits>("/firewall/hits"));
+  // while another rule set loads, the previous answer is still held: use it only if it is this rule set's
+  const held = set.data && "network_id" in set.data ? (set.data as NetworkFirewall) : null;
+  const net = scope && held?.network_id === scope ? held : null;
+  const shownRules = (scope ? net : !held && set.data) ? set.data!.rules : null;
+  const rules = { data: shownRules, error: set.error || all.error, reload: () => { set.reload(); all.reload(); hits.reload(); } };
+  const netName = (id: string) => objects.networks.find((n) => n.id === id)?.name ?? id;
   const editing = canEdit ? params.get("edit") : null;
   const copying = canEdit ? params.get("copy") : null;
-  const selected = rules.data?.find((r) => r.id === (editing || copying));
+  const selected = all.data?.find((r) => r.id === (editing || copying));
   const initial = selected
     ? {
         ...toDraft(selected),
         ...(copying ? { name: ("Copy of " + selected.name).slice(0, 64), enabled: false } : {}),
       }
     : canEdit && !editing && !copying
-      ? fromLink(params)
+      ? (() => { const d = fromLink(params); return d && { ...d, network: d.network ?? (scope || null) }; })()
       : null;
   const reset = { edit: "", copy: "", new: "", from: "", to: "", device: "", check: "", network: "", route: "" };
   function navigate(fields: Record<string, string>, replace = false) {
@@ -211,7 +245,6 @@ export default function Rules({ canEdit, network }: { canEdit: boolean; network?
   const visible = (rules.data ?? []).filter((r) => {
     const keys = [...r.src, ...r.dst];
     return (
-      (!scope || keys.includes("network:" + scope)) &&
       (!path || policyPath(r.dst) === path) &&
       (!status || r.status === status || r.action === status) &&
       [r.name, ...keys, ...keys.map(objects.describe), ...r.ports, ...r.ports.map(serviceName), ...r.require_posture]
@@ -221,6 +254,66 @@ export default function Rules({ canEdit, network }: { canEdit: boolean; network?
     );
   });
   const back = () => navigate({}, true);
+  const create = () => navigate(scope ? { network: scope } : { new: "1" });
+  const setDefault = async (on: boolean) => {
+    if (!net) return;
+    if (!on && !(await confirmAction({
+      title: "Stop members reaching each other?",
+      body: "Members of this network can then reach each other only where a rule of its own allows it.",
+      action: "Turn off", danger: true,
+    }))) return;
+    run(() => api.put("/networks/" + net.network_id + "/firewall/default", { members_can_reach: on }),
+      on ? "Members can now reach each other." : "Members no longer reach each other by default.");
+  };
+  const row = (r: Rule, builtin = false) => (
+    <tr key={r.id} className={builtin ? "builtin" : undefined}>
+      <td>
+        <strong>{r.name}</strong>
+        <small>{builtin ? "Default of this network" : policyPath(r.dst)}</small>
+        <Badge kind={STATUS[r.status]?.[0] ?? ""}>{STATUS[r.status]?.[1] ?? r.status}</Badge>
+      </td>
+      <td><Chips values={r.src} objects={objects} /></td>
+      <td><Chips values={r.dst} objects={objects} /></td>
+      <td>{r.ports.map((k) => <div title={k} key={k}>{serviceName(k)}</div>)}</td>
+      <td>
+        {r.schedule ? describeSchedule(r) : r.valid_from || r.valid_until ? "Fixed dates" : "Always"}
+        {r.valid_from && <small>From {when(r.valid_from)}</small>}
+        {r.valid_until && <small>Until {when(r.valid_until)}</small>}
+        {!!r.require_posture.length && <small>Requires {r.require_posture.join(", ")}</small>}
+        {r.min_health && <small>Source must be {r.min_health === "healthy" ? HEALTH.healthy[1].toLowerCase() : "healthy or at risk"}</small>}
+        {r.remediation && <small>Open while quarantined</small>}
+        {r.requestable && <small>Request up to {r.max_request_minutes} min</small>}
+        {r.mfa_max_age_minutes != null && <small>MFA within {minutesText(r.mfa_max_age_minutes)}</small>}
+      </td>
+      <td>{actionBadge(r.action)}{r.log && <small>Logged</small>}</td>
+      <td className="num">{hitText(r.hits, r.last_hit_at)}</td>
+      {canEdit && (
+        <td>
+          {builtin ? (
+            <label className="check" title="Members can reach each other">
+              <input type="checkbox" aria-label="Members can reach each other" checked={net?.members_can_reach ?? false} disabled={saving}
+                onChange={(e) => setDefault(e.target.checked)} />
+              {net?.members_can_reach ? "On" : "Off"}
+            </label>
+          ) : (
+            <div className="pf-manage">
+              <button className="link" disabled={saving} onClick={() => navigate({ edit: r.id })}>Edit</button>
+              <button className="link" disabled={saving} onClick={() => navigate({ copy: r.id })}>Clone</button>
+              <button className="link" disabled={saving} onClick={() =>
+                confirmAction({
+                  title: "Delete rule “" + r.name + "”?",
+                  body: "The rule is removed and stops applying to the devices it covers.",
+                  action: "Delete rule",
+                  danger: true,
+                }).then(async (ok) => ok && run(() => api.del("/rules/" + r.id), "Rule deleted."))
+              }>Delete</button>
+            </div>
+          )}
+        </td>
+      )}
+    </tr>
+  );
+  const nothing = rules.data && !rules.data.length && !net;
   return (
     <Page
       title={initial ? (editing ? "Edit rule" : "New rule") : "Firewall rules"}
@@ -231,7 +324,7 @@ export default function Rules({ canEdit, network }: { canEdit: boolean; network?
           </button>
         ) : (
           canEdit && (
-            <button disabled={saving} onClick={() => navigate(scope ? { network: scope } : { new: "1" })}>
+            <button disabled={saving} onClick={create}>
               + Create rule
             </button>
           )
@@ -258,14 +351,16 @@ export default function Rules({ canEdit, network }: { canEdit: boolean; network?
             cancel={back}
             submit={(body) =>
               run(
-                () => (editing ? api.put("/rules/" + editing, body) : api.post("/rules", body)),
+                () => (editing ? api.put("/rules/" + editing, body)
+                  : body.network ? api.post("/networks/" + body.network + "/firewall/rules", body)
+                  : api.post("/firewall/global/rules", body)),
                 editing ? "Rule updated." : "Rule created.",
               )
             }
           />
         ) : editing || copying ? (
           <div className="pf-empty">
-            {rules.data ? "Rule unavailable." : "Loading rule…"}{" "}
+            {all.data ? "Rule unavailable." : "Loading rule…"}{" "}
             <button className="link" onClick={back}>
               All rules
             </button>
@@ -273,10 +368,18 @@ export default function Rules({ canEdit, network }: { canEdit: boolean; network?
         ) : (
           <>
             <Err msg={err} />
-            {rules.data && !rules.data.length ? (
+            {!network && (
+              <Toolbar>
+                <select aria-label="Rule set" value={scope} onChange={(e) => change({ ...reset, set: e.target.value }, true)}>
+                  <option value="">Global rules</option>
+                  {objects.networks.map((n) => <option key={n.id} value={n.id}>Rules of {n.name}</option>)}
+                </select>
+              </Toolbar>
+            )}
+            {nothing ? (
               <Empty
-                title={network ? "No rules for this network yet" : "No firewall rules yet"}
-                action={canEdit && <button onClick={() => navigate(scope ? { network: scope } : { new: "1" })}>Create rule</button>}
+                title={scope ? "No rules for this network yet" : "No firewall rules yet"}
+                action={canEdit && <button onClick={create}>Create rule</button>}
               >
                 Everything is denied until a rule allows it. A rule says which devices, users or networks may reach which others, on
                 which services, and under which conditions.
@@ -285,27 +388,16 @@ export default function Rules({ canEdit, network }: { canEdit: boolean; network?
               <>
                 <Toolbar>
                   <Search value={q} onChange={query} label="Search rules, devices or services" />
-                  {!network && <select aria-label="Filter network" value={scope} onChange={(e) => limit(e.target.value)}>
-                    <option value="">All networks</option>
-                    {objects.networks.map((n) => (
-                      <option key={n.id} value={n.id}>
-                        {n.name}
-                      </option>
-                    ))}
-                  </select>}
                   <select aria-label="Filter path" value={path} onChange={(e) => via(e.target.value)}>
                     <option value="">All paths</option>
                     {["Mesh", "Subnet", "Internet exit", "Mixed"].map((p) => (
                       <option key={p}>{p}</option>
                     ))}
                   </select>
-                  <select
-                    aria-label="Filter action or status"
-                    value={status}
-                    onChange={(e) => filter(e.target.value)}
-                  >
+                  <select aria-label="Filter action or status" value={status} onChange={(e) => filter(e.target.value)}>
                     <option value="">Action &amp; status</option>
                     <option value="allow">Allow</option>
+                    <option value="deny">Deny</option>
                     <option value="isolate">Isolate</option>
                     {Object.entries(STATUS).map(([k, v]) => (
                       <option key={k} value={k}>
@@ -313,23 +405,18 @@ export default function Rules({ canEdit, network }: { canEdit: boolean; network?
                       </option>
                     ))}
                   </select>
-                  <button
-                    className="ghost"
-                    onClick={() => {
-                      rules.reload();
-                      objects.refresh();
-                      checks.reload();
-                    }}
-                  >
+                  <button className="ghost" onClick={() => { rules.reload(); objects.refresh(); checks.reload(); }}>
                     Refresh
                   </button>
                 </Toolbar>
                 <div className="pf-info">
                   <span>
-                    {visible.length} of {rules.data?.length ?? 0} rules
+                    {visible.length} of {rules.data?.length ?? 0} rules{scope ? " in " + netName(scope) : " for all networks"}
                   </span>
-                  <span>Default deny · Isolation takes precedence over allow · Listed in saved order, which does not affect access</span>
+                  <span>Default deny · Deny and isolation take precedence over allow · Listed in saved order, which does not affect access</span>
                 </div>
+                <FirewallCaveat hits={hits.data} />
+                {!scope && hits.data && <p className="caveat">Connections no rule allowed: {hitText(hits.data.default_deny.hits, hits.data.default_deny.last_hit_at)}</p>}
                 <div className="pf-table pf-policies">
                   <table>
                     <thead>
@@ -340,85 +427,18 @@ export default function Rules({ canEdit, network }: { canEdit: boolean; network?
                         <th>Service</th>
                         <th>Schedule &amp; conditions</th>
                         <th>Action</th>
+                        <th className="num">Hits</th>
                         {canEdit && <th>Manage</th>}
                       </tr>
                     </thead>
                     <tbody>
-                      {visible.map((r) => (
-                        <tr key={r.id}>
-                          <td>
-                            <strong>{r.name}</strong>
-                            <small>
-                              {policyPath(r.dst)}
-                            </small>
-                            <Badge kind={STATUS[r.status][0]}>{STATUS[r.status][1]}</Badge>
-                          </td>
-                          <td>
-                            <Chips values={r.src} objects={objects} />
-                          </td>
-                          <td>
-                            <Chips values={r.dst} objects={objects} />
-                          </td>
-                          <td>
-                            {r.ports.map((k) => (
-                              <div title={k} key={k}>
-                                {serviceName(k)}
-                              </div>
-                            ))}
-                          </td>
-                          <td>
-                            {r.schedule
-                              ? describeSchedule(r)
-                              : r.valid_from || r.valid_until
-                                ? "Fixed dates"
-                                : "Always"}
-                            {r.valid_from && <small>From {when(r.valid_from)}</small>}
-                            {r.valid_until && <small>Until {when(r.valid_until)}</small>}
-                            {!!r.require_posture.length && <small>Requires {r.require_posture.join(", ")}</small>}
-                            {r.remediation && <small>Open while quarantined</small>}
-                            {r.requestable && <small>Request up to {r.max_request_minutes} min</small>}
-                            {r.mfa_max_age_minutes != null && (
-                              <small>MFA within {minutesText(r.mfa_max_age_minutes)}</small>
-                            )}
-                          </td>
-                          <td>
-                            <span className={"badge " + (r.action === "allow" ? "approved" : "revoked")}>
-                              {r.action === "allow" ? "Allow" : "Isolate"}
-                            </span>
-                          </td>
-                          {canEdit && (
-                            <td>
-                              <div className="pf-manage">
-                                <button className="link" disabled={saving} onClick={() => navigate({ edit: r.id })}>
-                                  Edit
-                                </button>
-                                <button className="link" disabled={saving} onClick={() => navigate({ copy: r.id })}>
-                                  Clone
-                                </button>
-                                <button
-                                  className="link"
-                                  disabled={saving}
-                                  onClick={() =>
-                                    confirmAction({
-                                      title: "Delete rule “" + r.name + "”?",
-                                      body: "The rule is removed and stops applying to the devices it covers.",
-                                      action: "Delete rule",
-                                      danger: true,
-                                    }).then(async (ok) => ok && run(() => api.del("/rules/" + r.id), "Rule deleted."))
-                                  }
-                                >
-                                  Delete
-                                </button>
-                              </div>
-                            </td>
-                          )}
-                        </tr>
-                      ))}
+                      {net && row({ ...BUILTIN, ...net.default_rule }, true)}
+                      {visible.map((r) => row(r))}
                     </tbody>
                   </table>
                 </div>
                 {!visible.length && (
-                  <div className="pf-empty">{rules.data ? "No matching rules." : "Loading rules…"}</div>
+                  <div className="pf-empty">{rules.data ? (rules.data.length ? "No matching rules." : "No rules of its own yet.") : "Loading rules…"}</div>
                 )}
               </>
             )}
@@ -447,6 +467,9 @@ function RuleForm(props: {
   const [times, toggleTimes] = useState(!!(d.scheduled || d.from || d.until));
   const set = (p: Partial<Draft>) => setDraft({ ...d, ...p });
   const isolate = d.action === "isolate";
+  const allow = d.action === "allow";
+  const deny = d.action === "deny";
+  const setName = d.network ? objects.networks.find((n) => n.id === d.network)?.name ?? d.network : "";
   const body = toBody({ ...d, name: d.name.trim() });
   const routed = body.dst.filter((v) => v.startsWith("net:")).map((v) => v.slice(4));
   const mesh = body.dst.filter((v) => !v.startsWith("net:"));
@@ -458,7 +481,7 @@ function RuleForm(props: {
     (!c.device_id || d.src === "device:" + c.device_id) && (!c.network_id || d.src === "network:" + c.network_id);
   const scoped = checks.filter((c) => goodScope(c) || d.posture.includes(c.name));
   const unresolved = d.posture.filter((name) => !checks.some((c) => c.name === name));
-  const staleCheck = !isolate && d.posture.some((name) => !checks.some((c) => c.name === name && goodScope(c)));
+  const staleCheck = allow && d.posture.some((name) => !checks.some((c) => c.name === name && goodScope(c)));
   const setWindow = (i: number, w: Partial<Window>) =>
     set({ windows: d.windows.map((x, j) => (j === i ? { ...x, ...w } : x)) });
   const toggleDay = (i: number, day: Day) => {
@@ -485,9 +508,9 @@ function RuleForm(props: {
                     ? "Set the time zone, days and hours."
                     : staleCheck
                       ? "Remove health checks that no longer match the source."
-                      : !isolate && d.mfaFresh && (d.mfaHours * 60 < 5 || d.mfaHours > 720)
+                      : allow && d.mfaFresh && (d.mfaHours * 60 < 5 || d.mfaHours > 720)
                         ? "MFA must be within 5 minutes to 30 days."
-                        : !isolate && d.requestable && (d.maxMinutes < 5 || d.maxMinutes > 10080)
+                        : allow && d.requestable && (d.maxMinutes < 5 || d.maxMinutes > 10080)
                           ? "Set the request duration from 5 to 10,080 minutes."
                           : "";
   const overview = (values: string[]) => values.map(objects.describe).join(", ") || "Select an object";
@@ -548,9 +571,13 @@ function RuleForm(props: {
             <span>Action</span>
             <div>
               <div className="pf-seg" role="group" aria-label="Rule action">
-                <button type="button" aria-pressed={!isolate} onClick={() => set({ action: "allow" })}>
+                <button type="button" aria-pressed={allow} onClick={() => set({ action: "allow" })}>
                   <i className="pf-dot" />
                   Allow
+                </button>
+                <button className="pf-deny" type="button" aria-pressed={deny} onClick={() => set({ action: "deny" })}>
+                  <i className="pf-dot" />
+                  Deny
                 </button>
                 <button
                   className="pf-deny"
@@ -564,9 +591,35 @@ function RuleForm(props: {
                 </button>
               </div>
               {path !== "Mesh" && <small>Isolation is available between mesh objects.</small>}
+              {deny && <small>Removes these connections even where an allow rule, in any rule set, grants them. One direction, like an allow.</small>}
               {isolate && <small>Blocks all services in both directions, including existing allow rules.</small>}
             </div>
           </div>
+          <div className="pf-row">
+            <span>Rule set</span>
+            <div><strong>{d.network ? setName : "Global rules"}</strong>
+              {d.network && <small>Matches approved members of this network only, on both sides.</small>}</div>
+          </div>
+          <div className="pf-row">
+            <span>Log</span>
+            <label className="check">
+              <input type="checkbox" checked={d.log} onChange={(e) => set({ log: e.target.checked })} />
+              Log the connections this rule decides in the flow log
+            </label>
+          </div>
+          {d.network && allow && (
+            <div className="pf-row">
+              <label htmlFor="pf-health">Least health</label>
+              <div>
+                <select id="pf-health" value={d.minHealth} onChange={(e) => set({ minHealth: e.target.value as Draft["minHealth"] })}>
+                  <option value="">Any health</option>
+                  <option value="at_risk">Healthy or at risk</option>
+                  <option value="healthy">Healthy only</option>
+                </select>
+                <small>The source's health in this network, under the profile the network requires.</small>
+              </div>
+            </div>
+          )}
         </section>
         <section className="pf-section">
           <header>
@@ -748,7 +801,7 @@ function RuleForm(props: {
               )}
             </div>
           </details>
-          {!isolate && (
+          {allow && (
             <details
               open={
                 !!(
@@ -851,8 +904,8 @@ function RuleForm(props: {
         <section className="pf-section">
           <header>
             <h2>Rule summary</h2>
-            <span className={"badge " + (!d.enabled ? "" : isolate ? "revoked" : "approved")}>
-              {!d.enabled ? "Disabled" : isolate ? "Isolate" : "Allow"}
+            <span className={"badge " + (!d.enabled ? "" : allow ? "approved" : "revoked")}>
+              {!d.enabled ? "Disabled" : isolate ? "Isolate" : deny ? "Deny" : "Allow"}
             </span>
           </header>
           <div className="pf-flow">
@@ -870,6 +923,8 @@ function RuleForm(props: {
               <small>
                 {isolate
                   ? "Blocked both ways"
+                  : deny
+                  ? "Denied"
                   : path === "Mesh"
                     ? "Mesh access"
                     : path === "Subnet"
@@ -896,7 +951,7 @@ function RuleForm(props: {
               <span>Schedule</span>
               <strong>{summary}</strong>
             </div>
-            {!isolate && (
+            {allow && (
               <div>
                 <span>Conditions</span>
                 <strong>{advanced ? advanced + " selected" : "None"}</strong>
@@ -904,16 +959,18 @@ function RuleForm(props: {
             )}
             {isolate ? (
               <p>Isolation blocks all connections between the selected peers.</p>
+            ) : deny ? (
+              <p>The sources cannot open these connections, whatever allow rules say.</p>
             ) : (
               <p>Only sources can initiate these connections. Replies are automatic.</p>
             )}
             {(body.src.includes("*") ||
               body.dst.includes("*") ||
               (!isolate && body.ports.includes("any")) ||
-              (d.remediation && !isolate)) && (
+              (d.remediation && allow)) && (
               <div className="pf-note">
                 Review this broad rule before saving.{" "}
-                {d.remediation && !isolate ? "It also applies to quarantined devices." : ""}
+                {d.remediation && allow ? "It also applies to quarantined devices." : ""}
               </div>
             )}
           </div>

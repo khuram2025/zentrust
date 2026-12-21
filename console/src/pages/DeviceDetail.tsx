@@ -1,6 +1,9 @@
 import { ReactNode, useEffect, useRef, useState } from "react";
 import { api, deadline, Device, PostureCheck, when } from "../api";
 import { act, Badge, Err, isPending, PendingNote, Search, splitList, Tabs, useLoad } from "../ui";
+import { DeviceHealthPanel } from "./Health";
+import { EffectiveRoutes } from "./Routes";
+import { DevicePathsPanel } from "./Paths";
 import { Icon } from "../icons";
 import { navigate as go, useLocation } from "../nav";
 import { DraftPreview } from "./DraftPreview";
@@ -496,6 +499,7 @@ export default function DeviceDetail(props: DeviceProps & {canRule: boolean; err
           Inventory reported {stamp(inv.collected_at)} · Updated hourly
           {Date.now()/1000 - inv.collected_at > 7200 && <strong className="dd-bad"> · Report overdue</strong>}
         </div>}
+        {tab === "health" && <div className="dd-box"><DeviceHealthPanel id={d.id} /></div>}
         {tab === "health" && <div className="dd-box">
           <HealthChecks d={d} checks={checks} networks={access.data?.networks ?? {}} canEdit={props.canEdit} canRule={editable}
             reload={refresh} tools={editable && <div className="row wrap">{osCheck}{agentCheck}
@@ -503,6 +507,8 @@ export default function DeviceDetail(props: DeviceProps & {canRule: boolean; err
           <Signals d={d}/>
         </div>}
         {tab === "access" && access.data && <div className="dd-box dd-scroll"><Connections {...props} data={access.data}/></div>}
+        {tab === "access" && <div className="dd-box dd-scroll"><DevicePathsPanel id={d.id} /></div>}
+        {tab === "access" && <div className="dd-box dd-scroll"><EffectiveRoutes id={d.id} /></div>}
         {tab === "settings" && <div className="dd-box"><h2>Device settings</h2><Settings {...props}/></div>}
       </section>
     </div>

@@ -16,6 +16,9 @@ import Rules from "./Rules";
 import { ApplianceTab, General } from "./Settings";
 import SetupKeys from "./SetupKeys";
 import Topology from "./Topology";
+import { HealthProfiles } from "./Health";
+import { Explain, FlowLog } from "./Firewall";
+import { PathsView } from "./Paths";
 
 type Tab = { id: string; label: string; show?: boolean; render: () => ReactNode };
 
@@ -80,7 +83,18 @@ function useQuiet(me: Me) {
 function ReachTab({ canEdit }: { canEdit: boolean }) {
   const objects = useObjects();
   return <Page title="Reach" description="Who can reach whom right now, after every rule, schedule and health check.">
+    <InFrame frame={{ embedded: true, tab: "Reach" }}><Explain /></InFrame>
     <Reach canEdit={canEdit} networks={objects.networks} />
+  </Page>;
+}
+
+/** Health checks and the profiles that group them, on one tab. */
+function HealthTab({ canEdit }: { canEdit: boolean }) {
+  return <Page title="Health checks" description="What devices are checked for, and the profiles networks require.">
+    <InFrame frame={{ embedded: true, tab: "Health checks" }}>
+      <Posture canEdit={canEdit} />
+      <HealthProfiles canEdit={canEdit} />
+    </InFrame>
   </Page>;
 }
 
@@ -93,7 +107,7 @@ export function Policy({ me }: { me: Me }) {
     tabs={[
       { id: "rules", label: "Firewall rules", render: () => <Rules canEdit={rule} /> },
       { id: "reach", label: "Reach", render: () => <ReachTab canEdit={rule} /> },
-      { id: "health", label: "Health checks", render: () => <Posture canEdit={rule} /> },
+      { id: "health", label: "Health checks", render: () => <HealthTab canEdit={rule} /> },
       { id: "requests", label: "Access requests", render: () => <Requests me={me} canDecide={rule} /> },
       // only while two-person approval is on or something waits; its address always works
       { id: "changes", label: "Pending changes", show: quiet === false || asked === "changes", render: () => <Changes me={me} canDecide={rule} /> },
@@ -101,11 +115,13 @@ export function Policy({ me }: { me: Me }) {
 }
 
 /** Monitor: what happened, and how devices connect right now. */
-export function Monitor() {
+export function Monitor({ me }: { me: Me }) {
   return <Section path="/monitor" title="Monitor" description="What happened on the controller, and how devices reach each other right now."
     tabs={[
       { id: "activity", label: "Activity", render: () => <Audit /> },
       { id: "topology", label: "Topology", render: () => <Topology /> },
+      { id: "paths", label: "Paths", render: () => <PathsView /> },
+      { id: "flows", label: "Flow log", render: () => <FlowLog canEdit={can(me, "rules")} /> },
     ]} />;
 }
 

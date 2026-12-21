@@ -3,6 +3,7 @@ import { api, ApiError, can, Me } from "./api";
 import { Icon, Mark } from "./icons";
 import { followLinks, navigate, useLocation } from "./nav";
 import { Density, useDensity } from "./ui";
+import { LiveIndicator, startLive, stopLive } from "./live";
 import Login from "./pages/Login";
 import Onboarding from "./pages/Onboarding";
 import Overview from "./pages/Overview";
@@ -140,6 +141,7 @@ export default function App() {
   if (needsMfa || me.password_reset) return <Onboarding me={me} onDone={setMe} />;
 
   const logout = async () => {
+    stopLive();
     await api.post("/logout").catch(() => {});
     window.history.replaceState(null, "", "/");
     setMe(null);
@@ -220,6 +222,8 @@ function Console({ me, logout, density }: { me: Me; logout: () => void; density:
   // Every link to a console page, not only the rail, opens without reloading the console.
   useEffect(() => followLinks((p) => p === "/" || p in MOVED || [...MAIN, ...PERSONAL].some((x) => x.path === p)), []);
   useEffect(() => setMenu(false), [path]);
+  // one live update stream for the pages that show live state; closed at sign-out
+  useEffect(() => { if (!admin) return; startLive(); return stopLive; }, [admin]);
 
   useEffect(() => {
     // An old address goes to its new home, without adding a Back step.
@@ -243,6 +247,7 @@ function Console({ me, logout, density }: { me: Me; logout: () => void; density:
         </button>
         <div className="brand"><Mark />ZenTrust</div>
         <div className="where">Controller</div>
+        <LiveIndicator />
       </header>
       <nav className="rail" id="rail" aria-label="Main menu">
         {rail.map((p) => (
@@ -275,8 +280,8 @@ function Console({ me, logout, density }: { me: Me; logout: () => void; density:
         {page === "devices" && <DevicesSection canUpdate={can(me, "admins")} canRule={can(me, "rules")} canEdit={can(me, "devices")} canTag={can(me, "keys")} canKeys={can(me, "keys")} />}
         {page === "users" && <Users me={me} />}
         {page === "policy" && <Policy me={me} />}
-        {page === "routing" && <RoutingPage canRule={can(me, "rules")} />}
-        {page === "monitor" && <Monitor />}
+        {page === "routing" && <RoutingPage canRule={can(me, "rules")} canKeys={can(me, "keys")} />}
+        {page === "monitor" && <Monitor me={me} />}
         {page === "system" && <System me={me} />}
         {page === "mine" && <MyDevices />}
         {page === "access" && <MyAccess />}

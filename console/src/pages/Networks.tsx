@@ -1,5 +1,9 @@
 import NetworkDns from "./NetworkDns";
-import { Fabric, NetworkSettings, Routing } from "./NetworkSettings";
+import { Fabric, NetworkSettings } from "./NetworkSettings";
+import { NetworkRoutes } from "./Routes";
+import { NetworkHealthPanel } from "./Health";
+import { MemberPath, PathPolicyForm, usePaths } from "./Paths";
+import { useLive } from "../live";
 import Rules from "./Rules";
 import Posture from "./Posture";
 import Audit from "./Audit";
@@ -107,6 +111,9 @@ function Detail({id, canEdit, canRule, canKeys}: Permissions & {id: string}) {
   const devices = useLoad(() => api.get<Device[]>("/devices"));
   const rules = useLoad(() => api.get<Rule[]>("/rules"));
   const checks = useLoad(() => api.get<PostureCheck[]>("/posture-checks"));
+  const paths = usePaths();
+  // members coming online, asking to join or changing health show without a refresh
+  useLive(["device_online", "device_offline", "approval_pending", "health_changed"], () => { reload(); devices.reload(); });
   const [editing, edit] = useState(false);
   const [err, setErr] = useState<string | null>(null);
   const [copied, setCopied] = useState(false);
@@ -120,7 +127,7 @@ function Detail({id, canEdit, canRule, canKeys}: Permissions & {id: string}) {
   const memberDevices = approved.map(m => devices.data?.find(d => d.id === m.device_id)).filter((d): d is Device => !!d);
   const quarantined = memberDevices.filter(d => d.quarantine);
   const failing = memberDevices.filter(d => !d.quarantine && d.posture?.some(p => !p.ok));
-  const related = rules.data?.filter(r => r.src.includes(selector) || r.dst.includes(selector));
+  const related = rules.data?.filter(r => r.network === id || r.src.includes(selector) || r.dst.includes(selector));
   const ownChecks = checks.data?.filter(c => c.network_id === id || (!c.network_id && !c.device_id));
   // a tab's content is part of this page: create and edit stay here and come back to the tab
   const embedded = (label: string, body: ReactNode) => <InFrame frame={{embedded: true, tab: label}}>{body}</InFrame>;
@@ -170,6 +177,7 @@ function Detail({id, canEdit, canRule, canKeys}: Permissions & {id: string}) {
         {canEdit && <div><button className="danger" onClick={() => confirmAction({ title: "Delete " + data.network.name + "?", body: "The network and all its memberships are deleted.", action: "Delete network", danger: true })
           .then(async (ok) => ok && act(setErr, () => navigate("/networks"))(() => api.del(path)))}>Delete network</button></div>}
       </>}
+      {tab === "members" && <PathPolicyForm id={id} paths={paths.data} canEdit={canEdit && canRule} saved={paths.reload} />}
       {tab === "members" && <section className="sec-box">
         <h2>Members · {approved.length} approved</h2>
         {canEdit && !!available?.length && <div className="row wrap">
@@ -179,7 +187,7 @@ function Detail({id, canEdit, canRule, canKeys}: Permissions & {id: string}) {
           </select>
           <button disabled={!choice} onClick={() => approve(choice)}>Add device</button>
         </div>}
-        {data.members.length ? <Table><thead><tr><th>Device</th><th>Pool address</th><th>Network IP</th><th>Membership</th><th>Health checks</th><th>Requested</th><th /></tr></thead>
+        {data.members.length ? <Table><thead><tr><th>Device</th><th>Pool address</th><th>Network IP</th><th>Membership</th><th>Health checks</th><th>Paths</th><th>Requested</th><th /></tr></thead>
           <tbody>{data.members.map(m => {
             const d = devices.data?.find(d => d.id === m.device_id);
             return <tr key={m.device_id}>
@@ -190,6 +198,7 @@ function Detail({id, canEdit, canRule, canKeys}: Permissions & {id: string}) {
                 d?.posture?.length ? <span title={d.posture.map(p => p.name + " · " + p.detail).join("\n")}>
                   {d.posture.filter(p => p.ok).length} of {d.posture.length} passed
                 </span> : "Awaiting report"}</td>
+              <td>{m.approved && <MemberPath paths={paths.data} network={id} device={m.device_id} />}</td>
               <td>{when(m.requested_at)}</td>
               <td className="row-actions">{canEdit && <>
                 {d?.state === "pending" ? <a href={"/devices?device=" + d.id}>Review device</a> : !m.approved && <button onClick={() => approve(m.device_id)}>Approve</button>}
@@ -207,9 +216,12 @@ function Detail({id, canEdit, canRule, canKeys}: Permissions & {id: string}) {
         {fabric.data && <NetworkSettings key={"ip" + JSON.stringify(fabric.data)} tab="ip" id={id} config={fabric.data} devices={devices.data || []} canConfigure={canRule && canEdit} canInvite={canEdit && canKeys} reload={fabric.reload} />}
         <NetworkDns key={id + JSON.stringify(data.dns)} path={path} rules={data.dns ?? {}} canEdit={canEdit && canRule} reload={reload} />
       </>}
-      {tab === "routing" && fabric.data && <Routing config={fabric.data} devices={devices.data || []} id={id} rules={related || []} canRule={canRule} />}
+      {tab === "routing" && embedded(label, <NetworkRoutes id={id} />)}
       {tab === "firewall" && embedded(label, <Rules canEdit={canRule} network={id} />)}
-      {tab === "health" && embedded(label, <Posture canEdit={canRule} fixedNetwork={id} />)}
+      {tab === "health" && embedded(label, <>
+        <NetworkHealthPanel id={id} canEdit={canRule} members={memberDevices.map(d => ({id: d.id, name: d.name}))} />
+        <Posture canEdit={canRule} fixedNetwork={id} />
+      </>)}
       {tab === "enrollment" && fabric.data && <NetworkSettings key={"enrollment" + JSON.stringify(fabric.data)} tab="enrollment" id={id} config={fabric.data} devices={devices.data || []} canConfigure={canRule && canEdit} canInvite={canEdit && canKeys} reload={fabric.reload} />}
       {tab === "activity" && embedded(label, <Audit scope={id} />)}
       </div>
