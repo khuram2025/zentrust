@@ -404,8 +404,36 @@ async fn path_changed(input: &mut Option<watch::Receiver<Option<Uuid>>>) -> bool
 pub async fn run(
     enr: Enrolment,
     identity: [u8; 32],
+    candidates: watch::Receiver<Vec<SocketAddr>>,
+    links: watch::Receiver<Vec<zt_wire::control::LinkSample>>,
+    out: mpsc::Sender<Update>,
+    cache: Option<PathBuf>,
+    routes: Vec<Ipv4Net>,
+    updater: Option<crate::updater::UpdaterConfig>,
+) -> Stopped {
+    run_with_flows(
+        enr,
+        identity,
+        candidates,
+        links,
+        crate::flows::Shared::default(),
+        out,
+        cache,
+        routes,
+        updater,
+    )
+    .await
+}
+
+/// Like [`run`], and reports the connections in `flows` (the node's
+/// [`crate::NodeHandle::flows`]) to controllers whose map asks for them.
+#[allow(clippy::too_many_arguments)]
+pub async fn run_with_flows(
+    enr: Enrolment,
+    identity: [u8; 32],
     mut candidates: watch::Receiver<Vec<SocketAddr>>,
     links: watch::Receiver<Vec<zt_wire::control::LinkSample>>,
+    flows: crate::flows::Shared,
     out: mpsc::Sender<Update>,
     cache: Option<PathBuf>,
     routes: Vec<Ipv4Net>,
@@ -449,7 +477,7 @@ pub async fn run(
             biased;
             result = session(
                 &enr, &identity, &mut candidates, &links, &out, &cache,
-                &mut last_serial, &routes, &mut posture, &updater, path,
+                &mut last_serial, &routes, &mut posture, &updater, path, &flows,
             ) => Some(result),
             _ = path_changed(&mut input) => None,
         };
@@ -555,6 +583,7 @@ async fn session(
         Arc<tokio::sync::Mutex<()>>,
     )>,
     path: Option<Uuid>,
+    flows: &crate::flows::Shared,
 ) -> Result<Stopped> {
     let (host, port) = parse_url(&enr.controller)?;
     let tls = tls_connect(&enr.controller, &enr.pin, identity).await?;
@@ -584,6 +613,9 @@ async fn session(
     // something arrives, so other work in this loop (posture checks, new
     // candidates) cannot keep a dead connection looking alive.
     let mut observe = false;
+    // connection reports, while the controller's map asks for them
+    let mut flow_cfg: Option<zt_wire::control::FlowReporting> = None;
+    let mut next_flows = tokio::time::Instant::now();
     let mut requested = None;
     let mut tick = tokio::time::interval(Duration::from_secs(5));
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -626,6 +658,10 @@ async fn session(
                             Ok(m) => {
                                 *last_serial = Some(m.serial);
                                 posture.update(&m);
+                                if flow_cfg.is_none() && m.flows.is_some() {
+                                    next_flows = tokio::time::Instant::now() + flow_interval(m.flows.as_ref());
+                                }
+                                flow_cfg = m.flows.clone();
                                 if let (Some((cfg, busy)), Some(offer)) = (updater, &m.update) {
                                     start_update(enr, identity, cfg, busy, offer.clone());
                                 }
@@ -699,6 +735,19 @@ async fn session(
                 };
                 sink.send(Message::Text(serde_json::to_string(&msg)?.into())).await?;
             }
+            _ = tokio::time::sleep_until(next_flows), if flow_cfg.is_some() => {
+                next_flows = tokio::time::Instant::now() + flow_interval(flow_cfg.as_ref());
+                let max = flow_cfg.as_ref().map_or(0, |c| c.max_records.min(4096) as usize);
+                let (records, lost) = {
+                    let mut t = flows.lock().unwrap_or_else(|e| e.into_inner());
+                    if t.is_empty() {
+                        continue;
+                    }
+                    t.drain(max)
+                };
+                let msg = DeviceMsg::Flows { records, lost };
+                sink.send(Message::Text(serde_json::to_string(&msg)?.into())).await?;
+            }
             changed = candidates.changed() => {
                 if changed.is_err() {
                     return Ok(Stopped::RuntimeGone);
@@ -708,6 +757,12 @@ async fn session(
             }
         }
     }
+}
+
+/// Time between connection reports: what the controller asks, within 10
+/// seconds and an hour.
+fn flow_interval(cfg: Option<&zt_wire::control::FlowReporting>) -> Duration {
+    Duration::from_secs(cfg.map_or(60, |c| c.interval_secs).clamp(10, 3600))
 }
 
 /// How long the control channel may stay silent before it is treated as dead

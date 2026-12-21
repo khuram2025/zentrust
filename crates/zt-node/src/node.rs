@@ -215,6 +215,8 @@ pub struct NodeHandle {
     pub candidates: watch::Receiver<Vec<SocketAddr>>,
     /// Latest authenticated path observations for the control stream.
     pub links: watch::Receiver<Vec<zt_wire::control::LinkSample>>,
+    /// Connections seen since the last report, for controllers that ask.
+    pub flows: crate::flows::Shared,
     /// Updates from the controller.
     pub control: mpsc::Sender<Update>,
     /// Networks outside the overlay that peers route for this device. The
@@ -354,6 +356,8 @@ struct Runtime {
     local_cands: Vec<SocketAddr>,
     /// Last `bypass` generation applied to the socket.
     bypass_seen: u64,
+    /// Connections for the controller's flow log, while its map asks.
+    flows: crate::flows::Shared,
 }
 
 /// Starts a node and returns its handle.
@@ -413,6 +417,7 @@ pub async fn spawn_gateway(cfg: NodeConfig, routed: crate::routed::Routes) -> Re
     let (in_force_tx, in_force_rx) = watch::channel(cfg.lockdown.clone());
     let (want_stream_tx, want_stream_rx) = watch::channel(false);
     let (stream_ev_tx, stream_ev_rx) = mpsc::channel(1024);
+    let flows = crate::flows::Shared::default();
 
     let rt = Runtime {
         rate_limiter: Arc::new(RateLimiter::new(&PublicKey::from(wg_public.0), 100)),
@@ -456,6 +461,7 @@ pub async fn spawn_gateway(cfg: NodeConfig, routed: crate::routed::Routes) -> Re
         udp_heard: Instant::now(),
         local_cands: first_local,
         bypass_seen: 0,
+        flows: flows.clone(),
     };
     let task = tokio::spawn(rt.run(from_os_rx, ctl_rx, stream_ev_rx));
     info!(%local_addr, key = %wg_public.short(), "node started");
@@ -464,6 +470,7 @@ pub async fn spawn_gateway(cfg: NodeConfig, routed: crate::routed::Routes) -> Re
         to_os: to_os_rx,
         status: status_rx,
         links,
+        flows,
         candidates: cand_rx,
         control: ctl_tx,
         routes: routes_rx,
@@ -1080,7 +1087,10 @@ impl Runtime {
             return;
         }
         let Some(key) = self.route(dst) else {
-            return; // no peer for this destination: drop
+            // no peer for this destination: drop. A mesh address that is no
+            // peer is policy at work (a deny or no allow), so report it.
+            self.count_unrouted(&pkt);
+            return;
         };
         let now = Instant::now();
         if let Err(why) = self.filter.outbound(&key, &pkt, now) {
@@ -1096,6 +1106,60 @@ impl Runtime {
             .handle_outgoing_packet(Packet::from_bytes(BytesMut::from(&pkt[..])), || OVERLAY_MTU);
         if let Some(msg) = out {
             self.send_wg(&key, msg, now).await;
+        }
+    }
+
+    /// Counts a packet towards a mesh address (the overlay or a network
+    /// pool) that no peer serves, while the controller wants reports.
+    fn count_unrouted(&mut self, pkt: &[u8]) {
+        let Some(map) = self.map.as_ref().filter(|m| m.flows.is_some()) else {
+            return;
+        };
+        let Some((proto, src, dst, port)) = zt_policy::filter::describe(pkt) else {
+            return;
+        };
+        let mesh = map.overlay_net.contains(dst)
+            || map.adapters.values().any(|(_, pool)| pool.contains(dst));
+        if !mesh {
+            return;
+        }
+        let seen = crate::flows::Seen {
+            outbound: true,
+            peer: None,
+            src,
+            dst,
+            proto: crate::flows::proto_number(proto),
+            port,
+            allowed: false,
+        };
+        self.flows
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .add(seen, unix_now());
+    }
+
+    /// Moves the filter's flow events into the report tally.
+    fn collect_flows(&mut self) {
+        let (events, lost) = self.filter.take_events();
+        if events.is_empty() && lost == 0 {
+            return;
+        }
+        let now = unix_now();
+        let mut t = self.flows.lock().unwrap_or_else(|e| e.into_inner());
+        t.add_lost(lost);
+        for e in events {
+            t.add(
+                crate::flows::Seen {
+                    outbound: e.outbound,
+                    peer: self.peers.get(&e.peer).map(|p| p.info.id),
+                    src: e.src,
+                    dst: e.dst,
+                    proto: crate::flows::proto_number(e.proto),
+                    port: e.port,
+                    allowed: e.allowed,
+                },
+                now,
+            );
         }
     }
 
@@ -1210,6 +1274,8 @@ impl Runtime {
     }
 
     fn apply_map(&mut self, map: NetworkMap) {
+        // events under the old peers keep their peer ids
+        self.collect_flows();
         self.update_lock(&map);
         let edge_changed = self.map.as_ref().map(|m| &m.edges) != Some(&map.edges);
         let mut keep: HashMap<Key32, Peer> = std::mem::take(&mut self.peers);
@@ -1304,6 +1370,7 @@ impl Runtime {
         self.routes
             .sort_by_key(|(net, _)| std::cmp::Reverse(net.prefix_len()));
         self.filter.set_acls(acls);
+        self.filter.record_flows(map.flows.is_some());
         self.next_grant_end = next_end;
         extra_routes.sort();
         extra_routes.dedup();
@@ -1428,6 +1495,7 @@ impl Runtime {
     }
 
     fn publish_status(&mut self, now: Instant) {
+        self.collect_flows();
         let mut links = Vec::with_capacity(self.peers.len().min(1024));
         let mut peers: Vec<PeerStatus> = self
             .peers

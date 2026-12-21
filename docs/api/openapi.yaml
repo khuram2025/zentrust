@@ -68,6 +68,7 @@ tags:
   - name: Access rules
   - name: Posture
   - name: Health
+  - name: Firewall
   - name: Access requests
   - name: Setup keys
   - name: Updates
@@ -1215,6 +1216,144 @@ paths:
       responses:
         "204": { description: Removed }
         "202": { $ref: "#/components/responses/Pending" }
+  /api/firewall/global:
+    get:
+      tags: [Firewall]
+      summary: The global section of the firewall rules, with hit counts
+      x-zentrust-permission: view
+      responses:
+        "200": { description: Rules, content: { application/json: { schema: { type: object, properties: { rules: { type: array, items: { $ref: "#/components/schemas/Rule" } } } } } } }
+  /api/firewall/global/rules:
+    post:
+      tags: [Firewall]
+      summary: Add a rule to the global section
+      description: Edit and delete it with /api/rules/{id}.
+      x-zentrust-permission: rules
+      requestBody:
+        required: true
+        content: { application/json: { schema: { $ref: "#/components/schemas/RuleBody" } } }
+      responses:
+        "200": { description: Created, content: { application/json: { schema: { type: object, properties: { id: { type: string, format: uuid } } } } } }
+        "202": { $ref: "#/components/responses/Pending" }
+  /api/networks/{id}/firewall:
+    get:
+      tags: [Firewall]
+      summary: The network's rule set and its default, with hit counts
+      description: >-
+        default_rule is the rule "members can reach each other" stands for
+        (members to members, every port, members whose health blocks the
+        network left out). It has a fixed id, is enabled while
+        members_can_reach is on, and is not editable as a rule.
+      x-zentrust-permission: view
+      parameters:
+        - { in: path, name: id, required: true, schema: { type: string } }
+      responses:
+        "200": { description: Rule set, content: { application/json: { schema: { type: object } } } }
+        "404": { description: No such network }
+  /api/networks/{id}/firewall/rules:
+    post:
+      tags: [Firewall]
+      summary: Add a rule to the network's rule set
+      description: Edit and delete it with /api/rules/{id}.
+      x-zentrust-permission: rules
+      parameters:
+        - { in: path, name: id, required: true, schema: { type: string } }
+      requestBody:
+        required: true
+        content: { application/json: { schema: { $ref: "#/components/schemas/RuleBody" } } }
+      responses:
+        "200": { description: Created, content: { application/json: { schema: { type: object, properties: { id: { type: string, format: uuid } } } } } }
+        "202": { $ref: "#/components/responses/Pending" }
+  /api/networks/{id}/firewall/default:
+    put:
+      tags: [Firewall]
+      summary: Turn the network's "members can reach each other" default on or off
+      description: Off (the default) keeps default deny between members.
+      x-zentrust-permission: rules
+      parameters:
+        - { in: path, name: id, required: true, schema: { type: string } }
+      requestBody:
+        required: true
+        content: { application/json: { schema: { type: object, required: [members_can_reach], additionalProperties: false, properties: { members_can_reach: { type: boolean } } } } }
+      responses:
+        "204": { description: Set }
+        "202": { $ref: "#/components/responses/Pending" }
+  /api/firewall/hits:
+    get:
+      tags: [Firewall]
+      summary: How often each rule decided a connection that clients reported
+      description: >-
+        Counts only what reporting clients saw (older clients do not report);
+        reporting_devices is how many devices reported in the last 10
+        minutes. default_deny counts connections no rule allowed. lost
+        counts records clients could not fit in a report and rate_limited
+        flow log rows not written, since the controller started.
+      x-zentrust-permission: view
+      responses:
+        "200": { description: Counters, content: { application/json: { schema: { type: object } } } }
+  /api/firewall/flows:
+    get:
+      tags: [Firewall]
+      summary: The flow log, newest first
+      description: >-
+        Connections decided by rules with logging on (and, with
+        log_default_denies, those no rule allowed), as clients reported them.
+        Pass the previous page's next as before for the next page.
+      x-zentrust-permission: view
+      parameters:
+        - { name: network, in: query, schema: { type: string } }
+        - { name: device, in: query, schema: { type: string, format: uuid }, description: Source or destination }
+        - { name: action, in: query, schema: { type: string, enum: [allow, deny] } }
+        - { name: from, in: query, schema: { type: integer }, description: Unix seconds }
+        - { name: to, in: query, schema: { type: integer }, description: Unix seconds }
+        - { name: limit, in: query, schema: { type: integer, minimum: 1, maximum: 500, default: 100 } }
+        - { name: before, in: query, schema: { type: integer } }
+      responses:
+        "200": { description: Flows, content: { application/json: { schema: { type: object } } } }
+  /api/firewall/explain:
+    post:
+      tags: [Firewall]
+      summary: Can a device reach a destination on this port, and what decided it
+      description: >-
+        The verdict is the compiled policy's. decision names what decided:
+        allow (the allow rule or network default), deny, isolate,
+        quarantine, condition (an allow rule whose condition the source does
+        not meet, for example health), no_gateway, default_deny or
+        unattributed. steps lists every rule that names the connection with
+        its effect and any unmet condition.
+      x-zentrust-permission: view
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [src, proto]
+              additionalProperties: false
+              properties:
+                src: { type: string, format: uuid }
+                dst: { type: string, format: uuid, description: A destination device, or }
+                dst_ip: { type: string, description: a destination address }
+                proto: { type: string, examples: [tcp, udp, icmp, "47"] }
+                port: { type: integer, description: For tcp and udp only }
+      responses:
+        "200": { description: Explanation, content: { application/json: { schema: { type: object } } } }
+  /api/firewall/settings:
+    get:
+      tags: [Firewall]
+      summary: Flow reporting and flow log settings
+      x-zentrust-permission: view
+      responses:
+        "200": { description: Settings, content: { application/json: { schema: { $ref: "#/components/schemas/FirewallSettings" } } } }
+    put:
+      tags: [Firewall]
+      summary: Change flow reporting and flow log settings
+      x-zentrust-permission: rules
+      requestBody:
+        required: true
+        content: { application/json: { schema: { $ref: "#/components/schemas/FirewallSettings" } } }
+      responses:
+        "204": { description: Saved }
   /api/devices/{id}/health:
     get:
       tags: [Health]
@@ -1720,7 +1859,33 @@ components:
         src: { type: array, items: { $ref: "#/components/schemas/Selector" } }
         dst: { type: array, items: { $ref: "#/components/schemas/Selector" } }
         ports: { type: array, items: { type: string, examples: ["tcp:443", "udp:53", "tcp:8000-8100", icmp, any] } }
-        action: { type: string, enum: [allow, isolate], default: allow }
+        action:
+          type: string
+          enum: [allow, deny, isolate]
+          default: allow
+          description: >-
+            Order does not matter: the allow rules of every section together
+            grant access, then deny and isolate rules take away what they
+            match. A deny always beats an allow. Deny rules need ports and
+            cannot be requestable, remediation, or need posture, MFA or a
+            health status.
+        network:
+          type: string
+          description: >-
+            The network whose rule set holds the rule; absent for the global
+            section. A network rule matches approved members of the network
+            on both sides (and of routed networks only routes scoped to the
+            network), and cannot name another network. An update that leaves
+            this key out keeps the stored value.
+        log: { type: boolean, default: false, description: Connections the rule decides go to the flow log. Kept when an update leaves it out. }
+        min_health:
+          type: string
+          enum: [healthy, at_risk]
+          description: >-
+            Allow rules of a network only: the least health status a source
+            needs in the network. A source with no status there (no profile,
+            no fresh result) does not qualify. Kept when an update leaves it
+            out.
         schedule: { oneOf: [{ $ref: "#/components/schemas/Schedule" }, { type: "null" }] }
         valid_from: { type: [integer, "null"], description: Unix seconds }
         valid_until: { type: [integer, "null"], description: Unix seconds }
@@ -1743,6 +1908,16 @@ components:
           properties:
             id: { type: string, format: uuid }
             status: { type: string, enum: [active, off_schedule, not_started, ended, disabled, requestable] }
+    FirewallSettings:
+      type: object
+      additionalProperties: false
+      properties:
+        reporting: { type: boolean, default: true, description: Ask clients to report connections; off means no counters and no flow log }
+        report_interval_secs: { type: integer, minimum: 10, maximum: 3600, default: 60 }
+        flow_log_days: { type: integer, minimum: 1, maximum: 90, default: 7 }
+        flow_log_max_rows: { type: integer, minimum: 1000, maximum: 5000000, default: 250000, description: At the cap the oldest rows are deleted first }
+        device_rows_per_minute: { type: integer, minimum: 10, maximum: 10000, default: 600, description: Rows beyond this are counted, not written }
+        log_default_denies: { type: boolean, default: false }
     HealthProfile:
       type: object
       required: [name, checks]

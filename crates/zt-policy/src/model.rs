@@ -110,6 +110,11 @@ impl<'de> Deserialize<'de> for Selector {
 }
 
 /// What a rule does.
+///
+/// Evaluation does not depend on rule order: the allow rules of every
+/// section together grant access, then deny and isolate rules of every
+/// section take away what they match. A deny or isolate rule always wins
+/// over an allow rule.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Action {
@@ -119,9 +124,19 @@ pub enum Action {
     /// Blocks all traffic between `src` and `dst`, in both directions,
     /// whatever allow rules say. Used to isolate clients from each other.
     Isolate,
+    /// Removes traffic from `src` to `dst` on `ports` that allow rules
+    /// grant, whatever section granted it. One direction, like an allow.
+    Deny,
 }
 
 /// A rule. Everything no allow rule allows is denied.
+///
+/// A rule belongs to the global section (`network` is `None`) or to one
+/// network's rule set. A network rule only matches approved members of its
+/// network, on both sides, and of routed networks only routes scoped to its
+/// network; its selectors narrow that further. A member whose health limits
+/// its use of the network (see [`NetworkLimit`]) is not matched by that
+/// network's allow rules.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Rule {
     /// Rule id.
@@ -156,6 +171,18 @@ pub struct Rule {
     /// Only devices of this user are sources (a just-in-time grant).
     #[serde(default)]
     pub for_user: Option<Uuid>,
+    /// The network whose rule set holds the rule; `None` for the global
+    /// section.
+    #[serde(default)]
+    pub network: Option<String>,
+    /// Connections the rule decides go to the flow log.
+    #[serde(default)]
+    pub log: bool,
+    /// An allow rule of a network: sources must have at least this health
+    /// status in the network. A device without a status there (the network
+    /// has no health profile, or no fresh result) does not qualify.
+    #[serde(default)]
+    pub min_health: Option<HealthStatus>,
 }
 
 impl Rule {
@@ -173,6 +200,182 @@ impl Rule {
             require_posture: Vec::new(),
             remediation: false,
             for_user: None,
+            network: None,
+            log: false,
+            min_health: None,
+        }
+    }
+
+    /// Whether `d` is inside the rule's section, ignoring health: every
+    /// device for a global rule, approved members for a network rule.
+    pub fn covers_member(&self, d: &Device) -> bool {
+        self.network
+            .as_ref()
+            .is_none_or(|n| d.tags.contains(&format!("network:{n}")))
+    }
+
+    /// Whether a rule side selects `d`: `None` if no selector names it,
+    /// otherwise whether it may be used now. A `network:` selector covers a
+    /// member only while the member's health allows that network.
+    fn selects(&self, side: &[Selector], d: &Device) -> Option<Result<(), Unmet>> {
+        let mut limited = None;
+        for s in side.iter().filter(|s| s.matches(d)) {
+            match s {
+                Selector::Network(id) if !d.network_allows(id, self.remediation) => {
+                    limited.get_or_insert_with(|| Unmet::NetworkLimited {
+                        network: id.clone(),
+                        limit: d.network_limits.get(id).copied(),
+                    });
+                }
+                _ => return Some(Ok(())),
+            }
+        }
+        limited.map(Err)
+    }
+
+    /// Whether the device is in the section and its membership usable.
+    fn section(&self, d: &Device) -> Result<(), Unmet> {
+        let Some(n) = &self.network else {
+            return Ok(());
+        };
+        if !self.covers_member(d) {
+            return Err(Unmet::NotMember { network: n.clone() });
+        }
+        if !d.network_allows(n, self.remediation) {
+            return Err(Unmet::NetworkLimited {
+                network: n.clone(),
+                limit: d.network_limits.get(n).copied(),
+            });
+        }
+        Ok(())
+    }
+
+    /// For an allow rule: `None` if the sources do not name `d`, otherwise
+    /// whether `d` may use the rule as a source now, or the first condition
+    /// it does not meet.
+    pub fn source_check(&self, d: &Device) -> Option<Result<(), Unmet>> {
+        let named = self.selects(&self.src, d)?;
+        Some(named.and_then(|()| {
+            if !d.active {
+                return Err(Unmet::Inactive);
+            }
+            if d.quarantined && !self.remediation {
+                return Err(Unmet::Quarantined);
+            }
+            self.section(d)?;
+            if self.for_user.is_some_and(|u| d.user != Some(u)) {
+                return Err(Unmet::OtherUser);
+            }
+            let missing: Vec<String> = self
+                .require_posture
+                .iter()
+                .filter(|c| !d.posture_ok.contains(*c))
+                .cloned()
+                .collect();
+            if !missing.is_empty() {
+                return Err(Unmet::Posture { missing });
+            }
+            if let Some(required) = self.min_health {
+                let network = self.network.clone().unwrap_or_default();
+                let actual = d.health.get(&network).copied();
+                // unknown and missing statuses never qualify
+                if !actual.is_some_and(|a| a <= required && a != HealthStatus::Unknown) {
+                    return Err(Unmet::Health {
+                        network,
+                        required,
+                        actual,
+                    });
+                }
+            }
+            Ok(())
+        }))
+    }
+
+    /// For an allow rule: `None` if the destinations do not name device
+    /// `d`, otherwise whether it may be used as a destination now.
+    pub fn destination_check(&self, d: &Device) -> Option<Result<(), Unmet>> {
+        let named = self.selects(&self.dst, d)?;
+        Some(named.and_then(|()| {
+            if !d.active {
+                return Err(Unmet::Inactive);
+            }
+            if d.quarantined && !self.remediation {
+                return Err(Unmet::Quarantined);
+            }
+            self.section(d)
+        }))
+    }
+
+    /// Whether gateway `gw` may carry `route` for this rule: any gateway
+    /// for a global rule, only gateways whose route is scoped to the
+    /// rule's network for a network rule.
+    pub fn route_in_section(&self, gw: &Device, route: &Ipv4Net) -> bool {
+        self.network
+            .as_ref()
+            .is_none_or(|n| gw.route_scopes.get(route) == Some(n))
+    }
+
+    /// For deny and isolate rules: devices a side covers. Health does not
+    /// exempt anyone from a deny.
+    pub fn restricts(&self, side: &[Selector], d: &Device) -> bool {
+        d.active && side.iter().any(|s| s.matches(d)) && self.covers_member(d)
+    }
+}
+
+/// A condition of a rule that a device does not meet.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[serde(tag = "condition", rename_all = "snake_case")]
+pub enum Unmet {
+    /// Not approved, or revoked.
+    Inactive,
+    /// Quarantined, and the rule is not a remediation rule.
+    Quarantined,
+    /// Not an approved member of the rule's network.
+    NotMember { network: String },
+    /// The device's health limits its use of the network.
+    NetworkLimited {
+        network: String,
+        limit: Option<NetworkLimit>,
+    },
+    /// A just-in-time or MFA copy of the rule for another user.
+    OtherUser,
+    /// Posture checks the rule requires and the device does not pass.
+    Posture { missing: Vec<String> },
+    /// The rule needs a better health status in its network.
+    Health {
+        network: String,
+        required: HealthStatus,
+        /// `None`: the device has no status in the network.
+        actual: Option<HealthStatus>,
+    },
+}
+
+impl fmt::Display for Unmet {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Unmet::Inactive => f.write_str("the device is not active"),
+            Unmet::Quarantined => f.write_str("the device is quarantined"),
+            Unmet::NotMember { network } => {
+                write!(f, "the device is not a member of network {network}")
+            }
+            Unmet::NetworkLimited { network, .. } => write!(
+                f,
+                "the device's health blocks its access through network {network}"
+            ),
+            Unmet::OtherUser => f.write_str("the grant is for another user"),
+            Unmet::Posture { missing } => {
+                write!(f, "posture checks not passed: {}", missing.join(", "))
+            }
+            Unmet::Health {
+                network,
+                required,
+                actual,
+            } => write!(
+                f,
+                "needs health {} or better in network {network}; the device is {}",
+                required.as_str(),
+                actual.map_or("unknown (no status)", |a| a.as_str())
+            ),
         }
     }
 }
@@ -246,8 +449,7 @@ pub struct Device {
     /// same route, a connected one is preferred.
     pub online: bool,
     /// Health per network ID, for networks that have a health profile.
-    /// The compiler does not read it yet; rules that need a health status
-    /// will.
+    /// Allow rules with `min_health` read it.
     pub health: BTreeMap<String, HealthStatus>,
     /// Networks (by ID) through which the device's access is limited
     /// because it does not meet their health requirement.
@@ -336,6 +538,22 @@ pub struct View {
     pub peers: BTreeMap<Uuid, PeerAccess>,
 }
 
+impl View {
+    /// The peer through which this device may open a connection to `ip`
+    /// with this protocol and destination port, as the client's filter
+    /// decides it, if any.
+    pub fn permits(&self, ip: Ipv4Addr, proto: crate::Proto, port: Option<u16>) -> Option<Uuid> {
+        self.peers
+            .iter()
+            .find(|(_, a)| {
+                a.outbound
+                    .iter()
+                    .any(|g| g.net.covers(ip) && g.ports.iter().any(|p| p.matches(proto, port)))
+            })
+            .map(|(id, _)| *id)
+    }
+}
+
 fn normalise(grants: &mut Vec<Grant>) {
     let mut by: BTreeMap<(Ipv4Net, Option<u64>), Vec<Port>> = BTreeMap::new();
     for g in grants.drain(..) {
@@ -360,6 +578,164 @@ fn normalise(grants: &mut Vec<Grant>) {
         }
     }
     *grants = out;
+}
+
+/// What a deny rule takes out of the grants towards one peer.
+struct Cut<'a> {
+    /// Ports denied.
+    ports: &'a [Port],
+    /// Denied on the peer's own address (it is a destination device).
+    host: bool,
+    /// Denied routed prefixes behind the peer.
+    nets: Vec<Ipv4Net>,
+}
+
+/// `g` without what `cut` denies on prefix `net`. A grant to the internet
+/// (`0.0.0.0/0`, public addresses only) is never split into narrower
+/// prefixes, which would cover private ranges: a deny of any public part of
+/// it removes the denied ports from the whole grant, narrower than asked
+/// but never wider.
+fn cut_grant(g: Grant, net: Ipv4Net, ports: &[Port]) -> Vec<Grant> {
+    if g.net.prefix_len() == 0 {
+        let public = net.prefix_len() == 0
+            || crate::net::is_public(net.addr())
+            || crate::net::is_public(net.last());
+        if !public {
+            return vec![g];
+        }
+        let left = Port::subtract(&g.ports, ports);
+        return if left.is_empty() {
+            Vec::new()
+        } else {
+            vec![Grant { ports: left, ..g }]
+        };
+    }
+    if !g.net.overlaps(&net) {
+        return vec![g];
+    }
+    let inner = if net.prefix_len() >= g.net.prefix_len() {
+        net
+    } else {
+        g.net
+    };
+    let mut out: Vec<Grant> = g
+        .net
+        .minus(&inner)
+        .into_iter()
+        .map(|n| Grant {
+            net: n,
+            ports: g.ports.clone(),
+            until: g.until,
+        })
+        .collect();
+    let left = Port::subtract(&g.ports, ports);
+    if !left.is_empty() {
+        out.push(Grant {
+            net: inner,
+            ports: left,
+            until: g.until,
+        });
+    }
+    out
+}
+
+fn apply_cut(grants: &mut Vec<Grant>, peer_ip: Ipv4Addr, cut: &Cut<'_>) {
+    let own = Ipv4Net::host(peer_ip);
+    let mut out = Vec::with_capacity(grants.len());
+    for g in grants.drain(..) {
+        if g.net == own {
+            if cut.host {
+                let left = Port::subtract(&g.ports, cut.ports);
+                if !left.is_empty() {
+                    out.push(Grant { ports: left, ..g });
+                }
+            } else {
+                out.push(g);
+            }
+            continue;
+        }
+        let mut pieces = vec![g];
+        for net in &cut.nets {
+            pieces = pieces
+                .into_iter()
+                .flat_map(|p| cut_grant(p, *net, cut.ports))
+                .collect();
+        }
+        out.extend(pieces);
+    }
+    *grants = out;
+}
+
+/// Takes what deny rules match out of compiled views, on both ends of each
+/// pair. Deny rules of every section apply to every grant, whatever rule or
+/// section granted it.
+fn apply_denies(rules: &[Rule], devices: &[Device], out: &mut BTreeMap<Uuid, View>) {
+    let by_id: BTreeMap<Uuid, &Device> = devices.iter().map(|d| (d.id, d)).collect();
+    for rule in rules
+        .iter()
+        .filter(|r| r.enabled && r.action == Action::Deny && !r.ports.is_empty())
+    {
+        let dsts: BTreeSet<Uuid> = devices
+            .iter()
+            .filter(|d| rule.restricts(&rule.dst, d))
+            .map(|d| d.id)
+            .collect();
+        let nets: Vec<Ipv4Net> = rule
+            .dst
+            .iter()
+            .filter_map(|s| match s {
+                Selector::Net(n) => Some(*n),
+                _ => None,
+            })
+            .collect();
+        // what the rule takes towards `peer`
+        let cut_for = |peer: &Device| -> Cut<'_> {
+            let nets = match &rule.network {
+                None => nets.clone(),
+                // a network's deny reaches routes scoped to the network only
+                Some(n) => peer
+                    .route_scopes
+                    .iter()
+                    .filter(|(_, scope)| *scope == n)
+                    .flat_map(|(route, _)| {
+                        nets.iter().filter(|x| x.overlaps(route)).map(|x| {
+                            if x.prefix_len() >= route.prefix_len() {
+                                *x
+                            } else {
+                                *route
+                            }
+                        })
+                    })
+                    .collect(),
+            };
+            Cut {
+                ports: &rule.ports,
+                host: dsts.contains(&peer.id),
+                nets,
+            }
+        };
+        for src in devices.iter().filter(|d| rule.restricts(&rule.src, d)) {
+            let peers: Vec<Uuid> = out
+                .get(&src.id)
+                .map(|v| v.peers.keys().copied().collect())
+                .unwrap_or_default();
+            for pid in peers {
+                let Some(peer) = by_id.get(&pid) else {
+                    continue;
+                };
+                let cut = cut_for(peer);
+                if !cut.host && cut.nets.is_empty() {
+                    continue;
+                }
+                if let Some(acc) = out.get_mut(&src.id).and_then(|v| v.peers.get_mut(&pid)) {
+                    apply_cut(&mut acc.outbound, peer.ip, &cut);
+                }
+                if let Some(acc) = out.get_mut(&pid).and_then(|v| v.peers.get_mut(&src.id)) {
+                    apply_cut(&mut acc.inbound, peer.ip, &cut);
+                }
+            }
+        }
+    }
 }
 
 /// Which gateway serves each advertised route. When several gateways
@@ -503,7 +879,8 @@ pub fn compile_ranked(
             let set = |sel: &[Selector]| -> HashSet<Uuid> {
                 devices
                     .iter()
-                    .filter(|d| sel.iter().any(|s| s.matches(d)))
+                    // a network's isolation rule separates its members only
+                    .filter(|d| sel.iter().any(|s| s.matches(d)) && r.covers_member(d))
                     .map(|d| d.id)
                     .collect()
             };
@@ -521,27 +898,9 @@ pub fn compile_ranked(
         .filter(|r| r.enabled && r.action == Action::Allow && !r.ports.is_empty())
     {
         let usable = |d: &Device| d.active && (rule.remediation || !d.quarantined);
-        // a network selector covers a member only while its health allows
-        let side = |sel: &[Selector], d: &Device| {
-            sel.iter().any(|s| {
-                s.matches(d)
-                    && match s {
-                        Selector::Network(id) => d.network_allows(id, rule.remediation),
-                        _ => true,
-                    }
-            })
-        };
         let srcs: Vec<&Device> = devices
             .iter()
-            .filter(|d| {
-                usable(d)
-                    && side(&rule.src, d)
-                    && rule.for_user.is_none_or(|u| d.user == Some(u))
-                    && rule
-                        .require_posture
-                        .iter()
-                        .all(|c| d.posture_ok.contains(c))
-            })
+            .filter(|d| rule.source_check(d) == Some(Ok(())))
             .collect();
         if srcs.is_empty() {
             continue;
@@ -550,7 +909,7 @@ pub fn compile_ranked(
         // (the gateway that serves them, chosen per source below)
         let hosts: Vec<(&Device, Ipv4Net)> = devices
             .iter()
-            .filter(|d| usable(d) && side(&rule.dst, d))
+            .filter(|d| rule.destination_check(d) == Some(Ok(())))
             .map(|d| (d, Ipv4Net::host(d.ip)))
             .collect();
         let mut routed: Vec<(Ipv4Net, Ipv4Net)> = Vec::new();
@@ -586,6 +945,7 @@ pub fn compile_ranked(
                         g.route_scopes
                             .get(route)
                             .is_none_or(|scope| s.network_allows(scope, rule.remediation))
+                            && rule.route_in_section(g, route)
                     })
                     .filter_map(|g| rank(s.id, g, *route).map(|r| (r, *g)))
                     .min_by_key(|(r, _)| *r)?
@@ -614,6 +974,7 @@ pub fn compile_ranked(
             }
         }
     }
+    apply_denies(rules, devices, &mut out);
     for v in out.values_mut() {
         for acc in v.peers.values_mut() {
             normalise(&mut acc.outbound);
@@ -1167,6 +1528,397 @@ mod tests {
         let ranked = rank_owners(&devices, outsider.id, "10.1.0.0/16".parse().unwrap(), rank);
         assert_eq!(ranked[0].0.id, global.id);
         assert!(ranked[0].1.is_some() && ranked[1].1.is_none());
+    }
+
+    fn deny(src: &str, dst: &str, ports: &str) -> Rule {
+        let mut r = rule(src, dst, ports);
+        r.action = Action::Deny;
+        r
+    }
+
+    fn in_net(mut r: Rule, net: &str) -> Rule {
+        r.network = Some(net.into());
+        r
+    }
+
+    fn member(mut d: Device, nets: &[&str]) -> Device {
+        d.tags.extend(nets.iter().map(|n| format!("network:{n}")));
+        d
+    }
+
+    fn out_ports(views: &BTreeMap<Uuid, View>, a: &Device, b: &Device) -> Vec<String> {
+        views[&a.id]
+            .peers
+            .get(&b.id)
+            .map(|acc| {
+                acc.outbound
+                    .iter()
+                    .flat_map(|g| g.ports.iter().map(move |p| format!("{}={p}", g.net)))
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    #[test]
+    fn deny_beats_allow_whatever_the_order() {
+        let a = dev(1, &["eng"], &[]);
+        let db = dev(2, &[], &["db"]);
+        let other = dev(3, &["eng"], &[]);
+        let devices = [a.clone(), db.clone(), other.clone()];
+        let allow = rule("group:eng", "tag:db", "tcp:1-1000,icmp");
+        let no_ssh = deny(&format!("device:{}", a.id), "tag:db", "tcp:22");
+        for rules in [
+            vec![allow.clone(), no_ssh.clone()],
+            vec![no_ssh.clone(), allow.clone()],
+        ] {
+            let v = compile(&rules, &devices);
+            assert_eq!(
+                out_ports(&v, &a, &db),
+                [
+                    "100.64.0.2/32=icmp",
+                    "100.64.0.2/32=tcp:1-21",
+                    "100.64.0.2/32=tcp:23-1000"
+                ]
+            );
+            // the destination enforces the same
+            assert_eq!(
+                ports(&v[&db.id].peers[&a.id].inbound),
+                vec![Port::Icmp, Port::Tcp(1, 21), Port::Tcp(23, 1000)]
+            );
+            // the deny names `a` only
+            assert_eq!(out_ports(&v, &other, &db).len(), 2);
+        }
+        // a deny of everything the allow grants removes the peer
+        let v = compile(
+            &[allow.clone(), deny("group:eng", "tag:db", "any")],
+            &devices,
+        );
+        assert!(v[&a.id].peers.is_empty() && v[&db.id].peers.is_empty());
+        // a disabled deny does nothing
+        let mut off = deny("group:eng", "tag:db", "any");
+        off.enabled = false;
+        assert_eq!(
+            out_ports(&compile(&[allow, off], &devices), &a, &db).len(),
+            2
+        );
+    }
+
+    #[test]
+    fn deny_cuts_routed_prefixes_and_spares_the_internet_shape() {
+        let a = dev(1, &["eng"], &[]);
+        let mut gw = dev(2, &[], &["gw"]);
+        gw.routes = vec!["10.1.0.0/16".parse().unwrap()];
+        let mut exit = dev(3, &[], &["exit"]);
+        exit.routes = vec!["0.0.0.0/0".parse().unwrap()];
+        let devices = [a.clone(), gw.clone(), exit.clone()];
+        let rules = [
+            rule("group:eng", "net:10.1.0.0/16", "any"),
+            rule("group:eng", "net:0.0.0.0/0", "tcp:443,tcp:80"),
+            rule("group:eng", "tag:gw", "icmp"),
+            deny("*", "net:10.1.5.0/24", "tcp:22"),
+            deny("*", "net:8.8.8.0/24", "tcp:80"),
+            deny("*", "net:10.200.0.0/16", "any"),
+        ];
+        let v = compile(&rules, &devices);
+        let acc = &v[&a.id].peers[&gw.id];
+        let hole: Ipv4Net = "10.1.5.0/24".parse().unwrap();
+        // the routed /16 is split around the denied /24, which keeps the rest
+        let routed = acc.routed_nets(gw.ip);
+        assert_eq!(routed.len(), 9, "{routed:?}");
+        assert!(routed.contains(&hole));
+        let at_hole: Vec<&Grant> = acc.outbound.iter().filter(|g| g.net == hole).collect();
+        assert_eq!(at_hole.len(), 1);
+        assert!(
+            !at_hole[0]
+                .ports
+                .iter()
+                .any(|p| p.covers(&Port::Tcp(22, 22)))
+        );
+        assert!(at_hole[0].ports.contains(&Port::Icmp));
+        // the device's own address is not routed, so the net deny leaves it
+        assert!(
+            acc.outbound
+                .iter()
+                .any(|g| g.net == Ipv4Net::host(gw.ip) && g.ports == vec![Port::Icmp])
+        );
+        // the internet grant stays one 0.0.0.0/0 grant; the public deny
+        // removes its port everywhere (narrower than asked, never wider)
+        let net = &v[&a.id].peers[&exit.id].outbound;
+        assert_eq!(net.len(), 1);
+        assert_eq!(net[0].net.prefix_len(), 0);
+        assert_eq!(net[0].ports, vec![Port::Tcp(443, 443)]);
+        // the gateway enforces the same pieces
+        assert_eq!(
+            v[&gw.id].peers[&a.id].inbound.len(),
+            acc.outbound.len(),
+            "both ends hold the same grants"
+        );
+    }
+
+    #[test]
+    fn network_rules_match_members_only() {
+        let red = "00000000000000aa";
+        let blue = "00000000000000bb";
+        let a = member(dev(1, &["eng"], &[]), &[red]);
+        let b = member(dev(2, &["eng"], &[]), &[red, blue]);
+        let outsider = dev(3, &["eng"], &[]);
+        let blue_only = member(dev(4, &["eng"], &[]), &[blue]);
+        let devices = [a.clone(), b.clone(), outsider.clone(), blue_only.clone()];
+        let rules = [in_net(rule("group:eng", "group:eng", "tcp:22"), red)];
+        let v = compile(&rules, &devices);
+        assert!(v[&a.id].peers.contains_key(&b.id));
+        assert!(v[&b.id].peers.contains_key(&a.id));
+        for d in [&outsider, &blue_only] {
+            assert!(v[&d.id].peers.is_empty(), "{d:?} is not in red");
+            assert!(!v[&a.id].peers.contains_key(&d.id));
+        }
+        // a network rule's `*` is the network's members, not everyone
+        let v = compile(&[in_net(rule("*", "*", "any"), red)], &devices);
+        let reach: BTreeSet<Uuid> = v
+            .iter()
+            .filter(|(_, x)| !x.peers.is_empty())
+            .map(|(id, _)| *id)
+            .collect();
+        assert_eq!(reach, [a.id, b.id].into());
+        // its routed destinations are routes scoped to it only
+        let mut gw = dev(5, &[], &["gw"]);
+        let scoped: Ipv4Net = "10.1.0.0/16".parse().unwrap();
+        let global: Ipv4Net = "10.2.0.0/16".parse().unwrap();
+        gw.routes = vec![scoped, global];
+        gw.route_scopes.insert(scoped, red.into());
+        let devices = [a.clone(), gw.clone()];
+        let v = compile(&[in_net(rule("*", "net:10.0.0.0/8", "any"), red)], &devices);
+        assert_eq!(v[&a.id].peers[&gw.id].routed_nets(gw.ip), vec![scoped]);
+    }
+
+    #[test]
+    fn global_and_network_sections_combine() {
+        let red = "00000000000000aa";
+        let a = member(dev(1, &["eng"], &[]), &[red]);
+        let b = member(dev(2, &["eng"], &[]), &[red]);
+        let c = dev(3, &["eng"], &[]);
+        let devices = [a.clone(), b.clone(), c.clone()];
+        let global = rule("group:eng", "group:eng", "tcp:22,tcp:443");
+        // the network adds access for its members on top of the global section
+        let v = compile(
+            &[global.clone(), in_net(rule("*", "*", "udp:53"), red)],
+            &devices,
+        );
+        assert_eq!(out_ports(&v, &a, &b).len(), 3);
+        assert_eq!(out_ports(&v, &a, &c).len(), 2);
+        // a network deny takes from what the global section grants, between
+        // its members only
+        let v = compile(
+            &[global.clone(), in_net(deny("*", "*", "tcp:22"), red)],
+            &devices,
+        );
+        assert_eq!(out_ports(&v, &a, &b), ["100.64.0.2/32=tcp:443"]);
+        assert_eq!(out_ports(&v, &a, &c).len(), 2, "c is not in red");
+        assert_eq!(out_ports(&v, &c, &a).len(), 2);
+        // a global deny applies everywhere
+        let v = compile(&[global, deny("*", "*", "tcp:22")], &devices);
+        assert_eq!(out_ports(&v, &a, &c), ["100.64.0.3/32=tcp:443"]);
+    }
+
+    #[test]
+    fn health_conditions_need_a_known_good_status() {
+        let red = "00000000000000aa";
+        let mut a = member(dev(1, &["eng"], &[]), &[red]);
+        let srv = member(dev(2, &[], &["srv"]), &[red]);
+        let mut r = in_net(rule("group:eng", "tag:srv", "tcp:443"), red);
+        r.min_health = Some(HealthStatus::Healthy);
+        let mut lax = r.clone();
+        lax.min_health = Some(HealthStatus::AtRisk);
+        let reach = |a: &Device, r: &Rule| {
+            compile(std::slice::from_ref(r), &[a.clone(), srv.clone()])[&a.id]
+                .peers
+                .contains_key(&srv.id)
+        };
+        // no status in the network: unknown fails closed
+        assert!(!reach(&a, &r) && !reach(&a, &lax));
+        assert_eq!(
+            r.source_check(&a),
+            Some(Err(Unmet::Health {
+                network: red.into(),
+                required: HealthStatus::Healthy,
+                actual: None
+            }))
+        );
+        for (status, strict, relaxed) in [
+            (HealthStatus::Healthy, true, true),
+            (HealthStatus::AtRisk, false, true),
+            (HealthStatus::Unknown, false, false),
+            (HealthStatus::Unhealthy, false, false),
+        ] {
+            a.health.insert(red.into(), status);
+            assert_eq!(reach(&a, &r), strict, "{status:?}");
+            assert_eq!(reach(&a, &lax), relaxed, "{status:?}");
+        }
+        // health in another network does not count
+        a.health.clear();
+        a.health
+            .insert("00000000000000bb".into(), HealthStatus::Healthy);
+        assert!(!reach(&a, &r));
+    }
+
+    #[test]
+    fn network_isolation_separates_members_only() {
+        let red = "00000000000000aa";
+        let a = member(dev(1, &["guest"], &[]), &[red]);
+        let b = member(dev(2, &["guest"], &[]), &[red]);
+        let c = dev(3, &["guest"], &[]);
+        let mut iso = in_net(rule("group:guest", "group:guest", "any"), red);
+        iso.action = Action::Isolate;
+        let v = compile(
+            &[rule("*", "*", "any"), iso],
+            &[a.clone(), b.clone(), c.clone()],
+        );
+        assert!(!v[&a.id].peers.contains_key(&b.id));
+        assert!(v[&a.id].peers.contains_key(&c.id));
+        assert!(v[&c.id].peers.contains_key(&b.id));
+    }
+
+    /// Every combination of a few devices, rules, addresses and ports:
+    /// the explanation agrees with the compiled verdict, and names a deny
+    /// whenever one matches a denied connection.
+    #[test]
+    fn explanations_agree_with_compiled_views() {
+        use crate::Proto;
+        use crate::explain::{Decision, Query, explain};
+        let red = "00000000000000aa";
+        let mut a = member(dev(1, &["eng"], &[]), &[red]);
+        a.health.insert(red.into(), HealthStatus::AtRisk);
+        let b = member(dev(2, &[], &["db"]), &[red]);
+        let mut q = member(dev(3, &["eng"], &[]), &[red]);
+        q.quarantined = true;
+        let mut gw = dev(4, &[], &["gw"]);
+        gw.routes = vec!["10.1.0.0/16".parse().unwrap()];
+        let devices = vec![a.clone(), b.clone(), q.clone(), gw.clone()];
+        let mut healthy_only = in_net(rule("group:eng", "tag:db", "tcp:5432"), red);
+        healthy_only.min_health = Some(HealthStatus::Healthy);
+        let rules = vec![
+            rule("group:eng", "tag:db", "tcp:22,tcp:80,icmp"),
+            deny("*", "tag:db", "tcp:80"),
+            healthy_only,
+            rule("group:eng", "net:10.1.0.0/16", "tcp:443"),
+            deny("*", "net:10.1.9.0/24", "any"),
+        ];
+        let views = compile(&rules, &devices);
+        let targets = [
+            (b.ip, Some(b.id)),
+            ("10.1.2.3".parse().unwrap(), None),
+            ("10.1.9.9".parse().unwrap(), None),
+        ];
+        let packets = [
+            (Proto::Tcp, Some(22)),
+            (Proto::Tcp, Some(80)),
+            (Proto::Tcp, Some(443)),
+            (Proto::Tcp, Some(5432)),
+            (Proto::Icmp, None),
+            (Proto::Udp, Some(53)),
+        ];
+        let mut seen = BTreeSet::new();
+        for src in [&a, &q] {
+            for (ip, dst) in targets {
+                for (proto, port) in packets {
+                    let allowed = views[&src.id].permits(ip, proto, port).is_some();
+                    let e = explain(
+                        &rules,
+                        &devices,
+                        &Query {
+                            src: src.id,
+                            dst_ip: ip,
+                            dst_device: dst,
+                            proto,
+                            port,
+                        },
+                        allowed,
+                        dst.is_none().then_some(&gw),
+                    );
+                    let what = format!("{} -> {ip} {proto:?} {port:?}: {e:?}", src.id);
+                    match &e.decision {
+                        Decision::Allow { rule } => {
+                            assert!(allowed, "{what}");
+                            let r = rules.iter().find(|r| r.id == *rule).unwrap();
+                            assert_eq!(r.action, Action::Allow, "{what}");
+                        }
+                        Decision::Deny { rule } => {
+                            assert!(!allowed, "{what}");
+                            let r = rules.iter().find(|r| r.id == *rule).unwrap();
+                            assert_eq!(r.action, Action::Deny, "{what}");
+                        }
+                        Decision::Unattributed | Decision::NoGateway { .. } => {
+                            panic!("{what}")
+                        }
+                        _ => assert!(!allowed, "{what}"),
+                    }
+                    // an allow rule that applies and no deny means allowed
+                    let applies = e
+                        .steps
+                        .iter()
+                        .any(|s| s.effect == crate::explain::Effect::Allows);
+                    let denied = e
+                        .steps
+                        .iter()
+                        .any(|s| s.effect == crate::explain::Effect::Denies);
+                    assert_eq!(allowed, applies && !denied, "{what}");
+                    seen.insert(format!("{:?}", std::mem::discriminant(&e.decision)));
+                }
+            }
+        }
+        // the cases above reach allow, deny, quarantine, condition and default deny
+        assert_eq!(seen.len(), 5, "{seen:?}");
+        // the health condition is named
+        let e = explain(
+            &rules,
+            &devices,
+            &Query {
+                src: a.id,
+                dst_ip: b.ip,
+                dst_device: Some(b.id),
+                proto: Proto::Tcp,
+                port: Some(5432),
+            },
+            false,
+            None,
+        );
+        assert_eq!(e.decision, Decision::Condition { rule: rules[2].id });
+        assert!(
+            e.steps[0]
+                .reason
+                .as_deref()
+                .is_some_and(|r| r.contains("needs health healthy") && r.contains("at_risk")),
+            "{e:?}"
+        );
+    }
+
+    #[test]
+    fn allow_and_isolate_rules_keep_their_shape() {
+        // Without deny rules or sections, grants are exactly what the allow
+        // rules name and isolation removes whole pairs, as before.
+        let a = dev(1, &["eng"], &[]);
+        let b = dev(2, &["eng"], &[]);
+        let db = dev(3, &[], &["db"]);
+        let mut iso = rule("group:eng", "group:eng", "any");
+        iso.action = Action::Isolate;
+        let v = compile(
+            &[
+                rule("*", "tag:db", "tcp:5432"),
+                rule("group:eng", "*", "icmp"),
+                iso,
+            ],
+            &[a.clone(), b.clone(), db.clone()],
+        );
+        assert_eq!(v[&a.id].peers.keys().collect::<Vec<_>>(), vec![&db.id]);
+        assert_eq!(
+            ports(&v[&a.id].peers[&db.id].outbound),
+            vec![Port::Icmp, Port::Tcp(5432, 5432)]
+        );
+        assert_eq!(
+            ports(&v[&db.id].peers[&a.id].outbound),
+            Vec::<Port>::new(),
+            "db has no rule towards eng except replies"
+        );
     }
 
     #[test]

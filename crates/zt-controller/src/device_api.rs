@@ -944,6 +944,12 @@ async fn session(app: Arc<App>, id: Uuid, remote: std::net::IpAddr, socket: WebS
                                 warn!(device = %id, error = %e, "could not record posture");
                             }
                         }
+                        Ok(DeviceMsg::Flows { records, lost }) => {
+                            let now = crate::util::now();
+                            if let Err(e) = crate::firewall::ingest(&app, id, records, lost, now).await {
+                                warn!(device = %id, error = %e.message, "could not record flows");
+                            }
+                        }
                         Ok(DeviceMsg::Hello { .. }) | Err(_) => {
                             debug!(device = %id, "unexpected message; closing");
                             break;

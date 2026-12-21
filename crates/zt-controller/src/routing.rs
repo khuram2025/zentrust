@@ -768,7 +768,8 @@ fn explain(cx: &Ctx, device: Uuid) -> Option<Value> {
         .inputs
         .rules
         .iter()
-        .filter(|r| r.enabled && r.action == Action::Isolate)
+        // isolation and deny rules take away from what each allow rule grants
+        .filter(|r| r.enabled && r.action != Action::Allow)
         .cloned()
         .collect();
     let destinations: BTreeSet<Ipv4Net> = devices.iter().flat_map(|d| d.routes.clone()).collect();
@@ -1292,6 +1293,9 @@ mod tests {
             requestable: false,
             max_request_minutes: 60,
             mfa_max_age_minutes: None,
+            network_id: None,
+            log: false,
+            min_health: None,
         });
         snap
     }

@@ -73,6 +73,12 @@ pub enum Change {
         network_id: String,
         binding: Option<crate::health_api::BindingBody>,
     },
+    /// Turns a network's "members can reach each other" default on or off
+    /// (`firewall_api.rs`).
+    NetworkDefaultPut {
+        network_id: String,
+        members_can_reach: bool,
+    },
     /// Turns two-person approval off.
     ApprovalOff,
 }
@@ -89,7 +95,8 @@ impl Change {
             Change::HealthProfilePut { id, .. } | Change::HealthProfileDelete { id } => {
                 id.to_string()
             }
-            Change::NetworkHealthPut { network_id, .. } => network_id.clone(),
+            Change::NetworkHealthPut { network_id, .. }
+            | Change::NetworkDefaultPut { network_id, .. } => network_id.clone(),
             Change::ApprovalOff => "two_person_approval".into(),
         }
     }
@@ -117,6 +124,7 @@ async fn current(app: &App, c: &Change) -> ApiResult<Option<Value>> {
         Change::HealthProfilePut { .. }
         | Change::HealthProfileDelete { .. }
         | Change::NetworkHealthPut { .. } => crate::health_api::current(&app.db, c).await?,
+        Change::NetworkDefaultPut { .. } => crate::firewall_api::current(&app.db, c).await?,
         Change::RuleCreate { .. } | Change::CheckCreate { .. } | Change::ApprovalOff => None,
     })
 }

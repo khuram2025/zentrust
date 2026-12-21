@@ -961,6 +961,9 @@ mod policy_tests {
             requestable: false,
             max_request_minutes: 60,
             mfa_max_age_minutes: None,
+            network_id: None,
+            log: false,
+            min_health: None,
         }
     }
 
@@ -1080,6 +1083,7 @@ mod policy_tests {
             split_dns: Default::default(),
             routing: Default::default(),
             health,
+            members_reach: Default::default(),
         };
         World {
             laptop: laptop.id,
