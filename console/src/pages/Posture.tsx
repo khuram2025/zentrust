@@ -1,3 +1,4 @@
+import { DraftPreview } from "./DraftPreview";
 import { useSecurity, useParams, State } from "./security";
 import { useState } from "react";
 import { api, CheckSpec, PostureCheck } from "../api";
@@ -396,6 +397,9 @@ export default function Posture({ canEdit }: { canEdit: boolean }) {
             <input type="checkbox" checked={draft.required} onChange={(e) => setDraft({ ...draft, required: e.target.checked })} /> Required:
             {draft.device_id ? "quarantine only device " + draft.device_id + " if it fails" : "quarantine devices that fail it"}
           </label>
+          {editing && draft.required && data?.some((c) => c.name === editing && !c.required) && (
+            <DraftPreview scenario={{ kind: "require", name: editing }} />
+          )}
           <div className="row">
             <button disabled={!draft.name}>{editing ? "Save check" : "Add check"}</button>
             <button type="button" className="ghost" onClick={() => { setDraft(null); setEditing(null); }}>Cancel</button>

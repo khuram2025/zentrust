@@ -3,6 +3,7 @@ import { api, deadline, Device, PostureCheck, when } from "../api";
 import { act, Badge, Err, isPending, PendingNote, Search, splitList, useLoad } from "../ui";
 import { Icon } from "../icons";
 import { navigate as go, useLocation } from "../nav";
+import { DraftPreview } from "./DraftPreview";
 import "./device.css";
 
 interface Grant {
@@ -73,6 +74,9 @@ function Settings({ d, canEdit, canTag, onChange }: DeviceProps) {
           <button className="danger" onClick={() => run(() => api.post(`/devices/${d.id}/quarantine`, { reason }))}>Quarantine</button>
           <span className="muted small">Only rules kept open for quarantined devices apply until you release it.</span>
         </div>
+      )}
+      {canEdit && !d.quarantine && (
+        <DraftPreview scenario={{ kind: "quarantine", device: d.id }} />
       )}
 
     </div>

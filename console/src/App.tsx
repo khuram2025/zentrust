@@ -7,7 +7,6 @@ import Onboarding from "./pages/Onboarding";
 import Overview from "./pages/Overview";
 import Networks from "./pages/Networks";
 import Topology from "./pages/Topology";
-import Simulator from "./pages/Simulator";
 import Recovery from "./pages/Recovery";
 import Matrix from "./pages/Matrix";
 import Devices from "./pages/Devices";
@@ -28,7 +27,7 @@ import NetworkLock from "./pages/NetworkLock";
 import Changes from "./pages/Changes";
 
 type PageId =
-  | "matrix" | "topology" | "simulator" | "recovery"
+  | "matrix" | "topology" | "recovery"
   | "overview"
   | "networks"
   | "devices"
@@ -56,7 +55,6 @@ const PAGES: { id: PageId; path: string; label: string; admin: boolean }[] = [
   { id: "devices", path: "/devices", label: "Devices", admin: true },
   { id: "users", path: "/users", label: "Users and groups", admin: true },
   { id: "rules", path: "/firewall-rules", label: "Access rules", admin: true },
-  { id: "simulator",path:"/simulator",label:"Policy simulator",admin:true },
   { id: "recovery",path:"/recovery",label:"Remediation",admin:true },
   { id: "posture", path: "/health-checks", label: "Health policies", admin: true },
   { id: "requests", path: "/access-requests", label: "Access requests", admin: true },
@@ -84,6 +82,7 @@ function withQuery(path: string, query: URLSearchParams) {
 // Retired and renamed addresses: bookmarks and links keep working, with their query string.
 const MOVED: Partial<Record<string, (q: URLSearchParams) => string>> = {
   "/security-assistant": (q) => withQuery("/overview", q),
+  "/simulator": (q) => withQuery("/firewall-rules", q),
   "/access-rules": (q) => withQuery("/firewall-rules", q),
   "/device-health": (q) => withQuery("/health-checks", q),
   "/audit-trail": (q) => withQuery("/activity", q),
@@ -220,7 +219,6 @@ function Console({ me, logout }: { me: Me; logout: () => void }) {
         )}
         {page === "overview" && <Overview />}
         {page === "topology" && <Topology/>}
-        {page === "simulator" && <Simulator canEdit={can(me,"rules")}/>}
         {page === "recovery" && <Recovery canEdit={can(me,"devices")}/>}
         {page === "matrix" && <Matrix canEdit={can(me,"rules")} />}
         {page === "networks" && <Networks canKeys={can(me,"keys")} canEdit={can(me, "groups")} canRule={can(me, "rules")} />}

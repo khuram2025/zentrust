@@ -56,7 +56,7 @@ function Guide(){
     {d.installed?<a className="button" href="/devices">Open devices</a>:d.agent&&fresh?<button disabled={busy} onClick={async()=>{if(await confirmAction({title:"Enable the Windows download?",body:"The approved lab MSI is installed into the download catalog. The controller will restart briefly.",action:"Enable download"}))act("fetch-agent")}}>Enable Windows download</button>:<a href="https://zentryc.com/zentrust/downloads/windows/" target="_blank" rel="noreferrer">Request Windows agent</a>}
     <p>Create a <a href="/setup-keys">setup key</a> and approve the device in <a href="/devices">Devices</a>.</p></>}</article>
    <article><strong>3 · Control access</strong><p>Assign approved devices to a <a href="/networks">network</a>. Set required software in <a href="/health-checks">Health policies</a>.</p>
-    <a href="/firewall-rules">Configure access rules</a><p><a href="/simulator">Test policy decisions</a> before enforcing them.</p></article>
+    <a href="/firewall-rules">Configure access rules</a><p>Use Preview impact in the rule editor before enforcing a change.</p></article>
   </div>
   <div className="zt-steps zt-extended">
    <article>

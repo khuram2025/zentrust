@@ -4,7 +4,6 @@ import { ReactNode } from "react";
 const P: Record<string, ReactNode> = {
   appliance: <><rect x="2" y="3" width="16" height="6" rx="1"/><rect x="2" y="11" width="16" height="6" rx="1"/><path d="M5 6h2m-2 8h2m6-8h2m-2 8h2"/></>,
   topology:<><rect x="7" y="2" width="6" height="5" rx="1"/><path d="M10 7v3H4v3m6-3h6v3"/><rect x="1.5" y="13" width="5" height="5" rx="1"/><rect x="13.5" y="13" width="5" height="5" rx="1"/></>,
-  simulator:<><path d="M6 2h8m-6 0v6l-5 8q-1 2 2 2h10q3 0 2-2l-5-8V2M6 12h8"/></>,
   recovery:<><path d="M3 9a7 7 0 1 1 1 5M3 4v5h5M7 11l2.5 2.5L14 8"/></>,
   matrix: <><rect x="2" y="3" width="16" height="14" rx="2"/><path d="M2 8h16M2 12h16M7 3v14m5-14v14"/></>,
   overview: <><rect x="2.5" y="2.5" width="6" height="6" rx="1" /><rect x="11.5" y="2.5" width="6" height="6" rx="1" /><rect x="2.5" y="11.5" width="6" height="6" rx="1" /><rect x="11.5" y="11.5" width="6" height="6" rx="1" /></>,

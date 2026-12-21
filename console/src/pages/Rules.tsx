@@ -1,4 +1,4 @@
-import { DraftPreview } from "./Simulator";
+import { DraftPreview } from "./DraftPreview";
 import { useState } from "react";
 import { api, Day, DAYS, minutesText, PostureCheck, Rule, RuleBody, Window, when } from "../api";
 import { Search, Badge, confirmAction, Err, isPending, Page, PendingNote, splitList, useLoad } from "../ui";
@@ -289,7 +289,6 @@ export default function Rules({ canEdit }: { canEdit: boolean }) {
                 Routing table
               </button>
               <a href="/firewall">Firewall matrix ↗</a>
-              <a href="/simulator">Policy simulator ↗</a>
             </nav>
             {routing ? (
               <RoutingTable objects={objects} rules={rules.data ?? []} canEdit={canEdit} />
