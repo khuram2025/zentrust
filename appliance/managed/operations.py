@@ -235,6 +235,23 @@ def schema():
                       "-c", "SELECT max(version) FROM _sqlx_migrations WHERE success"))
 
 
+def database_upgrade(m):
+    """Whether installing this release upgrades the database.
+
+    A release names the database version it ends on ("schema"). One that
+    changes the database also names the one version it starts from
+    ("schema_from"). Anything else is refused, so a package can neither be
+    installed on a database it was not built for nor migrate unannounced.
+    """
+    now = schema()
+    require(type(m.get("schema")) is int, "Schema mismatch")
+    if m["schema"] == now:
+        return False
+    require(type(m.get("schema_from")) is int and m["schema_from"] == now < m["schema"],
+            "Schema mismatch")
+    return True
+
+
 def verified(stage=None):
     stage = stage or STAGE
     meta = stage/"release.json"
@@ -248,7 +265,7 @@ def verified(stage=None):
     require(channel in ("lab", "pilot", "stable") and m["channel"] == channel, "Channel mismatch")
     require(m["expires"] > time.time(), "Expired release")
     require(type(m["sequence"]) is int and m["sequence"] > int(read(STATE/"sequence", "0")), "Replay blocked")
-    require(m["schema"] == schema(), "Schema mismatch")
+    database_upgrade(m)
     require(type(m["expires"]) is int and m["expires"] <= time.time()+31*86400, "Invalid lifetime")
     deb = stage/"controller.deb"
     require(digest(deb) == m["sha256"], "Payload digest mismatch")
@@ -370,15 +387,20 @@ def apply():
     b = backup()
     require(0 <= time.time()-b.stat().st_mtime < 3600 and digest(b) == read(STATE/"offhost.sha256"),
             "Verify a fresh off-host backup and record its SHA-256 before applying")
+    before = schema()
     standby = passive()
     if (ETC/"ha-address").is_file():
+        # A standby's database is a read-only copy, so it cannot be upgraded in place.
+        require(m["schema"] == before, "A database upgrade on an HA pair needs a supervised procedure")
         require(standby and m.get("standby_safe") is True, "Upgrade the fenced, streaming standby first")
     if not standby:
         require(ok("systemctl", "is-active", "zentrust-controller"), "Controller must be healthy before upgrade")
         audit()
     shutil.copyfile(old, STATE/"previous.deb")
     atomic(STATE/"previous.sha256", digest(old).encode())
-    atomic(STATE/"previous.schema", str(m["schema"]).encode())
+    # The version the previous package runs on. Rollback refuses once the
+    # database has moved past it.
+    atomic(STATE/"previous.schema", str(before).encode())
     atomic(STATE/"sequence", str(m["sequence"]).encode())
     try:
         run("dpkg", "-i", deb)

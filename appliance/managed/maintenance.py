@@ -92,8 +92,10 @@ def offer(product, folder):
         and re.fullmatch("[0-9][A-Za-z0-9.+:~-]{0,90}", m["version"]),
         "Wrong release target",
     )
+    upgrade = False
     if core:
-        op.require(m["schema"] == op.schema(), "Schema mismatch")
+        upgrade = op.database_upgrade(m)
+        op.require(not (upgrade and m.get("standby_safe") is True), "Wrong release target")
     else:
         dist = platform.freedesktop_os_release()
         op.require(
@@ -115,6 +117,7 @@ def offer(product, folder):
         "expires": m["expires"],
         "sequence": m["sequence"],
         "standby_safe": m.get("standby_safe") is True,
+        "database_upgrade": upgrade,
     }
 
 

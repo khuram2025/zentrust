@@ -4,7 +4,7 @@ import { Err, useLoad } from "../ui";
 
 type Offer = {
   package: string; version: string; installed: string; available: boolean;
-  sha256: string; standby_safe: boolean; expires: number;
+  sha256: string; standby_safe: boolean; expires: number; database_upgrade?: boolean;
 };
 type Job = {
   directory?: { cloud?: boolean; connected: boolean };
@@ -92,6 +92,7 @@ function Updates({ refresh }: { refresh: () => void }) {
           {o && <>
             <p>{o.package} · Installed {o.installed}</p>
             {o.available ? <>
+              {o.database_upgrade && <p role="note">This release upgrades the database. Once installed, the previous version cannot be put back automatically; going back means restoring the backup you save now.</p>}
               <details><summary>Release details</summary>SHA-256 <code>{o.sha256}</code><p>Expires {new Date(o.expires*1000).toLocaleString()}</p></details>
               {confirm === o.sha256 ? <div role="group" aria-label="Confirm update">
                 <p>{job?.ha ? "Queue a rolling update" : "Service may briefly restart"}. Proceed with {o.version}?</p>

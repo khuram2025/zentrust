@@ -81,3 +81,72 @@ class TestAppliance(unittest.TestCase):
         with patch.object(ops, "run") as install, self.assertRaisesRegex(SystemExit, "supervised"):
             ops.rollback()
         install.assert_not_called()
+
+    def test_database_upgrade_names_where_it_starts(self):
+        m, _ = self.plan(schema=20, schema_from=17)
+        self.assertTrue(ops.database_upgrade(m))
+        # the same release seen again once the database is on 20, and a plain release
+        with patch.object(ops, "schema", return_value=20):
+            self.assertFalse(ops.database_upgrade(m))
+        self.assertFalse(ops.database_upgrade(self.m))
+
+    def test_database_upgrade_rejections(self):
+        for change in [
+            dict(schema=20), dict(schema=20, schema_from=16), dict(schema=20, schema_from=18),
+            dict(schema=16, schema_from=17), dict(schema=17.0), dict(schema="17"),
+            dict(schema=20, schema_from="17"), dict(schema=20, schema_from=True),
+        ]:
+            with self.subTest(change=change), self.assertRaisesRegex(SystemExit, "Schema"):
+                self.plan(**change)
+
+    def install(self, after, ha=False, **release):
+        """Runs apply() on a staged release; the database is on 17 before and on `after` once installed."""
+        m = dict(self.m, **release)
+        deb = self.folder/"controller.deb"
+        (self.folder/"current.deb").write_bytes(b"installed")
+        b = self.folder/"backup"
+        b.write_bytes(b"backup")
+        ops.os.utime(b, (990, 990))
+        (self.folder/"offhost.sha256").write_text(ops.digest(b))
+        if ha:
+            (self.folder/"ha-address").write_text("x")
+        state = {"schema": 17, "installed": False}
+
+        def run(*argv, **kwargs):
+            if argv[:2] == ("dpkg", "-i") and argv[2] == deb:
+                state.update(schema=after, installed=True)
+
+        for name, value in [("verified", lambda: (m, deb)), ("backup", lambda: b), ("passive", lambda: ha),
+                            ("audit", lambda: None), ("report", lambda event: None),
+                            # os.fchmod is missing on Windows, where these checks also run
+                            ("atomic", lambda path, data, mode=0o600: path.write_bytes(data)),
+                            ("installed_health", lambda standby: None),
+                            ("output", lambda command, *args: "2" if command == "dpkg-query" and state["installed"] else "1"),
+                            ("schema", lambda: state["schema"])]:
+            self.enterContext(patch.object(ops, name, side_effect=value))
+        self.run_calls = self.enterContext(patch.object(ops, "run", side_effect=run))
+        ops.apply()
+
+    def test_plain_release_keeps_the_database(self):
+        self.install(17)
+        self.assertEqual((self.folder/"previous.schema").read_text(), "17")
+        self.assertEqual((self.folder/"release").read_text(), "release 3")
+
+    def test_database_upgrade_installs_and_records_the_old_version(self):
+        self.install(20, schema=20, schema_from=17)
+        # rollback compares against the version the previous package runs on
+        self.assertEqual((self.folder/"previous.schema").read_text(), "17")
+        self.assertEqual((self.folder/"release").read_text(), "release 3")
+        with self.assertRaisesRegex(SystemExit, "supervised"):
+            ops.rollback()
+
+    def test_unannounced_or_short_migration_fails(self):
+        for after, release in [(18, {}), (19, dict(schema=20, schema_from=17))]:
+            with self.subTest(after=after), self.assertRaisesRegex(SystemExit, "supervised"):
+                self.install(after, **release)
+            self.assertFalse((self.folder/"release").exists())
+
+    def test_database_upgrade_refused_on_an_ha_pair(self):
+        with self.assertRaisesRegex(SystemExit, "supervised procedure"):
+            self.install(20, ha=True, schema=20, schema_from=17, standby_safe=True)
+        self.run_calls.assert_not_called()
