@@ -434,7 +434,7 @@ pub(crate) fn owner_rank(
 // The transport overlay remains available to old clients. A new virtual address
 // is usable only for explicit grants within that exact network. Retain isolation,
 // time, posture, JIT and identity restrictions in the normal compiler.
-pub(crate) fn views(snap: &db::Snapshot, inputs: &policy::Inputs) -> BTreeMap<Uuid, View> {
+pub fn views(snap: &db::Snapshot, inputs: &policy::Inputs) -> BTreeMap<Uuid, View> {
     let mut base =
         zt_policy::compile_ranked(&inputs.rules, &inputs.devices, |source, gw, prefix| {
             owner_rank(snap, source, gw, prefix)
@@ -448,10 +448,17 @@ pub(crate) fn views(snap: &db::Snapshot, inputs: &policy::Inputs) -> BTreeMap<Uu
             .filter(|r| r.src.contains(&selector) && r.dst.contains(&selector))
             .map(|r| r.id)
             .collect();
+        // network addresses carry the network's own rule set (and its
+        // default), global rules that name the network on both sides, and
+        // every isolation and deny rule, which only ever take away
         let rules: Vec<_> = inputs
             .rules
             .iter()
-            .filter(|r| permits.contains(&r.id) || r.action == zt_policy::Action::Isolate)
+            .filter(|r| {
+                permits.contains(&r.id)
+                    || r.network.as_deref() == Some(id.as_str())
+                    || r.action != zt_policy::Action::Allow
+            })
             .cloned()
             .collect();
         let members: Vec<_> = inputs

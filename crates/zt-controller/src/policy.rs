@@ -346,6 +346,13 @@ pub fn build(snap: &Snapshot, posture_interval: u64, online: &BTreeSet<Uuid>, no
             rules.push(r);
         }
     }
+    // a network's "members can reach each other" setting, as the rule the
+    // firewall API shows with the network's rule set
+    rules.extend(
+        snap.members_reach
+            .iter()
+            .map(|n| crate::firewall::network_default(n)),
+    );
     Inputs {
         rules,
         devices,
@@ -544,6 +551,7 @@ mod tests {
             split_dns: Default::default(),
             routing: Default::default(),
             health: Default::default(),
+            members_reach: Default::default(),
         }
     }
 

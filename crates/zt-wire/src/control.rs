@@ -381,6 +381,51 @@ pub struct NetworkMap {
     /// reach is already in `peers`.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub health: Vec<NetworkHealth>,
+    /// Present when the controller accepts connection reports
+    /// ([`DeviceMsg::Flows`]). Older controllers leave it out, so a client
+    /// never sends them a message they do not know.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub flows: Option<FlowReporting>,
+}
+
+/// How the client reports the connections its filter sees.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FlowReporting {
+    /// Seconds between reports.
+    pub interval_secs: u64,
+    /// Most records in one report; the rest are counted as lost.
+    pub max_records: u32,
+}
+
+/// Connections with the same ends, protocol, port and verdict that the
+/// client's filter saw during one report interval. Only the first packet of
+/// a connection counts (later packets ride on the open flow); a refused
+/// packet counts each time.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FlowRecord {
+    /// This device opened the connection (otherwise the peer did).
+    pub outbound: bool,
+    /// The peer device, when the filter knows it (a refused packet towards
+    /// an address that is no peer has none).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub peer: Option<Uuid>,
+    /// Source address of the first packet.
+    pub src: Ipv4Addr,
+    /// Destination address of the first packet.
+    pub dst: Ipv4Addr,
+    /// IP protocol number.
+    pub proto: u8,
+    /// Destination port (TCP and UDP).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub port: Option<u16>,
+    /// The filter let it through.
+    pub allowed: bool,
+    /// How many times.
+    pub count: u32,
+    /// First and last time in the interval (Unix seconds).
+    pub first: u64,
+    /// Last time.
+    pub last: u64,
 }
 
 /// The device's health in one network, as the controller judges it.
@@ -908,6 +953,15 @@ pub enum DeviceMsg {
         /// The full new list.
         candidates: Vec<SocketAddr>,
     },
+    /// Connections seen since the last report. Sent only to controllers
+    /// whose map asks for them ([`NetworkMap::flows`]).
+    Flows {
+        /// Aggregated connections.
+        records: Vec<FlowRecord>,
+        /// Records dropped because the report was full.
+        #[serde(default)]
+        lost: u64,
+    },
 }
 
 /// Where one peer can currently be reached.
@@ -1041,7 +1095,41 @@ mod tests {
             lock: vec![],
             lockdown: None,
             health: vec![],
+            flows: None,
         }
+    }
+
+    #[test]
+    fn flow_reports_are_additive() {
+        let k = key(1);
+        let mut m = map(1, 1000, Uuid::from_u128(1), &k);
+        let json = serde_json::to_value(&m).unwrap();
+        assert!(json.get("flows").is_none(), "old map shape without them");
+        m.flows = Some(FlowReporting {
+            interval_secs: 60,
+            max_records: 512,
+        });
+        let json = serde_json::to_value(&m).unwrap();
+        let back: NetworkMap = serde_json::from_value(json).unwrap();
+        assert_eq!(back.flows, m.flows);
+        let msg = DeviceMsg::Flows {
+            records: vec![FlowRecord {
+                outbound: true,
+                peer: None,
+                src: "100.64.0.1".parse().unwrap(),
+                dst: "100.64.0.9".parse().unwrap(),
+                proto: 6,
+                port: Some(22),
+                allowed: false,
+                count: 3,
+                first: 10,
+                last: 12,
+            }],
+            lost: 0,
+        };
+        let text = serde_json::to_string(&msg).unwrap();
+        assert!(text.starts_with(r#"{"type":"flows""#), "{text}");
+        assert_eq!(serde_json::from_str::<DeviceMsg>(&text).unwrap(), msg);
     }
 
     #[test]

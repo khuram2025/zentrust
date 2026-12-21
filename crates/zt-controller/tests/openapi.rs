@@ -20,6 +20,7 @@ const SOURCES: &[(&str, &str)] = &[
     ("health_api", include_str!("../src/health_api.rs")),
     ("paths", include_str!("../src/paths.rs")),
     ("events", include_str!("../src/events.rs")),
+    ("firewall_api", include_str!("../src/firewall_api.rs")),
 ];
 
 const METHODS: &[&str] = &["get", "post", "put", "patch", "delete"];

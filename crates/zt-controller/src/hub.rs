@@ -463,6 +463,14 @@ pub async fn recompute(app: &App) -> anyhow::Result<Option<i64>> {
     let health_change = crate::routing::track(app, &mut snap, &heard, now as i64);
     let inputs = policy::build(&snap, settings.posture_interval_secs, &online, now as i64);
     let views = crate::fabric::views(&snap, &inputs);
+    // flow reports are attributed to the policy clients enforce now
+    app.firewall.remember(crate::firewall::Compiled::new(
+        &snap,
+        &inputs.rules,
+        &inputs.devices,
+        &views,
+    ));
+    let flows = crate::firewall::settings(&app.db).await?.reporting();
     let by_admin = inputs
         .quarantine
         .keys()
@@ -613,6 +621,7 @@ pub async fn recompute(app: &App) -> anyhow::Result<Option<i64>> {
                     lock_chain.len(),
                     lockdowns.get(id),
                     &health,
+                    &flows,
                 ))
                 .unwrap_or_default(),
             );
@@ -644,6 +653,7 @@ pub async fn recompute(app: &App) -> anyhow::Result<Option<i64>> {
             lock: lock_chain.clone(),
             lockdown: lockdowns.get(id).cloned(),
             health,
+            flows: flows.clone(),
         };
         let peer_ids: BTreeSet<Uuid> = map.peers.iter().map(|p| p.id).collect();
         let endpoints = ControllerMsg::Endpoints {

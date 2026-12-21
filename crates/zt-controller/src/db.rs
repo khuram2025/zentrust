@@ -6,7 +6,7 @@ use sqlx::PgPool;
 use std::collections::{BTreeMap, BTreeSet};
 use std::net::Ipv4Addr;
 use uuid::Uuid;
-use zt_policy::{Action, Ipv4Net, Rule};
+use zt_policy::{Action, HealthStatus, Ipv4Net, Rule};
 use zt_wire::Key32;
 
 /// Embedded schema migrations.
@@ -195,13 +195,24 @@ pub struct RuleRow {
     pub max_request_minutes: i32,
     /// Source users must have completed MFA within this many minutes.
     pub mfa_max_age_minutes: Option<i32>,
+    /// The network whose firewall rule set holds the rule; `None` for the
+    /// global section.
+    #[serde(default, alias = "network")]
+    pub network_id: Option<String>,
+    /// Connections the rule decides go to the flow log.
+    #[serde(default)]
+    pub log: bool,
+    /// `healthy` or `at_risk`: the least health a source needs in the
+    /// rule's network.
+    #[serde(default)]
+    pub min_health: Option<String>,
 }
 
 /// Column list matching [`RuleRow`].
 #[macro_export]
 macro_rules! rule_cols {
     () => {
-        "id, name, enabled, position, src, dst, ports, action, schedule, valid_from, valid_until, require_posture, remediation, requestable, max_request_minutes, mfa_max_age_minutes"
+        "id, name, enabled, position, src, dst, ports, action, schedule, valid_from, valid_until, require_posture, remediation, requestable, max_request_minutes, mfa_max_age_minutes, network_id, log, min_health"
     };
 }
 
@@ -210,6 +221,11 @@ impl RuleRow {
     /// validated on write; anything that no longer parses is skipped rather
     /// than widening access (a rule left with no sources grants nothing).
     pub fn to_policy(&self) -> Rule {
+        let action = match self.action.as_str() {
+            "isolate" => Action::Isolate,
+            "deny" => Action::Deny,
+            _ => Action::Allow,
+        };
         Rule {
             id: self.id,
             name: self.name.clone(),
@@ -217,15 +233,19 @@ impl RuleRow {
             src: self.src.iter().filter_map(|s| s.parse().ok()).collect(),
             dst: self.dst.iter().filter_map(|s| s.parse().ok()).collect(),
             ports: self.ports.iter().filter_map(|s| s.parse().ok()).collect(),
-            action: if self.action == "isolate" {
-                Action::Isolate
-            } else {
-                Action::Allow
-            },
+            action,
             until: None,
             require_posture: self.require_posture.clone(),
             remediation: self.remediation,
             for_user: None,
+            network: self.network_id.clone(),
+            log: self.log,
+            // a condition that cannot be read admits nobody
+            min_health: self.min_health.as_deref().map(|h| match h {
+                "healthy" => HealthStatus::Healthy,
+                "at_risk" => HealthStatus::AtRisk,
+                _ => HealthStatus::Unknown,
+            }),
         }
     }
 
@@ -301,6 +321,9 @@ pub struct Snapshot {
     pub routing: crate::routing::Routing,
     /// Health profiles, network health requirements and failure starts.
     pub health: crate::health::Config,
+    /// Networks whose members may reach each other by default
+    /// (`crate::firewall::network_default`).
+    pub members_reach: BTreeSet<String>,
 }
 
 pub async fn snapshot(db: &PgPool) -> sqlx::Result<Snapshot> {
@@ -357,6 +380,12 @@ pub async fn snapshot(db: &PgPool) -> sqlx::Result<Snapshot> {
             .await?;
     let routing = crate::routing::Routing::load(&mut *tx).await?;
     let health = crate::health::load(&mut tx).await?;
+    let members_reach: BTreeSet<String> =
+        sqlx::query_scalar("SELECT id FROM mesh_networks WHERE members_reach")
+            .fetch_all(&mut *tx)
+            .await?
+            .into_iter()
+            .collect();
     tx.commit().await?;
     let mut signals = crate::signals::Signals::new();
     for (d, attribute, value, source, at) in signal_rows {
@@ -414,6 +443,7 @@ pub async fn snapshot(db: &PgPool) -> sqlx::Result<Snapshot> {
         adapters,
         routing,
         health,
+        members_reach,
     })
 }
 

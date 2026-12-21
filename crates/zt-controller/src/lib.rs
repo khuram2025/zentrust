@@ -22,6 +22,8 @@ pub mod device_api;
 pub mod error;
 pub mod events;
 pub mod fabric;
+pub mod firewall;
+pub mod firewall_api;
 pub mod health;
 pub mod health_api;
 pub mod httpc;
@@ -115,6 +117,8 @@ pub struct App {
     pub ldap: ldap::SyncState,
     /// Which gateways may carry routes now (heartbeat and hold-down).
     pub route_health: routing::Health,
+    /// Flow reports: the policy they are attributed to, rate limits.
+    pub firewall: firewall::State,
 }
 
 /// A running controller.
@@ -239,12 +243,14 @@ async fn start_inner(cfg: Config, bound_edge: Option<UdpSocket>) -> Result<Runni
         metrics: metrics::Metrics::default(),
         ldap: ldap::SyncState::default(),
         route_health: routing::Health::default(),
+        firewall: firewall::State::default(),
     });
     let mut tasks = vec![
         tokio::spawn(hub::run(app.clone())),
         tokio::spawn(events::run(app.clone())),
         tokio::spawn(siem::run(app.clone())),
         tokio::spawn(ldap::run_loop(app.clone())),
+        tokio::spawn(firewall::run(app.clone())),
         tokio::spawn(server::serve(
             device_l,
             device_tls,

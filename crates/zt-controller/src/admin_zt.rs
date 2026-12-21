@@ -213,9 +213,20 @@ pub struct RuleBody {
     dst: Vec<String>,
     #[serde(default)]
     ports: Vec<String>,
-    /// `allow` or `isolate`.
+    /// `allow`, `deny` or `isolate`.
     #[serde(default = "allow")]
     action: String,
+    /// The network whose rule set holds the rule; absent for the global
+    /// section.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) network: Option<String>,
+    /// Connections the rule decides go to the flow log.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub(crate) log: bool,
+    /// Allow rules of a network: least health (`healthy` or `at_risk`) a
+    /// source needs in the network.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) min_health: Option<String>,
     #[serde(default)]
     schedule: Option<Schedule>,
     #[serde(default)]
@@ -240,10 +251,49 @@ pub(crate) async fn check_rule(db: &sqlx::PgPool, r: &mut RuleBody) -> ApiResult
         return Err(ApiError::bad("rule names are 1 to 64 printable characters"));
     }
     let isolate = match r.action.as_str() {
-        "allow" => false,
+        "allow" | "deny" => false,
         "isolate" => true,
-        _ => return Err(ApiError::bad("action is allow or isolate")),
+        _ => return Err(ApiError::bad("action is allow, deny or isolate")),
     };
+    if r.action == "deny"
+        && (r.requestable
+            || r.remediation
+            || !r.require_posture.is_empty()
+            || r.mfa_max_age_minutes.is_some())
+    {
+        return Err(ApiError::bad(
+            "deny rules cannot be requestable, remediation or need posture or MFA",
+        ));
+    }
+    if let Some(n) = &r.network {
+        if !sqlx::query_scalar::<_, bool>("SELECT EXISTS(SELECT 1 FROM mesh_networks WHERE id=$1)")
+            .bind(n)
+            .fetch_one(db)
+            .await?
+        {
+            return Err(ApiError::bad("unknown network ID"));
+        }
+        // a network's rule set speaks about its own network only
+        for s in r.src.iter().chain(r.dst.iter()) {
+            if let Ok(Selector::Network(other)) = s.parse()
+                && &other != n
+            {
+                return Err(ApiError::bad(
+                    "a network's rules cannot name another network",
+                ));
+            }
+        }
+    }
+    match r.min_health.as_deref() {
+        None => {}
+        Some("healthy" | "at_risk") if r.network.is_some() && r.action == "allow" => {}
+        Some("healthy" | "at_risk") => {
+            return Err(ApiError::bad(
+                "only allow rules of a network can require a health status",
+            ));
+        }
+        Some(_) => return Err(ApiError::bad("min_health is healthy or at_risk")),
+    }
     if isolate {
         // isolation blocks everything; ports and the rest do not apply
         r.ports = vec!["any".into()];
@@ -347,7 +397,7 @@ pub(crate) async fn check_rule(db: &sqlx::PgPool, r: &mut RuleBody) -> ApiResult
 }
 
 #[derive(Serialize)]
-struct RuleView {
+pub(crate) struct RuleView {
     id: Uuid,
     #[serde(flatten)]
     body: RuleBody,
@@ -377,7 +427,7 @@ fn rule_status(r: &RuleRow, t: i64) -> &'static str {
     }
 }
 
-fn rule_view(r: RuleRow, t: i64) -> RuleView {
+pub(crate) fn rule_view(r: RuleRow, t: i64) -> RuleView {
     let status = rule_status(&r, t);
     RuleView {
         id: r.id,
@@ -398,6 +448,9 @@ fn rule_view(r: RuleRow, t: i64) -> RuleView {
             requestable: r.requestable,
             max_request_minutes: r.max_request_minutes,
             mfa_max_age_minutes: r.mfa_max_age_minutes,
+            network: r.network_id,
+            log: r.log,
+            min_health: r.min_health,
         },
     }
 }
@@ -420,10 +473,10 @@ async fn write_rule(db: &sqlx::PgPool, id: Uuid, r: &RuleBody, create: bool) -> 
         .as_ref()
         .map(|s| serde_json::to_value(s).unwrap_or_default());
     let q = if create {
-        "INSERT INTO rules (id, name, enabled, position, src, dst, ports, action, schedule, valid_from, valid_until, require_posture, remediation, requestable, max_request_minutes, created_at, updated_at, mfa_max_age_minutes)
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $16, $17)"
+        "INSERT INTO rules (id, name, enabled, position, src, dst, ports, action, schedule, valid_from, valid_until, require_posture, remediation, requestable, max_request_minutes, created_at, updated_at, mfa_max_age_minutes, network_id, log, min_health)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $16, $17, $18, $19, $20)"
     } else {
-        "UPDATE rules SET name = $2, enabled = $3, position = $4, src = $5, dst = $6, ports = $7, action = $8, schedule = $9, valid_from = $10, valid_until = $11, require_posture = $12, remediation = $13, requestable = $14, max_request_minutes = $15, updated_at = $16, mfa_max_age_minutes = $17 WHERE id = $1"
+        "UPDATE rules SET name = $2, enabled = $3, position = $4, src = $5, dst = $6, ports = $7, action = $8, schedule = $9, valid_from = $10, valid_until = $11, require_posture = $12, remediation = $13, requestable = $14, max_request_minutes = $15, updated_at = $16, mfa_max_age_minutes = $17, network_id = $18, log = $19, min_health = $20 WHERE id = $1"
     };
     let n = sqlx::query(q)
         .bind(id)
@@ -443,6 +496,9 @@ async fn write_rule(db: &sqlx::PgPool, id: Uuid, r: &RuleBody, create: bool) -> 
         .bind(r.max_request_minutes)
         .bind(now())
         .bind(r.mfa_max_age_minutes)
+        .bind(&r.network)
+        .bind(r.log)
+        .bind(&r.min_health)
         .execute(db)
         .await?
         .rows_affected();
@@ -467,13 +523,14 @@ async fn update_rule(
     State(app): State<Arc<App>>,
     s: Session,
     Path(id): Path<Uuid>,
-    Json(mut r): Json<RuleBody>,
+    Json(body): Json<serde_json::Value>,
 ) -> ApiResult<Response> {
     s.require(Perm::Rules)?;
-    check_rule(&app.db, &mut r).await?;
-    if rule_body(&app, id).await?.is_none() {
+    let Some(stored) = rule_body(&app, id).await? else {
         return Err(ApiError::not_found());
-    }
+    };
+    let mut r = with_stored_firewall_fields(body, &stored)?;
+    check_rule(&app.db, &mut r).await?;
     changes::submit(&app, &s, Change::RuleUpdate { id, rule: r }, || {
         StatusCode::NO_CONTENT.into_response()
     })
@@ -493,6 +550,28 @@ async fn delete_rule(
         StatusCode::NO_CONTENT.into_response()
     })
     .await
+}
+
+/// An update written before rules had sections, logging and health
+/// conditions leaves those keys out. It keeps the stored values then, so an
+/// older console cannot move a network rule to the global section (which
+/// would widen it) or drop its health condition.
+pub(crate) fn with_stored_firewall_fields(
+    mut body: serde_json::Value,
+    stored: &RuleBody,
+) -> ApiResult<RuleBody> {
+    if let Some(o) = body.as_object_mut() {
+        if !o.contains_key("network") {
+            o.insert("network".into(), json!(stored.network));
+        }
+        if !o.contains_key("log") {
+            o.insert("log".into(), json!(stored.log));
+        }
+        if !o.contains_key("min_health") {
+            o.insert("min_health".into(), json!(stored.min_health));
+        }
+    }
+    serde_json::from_value(body).map_err(|e| ApiError::bad(format!("invalid rule: {e}")))
 }
 
 /// A rule as the API shows it, if it exists.
@@ -576,6 +655,7 @@ pub(crate) async fn recheck(app: &App, c: &mut Change) -> ApiResult<()> {
         Change::HealthProfilePut { .. }
         | Change::HealthProfileDelete { .. }
         | Change::NetworkHealthPut { .. } => crate::health_api::recheck(&app.db, c).await,
+        Change::NetworkDefaultPut { .. } => crate::firewall_api::recheck(&app.db, c).await,
         Change::RuleDelete { .. } | Change::ApprovalOff => Ok(()),
     }
 }
@@ -680,6 +760,7 @@ pub(crate) async fn persist_policy(db: &sqlx::PgPool, actor: &Actor, c: &Change)
         Change::HealthProfilePut { .. }
         | Change::HealthProfileDelete { .. }
         | Change::NetworkHealthPut { .. } => crate::health_api::persist(db, actor, c).await?,
+        Change::NetworkDefaultPut { .. } => crate::firewall_api::persist(db, actor, c).await?,
         Change::ApprovalOff => return Err(ApiError::bad("not a policy change")),
     }
 
