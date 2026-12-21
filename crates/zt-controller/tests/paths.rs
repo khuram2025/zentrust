@@ -67,6 +67,11 @@ async fn security_snapshot_is_compiled_once_per_change() {
     };
 
     // many viewers at once share one computation
+    // Without a change the snapshot is still recompiled every ten seconds,
+    // for health evidence that ages out; a slow debug build may cross that.
+    let ttl_builds = |since: std::time::Instant| since.elapsed().as_secs() / 10;
+    let t0 = std::time::Instant::now();
+    let generation = hub.generation();
     let before = hub.security_builds();
     let reads = futures_util::future::join_all((0..40).map(|_| get("/api/security"))).await;
     for r in &reads {
@@ -85,19 +90,31 @@ async fn security_snapshot_is_compiled_once_per_change() {
         mesh["summary"]["unknown"],
         json!(DEVICES * (DEVICES - 1) / 2)
     );
-    assert_eq!(
-        hub.security_builds(),
-        before + 1,
-        "61 viewers, one compilation"
+    assert_eq!(hub.generation(), generation, "nothing changed");
+    let built = hub.security_builds() - before;
+    assert!(
+        built >= 1 && built <= 1 + ttl_builds(t0),
+        "61 viewers, one compilation (plus expiry): {built}"
     );
 
     // each kind of change invalidates it exactly once
     let mut builds = hub.security_builds();
+    let mut generation = hub.generation();
     let mut changed = async |what: &str| {
+        assert_ne!(
+            hub.generation(),
+            generation,
+            "{what} invalidates the snapshot"
+        );
+        generation = hub.generation();
+        let t = std::time::Instant::now();
         get("/api/security").await;
         get("/api/security").await;
         let now = hub.security_builds();
-        assert_eq!(now, builds + 1, "{what} invalidates the snapshot once");
+        assert!(
+            now > builds && now <= builds + 1 + ttl_builds(t),
+            "{what} invalidates the snapshot once: {builds} then {now}"
+        );
         builds = now;
     };
     let call = |m: &'static str, p: String, b: Value| {
@@ -161,10 +178,11 @@ async fn security_snapshot_is_compiled_once_per_change() {
     hub.unregister(ids[5], conn).await;
     changed("a device offline").await;
     // nothing changed: nothing compiled
+    let t = std::time::Instant::now();
     for _ in 0..5 {
         get("/api/security").await;
         get("/api/paths").await;
     }
-    assert_eq!(hub.security_builds(), builds);
+    assert!(hub.security_builds() <= builds + ttl_builds(t));
     ctl.abort();
 }
