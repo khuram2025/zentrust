@@ -483,6 +483,7 @@ if($env:ZT_CONNECT_ROUTES){
         active=Get("ActiveProfile");
         if(!Valid(active)||!Enrolled(Profile(active)))active="";
         Put("UpdateStatus","Ready to check");Put("Offer","");
+        string previousView=Get("View");
         new Thread(UpdateLoop){IsBackground=true}.Start();
         while(!stop.WaitOne(0)){
             Process link=null,node=null;
@@ -498,6 +499,13 @@ if($env:ZT_CONNECT_ROUTES){
                     bool running=node!=null&&!node.HasExited&&!link.HasExited;
                     if(running)CheckUplink(node);
                     Publish(running,this);
+                    if(previousView!=""){
+                        string previous=previousView;
+                        previousView="";
+                        new Thread(delegate(){
+                            TrayUpgrade.Refresh(previous,EventLog);
+                        }){IsBackground=true}.Start();
+                    }
                     var request=Get("NetworkRequest");
                     if(request!=""&&!updating){
                         Put("NetworkRequest","");

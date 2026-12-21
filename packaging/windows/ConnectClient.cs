@@ -34,7 +34,9 @@ sealed class ConnectClient : Form {
     string saved="",last="",localNote="";
     DateTime until=DateTime.MinValue;
     bool quit,refreshing;
-    static bool replaced;
+    static bool replaced,reopen;
+    static int modalDepth;
+    bool submitting;
     static string Read(string name){
         using(var key=Registry.LocalMachine.OpenSubKey(Key))return key==null?"":key.GetValue(name,"").ToString();
     }
@@ -72,6 +74,7 @@ sealed class ConnectClient : Form {
     }
     async void Submit(string command){
         try{
+            submitting=true;
             join.Enabled=check.Enabled=automatic.Enabled=false;
             int result;
             if(Admin())result=Command(command.Split(' '));
@@ -87,7 +90,7 @@ sealed class ConnectClient : Form {
                 Inform("Request sent to the Windows service.",2);
             }
         }catch(Exception){Inform("No change made. Check the service and administrator permission.",6);}
-        finally{RefreshState();}
+        finally{submitting=false;RefreshState();}
     }
     void Inform(string text,int seconds){localNote=text;until=DateTime.UtcNow.AddSeconds(seconds);note.Text=text;}
     string Value(string key,string fallback=""){
@@ -206,13 +209,14 @@ sealed class ConnectClient : Form {
             view=raw==""?new Dictionary<string,string>():new JavaScriptSerializer().Deserialize<Dictionary<string,string>>(raw);
             long time;
             bool live=long.TryParse(Value("time"),out time)&&DateTimeOffset.UtcNow.ToUnixTimeSeconds()-time<18;
-            // A major MSI upgrade can leave the old tray process alive.
-            // Relaunch the installed application once the new service reports in.
+            // Let a pending confirmation or administrator prompt finish first.
+            // The UI must report the version it actually loaded.
             Version newer;
-            if(timer.Enabled && live && !quit && !Visible && Version.TryParse(Value("version"),out newer) &&
-                newer>Version.Parse(BuildInfo.Version) && AssemblyName.GetAssemblyName(Application.ExecutablePath).Version>=newer){
-                replaced=true;quit=true;timer.Stop();
-                Application.Exit();
+            if(timer.Enabled && live && !quit && !submitting && modalDepth==0 &&
+                Version.TryParse(Value("version"),out newer) && newer>Version.Parse(BuildInfo.Version) &&
+                AssemblyName.GetAssemblyName(Application.ExecutablePath).Version.ToString(3)==newer.ToString()){
+                reopen=Visible;replaced=true;quit=true;timer.Stop();
+                Application.ExitThread();
                 return;
             }
             string status=live?Value("status","Connecting"):"Service offline";
@@ -336,11 +340,76 @@ sealed class ConnectClient : Form {
     }
     [DllImport("kernel32.dll",CharSet=CharSet.Unicode)]
     static extern int RegisterApplicationRestart(string commandLine,int flags);
+    delegate bool WindowCallback(IntPtr window,IntPtr state);
+    [DllImport("user32.dll")]
+    static extern bool EnumWindows(WindowCallback callback,IntPtr state);
+    [DllImport("user32.dll")]
+    static extern int GetWindowThreadProcessId(IntPtr window,out int pid);
+    [DllImport("user32.dll",CharSet=CharSet.Unicode)]
+    static extern int GetClassName(IntPtr window,System.Text.StringBuilder name,int size);
+    [DllImport("user32.dll",CharSet=CharSet.Unicode)]
+    static extern int GetWindowText(IntPtr window,System.Text.StringBuilder text,int size);
+    [DllImport("user32.dll")]
+    static extern bool IsWindowVisible(IntPtr window);
+    [DllImport("user32.dll")]
+    static extern bool IsWindowEnabled(IntPtr window);
+    [DllImport("user32.dll")]
+    static extern bool PostThreadMessage(int thread,int message,IntPtr w,IntPtr l);
+
+    // Compatibility with old builds whose Close button just hides the form.
+    // Only exit the original UI loop in our own session. Recheck the process
+    // identity after waiting for dialogs, and never force-kill a busy app.
+    static bool TakeOver(string[] args,out bool hidden){
+        hidden=true;
+        int pid;long started;
+        if(!int.TryParse(args[1],out pid)||!long.TryParse(args[2],out started))return false;
+        using(var self=Process.GetCurrentProcess())
+        using(var old=Process.GetProcessById(pid)){
+            if(old.Id==self.Id || self.SessionId!=old.SessionId || old.StartTime.ToFileTimeUtc()!=started ||
+                !String.Equals(old.MainModule.FileName,Application.ExecutablePath,StringComparison.OrdinalIgnoreCase))return false;
+            while(!old.WaitForExit(500)){
+                var view=new JavaScriptSerializer().Deserialize<Dictionary<string,string>>(Read("View"));
+                string version;
+                if(view==null || !view.TryGetValue("version",out version) || version!=BuildInfo.Version ||
+                    AssemblyName.GetAssemblyName(Application.ExecutablePath).Version.ToString(3)!=version)return false;
+                int thread=0;
+                bool visible=false,busy=false;
+                EnumWindows(delegate(IntPtr window,IntPtr unused){
+                    int owner;
+                    int tid=GetWindowThreadProcessId(window,out owner);
+                    if(owner!=pid)return true;
+                    var name=new System.Text.StringBuilder(128);
+                    GetClassName(window,name,name.Capacity);
+                    if(name.ToString().StartsWith("WindowsForms10.Window.",StringComparison.Ordinal)){
+                        // NotifyIcon has an invisible window even when the form
+                        // has never been shown.
+                        thread=tid;
+                        if(IsWindowVisible(window)){
+                            GetWindowText(window,name,name.Capacity);
+                            if(name.ToString()=="ZenTrust Connect" && IsWindowEnabled(window))visible=true;
+                            else busy=true;
+                        }
+                    }else if(IsWindowVisible(window))busy=true;
+                    return true;
+                },IntPtr.Zero);
+                if(busy)continue;
+                const int WM_QUIT=0x0012;
+                if(thread==0 || old.HasExited || !PostThreadMessage(thread,WM_QUIT,IntPtr.Zero,IntPtr.Zero))return false;
+                hidden=!visible;
+                return old.WaitForExit(10000);
+            }
+        }
+        return false;
+    }
     [STAThread] public static int Main(string[] args){
         try{
             bool hidden=args.Length==1&&args[0]=="--tray";
-            if(args.Length!=0&&!hidden)return Command(args);
+            if(args.Length==3 && args[0]=="--refresh-tray"){
+                if(!TakeOver(args,out hidden))return 0;
+            }else if(args.Length!=0&&!hidden)return Command(args);
             Application.EnableVisualStyles();Application.SetCompatibleTextRenderingDefault(false);
+            Application.EnterThreadModal+=delegate{modalDepth++;};
+            Application.LeaveThreadModal+=delegate{modalDepth--;};
             bool first;
             using(var signal=new EventWaitHandle(false,EventResetMode.AutoReset,@"Local\ZenTrust.Connect.Status",out first)){
                 if(!first){if(!hidden)signal.Set();return 0;}
@@ -353,7 +422,7 @@ sealed class ConnectClient : Form {
                     Application.Run(ctx);
                 }
             }
-            if(replaced)Process.Start(new ProcessStartInfo(Application.ExecutablePath,"--tray"){UseShellExecute=false});
+            if(replaced)Process.Start(new ProcessStartInfo(Application.ExecutablePath,reopen?"":"--tray"){UseShellExecute=false});
             return 0;
         }catch(Exception){return 1;}
     }

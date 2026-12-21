@@ -38,6 +38,12 @@ class ReleaseTest {
             connected("next","next",false)||!connected("next","next",true))
             throw new Exception("Stale or unapplied settings must never report Connected");
         Console.WriteLine("Verified offline, cached, stale, applying and live session readiness");
+        var migration=type.Assembly.GetType("TrayUpgrade").GetMethod("Legacy",BindingFlags.NonPublic|BindingFlags.Static);
+        Func<string,bool> legacy=v=>(bool)migration.Invoke(null,new object[]{"{\"version\":\""+v+"\"}"});
+        if(!legacy("0.0.40")||!legacy("0.0.48")||legacy("")||legacy("bad")||
+           legacy("0.0.49")||legacy(version.ToString())||legacy("99.0.0"))
+            throw new Exception("Tray compatibility upgrade scope");
+        Console.WriteLine("Verified legacy tray upgrade scope and same-version restart exclusion");
         var dns=type.Assembly.GetType("ConnectService").GetMethod("DnsPlan",BindingFlags.NonPublic|BindingFlags.Static);
         const string network="0123456789abcdef";
         var rows=new Dictionary<string,object>{{"corp.example","10.0.0.53"}};
