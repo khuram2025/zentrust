@@ -5,7 +5,7 @@ import { api, EffectiveRoute, NetworkRoute, RouteApproval, RouteView } from "../
 import { Badge, confirmAction, Empty, Err, Page, Table, Toolbar, useLoad } from "../ui";
 import { useLive } from "../live";
 import { useParams } from "./security";
-import { ROUTE_APPROVAL, ROUTE_LIVE } from "../words";
+import { ROUTE_APPROVAL, ROUTE_LIVE, ROUTE_MODE } from "../words";
 
 type Net = { id: string; name: string };
 const RANK: Record<string, number> = { active: 0, standby: 1, held: 2, offline: 3, paused: 4, gateway_unavailable: 5, not_approved: 6, withdrawn: 7, draft: 8 };
@@ -21,7 +21,7 @@ function State({ r }: { r: RouteView }) {
   return <><Badge kind={kind}>{text}</Badge>{r.reason && <div className="muted small">{r.reason}</div>}</>;
 }
 
-/** Priority and scope of one gateway's route; both are sent together, as the API stores them together. */
+/** Priority and scope of one gateway's route; only the field that changed is sent, so the other keeps its value. */
 function RouteSettings({ r, nets, canEdit, saved, setErr }: {
   r: RouteView; nets: Net[]; canEdit: boolean; saved: (message: string) => void; setErr: (e: string | null) => void;
 }) {
@@ -29,7 +29,9 @@ function RouteSettings({ r, nets, canEdit, saved, setErr }: {
   const [network, setNetwork] = useState(r.network ?? "");
   const [busy, setBusy] = useState(false);
   const device = r.managed_in === "device";
-  const changed = priority !== String(r.priority) || (device && network !== (r.network ?? ""));
+  const newPriority = priority !== String(r.priority);
+  const newScope = device && network !== (r.network ?? "");
+  const changed = newPriority || newScope;
   const bad = !/^\d{1,4}$/.test(priority) || Number(priority) > 1000;
   if (!canEdit || r.approval === "draft")
     return <>{r.priority}{!r.priority_set && <span className="muted small"> default</span>}</>;
@@ -41,8 +43,9 @@ function RouteSettings({ r, nets, canEdit, saved, setErr }: {
       setErr(null);
       try {
         await api.put("/routes/settings", {
-          gateway: r.gateway, prefix: r.destination, priority: Number(priority),
-          network: device ? network || null : null,
+          gateway: r.gateway, prefix: r.destination,
+          ...(newPriority ? { priority: Number(priority) } : {}),
+          ...(newScope ? { network: network || null } : {}),
         });
         saved("Route settings saved. Devices get the change with their next map.");
       } catch (x) {
@@ -133,7 +136,7 @@ export function RouteList({ canEdit }: { canEdit: boolean }) {
               <td><RouteSettings key={r.id + r.priority + r.network} r={r} nets={nets.data ?? []} canEdit={canEdit} saved={done} setErr={setErr} />
                 {r.managed_in === "appliance" && <div className="muted small">{r.network_name ? r.network_name + " only" : "All networks"} · set on the appliance</div>}</td>
               <td>{ROUTE_APPROVAL[r.approval]}</td>
-              <td>{r.mode ?? ""}</td>
+              <td>{r.mode ? <span title={ROUTE_MODE[r.mode]?.[1]}>{ROUTE_MODE[r.mode]?.[0] ?? r.mode}</span> : <span className="muted">-</span>}</td>
             </tr>
           ))}</tbody>
         </Table>

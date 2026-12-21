@@ -65,6 +65,12 @@ export const ROUTE_APPROVAL: Record<RouteView["approval"], string> = {
 };
 
 /** What decided a connection, in the flow log and in explanations. */
+/** How a gateway forwards a route's traffic; null (unknown) shows as a dash. */
+export const ROUTE_MODE: Record<"nat" | "routed", [text: string, help: string]> = {
+  nat: ["NAT", "The gateway sends traffic from its own address on the destination network."],
+  routed: ["Routed", "Traffic keeps its overlay address; the destination network needs a route back."],
+};
+
 export const DECIDED_BY: Record<string, string> = {
   rule: "Rule",
   network_default: "Members can reach each other",

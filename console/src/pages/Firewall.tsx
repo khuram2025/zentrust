@@ -87,7 +87,9 @@ export function Explain() {
       setBusy(false);
     }
   }
-  const decider = result?.steps.find((s) => s.rule === result.decision.rule);
+  const held = result?.steps.find((s) => s.effect === "quarantined");
+  const rules = result?.steps.filter((s) => s.effect !== "quarantined") ?? [];
+  const decider = rules.find((s) => s.rule === result?.decision.rule);
   return (
     <Page title="Explain a connection" description="Whether one device can open a connection to another, which rule decides, and any condition it does not meet.">
       <form className="inline-form" aria-label="Explain a connection" onSubmit={(e) => { e.preventDefault(); if (!problem && !busy) ask(); }}>
@@ -117,10 +119,12 @@ export function Explain() {
           <p className="muted">
             {name(src)} to {result.dst_device ? name(result.dst_device) : result.dst_ip}
             {result.gateway && <> through gateway {name(result.gateway)}</>}
-            {result.quarantine && <> · the source is quarantined: {result.quarantine}</>}
+            {result.quarantine && !held && <> · the source is quarantined: {result.quarantine}</>}
           </p>
-          {result.steps.length ? (
-            <ol className="steps">{result.steps.map((s, i) => (
+          {/* the source's quarantine is not a rule: a notice with its reason, whatever decided */}
+          {held && <p className="caveat quarantine-note" role="note"><strong>Quarantine</strong>: {held.reason || name(src) + " is quarantined"}. Only remediation rules apply to a quarantined source.</p>}
+          {rules.length ? (
+            <ol className="steps">{rules.map((s, i) => (
               <li key={s.rule + i}>
                 <strong>{s.name}</strong> {actionBadge(s.action)} <span className="muted">{s.network ? net(s.network) : "Global"}</span>
                 {" "}{EFFECT[s.effect] ?? s.effect}
