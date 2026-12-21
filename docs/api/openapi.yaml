@@ -724,6 +724,33 @@ paths:
         "204": { description: Saved for approved members }
         "400": { description: Invalid domain or server }
         "403": { description: Requires both groups and rules permissions }
+  /api/networks/{id}/path-policy:
+    parameters:
+      - { in: path, name: id, required: true, schema: { type: string } }
+    put:
+      tags: [Networks]
+      summary: Set how members of this network reach each other (direct or relay)
+      description: >-
+        Requires both groups and rules permissions. The controller sends each pair of members
+        the most restrictive policy of the networks they share; clients from this release
+        enforce it (relay_only: no direct probing, no direct traffic, probes from the peer go
+        unanswered). Older clients ignore it.
+      x-zentrust-permission: rules
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [policy]
+              properties:
+                policy: { $ref: "#/components/schemas/PathPolicy" }
+      responses:
+        "204": { description: Saved; maps are recomputed }
+        "400": { description: Unknown policy }
+        "403": { description: Requires both groups and rules permissions }
+        "404": { description: No such network }
   /api/networks/{id}/fabric:
     parameters:
       - { in: path, name: id, required: true, schema: { type: string } }

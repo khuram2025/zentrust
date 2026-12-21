@@ -17,6 +17,7 @@ struct TestNode {
     h: NodeHandle,
     enr: Enrolment,
     control: tokio::task::AbortHandle,
+    disco_secret: [u8; 32],
 }
 
 async fn join(ctl: &zt_controller::Running, name: &str, key: &str, relay_only: bool) -> TestNode {
@@ -60,7 +61,53 @@ async fn join(ctl: &zt_controller::Running, name: &str, key: &str, relay_only: b
         None,
     ))
     .abort_handle();
-    TestNode { h, enr, control }
+    TestNode {
+        h,
+        enr,
+        control,
+        disco_secret: keys.disco_secret,
+    }
+}
+
+/// An ICMP echo request from `src` to `dst`.
+fn ping(src: std::net::Ipv4Addr, dst: std::net::Ipv4Addr) -> Vec<u8> {
+    let mut p = vec![0u8; 28];
+    p[0] = 0x45;
+    p[2..4].copy_from_slice(&28u16.to_be_bytes());
+    p[8] = 64;
+    p[9] = 1;
+    p[12..16].copy_from_slice(&src.octets());
+    p[16..20].copy_from_slice(&dst.octets());
+    p[20] = 8;
+    p
+}
+
+async fn reaches(from: &TestNode, to: &mut TestNode) -> bool {
+    let p = ping(from.enr.overlay_ip, to.enr.overlay_ip);
+    from.h.from_os.send(p.clone()).await.unwrap();
+    matches!(timeout(Duration::from_secs(5), to.h.to_os.recv()).await, Ok(Some(got)) if got == p)
+}
+
+/// Sends `target` a discovery ping sealed with `as_peer`'s key, straight to
+/// its socket from a fresh one, as a peer probing for a direct path would.
+/// True if an authenticated pong comes back.
+async fn probe_answered(target: &TestNode, as_peer: &TestNode) -> bool {
+    use zt_wire::disco::{DiscoKey, DiscoMsg};
+    let me = DiscoKey::from_secret_bytes(as_peer.disco_secret);
+    let them = DiscoKey::from_secret_bytes(target.disco_secret).public();
+    let to = target.h.status.borrow().local_addr.unwrap();
+    let sock = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let mut buf = [0u8; 2048];
+    for _ in 0..3 {
+        let sealed = me.seal(&them, &DiscoMsg::Ping { tx: [7; 12] }).unwrap();
+        sock.send_to(&sealed, to).await.unwrap();
+        if let Ok(Ok((n, _))) = timeout(Duration::from_millis(500), sock.recv_from(&mut buf)).await
+            && matches!(me.open(&them, &buf[..n]), Some(DiscoMsg::Pong { .. }))
+        {
+            return true;
+        }
+    }
+    false
 }
 
 fn path_of(n: &TestNode, peer: &str) -> Option<String> {
@@ -115,6 +162,135 @@ fn link(obs: &Value, peer: uuid::Uuid) -> Value {
         .as_array()
         .and_then(|l| l.iter().find(|s| s["peer"] == json!(peer)).cloned())
         .unwrap_or(Value::Null)
+}
+
+/// Network path policies reach the nodes, the most restrictive shared one
+/// wins, and relay only holds even against a peer that keeps probing.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn path_policy_is_enforced_by_the_nodes() {
+    let Some(db) = testing::fresh_database().await else {
+        return;
+    };
+    let ctl = testing::controller(db.clone()).await;
+    let owner = zt_controller::create_user(&db, "owner", "correct horse 123", Some("owner"))
+        .await
+        .unwrap();
+    let cookie = testing::session_cookie(&ctl.app, owner).await;
+    let k = testing::setup_key(&ctl.app, &["lab"], true).await;
+    testing::add_rule(&ctl.app, &["tag:lab"], &["tag:lab"], &["any"]).await;
+    let mut a = join(&ctl, "a", &k, false).await;
+    let mut b = join(&ctl, "b", &k, false).await;
+    wait_path(&a, "b", "direct").await;
+    wait_path(&b, "a", "direct").await;
+    // an authenticated probe gets an answer while direct paths are allowed
+    assert!(probe_answered(&b, &a).await);
+
+    let call = async |m: &str, p: String, body: Value| {
+        let (s, r) = testing::admin_call(&ctl, m, &p, Some(&cookie), Some(body)).await;
+        assert!((200..300).contains(&s), "{m} {p}: {s} {r}");
+        r
+    };
+    let mut nets = Vec::new();
+    for name in ["office", "secure"] {
+        let n = call("POST", "/api/networks".into(), json!({ "name": name })).await;
+        let id = n["id"].as_str().unwrap().to_string();
+        for d in [a.enr.device_id, b.enr.device_id] {
+            call("PUT", format!("/api/networks/{id}/members/{d}"), json!({})).await;
+        }
+        nets.push(id);
+    }
+    let set = async |net: &str, policy: &str| {
+        call(
+            "PUT",
+            format!("/api/networks/{net}/path-policy"),
+            json!({ "policy": policy }),
+        )
+        .await;
+    };
+    let reported = async |from: uuid::Uuid, to: uuid::Uuid| {
+        let (_, sec) = testing::admin_call(&ctl, "GET", "/api/security", Some(&cookie), None).await;
+        link(&observation(&sec, from), to)
+    };
+    let (ida, idb) = (a.enr.device_id, b.enr.device_id);
+
+    // direct preferred in one network, relay only in the other: relay only
+    set(&nets[0], "direct_preferred").await;
+    set(&nets[1], "relay_only").await;
+    wait_path(&a, "b", "relay").await;
+    wait_path(&b, "a", "relay").await;
+    eventually("relay only reported", async || {
+        let ab = reported(ida, idb).await;
+        (ab["policy"] != json!("relay_only")
+            || ab["relay_reason"] != json!("policy_relay_only")
+            || ab["direct"] != json!(false))
+        .then(|| format!("{ab}"))
+    })
+    .await;
+    // traffic still flows, through the relay
+    assert!(reaches(&a, &mut b).await);
+    assert!(reaches(&b, &mut a).await);
+    // a peer probing for a direct path gets no answer and teaches nothing
+    assert!(!probe_answered(&b, &a).await);
+    sleep(Duration::from_secs(3)).await;
+    assert!(path_of(&a, "b").unwrap().starts_with("relay"));
+    assert!(path_of(&b, "a").unwrap().starts_with("relay"));
+
+    // relay only lifted: direct preferred and automatic leave automatic
+    set(&nets[1], "automatic").await;
+    wait_path(&a, "b", "direct").await;
+    wait_path(&b, "a", "direct").await;
+    eventually("automatic reported", async || {
+        let ab = reported(ida, idb).await;
+        (ab["policy"] != json!("automatic") || ab["direct"] != json!(true)).then(|| format!("{ab}"))
+    })
+    .await;
+    // both direct preferred
+    set(&nets[1], "direct_preferred").await;
+    eventually("direct preferred reported", async || {
+        let ab = reported(ida, idb).await;
+        (ab["policy"] != json!("direct_preferred")).then(|| format!("{ab}"))
+    })
+    .await;
+    assert!(probe_answered(&b, &a).await);
+
+    // the API refuses unknown policies and unknown networks, and audits
+    let (s, _) = testing::admin_call(
+        &ctl,
+        "PUT",
+        &format!("/api/networks/{}/path-policy", nets[0]),
+        Some(&cookie),
+        Some(json!({ "policy": "sometimes" })),
+    )
+    .await;
+    assert_eq!(s, 400);
+    let (s, _) = testing::admin_call(
+        &ctl,
+        "PUT",
+        "/api/networks/no-such-network/path-policy",
+        Some(&cookie),
+        Some(json!({ "policy": "relay_only" })),
+    )
+    .await;
+    assert_eq!(s, 404);
+    let (_, log) =
+        testing::admin_call(&ctl, "GET", "/api/audit?limit=50", Some(&cookie), None).await;
+    let n = log
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|e| e["action"] == json!("network.path_policy"))
+        .count();
+    assert_eq!(n, 4);
+    // the mesh view shows each network's policy
+    let (_, mesh) = testing::admin_call(&ctl, "GET", "/api/paths", Some(&cookie), None).await;
+    let pol: Vec<&str> = mesh["networks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|n| n["policy"].as_str().unwrap())
+        .collect();
+    assert_eq!(pol, ["direct_preferred", "direct_preferred"], "{mesh}");
+    ctl.abort();
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

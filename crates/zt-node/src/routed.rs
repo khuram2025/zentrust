@@ -221,6 +221,7 @@ mod tests {
             outbound: vec![],
             inbound: vec![],
             lock_sig: None,
+            path_policy: Default::default(),
         }
     }
 

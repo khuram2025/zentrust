@@ -344,8 +344,9 @@ async fn remove(
     {
         return Err(ApiError::not_found());
     }
-    sqlx::query("DELETE FROM settings WHERE key=$1")
+    sqlx::query("DELETE FROM settings WHERE key=$1 OR key=$2")
         .bind(format!("network_dns:{id}"))
+        .bind(format!("network_path:{id}"))
         .execute(&mut *tx)
         .await?;
     audit::append(&mut tx, &s.actor(), "network.delete", &id, json!({})).await?;

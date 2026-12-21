@@ -858,7 +858,14 @@ impl Runtime {
             return;
         };
         let path_probe = matches!(msg, DiscoMsg::Ping { .. } | DiscoMsg::Pong { .. });
-        if path_probe && (self.cfg.relay_only || relayed.is_some()) {
+        // Under a relay-only policy the peer's probes get no answer and
+        // teach no address, so the peer cannot pull traffic onto a direct
+        // path, whatever its own client does.
+        let relay_only_peer = self
+            .peers
+            .get(&key)
+            .is_some_and(|p| p.path.policy() == zt_wire::control::PathPolicy::RelayOnly);
+        if path_probe && (self.cfg.relay_only || relayed.is_some() || relay_only_peer) {
             return;
         }
         match msg {
@@ -1252,7 +1259,7 @@ impl Runtime {
                 warn!(peer = %info.name, "peer not signed by a network lock key; ignored");
                 continue;
             }
-            let peer = match keep.remove(&info.wg_key) {
+            let mut peer = match keep.remove(&info.wg_key) {
                 Some(mut p) => {
                     p.info = info.clone();
                     p
@@ -1278,6 +1285,14 @@ impl Runtime {
                     }
                 }
             };
+            if peer.path.set_policy(info.path_policy) {
+                info!(peer = %info.name, policy = info.path_policy.as_str(), "path policy");
+            }
+            if info.path_policy == zt_wire::control::PathPolicy::RelayOnly {
+                // forget every direct address of this peer: WireGuard from
+                // them is no longer accepted, and nothing is sent to them
+                self.by_addr.retain(|_, k| *k != info.wg_key);
+            }
             for net in &info.allowed_ips {
                 if net.prefix_len() == 0 {
                     // an exit gateway: used only when chosen by name

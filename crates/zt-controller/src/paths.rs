@@ -15,9 +15,10 @@ use crate::{
 use axum::{
     Json, Router,
     extract::{Path, State},
-    routing::get,
+    http::StatusCode,
+    routing::{get, put},
 };
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
@@ -31,6 +32,66 @@ pub fn routes() -> Router<Arc<App>> {
     Router::new()
         .route("/paths", get(mesh))
         .route("/paths/devices/{id}", get(device))
+        .route("/networks/{id}/path-policy", put(set_policy))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PolicyInput {
+    policy: String,
+}
+
+/// Sets a network's path policy. Like the network's DNS rules it needs both
+/// the groups and the rules permission: relay only is a security control.
+async fn set_policy(
+    State(app): State<Arc<App>>,
+    s: Session,
+    Path(id): Path<String>,
+    Json(input): Json<PolicyInput>,
+) -> ApiResult<StatusCode> {
+    s.require(Perm::Rules)?;
+    s.require(Perm::Groups)?;
+    let policy = PathPolicy::parse(&input.policy)
+        .ok_or_else(|| ApiError::bad("Use automatic, direct_preferred or relay_only."))?;
+    let mut tx = app.db.begin().await?;
+    sqlx::query("SELECT id FROM mesh_networks WHERE id=$1 FOR UPDATE")
+        .bind(&id)
+        .fetch_optional(&mut *tx)
+        .await?
+        .ok_or_else(ApiError::not_found)?;
+    let key = format!("network_path:{id}");
+    let before: Option<Value> = sqlx::query_scalar("SELECT value FROM settings WHERE key=$1")
+        .bind(&key)
+        .fetch_optional(&mut *tx)
+        .await?;
+    let before = before
+        .as_ref()
+        .and_then(|v| v["policy"].as_str())
+        .unwrap_or(PathPolicy::Automatic.as_str())
+        .to_string();
+    if policy.is_automatic() {
+        sqlx::query("DELETE FROM settings WHERE key=$1")
+            .bind(&key)
+            .execute(&mut *tx)
+            .await?;
+    } else {
+        sqlx::query("INSERT INTO settings(key,value) VALUES($1,$2) ON CONFLICT(key) DO UPDATE SET value=EXCLUDED.value")
+            .bind(&key)
+            .bind(json!({"policy": policy}))
+            .execute(&mut *tx)
+            .await?;
+    }
+    crate::audit::append(
+        &mut tx,
+        &s.actor(),
+        "network.path_policy",
+        &id,
+        json!({"policy": policy, "before": before}),
+    )
+    .await?;
+    tx.commit().await?;
+    app.hub.mark_dirty();
+    Ok(StatusCode::NO_CONTENT)
 }
 
 /// What a connected device last reported (see `Hub::link_reports`).

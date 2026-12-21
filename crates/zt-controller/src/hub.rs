@@ -421,6 +421,7 @@ pub async fn recompute(app: &App) -> anyhow::Result<Option<i64>> {
     let ttl = settings.map_ttl_secs.max(60);
     let offers = crate::updates::offered(&app.db).await?;
     let lock_chain = crate::lock::chain(&app.db).await?;
+    let path_policies = crate::paths::policies(&app.db).await?;
 
     let lockdowns: HashMap<Uuid, zt_wire::control::Lockdown> = inputs
         .devices
@@ -508,6 +509,7 @@ pub async fn recompute(app: &App) -> anyhow::Result<Option<i64>> {
                     .lock_sig
                     .clone()
                     .and_then(|v| serde_json::from_value(v).ok()),
+                path_policy: crate::paths::pair_policy(&path_policies, &snap.networks, *id, p.id),
             });
         }
         let split_dns = if conn.connect_updates && !inputs.quarantine.contains_key(id) {

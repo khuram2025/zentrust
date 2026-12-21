@@ -318,6 +318,11 @@ pub struct MapPeer {
     /// Network lock signature on the peer's keys, if one was given.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub lock_sig: Option<crate::lock::DeviceSignature>,
+    /// The path policy for this pair, resolved by the controller across the
+    /// networks both devices are in. Left out when automatic, so maps
+    /// without a policy keep their old shape.
+    #[serde(default, skip_serializing_if = "PathPolicy::is_automatic")]
+    pub path_policy: PathPolicy,
 }
 
 /// Everything a device needs to take part in the mesh.
@@ -976,6 +981,7 @@ mod tests {
                 }],
                 inbound: vec![],
                 lock_sig: None,
+                path_policy: Default::default(),
             }],
             edges: vec!["192.0.2.1:3478".parse().unwrap()],
             relay_token: RelayToken::issue(signer, &Key32([1; 32]), expires_at),
@@ -994,6 +1000,32 @@ mod tests {
             lock: vec![],
             lockdown: None,
         }
+    }
+
+    #[test]
+    fn peer_path_policy_is_signed_and_omitted_when_automatic() {
+        let k = key(7);
+        let dev = Uuid::from_u128(1);
+        let mut m = map(1, 1000, dev, &k);
+        let plain = serde_json::to_value(&m.peers[0]).unwrap();
+        assert!(plain.get("path_policy").is_none(), "old shape kept");
+        let back: MapPeer = serde_json::from_value(plain).unwrap();
+        assert_eq!(back.path_policy, PathPolicy::Automatic);
+        m.peers[0].path_policy = PathPolicy::RelayOnly;
+        let v = serde_json::to_value(&m.peers[0]).unwrap();
+        assert_eq!(v["path_policy"], "relay_only");
+        // a signed map carries the policy: changing it breaks the signature
+        let signed = SignedMap::sign(&m, &k);
+        let body = STANDARD.decode(&signed.body).unwrap();
+        let mut tampered: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        tampered["peers"][0]["path_policy"] = "direct_preferred".into();
+        let forged = SignedMap {
+            body: STANDARD.encode(serde_json::to_vec(&tampered).unwrap()),
+            sig: signed.sig.clone(),
+        };
+        assert!(forged.verify(&public_key(&k), dev, None, 500).is_err());
+        let got = signed.verify(&public_key(&k), dev, None, 500).unwrap();
+        assert_eq!(got.peers[0].path_policy, PathPolicy::RelayOnly);
     }
 
     #[test]

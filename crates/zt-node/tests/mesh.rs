@@ -531,6 +531,7 @@ async fn expired_map_fails_closed() {
         outbound: vec![],
         inbound: vec![],
         lock_sig: None,
+        path_policy: Default::default(),
     };
     let map = zt_wire::control::NetworkMap {
         serial: 1,
