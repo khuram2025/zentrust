@@ -150,6 +150,7 @@ mod tests {
             overlay_ip: "100.64.0.2".parse().unwrap(),
             path: path.into(),
             handshake_age_secs: hs,
+            direct_rtt_us: None,
             tx_bytes: 1536,
             rx_bytes: 92,
             post_quantum: true,

@@ -132,6 +132,7 @@ mod tests {
             overlay_ip: "100.64.0.9".parse().unwrap(),
             path: path.into(),
             handshake_age_secs: Some(3),
+            direct_rtt_us: None,
             tx_bytes: 0,
             rx_bytes: 0,
             post_quantum: true,

@@ -35,7 +35,9 @@ function Build-TrayFixture($source,$version){
     if($code.Contains('LocalMachine') -or !$code.Contains("Local\ZenTrust.Connect.Test.$id") -or
        !$code.Contains('key.SetValue("Observed"')){throw 'Unexpected fixture source'}
     [IO.File]::WriteAllText("$dir\Client.cs",$code+'static class BuildInfo {public const string Version="'+$version+'";}')
-    & $compiler /nologo /target:winexe /platform:x64 /codepage:65001 /r:System.Drawing.dll /r:System.Windows.Forms.dll /r:System.Web.Extensions.dll "/out:$dir\$version.exe" "$dir\Client.cs"
+    $extra = @()
+    if($source.Contains('sealed partial class ConnectClient')){$extra+=("$PSScriptRoot\..\ConnectExperience.cs")}
+    & $compiler /nologo /target:winexe /platform:x64 /codepage:65001 /r:System.Drawing.dll /r:System.Windows.Forms.dll /r:System.Web.Extensions.dll "/out:$dir\$version.exe" "$dir\Client.cs" @extra
     if($LASTEXITCODE){throw "Build failed for $version"}
 }
 function Set-TrayView($version){

@@ -38,6 +38,37 @@ class ReleaseTest {
             connected("next","next",false)||!connected("next","next",true))
             throw new Exception("Stale or unapplied settings must never report Connected");
         Console.WriteLine("Verified offline, cached, stale, applying and live session readiness");
+        var service=type.Assembly.GetType("ConnectService");
+        var flags=BindingFlags.NonPublic|BindingFlags.Static;
+        var summary=service.GetMethod("HealthSummary",flags);
+        var issue=new Dictionary<string,object>{{"name","Browser\nversion"},{"outcome","fail"},{"grace_until",2000000000}};
+        var row=new Dictionary<string,object>{{"network_id","aa"},{"status","healthy"},{"consequence","warn"}};
+        var data=new Dictionary<string,object>();
+        Func<string,string> health=id=>(string)summary.Invoke(null,new object[]{data,id});
+        if(health("aa")!="")throw new Exception("Legacy map");
+        data["health"]=new object[]{row};
+        if(health("bb")!=""||health("aa")!="Healthy")throw new Exception("Health network scope");
+        row["checks"]=new object[]{issue};
+        if(!health("aa").StartsWith("Health warning")||!health("aa").Contains("Browser version (failed)")||
+           !health("aa").Contains("grace ends"))throw new Exception("Grace warning");
+        issue.Remove("grace_until");
+        row["consequence"]="block_network";
+        if(!health("aa").StartsWith("Access blocked")||health("aa").Contains("grace ends"))throw new Exception("Block");
+        row["consequence"]="quarantine";
+        if(!health("aa").StartsWith("Quarantined"))throw new Exception("Quarantine");
+        row["consequence"]="remediation";
+        if(!health("aa").StartsWith("Remediation only"))throw new Exception("Remediation");
+        Console.WriteLine("Verified network health, legacy, grace and access feedback");
+        var measure=service.GetMethod("BestLatency",flags);
+        var peers=new List<object>{new Dictionary<string,object>()};
+        if((string)measure.Invoke(null,new object[]{peers})!="")throw new Exception("Missing sample displayed as latency");
+        peers.Add(new Dictionary<string,object>{{"direct_rtt_us",99300}});
+        peers.Add(new Dictionary<string,object>{{"direct_rtt_us",8001}});
+        if((string)measure.Invoke(null,new object[]{peers})!="9")throw new Exception("Incorrect direct RTT");
+        var failure=service.GetMethod("UpdateFailure",flags);
+        var reason=(string)failure.Invoke(null,new object[]{new IOException("private path",new InvalidDataException("private response"))});
+        if(reason.Contains("private")||!reason.Contains("verification"))throw new Exception("Update failure classification");
+        Console.WriteLine("Verified direct latency, missing samples and sanitized update diagnostics");
         var migration=type.Assembly.GetType("TrayUpgrade").GetMethod("Legacy",BindingFlags.NonPublic|BindingFlags.Static);
         Func<string,bool> legacy=v=>(bool)migration.Invoke(null,new object[]{"{\"version\":\""+v+"\"}"});
         if(!legacy("0.0.40")||!legacy("0.0.48")||legacy("")||legacy("bad")||

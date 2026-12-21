@@ -203,11 +203,75 @@ if($env:ZT_CONNECT_ROUTES){
     string lastDns=null,failedDns=null;
     DateTime retryDns=DateTime.MinValue;
     string appliedSession="",appliedRoutes="";
+    DateTime recheck=DateTime.MinValue;
+    readonly Stopwatch connectedFor=new Stopwatch();
+    string timedSession="";
+    bool paused;
+    static string profileList,profileNames;
+    static DateTime namesDue;
+    // Inactive profiles have no live map. Use their last known display name
+    // only in the picker. Commands always carry the validated network ID.
+    static string ProfileNames(Dictionary<string,string> profiles,string ids){
+        if(profileList==ids && DateTime.UtcNow<namesDue)return profileNames;
+        var names=new Dictionary<string,string>();
+        foreach(var item in profiles){
+            try{
+                var state=Read(Path.Combine(Profile(item.Value),"status.json"));
+                var nets=state["networks"] as Dictionary<string,object>;
+                string name=Field(nets,item.Key);
+                if(name.Length>0 && name.Length<=200)names[item.Key]=name;
+            }catch(Exception){ /* An old or incomplete profile still works by ID. */ }
+        }
+        profileNames=new JavaScriptSerializer().Serialize(names);
+        profileList=ids;namesDue=DateTime.UtcNow.AddSeconds(30);
+        return profileNames;
+    }
+    // Use the selected network's signed verdict. A warning during grace does
+    // not imply a block, and an older controller may send no health data.
+    internal static string HealthSummary(Dictionary<string,object> state,string network){
+        object raw;
+        if(!state.TryGetValue("health",out raw)||!(raw is System.Collections.IList))return "";
+        foreach(var item in (System.Collections.IList)raw){
+            var row=item as Dictionary<string,object>;
+            if(Field(row,"network_id")!=network)continue;
+            var verdict=Field(row,"consequence");
+            var issues=new List<string>();
+            if(row.TryGetValue("checks",out raw)&&raw is System.Collections.IList){
+                foreach(var check in (System.Collections.IList)raw){
+                    var c=check as Dictionary<string,object>;
+                    string name=System.Text.RegularExpressions.Regex.Replace(Field(c,"name"),@"[\p{Cc}\p{Cf}]"," ").Trim();
+                    if(name.Length==0)continue;
+                    string reason=name+(Field(c,"outcome")=="unknown"?" (no result)":" (failed)");
+                    long end;
+                    if(long.TryParse(Field(c,"grace_until"),out end)&&end>0&&end<253402300799L)
+                        reason+=" · grace ends "+DateTimeOffset.FromUnixTimeSeconds(end).LocalDateTime.ToString("g");
+                    issues.Add(reason);
+                    if(issues.Count==8)break;
+                }
+            }
+            string label=verdict=="quarantine"?"Quarantined":verdict=="block_network"?"Access blocked":
+                verdict=="remediation"?"Remediation only":issues.Count==0 && Field(row,"status")=="healthy"?
+                "Healthy":"Health warning";
+            return label+(issues.Count==0?"":" · "+String.Join(", ",issues));
+        }
+        return "";
+    }
+
+    internal static string BestLatency(System.Collections.IList peers){
+        long best=long.MaxValue;
+        if(peers!=null)foreach(var peer in peers){
+            long us;
+            if(long.TryParse(Field(peer as Dictionary<string,object>,"direct_rtt_us"),out us) && us>=0)
+                best=Math.Min(best,us);
+        }
+        return best==long.MaxValue?"":Math.Ceiling(best/1000.0).ToString(System.Globalization.CultureInfo.InvariantCulture);
+    }
     internal static bool Ready(string current,string received,bool applied){
         return current!="" && current==received && applied;
     }
     void SyncDns(string plan,string target="",string routes="") {
-        if(plan==lastDns && appliedSession==target && appliedRoutes==routes)return;
+        if(plan==lastDns && appliedSession==target && appliedRoutes==routes &&
+            (target=="" || DateTime.UtcNow<recheck))return;
         if(plan==failedDns && DateTime.UtcNow<retryDns)return;
         bool waitingForRoutes=false;
         try{
@@ -222,6 +286,7 @@ if($env:ZT_CONNECT_ROUTES){
                 if(ps.ExitCode!=0)throw new InvalidOperationException();
             }
             lastDns=plan;appliedSession=target;appliedRoutes=routes;failedDns=null;
+            recheck=DateTime.UtcNow.AddMinutes(2);
             retryDns=DateTime.MinValue;
             Put("DnsStatus",plan=="{}"?"System DNS":"Split DNS active");
         }catch(Exception){
@@ -236,9 +301,11 @@ if($env:ZT_CONNECT_ROUTES){
         var path=Profile(active);
         string network=Enrolled(path)?Network(path):"";
         string result=network==""?"Ready to join":"Connecting";
+        var profiles=Profiles();
+        string ids=String.Join(",",profiles.Keys);
         var view=new Dictionary<string,string>{
             {"version",BuildInfo.Version},{"network",network},{"notice",notice},
-            {"profiles",String.Join(",",Profiles().Keys)},{"time",DateTimeOffset.UtcNow.ToUnixTimeSeconds().ToString()}
+            {"profiles",ids},{"profile_names",ProfileNames(profiles,ids)},{"time",DateTimeOffset.UtcNow.ToUnixTimeSeconds().ToString()}
         };
         if(network!=""){
             try {
@@ -249,7 +316,8 @@ if($env:ZT_CONNECT_ROUTES){
                 view["address"]=Field(enrol,"overlay_ip");
                 string routeFile=Path.Combine(path,"Gateway","connection.txt");
                 var route=(File.Exists(routeFile)?File.ReadAllText(routeFile):"").Trim().Split(' ');
-                view["route"]=route[route.Length-1]=="direct"?"Direct TLS":"Encrypted NAT tunnel";
+                string mode=route[route.Length-1];
+                view["route"]=mode=="direct"?"Direct TLS":mode=="nat"?"Encrypted NAT tunnel":"";
                 view["last"]=route[0];
                 var file=Path.Combine(path,"status.json");
                 var state=Read(file);
@@ -262,12 +330,14 @@ if($env:ZT_CONNECT_ROUTES){
                 }
                 var peers=state["peers"] as System.Collections.IList;
                 if(peers!=null)view["peers"]=peers.Count.ToString();
+                view["latency"]=BestLatency(peers);
                 if(running && File.GetLastWriteTimeUtc(file)>DateTime.UtcNow.AddSeconds(-12)){
                     if(Field(state,"state")=="up" && nets!=null && nets.ContainsKey(network)){
                         bool valid=Convert.ToInt64(state["map_expires_at"])>DateTimeOffset.UtcNow.ToUnixTimeSeconds();
                         result="Syncing";
                         if(valid && phase=="" && service!=null){
                             try {
+                                view["health"]=HealthSummary(state,network);
                                 plan=DnsPlan(state,network);
                                 string received=Field(state,"connect_session");
                                 object desired;
@@ -275,6 +345,8 @@ if($env:ZT_CONNECT_ROUTES){
                                     state.TryGetValue("connect_routes",out desired) && desired is System.Collections.IList){
                                     target=received;
                                     routes=new JavaScriptSerializer().Serialize(desired);
+                                    view["routes"]=((System.Collections.IList)desired).Count.ToString();
+                                    view["dns"]=new JavaScriptSerializer().Deserialize<Dictionary<string,string>>(plan).Count.ToString();
                                     if(Ready(service.session,received,service.appliedSession==received &&
                                         service.appliedRoutes==routes && service.lastDns==plan))result="Connected";
                                 }
@@ -291,6 +363,14 @@ if($env:ZT_CONNECT_ROUTES){
         if(running && service!=null){
             if(service.session=="")result="Reconnecting";
             else if(result=="Connecting")result="Syncing";
+        }
+        if(service!=null){
+            if(service.paused){result="Disconnected";view["notice"]="";}
+            if(result=="Connected" && phase==""){
+                if(service.timedSession!=target || !service.connectedFor.IsRunning)service.connectedFor.Restart();
+                service.timedSession=target;
+                view["duration"]=((long)service.connectedFor.Elapsed.TotalSeconds).ToString();
+            }else service.connectedFor.Reset();
         }
         if(result=="Syncing")view["notice"]="Checking the latest network settings and applying DNS and routes…";
         view["status"]=phase!=""?phase:result;
@@ -409,6 +489,29 @@ if($env:ZT_CONNECT_ROUTES){
         File.WriteAllText(Path.Combine(path,"portal-update.status"),
             new JavaScriptSerializer().Serialize(new {type="portal_result",request=id,status=status}),utf);
     }
+    internal static string UpdateFailure(Exception error){
+        // Do not expose URLs, station IDs, paths or raw exception messages.
+        while(error.InnerException!=null && !(error is WebException))error=error.InnerException;
+        var web=error as WebException;
+        if(web!=null){
+            var response=web.Response as HttpWebResponse;
+            if(response!=null && (response.StatusCode==HttpStatusCode.Forbidden || response.StatusCode==HttpStatusCode.Unauthorized))
+                return "Update access denied. Ask the administrator to check rollout access.";
+            if(web.Status==WebExceptionStatus.TrustFailure || web.Status==WebExceptionStatus.SecureChannelFailure)
+                return "TLS check failed. Check the clock and trusted certificates.";
+            if(web.Status==WebExceptionStatus.NameResolutionFailure)
+                return "Update server name unavailable. Check DNS.";
+        }
+        if(error is InvalidDataException || error is CryptographicException || error is FormatException)
+            return "Update verification failed. Check the clock and signed release.";
+        if(error is UnauthorizedAccessException)
+            return "Update files inaccessible. Check service permissions.";
+        if(error is System.TimeoutException || web!=null && web.Status==WebExceptionStatus.Timeout)
+            return "Update timed out. Check connectivity and retry.";
+        if(error is IOException || web!=null)
+            return "Cannot fetch update. Check the source and network access.";
+        return "Update failed. Contact support with the client version.";
+    }
     void UpdateLoop(){
         DateTime next=DateTime.UtcNow.AddSeconds(18);
         string previous=active;
@@ -441,12 +544,12 @@ if($env:ZT_CONNECT_ROUTES){
                 if(!Enrolled(path)){Put("UpdateStatus","Join a network to check for updates.");continue;}
                 ConnectUpdates.CleanPackages(path);
                 Put("UpdateStatus","Checking signed release…");
+                Put("Checked",DateTime.UtcNow.ToString("o"));
                 var updater=new ConnectUpdates(path);
                 bool apply=scheduled||(portal==""&&request=="install");
                 var offer=updater.Check(mode);
                 var offered=offer.Version;
                 if(path!=Profile(active)||preference!=Get("UpdateSource")){Report(path,portal,"restricted");continue;}
-                Put("Checked",DateTime.UtcNow.ToString("o"));
                 if(offered<=Version.Parse(BuildInfo.Version)){
                     Report(path,portal,"current");
                     Put("UpdateStatus","Up to date via "+(offer.Source=="controller"?"controller":"zentryc.com"));continue;
@@ -469,9 +572,9 @@ if($env:ZT_CONNECT_ROUTES){
                     while(!installer.WaitForExit(1000))if(stop.WaitOne(0))return;
                     if(installer.ExitCode!=0){Report(path,portal,"failed");next=DateTime.UtcNow.AddMinutes(30);}
                 }
-            }catch(Exception){
+            }catch(Exception error){
                 try{Report(path,portal,"failed");}catch(Exception){}
-                Put("UpdateStatus","No verified release available. Check access or try later.");
+                Put("UpdateStatus",UpdateFailure(error));
                 next=DateTime.UtcNow.AddMinutes(30);
             }finally{updating=false;}
         }
@@ -489,7 +592,8 @@ if($env:ZT_CONNECT_ROUTES){
             Process link=null,node=null;
             try{
                 string path=Profile(active);
-                if(Enrolled(path)){
+                paused=Get("Paused")=="1";
+                if(!paused && Enrolled(path)){
                     link=Launch("ZenTrust.AgentLink.exe",Arguments(active));
                     if(stop.WaitOne(850)||link.HasExited)continue;
                     uplink=null;session="";
@@ -506,8 +610,17 @@ if($env:ZT_CONNECT_ROUTES){
                             TrayUpgrade.Refresh(previous,EventLog);
                         }){IsBackground=true}.Start();
                     }
+                    var action=Get("ConnectionRequest");
+                    if(action!=""&&!updating){
+                        Put("ConnectionRequest","");
+                        if(action=="disconnect" || action=="reconnect"){
+                            Put("Paused",action=="disconnect"?"1":"0");
+                            notice="";
+                            break;
+                        }
+                    }
                     var request=Get("NetworkRequest");
-                    if(request!=""&&!updating){
+                    if(request!=""&&!updating&&!paused){
                         Put("NetworkRequest","");
                         if(SelectNetwork(request))break;
                         Publish(running,this);

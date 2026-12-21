@@ -9,7 +9,11 @@
     <WixVariable Id="WixUILicenseRtf" Value="$(var.BinDir)\notice.rtf" />
     <WixVariable Id="WixUIBannerBmp" Value="$(var.BinDir)\Banner.bmp" />
     <WixVariable Id="WixUIDialogBmp" Value="$(var.BinDir)\Dialog.bmp" />
-    <Property Id="WIXUI_EXITDIALOGOPTIONALTEXT" Value="Open ZenTrust Connect to check your network and updates. Enter your network ID to request access." />
+    <Property Id="WIXUI_EXITDIALOGOPTIONALTEXT" Value="Click Finish to open ZenTrust Connect. Have your network ID ready if this is your first time joining." />
+    <CustomAction Id="OpenConnect" FileRef="ConnectUI" ExeCommand="" Execute="immediate" Return="asyncNoWait" Impersonate="yes" />
+    <UI>
+      <Publish Dialog="ExitDialog" Control="Finish" Event="DoAction" Value="OpenConnect" Order="1" Condition="NOT Installed AND NOT REMOVE" />
+    </UI>
     <StandardDirectory Id="ProgramFiles64Folder">
       <Directory Id="APP" Name="ZenTrust Connect">
         <Component Id="Service" Bitness="always64">

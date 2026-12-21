@@ -60,7 +60,7 @@ $common=@('/nologo','/optimize+','/platform:x64','/codepage:65001','/target:wine
 if($LASTEXITCODE){throw 'Service compilation failed'}
 & $compiler @common "/out:$dist\ZenTrust.AgentLink.exe" "$out\BuildInfo.cs" "$here\..\..\services\registration\AgentLink.cs"
 if($LASTEXITCODE){throw 'Discovery compilation failed'}
-& $compiler @common /r:System.Windows.Forms.dll /r:System.Drawing.dll "/win32manifest:$out\app.manifest" "/win32icon:$dist\ZenTrust.ico" "/out:$dist\ZenTrustConnect.exe" "$out\BuildInfo.cs" "$here\ConnectClient.cs"
+& $compiler @common /r:System.Windows.Forms.dll /r:System.Drawing.dll "/win32manifest:$out\app.manifest" "/win32icon:$dist\ZenTrust.ico" "/out:$dist\ZenTrustConnect.exe" "$out\BuildInfo.cs" "$here\ConnectClient.cs" "$here\ConnectExperience.cs"
 if($LASTEXITCODE){throw 'Client compilation failed'}
 foreach($file in 'zt-node.exe','ZenTrustConnect.exe','ZenTrust.AgentLink.exe','ConnectService.exe'){Set-BuildSignature "$dist\$file"}
 $msi="$out\ZenTrustConnect-$Version.msi"

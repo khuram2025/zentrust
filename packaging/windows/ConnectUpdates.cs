@@ -90,6 +90,7 @@ internal class ConnectUpdates {
     internal static Offer Choose(string mode,Func<string,Offer> get) {
         Require(mode==""||mode=="auto"||mode=="controller"||mode=="internet");
         Offer best=null;
+        Exception failure=null;
         foreach(string source in new[]{"controller","internet"}){
             if(mode!=""&&mode!="auto"&&mode!=source)continue;
             try {
@@ -97,10 +98,11 @@ internal class ConnectUpdates {
                 if(best==null||candidate.Version>best.Version)best=candidate;
             }catch(Exception e) {
                 if(mode==source)throw;
+                if(failure==null || !(failure is InvalidDataException))failure=e;
                 Trace.TraceWarning("Connect feed {0}: {1}",source,e.GetType().Name);
             }
         }
-        if(best==null)throw new IOException();
+        if(best==null)throw new IOException("No usable update source.",failure);
         return best;
     }
     byte[] Fetch(string source,string file,int max){

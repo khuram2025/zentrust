@@ -16,7 +16,8 @@ class ViewTest {
             Application.DoEvents();
             var flags=BindingFlags.Instance|BindingFlags.NonPublic;
             var id=(ComboBox)t.GetField("network",flags).GetValue(f);
-            if(!id.Visible||id.Width<180)return 1;
+            var settings=(Form)t.GetField("settingsWindow",flags).GetValue(f);
+            if(id.Visible||id.Width<180||id.FindForm()!=settings)return 1;
             var icon=(NotifyIcon)t.GetField("tray",flags).GetValue(f);
             if(!icon.Visible||icon.Icon==null)return 2;
             f.Close();
@@ -26,6 +27,14 @@ class ViewTest {
             using(var bmp=new Bitmap(f.Width,f.Height)){
                 f.DrawToBitmap(bmp,new Rectangle(Point.Empty,bmp.Size));
                 bmp.Save(Path.Combine(args[1],"preview.png"));
+            }
+            settings.Opacity=0;
+            settings.Show(f);
+            Application.DoEvents();
+            if(!id.Visible || !((Button)t.GetField("check",flags).GetValue(f)).Visible)return 5;
+            using(var bmp=new Bitmap(settings.Width,settings.Height)){
+                settings.DrawToBitmap(bmp,new Rectangle(Point.Empty,bmp.Size));
+                bmp.Save(Path.Combine(args[1],"settings.png"));
             }
             Console.WriteLine(id.AccessibleName+" "+id.Enabled+" "+icon.Text+" "+f.Width+"x"+f.Height);
         }

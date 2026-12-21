@@ -15,28 +15,43 @@ using Microsoft.Win32;
 
 [assembly: AssemblyVersion(BuildInfo.Version)]
 
-sealed class ConnectClient : Form {
+sealed partial class ConnectClient : Form {
     const string Key=@"SOFTWARE\ZenTrust\Connect";
     static readonly Color ink=Color.FromArgb(22,42,67), muted=Color.FromArgb(81,101,125),
         blue=Color.FromArgb(0,104,222),green=Color.FromArgb(0,123,92),
         line=Color.FromArgb(219,229,241),canvas=Color.FromArgb(244,248,253);
     readonly NotifyIcon tray=new NotifyIcon();
     readonly ComboBox network=new ComboBox();
-    readonly Label state=new Label(),active=new Label(),ip=new Label(),path=new Label(),peers=new Label(),
+    readonly Label state=new Label(),active=new Label(),activeId=new Label(),networkTitle=new Label(),
+        ip=new Label(),path=new Label(),peers=new Label(),
         note=new Label(),updates=new Label(),lamp=new Label(),checkedAt=new Label();
     readonly CheckBox automatic=new CheckBox();
     readonly ComboBox source=new ComboBox{DropDownStyle=ComboBoxStyle.DropDownList,AccessibleName="Update source"};
     static readonly string[] sources={"auto","controller","internet"};
     bool prompted;
     readonly Button join=new Button(),check=new Button();
+    readonly Button settingsButton=new Button();
+    readonly Card welcome,overview;
+    readonly TextBox firstId=new TextBox();
+    readonly Button firstJoin=new Button();
+    readonly Label firstNote=new Label();
+    sealed class SettingsDialog:Form{
+        public Func<bool> RestoreEdit;
+        protected override bool ProcessCmdKey(ref Message msg,Keys keyData){
+            if(keyData==Keys.Escape && RestoreEdit!=null && RestoreEdit())return true;
+            return base.ProcessCmdKey(ref msg,keyData);
+        }
+    }
+    readonly SettingsDialog settingsWindow=new SettingsDialog();
+    readonly Label footer=new Label();
     readonly System.Windows.Forms.Timer timer=new System.Windows.Forms.Timer{Interval=500};
     Dictionary<string,string> view=new Dictionary<string,string>();
-    string saved="",last="",localNote="";
+    string saved="",shownNetwork="",last="",localNote="";
     DateTime until=DateTime.MinValue;
     bool quit,refreshing;
     static bool replaced,reopen;
     static int modalDepth;
-    bool submitting;
+    bool submitting,canJoin;
     static string Read(string name){
         using(var key=Registry.LocalMachine.OpenSubKey(Key))return key==null?"":key.GetValue(name,"").ToString();
     }
@@ -48,6 +63,8 @@ sealed class ConnectClient : Form {
             if(key==null)return 3;
             if(args.Length==2 && args[0]=="--join" && Valid(args[1].ToLowerInvariant()))
                 key.SetValue("NetworkRequest",args[1].ToLowerInvariant());
+            else if(args.Length==1 && (args[0]=="--disconnect"||args[0]=="--reconnect"))
+                key.SetValue("ConnectionRequest",args[0].Substring(2));
             else if(args.Length==2 && args[0]=="--automatic" && (args[1]=="on"||args[1]=="off")){
                 key.SetValue("Automatic",args[1]=="on"?"1":"0");
                 if(args[1]=="on")key.SetValue("UpdateRequest","automatic");
@@ -75,7 +92,7 @@ sealed class ConnectClient : Form {
     async void Submit(string command){
         try{
             submitting=true;
-            join.Enabled=check.Enabled=automatic.Enabled=false;
+            disconnect.Enabled=reconnect.Enabled=join.Enabled=firstJoin.Enabled=check.Enabled=automatic.Enabled=false;
             int result;
             if(Admin())result=Command(command.Split(' '));
             else result=await System.Threading.Tasks.Task.Run(delegate{
@@ -86,7 +103,7 @@ sealed class ConnectClient : Form {
             });
             if(result!=0)throw new InvalidOperationException();
             if(command.StartsWith("--join")){
-                network.Text="";
+                RestoreNetwork();
                 Inform("Request sent to the Windows service.",2);
             }
         }catch(Exception){Inform("No change made. Check the service and administrator permission.",6);}
@@ -133,23 +150,57 @@ sealed class ConnectClient : Form {
     }
     void ShowStatus(){
         Show();WindowState=FormWindowState.Normal;Activate();RefreshState();
-    }
-    void Details(){
-        var info="Computer     "+Environment.MachineName+"\nNetwork ID     "+Value("network","None")+
-            "\nDevice ID     "+Value("device","Pending")+"\nVirtual address     "+Value("address","Pending")+
-            "\nDiscovery service     "+Value("host","zentryc.com")+"\nAgent connection     "+Value("route","Pending")+
-            "\nLast tunnel session     "+LocalTime(Value("last"))+"\nClient version     "+BuildInfo.Version;
-        MessageBox.Show(this,info,"Connection details",MessageBoxButtons.OK,MessageBoxIcon.Information);
+        if(welcome.Visible && !settingsWindow.Visible)firstId.Focus();
     }
     static string LocalTime(string stamp){
         DateTimeOffset when;
         return DateTimeOffset.TryParse(stamp,out when)?when.LocalDateTime.ToString("g"):"—";
     }
-    void Join(){
-        string id=network.Text.Trim().ToLowerInvariant();
-        if(!Valid(id)){Inform("Enter exactly 16 characters using 0–9 and A–F.",5);network.Focus();return;}
+    void RestoreNetwork(){
+        network.Text=Value("network");
+        network.SelectAll();
+    }
+    void UpdateNetworkAction(){
+        firstJoin.Enabled=canJoin&&!submitting&&firstId.Text.Trim()!="";
+        string current=Value("network"),target=network.Text.Trim();
+        bool same=String.Equals(current,target,StringComparison.OrdinalIgnoreCase);
+        if(current=="")networkTitle.Text="Network ID";
+        else if(!same)networkTitle.Text="Switch to network ID";
+        else networkTitle.Text=statusCode=="Connected"?"Current network ID":"Selected network ID";
+        join.Enabled=canJoin&&!submitting&&!same&&target!="";
+    }
+    void RefreshNetwork(){
+        // Follow service changes only while the picker still shows the last
+        // active ID. An empty field can also be an edit in progress.
+        string current=Value("network"),profiles=Value("profiles");
+        string raw=Value("profile_names","{}");
+        if(namesRaw!=raw){
+            names=new JavaScriptSerializer().Deserialize<Dictionary<string,string>>(raw)??new Dictionary<string,string>();
+            namesRaw=raw;network.Invalidate();
+        }
+        if(!network.DroppedDown && (profiles!=saved || current!=shownNetwork)){
+            string previous=network.Text;
+            bool follow=String.Equals(previous,shownNetwork,StringComparison.OrdinalIgnoreCase);
+            int start=network.SelectionStart,length=network.SelectionLength;
+            if(profiles!=saved){
+                network.Items.Clear();
+                network.Items.AddRange(profiles.Split(new[]{','},StringSplitOptions.RemoveEmptyEntries));
+                saved=profiles;
+            }
+            shownNetwork=current;
+            if(follow)RestoreNetwork();
+            else{
+                network.Text=previous;
+                network.Select(start,length);
+            }
+        }
+        UpdateNetworkAction();
+    }
+    void Join(Control input){
+        string id=input.Text.Trim().ToLowerInvariant();
+        if(!Valid(id)){Inform("Enter exactly 16 characters using 0–9 and A–F.",5);firstNote.Text=note.Text;input.Focus();return;}
         if(Value("network")==id){Inform("This network is already selected.",4);return;}
-        if(Value("network")!="" && MessageBox.Show(this,
+        if(Value("network")!="" && MessageBox.Show(settingsWindow,
             "Switch to "+id+"?\n\nYour current connection will pause after verification. You can return using the saved ID list. New devices may need approval.",
             "Switch network",MessageBoxButtons.YesNo,MessageBoxIcon.Question,MessageBoxDefaultButton.Button2)!=DialogResult.Yes)return;
         Submit("--join "+id);
@@ -223,38 +274,76 @@ sealed class ConnectClient : Form {
             bool connected=status=="Connected",enrolled=Value("network")!="";
             bool busy=status=="Discovering network"||status=="Switching network"||status=="Verifying controller";
             lamp.ForeColor=connected?green:(busy||status=="Syncing")?blue:Color.FromArgb(195,124,15);
-            state.Text=status;
-            active.Text=enrolled?Value("name","Network")+"   ·   "+Value("network"):"Connect using the ID from your network administrator.";
-            ip.Text=connected?Value("address","—"):"—";path.Text=connected?Value("route","Connecting"):"—";
+            statusCode=status;
+            string health=connected?Value("health"):"";
+            bool warning=health!=""&&health!="Healthy";
+            state.Text=warning?health.Split('·')[0].Trim():status;
+            if(warning)lamp.ForeColor=state.Text=="Health warning"?Color.DarkOrange:Color.IndianRed;
+            string name=Value("name");
+            active.Text=enrolled?Value("name","Selected network"):"Open Settings to enter your network ID.";
+            activeId.Text=enrolled?Value("name","Network")+"   ·   "+Value("network"):"Join a network";
+            ip.Text=connected?Value("address","—"):"—";path.Text=connected?Value("route","—"):"—";
             peers.Text=connected?Value("peers","0"):"—";
-            tray.Text="ZenTrust Connect · "+status;
+            string tip="ZenTrust Connect · "+state.Text;
+            if(connected&&enrolled){
+                // NotifyIcon on .NET Framework is limited to 63 characters.
+                string label=name!=""&&name.Length+tip.Length+3<=63?name:Value("network");
+                tip="ZenTrust Connect · "+label+" · "+state.Text;
+            }
+            tray.Text=tip;
             if(last!=status){
                 last=status;
-                if(!Visible&&status=="Awaiting approval")tray.ShowBalloonTip(3500,"ZenTrust Connect","Ask the administrator to approve your device and membership.",ToolTipIcon.Info);
+                if(!Visible&&status=="Awaiting approval")tray.ShowBalloonTip(3500,"ZenTrust Connect","Ask the owner to approve the device and network membership.",ToolTipIcon.Info);
             }
-            if(saved!=Value("profiles")&&!network.DroppedDown){
-                saved=Value("profiles");string original=network.Text;
-                network.Items.Clear();network.Items.AddRange(saved.Split(new[]{','},StringSplitOptions.RemoveEmptyEntries));network.Text=original;
-            }
+            bool paused=status=="Disconnected";
+            bool ready=live&&!busy&&!submitting&&Read("ConnectionRequest")=="";
+            disconnect.Visible=enrolled;
+            disconnect.Enabled=ready&&enrolled&&!paused;
+            reconnect.Text=enrolled?"Reconnect":"Join network";
+            reconnect.Enabled=ready;
             join.Text=enrolled?"Switch network":"Join network";
-            join.Enabled=live&&!busy;
-            string help=enrolled?"Enter a new ID or choose a saved network to switch.":"Find this ID in Networks. Ask the owner to enable discovery.";
+            bool queued=Read("NetworkRequest")!="";
+            canJoin=ready&&!paused&&!queued;
+            RefreshNetwork();
+            // Only an enrolled profile in the service view completes setup.
+            // A queued request or a discovery failure is still on the join screen.
+            overview.Visible=enrolled;
+            if(enrolled && welcome.Visible){
+                until=DateTime.MinValue;
+                if(settingsWindow.Visible)settingsWindow.DialogResult=DialogResult.OK;
+            }
+            welcome.Visible=!enrolled;
+            if(enrolled && firstId.Text!="")firstId.Clear();
+            firstId.ReadOnly=submitting||busy||queued;
+            string help=enrolled?"Choose a saved network or enter a new ID. Esc restores the current ID.":"Find this ID in Networks. Ask the owner to enable discovery.";
             if(status=="Awaiting approval")help="Ask the owner to approve the device and network membership.";
             if(!live)help="Waiting for the ZenTrust Connect service. Check Windows Services.";
+            if(paused)help="Reconnect to resume access or switch networks.";
             note.Text=DateTime.UtcNow<until?localNote:Value("notice",help);
-            automatic.Checked=Read("Automatic")!="0";automatic.Enabled=live;
+            firstNote.Text=!live?help:submitting?"Waiting for administrator permission…":
+                queued?"Sending your request…":busy?Value("notice",status+"…"):
+                DateTime.UtcNow<until?localNote:Value("notice","Your network owner may need to approve this device.");
+            automatic.Checked=Read("Automatic")!="0";automatic.Enabled=live&&!submitting;
             if(!source.DroppedDown)source.SelectedIndex=Math.Max(0,Array.IndexOf(sources,Read("UpdateSource")));
             string dnsStatus=Read("DnsStatus");
             if(dnsStatus.StartsWith("Could not apply"))note.Text=dnsStatus;
+            footer.Text=enrolled && (DateTime.UtcNow<until || !live || status=="Awaiting approval" ||
+                Value("notice")!="" || dnsStatus.StartsWith("Could not apply"))?
+                note.Text:warning?health:"Closing this window keeps the service running.";
+            footer.AutoEllipsis=true;
+            footer.UseMnemonic=false;
+            hints.SetToolTip(footer,health);
+            ShowMetrics(connected,dnsStatus);
             string result=Read("UpdateStatus");
             updates.Text=result==""?"Signed updates require an active profile.":result;
+            RecordEvent(state.Text,updates.Text);
             checkedAt.Text="Last check   "+LocalTime(Read("Checked"));
             check.Text=Read("Offer")==""?"Check now":"Install update";
-            source.Enabled=live&&!busy&&!result.StartsWith("Checking")&&!result.StartsWith("Installing")&&!result.StartsWith("Downloading");
+            source.Enabled=live&&!busy&&!submitting&&!result.StartsWith("Checking")&&!result.StartsWith("Installing")&&!result.StartsWith("Downloading");
             check.Enabled=source.Enabled&&enrolled;
             long due;
             if(Restart(out due)!=""){
-                check.Enabled=live;
+                check.Enabled=live&&!submitting;
                 check.Text=due>0?"Cancel restart":"Plan restart";
                 updates.Text=due>0?"Windows restart scheduled for "+DateTimeOffset.FromUnixTimeSeconds(due).LocalDateTime.ToString("g"):"Restart Windows to finish the update.";
                 if(!prompted&&due==0&&live&&timer.Enabled){
@@ -263,7 +352,7 @@ sealed class ConnectClient : Form {
                     PlanRestart();
                 }
             }
-        }catch(Exception){state.Text="Waiting for service";join.Enabled=check.Enabled=false;}
+        }catch(Exception){state.Text=firstNote.Text="Waiting for service";disconnect.Enabled=reconnect.Enabled=canJoin=firstJoin.Enabled=join.Enabled=check.Enabled=false;}
         finally{refreshing=false;}
     }
     public ConnectClient(){
@@ -271,71 +360,142 @@ sealed class ConnectClient : Form {
         AutoScaleDimensions=new SizeF(96,96);AutoScaleMode=AutoScaleMode.Dpi;
         Text="ZenTrust Connect";StartPosition=FormStartPosition.CenterScreen;
         FormBorderStyle=FormBorderStyle.FixedSingle;MaximizeBox=false;BackColor=canvas;
-        ClientSize=new Size(594,672);Font=Face(14);AutoScroll=true;
+        ClientSize=new Size(594,378);Font=Face(14);AutoScroll=true;
         Icon=Icon.ExtractAssociatedIcon(Application.ExecutablePath);
         var logo=new PictureBox{Image=new Icon(Icon,40,40).ToBitmap(),SizeMode=PictureBoxSizeMode.Zoom,Bounds=new Rectangle(24,17,40,40)};
         Controls.Add(logo);
-        Caption(this,"ZenTrust Connect",74,17,350,40,22,ink,true);
-        Caption(this,"v"+BuildInfo.Version,494,20,78,33,14,muted);
-        var overview=Section(73,174);
-        TextAt(overview,lamp,"●",20,15,28,38,22,green);
-        TextAt(overview,state,"Checking status",49,13,348,40,24,ink,true);
-        TextAt(overview,active,"",22,53,505,27,14,muted);
-        var details=new Button();ActionAt(overview,details,"Details",427,17,100,34,false);
-        details.Click+=delegate{Details();};
-        overview.Controls.Add(new Panel{BackColor=line,Bounds=new Rectangle(22,91,505,1)});
-        Caption(overview,"Virtual IP",22,103,142,23,13,muted);
-        Caption(overview,"Connection",193,103,208,23,13,muted);
-        Caption(overview,"Peers",452,103,76,23,13,muted);
-        TextAt(overview,ip,"—",22,126,169,27,15,ink,true);
-        TextAt(overview,path,"—",193,126,246,27,15,ink,true);
-        TextAt(overview,peers,"—",452,126,76,27,15,ink,true);
-        var access=Section(261,158);
-        Caption(access,"Network ID",20,12,270,34,17,ink,true);
-        Caption(access,"16 hexadecimal characters",316,14,214,30,13,muted);
-        network.Bounds=new Rectangle(23,55,321,34);network.Font=new Font("Consolas",19,FontStyle.Regular,GraphicsUnit.Pixel);
+        Caption(this,"ZenTrust Connect",74,17,285,40,22,ink,true);
+        Caption(this,"v"+BuildInfo.Version,363,19,91,36,14,muted);
+        ActionAt(this,settingsButton,"Settings",459,19,112,36,false);
+        settingsButton.Click+=delegate{OpenSettings();};
+        welcome=Section(70,242);
+        Caption(welcome,"Join your network",22,14,500,36,22,ink,true);
+        Caption(welcome,"Enter the 16-character ID from your network administrator.",22,51,510,28,15,muted);
+        Caption(welcome,"Network ID",22,88,220,25,14,ink,true);
+        firstId.Bounds=new Rectangle(24,122,320,34);
+        firstId.Font=new Font("Consolas",21,FontStyle.Regular,GraphicsUnit.Pixel);
+        firstId.AccessibleName="Network ID";firstId.MaxLength=64;
+        welcome.Controls.Add(firstId);
+        ActionAt(welcome,firstJoin,"Join network",361,119,165,38,true);
+        firstJoin.Click+=delegate{Join(firstId);};
+        firstId.TextChanged+=delegate{UpdateNetworkAction();};
+        firstId.KeyDown+=delegate(object sender,KeyEventArgs e){
+            if(e.KeyCode==Keys.Enter){e.SuppressKeyPress=true;if(firstJoin.Enabled)Join(firstId);}
+        };
+        firstJoin.EnabledChanged+=delegate{firstJoin.BackColor=firstJoin.Enabled?blue:line;};
+        TextAt(welcome,firstNote,"",22,169,504,54,14,muted);
+        overview=Section(70,242);
+        TextAt(overview,lamp,"●",18,10,27,36,21,green);
+        TextAt(overview,state,"Checking status",46,8,258,40,21,ink,true);
+        ActionAt(overview,disconnect,"Disconnect",306,13,108,32,false);
+        ActionAt(overview,reconnect,"Reconnect",420,13,112,32,false);
+        disconnect.Click+=delegate{
+            if(MessageBox.Show(this,"Disconnect this computer until you reconnect? Private routes and split DNS will be removed. Other network connections may still carry traffic.",
+                "Disconnect",MessageBoxButtons.YesNo,MessageBoxIcon.Question,MessageBoxDefaultButton.Button2)==DialogResult.Yes)Submit("--disconnect");
+        };
+        reconnect.Click+=delegate{if(Value("network")=="")OpenSettings();else Submit("--reconnect");};
+        TextAt(overview,active,"",19,53,512,29,17,ink,true);
+        overview.Controls.Add(new Panel{BackColor=line,Bounds=new Rectangle(20,94,510,1)});
+        Caption(overview,"Virtual IP",19,100,150,22,13,muted);
+        TextAt(overview,ip,"—",19,123,136,27,15,ink,true);
+        ActionAt(overview,copyIp,"Copy IP",156,121,88,29,false);
+        copyIp.Click+=delegate{CopyValue(ip.Text);};
+        Caption(overview,"Connection",261,100,189,22,13,muted);
+        TextAt(overview,path,"—",261,123,195,27,15,ink,true);
+        Caption(overview,"Peers",460,100,81,22,13,muted);
+        TextAt(overview,peers,"—",460,123,72,27,15,ink,true);
+        overview.Controls.Add(new Panel{BackColor=line,Bounds=new Rectangle(20,162,510,1)});
+        Caption(overview,"Duration",19,171,119,22,13,muted);
+        Caption(overview,"Best direct RTT",146,171,128,22,13,muted);
+        Caption(overview,"DNS",285,171,120,22,13,muted);
+        Caption(overview,"Routes",414,171,119,22,13,muted);
+        TextAt(overview,duration,"—",19,195,119,28,15,ink,true);
+        TextAt(overview,latency,"—",146,195,128,28,15,ink,true);
+        TextAt(overview,dns,"—",285,195,120,28,15,ink,true);
+        TextAt(overview,routes,"—",414,195,119,28,15,ink,true);
+        settingsWindow.SuspendLayout();
+        settingsWindow.AutoScaleDimensions=new SizeF(96,96);
+        settingsWindow.AutoScaleMode=AutoScaleMode.Dpi;
+        settingsWindow.ClientSize=new Size(594,436);
+        var access=new Card{Bounds=new Rectangle(22,18,550,184)};
+        settingsWindow.Controls.Add(access);
+        TextAt(access,activeId,"",19,10,415,30,15,ink,true);
+        ActionAt(access,copyId,"Copy ID",440,10,91,30,false);
+        copyId.Click+=delegate{CopyValue(Value("network"));};
+        TextAt(access,networkTitle,"Network ID",20,51,270,28,15,ink,true);
+        Caption(access,"16 hexadecimal characters",326,51,210,27,13,muted);
+        network.Bounds=new Rectangle(22,89,321,34);network.Font=new Font("Consolas",19,FontStyle.Regular,GraphicsUnit.Pixel);
         network.AccessibleName="Network ID";network.DropDownStyle=ComboBoxStyle.DropDown;
+        network.DrawMode=DrawMode.OwnerDrawFixed;
+        network.ItemHeight=28;network.DropDownWidth=445;network.DrawItem+=DrawProfile;
         network.MaxLength=64;network.IntegralHeight=false;network.DropDownHeight=160;access.Controls.Add(network);
-        ActionAt(access,join,"Join network",358,51,169,38,true);join.Click+=delegate{Join();};
-        network.KeyDown+=delegate(object sender,KeyEventArgs e){if(e.KeyCode==Keys.Enter){e.SuppressKeyPress=true;if(join.Enabled)Join();}};
-        TextAt(access,note,"",20,94,510,54,14,muted);
-        var settings=Section(433,189);
-        Caption(settings,"Software updates",20,12,300,30,17,ink,true);
-        TextAt(settings,updates,"",20,44,338,41,14,muted);
-        ActionAt(settings,check,"Check now",363,22,164,38,false);
+        ActionAt(access,join,"Join network",358,86,169,38,true);join.Click+=delegate{Join(network);};
+
+        network.TextChanged+=delegate{if(!refreshing)UpdateNetworkAction();};
+        network.KeyDown+=delegate(object sender,KeyEventArgs e){if(e.KeyCode==Keys.Enter){e.SuppressKeyPress=true;if(join.Enabled)Join(network);}};
+        settingsWindow.RestoreEdit=delegate{
+            if(!network.ContainsFocus || network.DroppedDown || network.Text==Value("network"))return false;
+            RestoreNetwork();return true;
+        };
+        TextAt(access,note,"",20,127,510,46,14,muted);
+        settingsWindow.Text="ZenTrust Connect settings";
+        settingsWindow.StartPosition=FormStartPosition.CenterParent;
+        settingsWindow.FormBorderStyle=FormBorderStyle.FixedDialog;
+        settingsWindow.MaximizeBox=settingsWindow.MinimizeBox=settingsWindow.ShowInTaskbar=false;
+        settingsWindow.Icon=Icon;settingsWindow.BackColor=canvas;settingsWindow.Font=Font;
+        var settings=new Card{Bounds=new Rectangle(22,214,550,155)};
+        settingsWindow.Controls.Add(settings);
+        Caption(settings,"Software updates",20,6,300,27,17,ink,true);
+        TextAt(settings,updates,"",20,32,339,43,14,muted);
+        ActionAt(settings,check,"Check now",363,17,164,38,false);
         check.Click+=delegate{
             long due;if(Restart(out due)!=""){PlanRestart();return;}
             if(Read("Offer")=="")Submit("--check");
-            else if(MessageBox.Show(this,"Install the signed update and reconnect?","Update ZenTrust Connect",MessageBoxButtons.YesNo)==DialogResult.Yes)Submit("--apply");
+            else if(MessageBox.Show(settingsWindow,"Install the signed update and reconnect?","Update ZenTrust Connect",MessageBoxButtons.YesNo)==DialogResult.Yes)Submit("--apply");
         };
         automatic.Text="Automatic updates";automatic.Font=Face(14,true);automatic.ForeColor=ink;
-        automatic.Bounds=new Rectangle(24,95,222,32);settings.Controls.Add(automatic);
+        automatic.Bounds=new Rectangle(22,74,222,32);settings.Controls.Add(automatic);
         automatic.CheckedChanged+=delegate{if(!refreshing)Submit("--automatic "+(automatic.Checked?"on":"off"));};
-        TextAt(settings,checkedAt,"",265,94,271,34,13,muted);
-        Caption(settings,"Update source",22,138,165,31,14,ink,true);
+        TextAt(settings,checkedAt,"",252,73,285,33,13,muted);
+        Caption(settings,"Update source",20,110,165,31,14,ink,true);
         source.Items.AddRange(new[]{"Controller and zentryc.com","Controller only","zentryc.com only"});
-        source.Bounds=new Rectangle(202,140,324,34);settings.Controls.Add(source);
+        source.Bounds=new Rectangle(202,111,324,34);settings.Controls.Add(source);
         source.SelectionChangeCommitted+=delegate{Submit("--source "+sources[source.SelectedIndex]);};
-        Caption(this,"Runs at startup. Closing this window keeps the agent connected.",24,626,550,37,13,muted);
+        Caption(settingsWindow,"Installed version   "+BuildInfo.Version,24,381,355,34,14,muted);
+        var done=new Button();ActionAt(settingsWindow,done,"Done",455,380,115,36,true);
+        done.DialogResult=DialogResult.Cancel;settingsWindow.CancelButton=done;
+        settingsWindow.ResumeLayout(true);
+        TextAt(this,footer,"",24,317,368,54,13,muted);
+        var details=new Button();ActionAt(this,details,"Diagnostics and logs",405,327,167,34,false);
+        details.Click+=delegate{Diagnostics();};
         var menu=new ContextMenuStrip();
         menu.Items.Add("Open status",null,delegate{ShowStatus();});
-        menu.Items.Add("Change network",null,delegate{ShowStatus();network.Focus();network.SelectAll();});
-        menu.Items.Add("Connection details",null,delegate{ShowStatus();Details();});
+        menu.Items.Add("Change network",null,delegate{ShowStatus();OpenSettings();});
+        menu.Items.Add("Connection details",null,delegate{ShowStatus();Diagnostics();});
         menu.Items.Add(new ToolStripSeparator());
         menu.Items.Add("Exit tray",null,delegate{quit=true;Application.Exit();});
         tray.Icon=Icon;tray.ContextMenuStrip=menu;tray.Text=Text;tray.Visible=true;
+        join.EnabledChanged+=delegate{join.BackColor=join.Enabled?blue:line;join.Cursor=join.Enabled?Cursors.Hand:Cursors.Default;};
+        hints.SetToolTip(latency,"Lowest measured direct peer round trip. Relay paths have no direct sample.");
+        hints.SetToolTip(routes,"Client routes verified in Windows. This does not test a destination.");
         tray.MouseClick+=delegate(object sender,MouseEventArgs e){if(e.Button==MouseButtons.Left)ShowStatus();};
         FormClosing+=delegate(object sender,FormClosingEventArgs e){
             if(!quit&&e.CloseReason==CloseReason.UserClosing){e.Cancel=true;Hide();}
         };
         Resize+=delegate{if(WindowState==FormWindowState.Minimized)Hide();};
-        Shown+=delegate{network.Focus();};
+        settingsWindow.Shown+=delegate{network.Focus();network.SelectAll();};
         ResumeLayout(true);
         RefreshState();
         timer.Tick+=delegate{RefreshState();};timer.Start();
     }
+    void OpenSettings(){
+        if(settingsWindow.Visible){settingsWindow.Activate();return;}
+        RefreshState();
+        settingsWindow.ActiveControl=network;
+        settingsWindow.ShowDialog(this);
+    }
     protected override void Dispose(bool disposing){
-        if(disposing){timer.Dispose();tray.Visible=false;tray.Dispose();}
+        if(disposing){timer.Dispose();hints.Dispose();settingsWindow.Dispose();tray.Visible=false;tray.Dispose();}
         base.Dispose(disposing);
     }
     [DllImport("kernel32.dll",CharSet=CharSet.Unicode)]

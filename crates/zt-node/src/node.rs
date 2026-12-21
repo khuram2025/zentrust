@@ -110,6 +110,9 @@ pub struct PeerStatus {
     pub path: String,
     /// Seconds since the last completed WireGuard handshake.
     pub handshake_age_secs: Option<u64>,
+    /// Last measured round trip on the selected direct peer path, in microseconds.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub direct_rtt_us: Option<u64>,
     /// Bytes sent to this peer (WireGuard layer).
     pub tx_bytes: usize,
     /// Bytes received from this peer (WireGuard layer).
@@ -1582,6 +1585,10 @@ impl Runtime {
             .map(|p| {
                 let (hs, tx, rx, _, _) = p.tunn.stats();
                 let path = p.path.path(now);
+                let direct_rtt_us = match path {
+                    Path::Direct(_) => p.path.selected_rtt().map(|v| v.as_micros() as u64),
+                    _ => None,
+                };
                 if links.len() < 1024 {
                     let policy = if local_relay_only {
                         zt_wire::control::PathPolicy::RelayOnly
@@ -1604,6 +1611,7 @@ impl Runtime {
                     overlay_ip: p.info.overlay_ip,
                     path: path.to_string(),
                     handshake_age_secs: hs.map(|d| d.as_secs()),
+                    direct_rtt_us,
                     tx_bytes: tx,
                     rx_bytes: rx,
                     post_quantum: p.pq.agreed.is_some(),
