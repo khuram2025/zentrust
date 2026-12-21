@@ -1,6 +1,6 @@
 import { useState } from "react";
 import { api, Me, Passkey, passkeyRegister, when } from "../api";
-import { act, Err, Page, useLoad } from "../ui";
+import { act, confirmAction, Err, Page, useLoad } from "../ui";
 
 export default function Account({ me }: { me: Me }) {
   const { data, error, reload } = useLoad(() => api.get<Passkey[]>("/me/passkeys"));
@@ -35,7 +35,8 @@ export default function Account({ me }: { me: Me }) {
               <td>{when(p.created_at)}</td>
               <td>{when(p.last_used)}</td>
               <td className="row-actions">
-                <button className="danger" onClick={() => confirm(`Remove passkey ${p.name}?`) && run(() => api.del(`/me/passkeys/${p.id}`))}>Remove</button>
+                <button className="danger" onClick={() => confirmAction({ title: `Remove passkey ${p.name}?`, body: "This passkey can no longer be used to sign in to your account.", action: "Remove passkey", danger: true })
+                  .then(async (ok) => ok && run(() => api.del(`/me/passkeys/${p.id}`)))}>Remove</button>
               </td>
             </tr>
           ))}

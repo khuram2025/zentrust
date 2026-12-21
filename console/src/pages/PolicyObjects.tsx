@@ -2,6 +2,7 @@ import { useState } from "react";
 import { api, Device, Group, Rule, User } from "../api";
 import { Icon } from "../icons";
 import { Search, useLoad } from "../ui";
+import "./policy.css";
 
 type Item = { key: string; title: string; kind: string; detail: string; icon: string };
 type Network = { id: string; name: string };
@@ -360,7 +361,10 @@ export function Services({ values, change }: { values: string[]; change: (v: str
   );
 }
 
-export function RoutingTable({ objects, rules, canEdit }: { objects: Objects; rules: Rule[]; canEdit: boolean }) {
+/** Mesh peers and gateway routes with an address lookup; lives in Settings beside the appliance routes. */
+export function RoutingTable({ canEdit }: { canEdit: boolean }) {
+  const objects = useObjects();
+  const rules = useLoad(() => api.get<Rule[]>("/rules")).data ?? [];
   const [q, query] = useState("");
   const [ip, lookup] = useState("");
   const target = ip.trim() + (ip.includes("/") ? "" : "/32");
@@ -381,6 +385,7 @@ export function RoutingTable({ objects, rules, canEdit }: { objects: Objects; ru
     .sort((a, b) => Number(b.cidr.split("/")[1]) - Number(a.cidr.split("/")[1]));
   return (
     <>
+      <h2>Devices and gateway routes</h2>
       <div className="pf-tools">
         <Search value={q} onChange={query} label="Search routes or gateways" />
         <select value={kind} onChange={(e) => filter(e.target.value)} aria-label="Route type">
@@ -405,7 +410,7 @@ export function RoutingTable({ objects, rules, canEdit }: { objects: Objects; ru
           {peers.length} mesh peers · {result.length} gateway routes
         </span>
         <span>
-          Reachability depends on policy. <a href="/firewall">Check effective access ↗</a>
+          Reachability depends on the firewall rules. <a href="/policy?tab=reach">Check effective access</a>
         </span>
       </div>
       {ip.trim() && !validNet(target) && <div className="error">Enter a valid IPv4 address or aligned subnet.</div>}
@@ -432,14 +437,14 @@ export function RoutingTable({ objects, rules, canEdit }: { objects: Objects; ru
                   <small>{d.os}</small>
                 </td>
                 <td>
-                  <span className={"pf-state " + (d.quarantine ? "block" : d.online ? "good" : "")}>
+                  <span className={"badge " + (d.quarantine ? "revoked" : d.online ? "approved" : "")}>
                     {d.quarantine ? "Quarantined" : d.online ? "Online" : "Offline"}
                   </span>
                 </td>
                 <td>
-                  Direct or relay<small>Agent selects the path</small>
+                  Direct or relay<small>Client selects the path</small>
                 </td>
-                <td>{canEdit && <a href={"/access-rules?tab=routing&to=device:" + d.id}>Create policy</a>}</td>
+                <td>{canEdit && <a href={"/policy?to=device:" + d.id}>Create rule</a>}</td>
               </tr>
             ))}
             {result.map(({ d, cidr, state }) => (
@@ -453,7 +458,7 @@ export function RoutingTable({ objects, rules, canEdit }: { objects: Objects; ru
                   <small>{d.ip}</small>
                 </td>
                 <td>
-                  <span className={"pf-state " + (state === "Ready" ? "good" : "")}>{state}</span>
+                  <span className={"badge " + (state === "Ready" ? "approved" : "")}>{state}</span>
                   {state === "Ready" && (
                     <small>
                       {objects.routes.find((r) => r.cidr === cidr && r.state === "Ready")?.d.id === d.id
@@ -470,12 +475,12 @@ export function RoutingTable({ objects, rules, canEdit }: { objects: Objects; ru
                         (r) => r.enabled && r.dst.some((v) => v.startsWith("net:") && coversRoute(v.slice(4), cidr)),
                       ).length
                     }{" "}
-                    enabled policies
+                    enabled rules
                   </small>
                 </td>
                 <td>
                   {canEdit && (
-                    <a href={"/access-rules?tab=routing&route=" + encodeURIComponent(cidr)}>Create policy</a>
+                    <a href={"/policy?route=" + encodeURIComponent(cidr)}>Create rule</a>
                   )}
                 </td>
               </tr>
@@ -500,7 +505,7 @@ export function RoutingTable({ objects, rules, canEdit }: { objects: Objects; ru
         <div>
           <strong>Routing through a gateway</strong>
           <small>
-            Advertise a subnet on a Linux gateway, approve it in <a href="/devices">Devices</a>, then create a policy
+            Advertise a subnet on a Linux gateway, approve it in <a href="/devices">Devices</a>, then create a rule
             for that subnet. For an internet exit, approve 0.0.0.0/0 and select the gateway on the client.
           </small>
         </div>

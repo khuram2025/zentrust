@@ -1,7 +1,7 @@
 .pf { --pf-line: #e1e6ed; --pf-fg: #283647; --pf-sub: #627184; color:var(--pf-fg); font-size:13px; line-height:1.48; container-type:inline-size }
 .pf button,.pf input,.pf select { font-size:13px }
 .pf button:focus-visible,.pf summary:focus-visible { outline:2px solid var(--blue);outline-offset:2px }
-.pf-form {display:grid;grid-template-columns:minmax(0,1fr) clamp(310px,30%,390px);gap:20px;align-items:start;max-width:1410px}
+.pf-form {display:grid;grid-template-columns:minmax(0,1fr) clamp(310px,30%,390px);gap:20px;align-items:start;max-width:calc(var(--form-max) + 420px)}
 .pf-left,.pf-side {display:grid;gap:14px;min-width:0}
 .pf-section {min-width:0;background:#fff;border:1px solid var(--pf-line);border-radius:9px;box-shadow:0 2px 4px #162c4805}
 .pf-section>header {display:flex;align-items:center;gap:9px;min-height:47px;background:#f8fafc;border-bottom:1px solid var(--line);border-radius:9px 9px 0 0;padding:10px 18px;flex-wrap:wrap}
@@ -91,7 +91,7 @@
 .pf-info {margin:10px 0}
 .pf-table {overflow:auto;border:1px solid var(--pf-line);border-radius:8px}
 .pf-table th {position:static;background:#f8fafc;color:#4b5c70;font-size:12px}
-.pf-table td,.pf-table th {padding:11px 13px}
+.pf-table td,.pf-table th {padding:var(--cell-y) var(--cell-x)}
 .pf-table td {max-width:260px;min-width:95px;overflow-wrap:anywhere}
 .pf-table td:first-child {min-width:158px}
 .pf-table .pf-chips {gap:4px}

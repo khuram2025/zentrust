@@ -8,7 +8,7 @@
   box-shadow:0 2px 6px #12305709; padding:15px; overflow-wrap:anywhere; white-space:normal;
 }
 .ops-origin { display:grid; gap:4px; justify-items:center; text-align:center; padding:22px 12px; }
-.ops-origin svg,.ops-path svg,.ops-ai svg {color:var(--blue); flex-shrink:0}
+.ops-origin svg,.ops-path svg {color:var(--blue); flex-shrink:0}
 .ops-origin span,.ops-origin small,.ops-path small,.ops-impact>div {color:#627187; font-size:12px}
 .ops-path {display:grid;grid-template-columns:minmax(126px,1fr) minmax(130px,40%);align-items:center;--path:#768394;position:relative}
 .ops-path:before {content:"";position:absolute;left:0;top:0;bottom:0;border-left:1px solid #ccdae7}
@@ -24,15 +24,10 @@
 .ops-path button.ghost[aria-pressed=true] {border-color:var(--blue);background:#f2f8ff;color:#0564ce}
 .ops-path small {display:block;margin-top:3px}
 .ops-note {background:#f5f8fb;color:#475b73;border-radius:8px;line-height:1.6;padding:12px 15px}
-.ops-controls,.ops-prompts,.ops-question {display:flex;gap:10px;flex-wrap:wrap;align-items:center;border:none;padding:0;min-width:0;margin:0}
-.ops-controls {flex-direction:row;gap:24px}
-.ops-controls label,.ops-picker label {display:flex;flex-direction:column;align-items:flex-start;gap:8px;flex-wrap:wrap;max-width:100%}
-.ops-controls select,.ops-picker select,.sec-line select {max-width:100%}
-.ops-ai .sec-box,.ops-preview,.ops-preview>section {display:grid;gap:16px;min-width:0}
-.ops-prompts button.ghost {color:#1666c5;border-radius:18px;height:auto;padding:7px 14px;white-space:normal}
-.ops-question input {flex:1;min-width:140px}
-.ops-answer {line-height:1.65;overflow-wrap:anywhere}
-.ops-answer h3,.ops-answer ul,.ops-preview h3 {margin:0}
+.ops-picker label {display:flex;flex-direction:column;align-items:flex-start;gap:8px;flex-wrap:wrap;max-width:100%}
+.ops-picker select,.sec-line select {max-width:100%}
+.ops-preview,.ops-preview>section {display:grid;gap:16px;min-width:0}
+.ops-preview h3 {margin:0}
 .ops-picker,.ops-preview {margin:14px 0}
 .ops-picker select {min-width:min(280px,100%)}
 .sec-box h2+.ops-note,.sec-box .sec-line+.ops-note {margin-top:12px}

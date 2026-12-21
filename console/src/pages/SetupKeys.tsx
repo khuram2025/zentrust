@@ -1,6 +1,6 @@
 import { useState } from "react";
 import { api, SetupKey, when } from "../api";
-import { act, Badge, Err, Page, Secret, splitList, useLoad } from "../ui";
+import { act, Badge, Err, Page, Secret, splitList, useLoad, Empty, Table } from "../ui";
 
 export default function SetupKeys({ canEdit }: { canEdit: boolean }) {
   const { data, error, reload } = useLoad(() => api.get<SetupKey[]>("/setup-keys"));
@@ -12,7 +12,7 @@ export default function SetupKeys({ canEdit }: { canEdit: boolean }) {
 
   return (
     <Page title="Setup keys">
-      <p className="muted">Servers and other unattended devices enrol with a setup key. They carry the key's tags, which rules use to grant access.</p>
+      <p className="muted">Servers and other unattended devices enroll with a setup key. They carry the key's tags, which rules use to grant access.</p>
       <Err msg={error ?? err} />
       {made && <Secret label="The new setup key." value={made} onDone={() => setMade(null)} />}
       {canEdit && (
@@ -39,7 +39,7 @@ export default function SetupKeys({ canEdit }: { canEdit: boolean }) {
           <button disabled={!nk.name}>Create key</button>
         </form>
       )}
-      <table>
+      {!!data?.length && <Table>
         <thead><tr><th>Name</th><th>Tags</th><th>Uses</th><th>Expires</th><th /></tr></thead>
         <tbody>
           {(data ?? []).map((k) => {
@@ -57,7 +57,8 @@ export default function SetupKeys({ canEdit }: { canEdit: boolean }) {
             );
           })}
         </tbody>
-      </table>
+      </Table>}
+      {data && !data.length && <Empty title="No setup keys yet">A setup key enrolls a server or another unattended device without a person signing in. Its tags decide what the device may reach. Create one above.</Empty>}
     </Page>
   );
 }

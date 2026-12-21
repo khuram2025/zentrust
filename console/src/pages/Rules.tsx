@@ -1,7 +1,7 @@
-import { DraftPreview } from "./Simulator";
+import { DraftPreview } from "./DraftPreview";
 import { useState } from "react";
 import { api, Day, DAYS, minutesText, PostureCheck, Rule, RuleBody, Window, when } from "../api";
-import { Search, Badge, Err, isPending, Page, PendingNote, splitList, useLoad } from "../ui";
+import { Search, Badge, confirmAction, Empty, Err, isPending, Page, PendingNote, splitList, Toolbar, useLoad } from "../ui";
 
 import { Icon } from "../icons";
 import { useParams } from "./security";
@@ -10,7 +10,6 @@ import {
   ObjectField,
   Objects,
   Services,
-  RoutingTable,
   coversRoute,
   exitNet,
   serviceName,
@@ -158,7 +157,8 @@ function policyPath(dst: string[]) {
   return nets.includes(exitNet) ? "Internet exit" : "Subnet";
 }
 
-export default function Rules({ canEdit }: { canEdit: boolean }) {
+/** Firewall rules; `network` shows only the rules that name that network, and new rules start from it. */
+export default function Rules({ canEdit, network }: { canEdit: boolean; network?: string }) {
   const rules = useLoad(() => api.get<Rule[]>("/rules"));
   const objects = useObjects();
   const checks = useLoad(() => api.get<PostureCheck[]>("/posture-checks"));
@@ -170,7 +170,8 @@ export default function Rules({ canEdit }: { canEdit: boolean }) {
   const [q, query] = useState("");
   const [status, filter] = useState("");
   const [path, via] = useState("");
-  const [scope, limit] = useState("");
+  const [chosen, limit] = useState("");
+  const scope = network || chosen;
   const editing = canEdit ? params.get("edit") : null;
   const copying = canEdit ? params.get("copy") : null;
   const selected = rules.data?.find((r) => r.id === (editing || copying));
@@ -182,7 +183,6 @@ export default function Rules({ canEdit }: { canEdit: boolean }) {
     : canEdit && !editing && !copying
       ? fromLink(params)
       : null;
-  const routing = params.get("tab") === "routing";
   const reset = { edit: "", copy: "", new: "", from: "", to: "", device: "", check: "", network: "", route: "" };
   function navigate(fields: Record<string, string>, replace = false) {
     setErr(null);
@@ -223,16 +223,16 @@ export default function Rules({ canEdit }: { canEdit: boolean }) {
   const back = () => navigate({}, true);
   return (
     <Page
-      title={initial ? (editing ? "Edit policy" : "New policy") : "Access rules"}
+      title={initial ? (editing ? "Edit rule" : "New rule") : "Firewall rules"}
       actions={
         initial ? (
           <button type="button" className="ghost" disabled={saving} onClick={back}>
-            {routing ? "Routing table" : "All policies"}
+            All rules
           </button>
         ) : (
           canEdit && (
             <button disabled={saving} onClick={() => navigate(scope ? { network: scope } : { new: "1" })}>
-              + Create policy
+              + Create rule
             </button>
           )
         )
@@ -259,52 +259,40 @@ export default function Rules({ canEdit }: { canEdit: boolean }) {
             submit={(body) =>
               run(
                 () => (editing ? api.put("/rules/" + editing, body) : api.post("/rules", body)),
-                editing ? "Policy updated." : "Policy created.",
+                editing ? "Rule updated." : "Rule created.",
               )
             }
           />
         ) : editing || copying ? (
           <div className="pf-empty">
-            {rules.data ? "Policy unavailable." : "Loading policy…"}{" "}
+            {rules.data ? "Rule unavailable." : "Loading rule…"}{" "}
             <button className="link" onClick={back}>
-              All policies
+              All rules
             </button>
           </div>
         ) : (
           <>
             <Err msg={err} />
-            <nav className="net-tabs" aria-label="Policy views">
-              <button
-                className="ghost"
-                aria-current={!routing ? "page" : undefined}
-                onClick={() => navigate({ tab: "" })}
+            {rules.data && !rules.data.length ? (
+              <Empty
+                title={network ? "No rules for this network yet" : "No firewall rules yet"}
+                action={canEdit && <button onClick={() => navigate(scope ? { network: scope } : { new: "1" })}>Create rule</button>}
               >
-                Firewall policies
-              </button>
-              <button
-                className="ghost"
-                aria-current={routing ? "page" : undefined}
-                onClick={() => navigate({ tab: "routing" })}
-              >
-                Routing table
-              </button>
-              <a href="/firewall">Firewall matrix ↗</a>
-              <a href="/simulator">Policy simulator ↗</a>
-            </nav>
-            {routing ? (
-              <RoutingTable objects={objects} rules={rules.data ?? []} canEdit={canEdit} />
+                Everything is denied until a rule allows it. A rule says which devices, users or networks may reach which others, on
+                which services, and under which conditions.
+              </Empty>
             ) : (
               <>
-                <div className="pf-tools">
-                  <Search value={q} onChange={query} label="Search policies, devices or services" />
-                  <select aria-label="Filter network" value={scope} onChange={(e) => limit(e.target.value)}>
+                <Toolbar>
+                  <Search value={q} onChange={query} label="Search rules, devices or services" />
+                  {!network && <select aria-label="Filter network" value={scope} onChange={(e) => limit(e.target.value)}>
                     <option value="">All networks</option>
                     {objects.networks.map((n) => (
                       <option key={n.id} value={n.id}>
                         {n.name}
                       </option>
                     ))}
-                  </select>
+                  </select>}
                   <select aria-label="Filter path" value={path} onChange={(e) => via(e.target.value)}>
                     <option value="">All paths</option>
                     {["Mesh", "Subnet", "Internet exit", "Mixed"].map((p) => (
@@ -335,18 +323,18 @@ export default function Rules({ canEdit }: { canEdit: boolean }) {
                   >
                     Refresh
                   </button>
-                </div>
+                </Toolbar>
                 <div className="pf-info">
                   <span>
-                    {visible.length} of {rules.data?.length ?? 0} policies
+                    {visible.length} of {rules.data?.length ?? 0} rules
                   </span>
-                  <span>Default deny · Isolation takes precedence over allow</span>
+                  <span>Default deny · Isolation takes precedence over allow · Listed in saved order, which does not affect access</span>
                 </div>
                 <div className="pf-table pf-policies">
                   <table>
                     <thead>
                       <tr>
-                        <th>Policy</th>
+                        <th>Rule</th>
                         <th>Source</th>
                         <th>Destination</th>
                         <th>Service</th>
@@ -361,7 +349,7 @@ export default function Rules({ canEdit }: { canEdit: boolean }) {
                           <td>
                             <strong>{r.name}</strong>
                             <small>
-                              {policyPath(r.dst)} · Order {r.position}
+                              {policyPath(r.dst)}
                             </small>
                             <Badge kind={STATUS[r.status][0]}>{STATUS[r.status][1]}</Badge>
                           </td>
@@ -387,14 +375,14 @@ export default function Rules({ canEdit }: { canEdit: boolean }) {
                             {r.valid_from && <small>From {when(r.valid_from)}</small>}
                             {r.valid_until && <small>Until {when(r.valid_until)}</small>}
                             {!!r.require_posture.length && <small>Requires {r.require_posture.join(", ")}</small>}
-                            {r.remediation && <small>Remediation</small>}
+                            {r.remediation && <small>Open while quarantined</small>}
                             {r.requestable && <small>Request up to {r.max_request_minutes} min</small>}
                             {r.mfa_max_age_minutes != null && (
                               <small>MFA within {minutesText(r.mfa_max_age_minutes)}</small>
                             )}
                           </td>
                           <td>
-                            <span className={"pf-state " + (r.action === "allow" ? "good" : "block")}>
+                            <span className={"badge " + (r.action === "allow" ? "approved" : "revoked")}>
                               {r.action === "allow" ? "Allow" : "Isolate"}
                             </span>
                           </td>
@@ -411,8 +399,12 @@ export default function Rules({ canEdit }: { canEdit: boolean }) {
                                   className="link"
                                   disabled={saving}
                                   onClick={() =>
-                                    confirm("Delete policy “" + r.name + "”?") &&
-                                    run(() => api.del("/rules/" + r.id), "Policy deleted.")
+                                    confirmAction({
+                                      title: "Delete rule “" + r.name + "”?",
+                                      body: "The rule is removed and stops applying to the devices it covers.",
+                                      action: "Delete rule",
+                                      danger: true,
+                                    }).then(async (ok) => ok && run(() => api.del("/rules/" + r.id), "Rule deleted."))
                                   }
                                 >
                                   Delete
@@ -426,7 +418,7 @@ export default function Rules({ canEdit }: { canEdit: boolean }) {
                   </table>
                 </div>
                 {!visible.length && (
-                  <div className="pf-empty">{rules.data ? "No matching policies." : "Loading policies…"}</div>
+                  <div className="pf-empty">{rules.data ? "No matching rules." : "Loading rules…"}</div>
                 )}
               </>
             )}
@@ -474,7 +466,7 @@ function RuleForm(props: {
     setWindow(i, { days: w.days.includes(day) ? w.days.filter((x) => x !== day) : [...w.days, day] });
   };
   const problem = !body.name
-    ? "Enter a policy name."
+    ? "Enter a rule name."
     : !body.src.length
       ? "Select a source."
       : !body.dst.length
@@ -536,7 +528,7 @@ function RuleForm(props: {
         <section className="pf-section">
           <header>
             <Icon name="rules" size={18} />
-            <h2>Policy details</h2>
+            <h2>Rule details</h2>
             <label className="check pf-enable">
               <input type="checkbox" checked={d.enabled} onChange={(e) => set({ enabled: e.target.checked })} />
               {d.enabled ? "Enabled" : "Disabled"}
@@ -555,7 +547,7 @@ function RuleForm(props: {
           <div className="pf-row">
             <span>Action</span>
             <div>
-              <div className="pf-seg" role="group" aria-label="Policy action">
+              <div className="pf-seg" role="group" aria-label="Rule action">
                 <button type="button" aria-pressed={!isolate} onClick={() => set({ action: "allow" })}>
                   <i className="pf-dot" />
                   Allow
@@ -572,7 +564,7 @@ function RuleForm(props: {
                 </button>
               </div>
               {path !== "Mesh" && <small>Isolation is available between mesh objects.</small>}
-              {isolate && <small>Blocks all services in both directions, including existing allow policies.</small>}
+              {isolate && <small>Blocks all services in both directions, including existing allow rules.</small>}
             </div>
           </div>
         </section>
@@ -660,7 +652,7 @@ function RuleForm(props: {
                     <a href={"/devices?device=" + r.d.id + "&tab=settings"} target="_blank" rel="noreferrer">
                       {r.d.name}
                     </a>{" "}
-                    {r.cidr} <span className={"pf-state " + (r.state === "Ready" ? "good" : "")}>{r.state}</span>
+                    {r.cidr} <span className={"badge " + (r.state === "Ready" ? "approved" : "")}>{r.state}</span>
                   </div>
                 ))}
                 {!matched.length && (
@@ -668,7 +660,7 @@ function RuleForm(props: {
                 )}
                 {!!missing.length && (
                   <div className="pf-note">
-                    No ready gateway for {missing.join(", ")}. The policy can be saved in advance. Traffic requires an
+                    No ready gateway for {missing.join(", ")}. The rule can be saved in advance. Traffic requires an
                     approved route and a reachable gateway.
                   </div>
                 )}
@@ -851,31 +843,15 @@ function RuleForm(props: {
               </div>
             </details>
           )}
-          <details>
-            <summary>
-              Advanced <span>Order {d.position}</span>
-            </summary>
-            <div className="pf-extra">
-              <label>
-                Display order
-                <input
-                  type="number"
-                  min={-2147483648}
-                  max={2147483647}
-                  value={d.position}
-                  onChange={(e) => set({ position: Number(e.target.value) })}
-                />
-              </label>
-              <small>Order controls the list. Isolation takes precedence over every allow policy.</small>
-            </div>
-          </details>
+          {/* The stored position only sorts the list and is saved unchanged; it never decides access. */}
+          <small>Isolation takes precedence over every allow rule.</small>
         </section>
       </div>
-      <aside className="pf-side" aria-label="Policy summary">
+      <aside className="pf-side" aria-label="Rule summary">
         <section className="pf-section">
           <header>
-            <h2>Policy summary</h2>
-            <span className={"pf-state " + (!d.enabled ? "" : isolate ? "block" : "good")}>
+            <h2>Rule summary</h2>
+            <span className={"badge " + (!d.enabled ? "" : isolate ? "revoked" : "approved")}>
               {!d.enabled ? "Disabled" : isolate ? "Isolate" : "Allow"}
             </span>
           </header>
@@ -936,7 +912,7 @@ function RuleForm(props: {
               (!isolate && body.ports.includes("any")) ||
               (d.remediation && !isolate)) && (
               <div className="pf-note">
-                Review this broad policy before saving.{" "}
+                Review this broad rule before saving.{" "}
                 {d.remediation && !isolate ? "It also applies to quarantined devices." : ""}
               </div>
             )}
@@ -953,7 +929,7 @@ function RuleForm(props: {
                 Cancel
               </button>
               <button disabled={!!problem || props.busy}>
-                {props.busy ? "Saving…" : props.ruleId ? "Save changes" : "Create policy"}
+                {props.busy ? "Saving…" : props.ruleId ? "Save changes" : "Create rule"}
               </button>
             </div>
           </div>

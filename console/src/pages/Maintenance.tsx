@@ -76,7 +76,7 @@ function Updates({ refresh }: { refresh: () => void }) {
       {fresh && <>
         <a href="/api/v1/appliance/backup" download>Download backup</a>
         <label>Verify saved copy <input type="file" disabled={busy || queued} onChange={e => verify(e.target.files?.[0])} /></label>
-        {verified === job.backup && <span className="zt-pass">Copy verified</span>}
+        {verified === job.backup && <span className="badge approved">Copy verified</span>}
       </>}
     </div>
     <p>Before installing, save the backup off the appliance and select it for local verification within one hour. Keep the recovery passphrase separately.</p>
@@ -100,7 +100,7 @@ function Updates({ refresh }: { refresh: () => void }) {
               </div> : <button disabled={!allowed} onClick={() => setConfirm(o.sha256)}>
                 {job?.ha && k === "core" ? "Stage HA update" : k === "core" ? "Install core" : "Install OS package"}
               </button>}
-            </> : <span className="zt-pass">Current or newer</span>}
+            </> : <span className="badge approved">Current or newer</span>}
           </>}
         </article>;
       })}

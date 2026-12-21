@@ -1,11 +1,11 @@
 import { Fragment, useState } from "react";
 import { api, ChangeRequest, Me, when } from "../api";
-import { act, Badge, Err, Page, useLoad } from "../ui";
+import { act, Badge, Err, Page, useLoad, Empty, Table } from "../ui";
 
 const OPS: Record<string, string> = {
-  rule_create: "New access rule",
-  rule_update: "Change access rule",
-  rule_delete: "Delete access rule",
+  rule_create: "New firewall rule",
+  rule_update: "Change firewall rule",
+  rule_delete: "Delete firewall rule",
   check_create: "New health check",
   check_update: "Change health check",
   check_delete: "Delete health check",
@@ -48,12 +48,12 @@ export default function Changes({ me, canDecide }: { me: Me; canDecide: boolean 
   return (
     <Page title="Pending changes">
       <p className="muted">
-        With two-person approval on (Settings), changes to access rules and health checks wait here until a second owner or policy admin
+        With two-person approval on (System, General), changes to firewall rules and health checks wait here until a second owner or policy admin
         approves them. Nobody approves their own change. A change to something that has changed since it was asked for cannot be
         approved, so what you approve is what you see.
       </p>
       <Err msg={error ?? err} />
-      <table>
+      {!!rows.length && <Table>
         <thead><tr><th>Change</th><th>Asked by</th><th>State</th><th /></tr></thead>
         <tbody>
           {rows.map((c) => (
@@ -105,14 +105,14 @@ export default function Changes({ me, canDecide }: { me: Me; canDecide: boolean 
             </Fragment>
           ))}
         </tbody>
-      </table>
+      </Table>}
       {canDecide && rows.some((c) => c.state === "pending") && (
         <label>
           Note with your decision (optional)
           <input value={note} maxLength={500} onChange={(e) => setNote(e.target.value)} />
         </label>
       )}
-      {data && rows.length === 0 && <p className="muted">No changes have waited for approval.</p>}
+      {data && rows.length === 0 && <Empty title="Nothing waits for approval">With two-person approval on, each change to a firewall rule or health check waits here for a second administrator.</Empty>}
     </Page>
   );
 }

@@ -1,5 +1,6 @@
 import { useEffect, useState } from "react";
 import { api, when } from "../api";
+import { navigate, useLocation } from "../nav";
 import "./security.css";
 import "./operations.css";
 
@@ -45,8 +46,8 @@ export function status(n:Node){
  return n.health.length?"Compliant":"No checks";
 }
 export function State({value}:{value:string}){
- const tone=["Quarantined","Failing","Failed","Blocked"].includes(value)?"red": ["Passed","Compliant","Online","Allowed"].includes(value)?"green":"gray";
- return <span className={"sec-state "+tone}>{value}</span>;
+ const tone=["Quarantined","Failing","Failed","Blocked"].includes(value)?"revoked": ["Passed","Compliant","Online","Allowed"].includes(value)?"approved":"";
+ return <span className={"badge "+tone}>{value}</span>;
 }
 export function Refresh({time,reload}:{time?:number;reload:()=>void}){
  return <div className="row"><span className="small muted sec-time">{time && "Updated "+new Date(time*1000).toLocaleTimeString()}</span>
@@ -59,22 +60,15 @@ export function DeviceName({node}:{node:Node}){
 export function Issues({node}:{node:Node}){
  const failed=node.health.filter(r=>!r.ok);
  return <div>{node.quarantine || failed.map(r=>r.name).join(", ") || (node.health.length?"All checks passed":"No applicable checks")}
- <div className="muted small">{node.reported?"Agent report "+when(node.reported):node.os}</div></div>;
+ <div className="muted small">{node.reported?"Client report "+when(node.reported):node.os}</div></div>;
 }
 
 export function useParams(){
- const [params,set]=useState(()=>new URLSearchParams(location.search));
- useEffect(()=>{
-   const back=()=>set(new URLSearchParams(location.search));
-   window.addEventListener("popstate",back);
-   return ()=>window.removeEventListener("popstate",back);
- },[]);
+ const {pathname,params}=useLocation();
  function change(fields:Record<string,string>,replace=false){
    const next=new URLSearchParams(params);
    Object.entries(fields).forEach(([k,v])=>v?next.set(k,v):next.delete(k));
-   const url=location.pathname+(next.size?"?"+next:"");
-   if(replace)history.replaceState(null,"",url);else history.pushState(null,"",url);
-   set(next);
+   navigate(pathname+(next.size?"?"+next:""),replace);
  }
  return {params,change};
 }

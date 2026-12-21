@@ -1,16 +1,20 @@
 import NetworkDns from "./NetworkDns";
-import { Fabric, NetworkSettings, Routing, NetworkTabs } from "./NetworkSettings";
+import { Fabric, NetworkSettings, Routing } from "./NetworkSettings";
+import Rules from "./Rules";
+import Posture from "./Posture";
+import Audit from "./Audit";
 import {useParams} from "./security";
-import { useEffect, useState } from "react";
-import { api, Device, Rule, when } from "../api";
-import { act, Badge, Err, Page, useLoad } from "../ui";
+import { navigate, useLocation } from "../nav";
+import { ReactNode, useEffect, useState } from "react";
+import { api, Device, PostureCheck, Rule, when } from "../api";
+import { act, Badge, confirmAction, Empty, Err, InFrame, Page, Table, Tabs, useLoad } from "../ui";
 
 type Network = { id: string; name: string; description: string; pool: string; created_at: number };
 type Member = { device_id: string; requested_at: number; approved: boolean };
 type Permissions = { canKeys:boolean; canEdit: boolean; canRule: boolean };
 
 export default function Networks(props: Permissions) {
-  const id = new URLSearchParams(location.search).get("id");
+  const id = useLocation().params.get("id");
   return id && /^[a-f0-9]{16}$/.test(id) ? <Detail id={id} {...props} /> : <List {...props} />;
 }
 
@@ -42,7 +46,7 @@ function Editor({ network, cancel, saved, canPool }: {
         saved();
       } else {
         const created = await api.post<Network>("/networks", input);
-        location.assign("/networks?id=" + created.id);
+        navigate("/networks?id=" + created.id);
       }
     } catch (e) { setError((e as Error).message); }
     finally { setBusy(false); }
@@ -58,7 +62,7 @@ function Editor({ network, cancel, saved, canPool }: {
         {suggested && <button type="button" className="ghost" onClick={()=>setPool(suggested)}>Use suggested {suggested}</button>}
       </div>
     </div>}
-    {!network && !canPool && <p className="muted">An administrator with policy permission can assign a dedicated subnet in IP management.</p>}
+    {!network && !canPool && <p className="muted">An administrator who may edit firewall rules can assign a dedicated subnet in IP management.</p>}
     <Err msg={error} />
     <div className="row">
       <button disabled={!name.trim() || (withPool && !pool.trim()) || busy}>{network ? "Save changes" : "Create network"}</button>
@@ -70,121 +74,145 @@ function Editor({ network, cancel, saved, canPool }: {
 function List({canEdit,canRule}: Permissions) {
   const {data, error} = useLoad(() => api.get<Network[]>("/networks"));
   const [create, setCreate] = useState(false);
-  return <Page title="Networks" actions={canEdit && !create && <button onClick={() => setCreate(true)}>New network</button>}>
-    <p className="muted">Group devices on the encrypted mesh. Approve join requests and choose which connections each network can make.</p>
+  return <Page title="Networks" description="Group devices on the encrypted mesh. Approve join requests and choose which connections each network can make." actions={canEdit && !create && <button onClick={() => setCreate(true)}>New network</button>}>
     {create && <Editor canPool={canRule} cancel={() => setCreate(false)} saved={() => setCreate(false)} />}
     <Err msg={error} />
-    {data && (data.length ? <table>
+    {data && (data.length ? <Table>
       <thead><tr><th>Network</th><th>Network ID</th><th>Device subnet</th><th>Description</th><th>Created</th></tr></thead>
       <tbody>{data.map(n => <tr key={n.id}>
         <td><a href={"/networks?id=" + n.id}>{n.name}</a></td>
         <td><code>{n.id}</code></td><td><code>{n.pool || "Shared"}</code></td><td>{n.description}</td><td>{when(n.created_at)}</td>
       </tr>)}</tbody>
-    </table> : <div className="card">No networks yet. Creating one leaves existing device access unchanged.</div>)}
+    </Table> : !create && <Empty title="No networks yet" action={canEdit && <button onClick={() => setCreate(true)}>New network</button>}>A network groups devices, gives them addresses and is what firewall rules, health checks and routes are set for. Creating one leaves existing device access unchanged.</Empty>)}
   </Page>;
 }
 
-function Detail({id, canEdit, canRule,canKeys}: Permissions & {id: string}) {
+// the network page's tabs, in order; the tab is in the address
+const TABS: [string, string][] = [
+  ["overview", "Overview"], ["members", "Members"], ["addressing", "Addressing and DNS"], ["routing", "Routing"],
+  ["firewall", "Firewall"], ["health", "Health"], ["enrollment", "Enrollment"], ["activity", "Activity"],
+];
+// tab names from before, so older links land on the same content
+const OLD_TABS: Record<string, string> = { ip: "addressing", dns: "addressing", access: "firewall" };
+
+function Detail({id, canEdit, canRule, canKeys}: Permissions & {id: string}) {
   const path = "/networks/" + id;
   const selector = "network:" + id;
-  const {params,change}=useParams();
-  const tab=params.get("tab")||"overview";
-  const fabric=useLoad(()=>api.get<Fabric>(path+"/fabric"),[id]);
-  const {data, error, reload} = useLoad(() => api.get<{network: Network; dns:Record<string,string>; members: Member[]}>(path), [id]);
+  const {params, change} = useParams();
+  const asked = params.get("tab") || "overview";
+  const tab = TABS.some(([t]) => t === asked) ? asked : OLD_TABS[asked] ?? "overview";
+  useEffect(() => { if (tab !== asked && OLD_TABS[asked]) change({tab}, true); }, [tab, asked]);
+  const fabric = useLoad(() => api.get<Fabric>(path + "/fabric"), [id]);
+  const {data, error, reload} = useLoad(() => api.get<{network: Network; dns: Record<string, string>; members: Member[]}>(path), [id]);
   const devices = useLoad(() => api.get<Device[]>("/devices"));
   const rules = useLoad(() => api.get<Rule[]>("/rules"));
+  const checks = useLoad(() => api.get<PostureCheck[]>("/posture-checks"));
   const [editing, edit] = useState(false);
   const [err, setErr] = useState<string | null>(null);
   const [copied, setCopied] = useState(false);
   const [choice, choose] = useState("");
-  const run = act(setErr, () => {choose(""); reload(); devices.reload();fabric.reload();});
+  const run = act(setErr, () => {choose(""); reload(); devices.reload(); fabric.reload();});
   const approve = (device: string) => run(() => api.put(path + "/members/" + device, {}));
   const available = devices.data?.filter(d => d.state === "approved" && !data?.members.some(m => m.device_id === d.id));
   const approved = data?.members.filter(m => m.approved) ?? [];
+  const waiting = data?.members.filter(m => !m.approved) ?? [];
   const online = new Set(devices.data?.filter(d => d.online).map(d => d.id));
-  const describe = (value:string) => {
-    if(value===selector)return data?.network.name??value;
-    if(value.startsWith("device:"))return devices.data?.find(d=>d.id===value.slice(7))?.name??value;
-    return value==="*"?"All devices":value.replace(/^net:/,"");
-  };
+  const memberDevices = approved.map(m => devices.data?.find(d => d.id === m.device_id)).filter((d): d is Device => !!d);
+  const quarantined = memberDevices.filter(d => d.quarantine);
+  const failing = memberDevices.filter(d => !d.quarantine && d.posture?.some(p => !p.ok));
   const related = rules.data?.filter(r => r.src.includes(selector) || r.dst.includes(selector));
-  return <Page title={data?.network.name ?? "Network"} actions={<>
+  const ownChecks = checks.data?.filter(c => c.network_id === id || (!c.network_id && !c.device_id));
+  // a tab's content is part of this page: create and edit stay here and come back to the tab
+  const embedded = (label: string, body: ReactNode) => <InFrame frame={{embedded: true, tab: label}}>{body}</InFrame>;
+  const label = TABS.find(([t]) => t === tab)![1];
+  return <Page title={data?.network.name ?? "Network"} description={data && <>Network <code>{id}</code>{data.network.description ? " · " + data.network.description : ""}</>} actions={<>
     <a href="/networks">All networks</a>
-    <button className="ghost" onClick={() => {reload(); devices.reload(); rules.reload();fabric.reload();}}>Refresh</button>
+    <button className="ghost" onClick={() => {reload(); devices.reload(); rules.reload(); fabric.reload(); checks.reload();}}>Refresh</button>
     {canEdit && data && <button onClick={() => edit(true)}>Edit network</button>}
   </>}>
     <Err msg={error ?? devices.error ?? rules.error ?? fabric.error ?? err} />
     {data && <>
       {editing && <Editor network={data.network} cancel={() => edit(false)} saved={() => {edit(false); reload();}} />}
-      <NetworkTabs tab={tab} select={tab=>change({tab})} id={id}/>
-      <div className="sec">
-      {tab==="overview"&&<>
-      <div className="row wrap">
-        {canEdit && !editing && <button className="ghost" onClick={()=>edit(true)}>Edit name and description</button>}
-        <button className="ghost" onClick={()=>change({tab:"dns"})}>DNS settings · {Object.keys(data.dns??{}).length} rules</button>
-      </div>
-      {data.network.description&&<p>{data.network.description}</p>}
-      <div className="card network-overview">
-        <div className="row wrap"><strong>Network ID</strong><code>{id}</code>
-          <button className="ghost" onClick={async () => {
-            try { await navigator.clipboard.writeText(id); setCopied(true); }
-            catch { setErr("Select the network ID and copy it manually."); }
-          }}>{copied ? "Copied" : "Copy ID"}</button>
+      <Tabs label="Network sections" tabs={TABS.map(([t, text]) => [t, t === "members" && waiting.length ? <>{text} <small className="count">{waiting.length}</small></> : text])}
+        current={tab} select={t => navigate("/networks?id=" + id + (t === "overview" ? "" : "&tab=" + t))} />
+      <div className="sec" aria-label={label}>
+      {tab === "overview" && <>
+        <div className="stat-row">
+          <button className="ghost stat" onClick={() => change({tab: "members"})}><strong>{approved.length}</strong>Members</button>
+          <button className="ghost stat" onClick={() => change({tab: "members"})}><strong>{approved.filter(m => online.has(m.device_id)).length}</strong>Online</button>
+          <button className="ghost stat" onClick={() => change({tab: "members"})}><strong>{waiting.length}</strong>Waiting to join</button>
+          <button className="ghost stat" onClick={() => change({tab: "firewall"})}><strong>{related?.filter(r => r.enabled).length ?? 0}</strong>Active rules</button>
+          <button className="ghost stat" onClick={() => change({tab: "health"})}><strong>{ownChecks?.length ?? 0}</strong>Health checks</button>
+          <button className="ghost stat" onClick={() => change({tab: "addressing"})}><strong>{fabric.data?.pool || "Shared"}</strong>Address pool</button>
         </div>
-        <div className="network-stats">
-          <span><strong>{fabric.data?.pool||"Shared"}</strong> Address pool</span>
-          <span><strong>{approved.filter(m => online.has(m.device_id)).length}</strong> Online</span>
-          <span><strong>{data.members.length - approved.length}</strong> Pending</span>
-          <span><strong>{related?.filter(r => r.enabled).length ?? 0}</strong> Active rules</span>
-        </div>
-        <div className="muted">{fabric.data?.discoverable?"New devices can request access with this ID using your organization’s agent.":"Enroll devices first or enable discovery in Enrollment."} Existing access rules still apply.</div>
-      </div>
+        <section className="sec-box">
+          <h2>Needs attention</h2>
+          {waiting.length || quarantined.length || failing.length ? <ul className="attention">
+            {!!waiting.length && <li><Badge kind="pending">{waiting.length} waiting</Badge> {waiting.length === 1 ? "A device asks" : "Devices ask"} to join. <button className="link" onClick={() => change({tab: "members"})}>Review members</button></li>}
+            {!!quarantined.length && <li><Badge kind="revoked">{quarantined.length} quarantined</Badge> {quarantined.map(d => <a key={d.id} href={"/devices?device=" + d.id + "&tab=health"}>{d.name} </a>)}</li>}
+            {!!failing.length && <li><Badge kind="pending">{failing.length} failing a check</Badge> {failing.map(d => <a key={d.id} href={"/devices?device=" + d.id + "&tab=health"}>{d.name} </a>)}</li>}
+          </ul> : <p className="muted">Nothing needs attention.</p>}
+        </section>
+        <section className="sec-box">
+          <h2>Shortcuts</h2>
+          <div className="row wrap">
+            <button className="ghost" onClick={async () => {
+              try { await navigator.clipboard.writeText(id); setCopied(true); }
+              catch { setErr("Select the network ID and copy it manually."); }
+            }}>{copied ? "Copied" : "Copy network ID"}</button>
+            {canEdit && <button className="ghost" onClick={() => change({tab: "members"})}>Add a device</button>}
+            {canEdit && canKeys && <button className="ghost" onClick={() => change({tab: "enrollment"})}>Invite a device</button>}
+            {canRule && <button className="ghost" onClick={() => change({tab: "firewall", network: id})}>Create a rule</button>}
+            <a className="button" href={"/policy?tab=reach&src=network:" + id + "&dst=network:" + id}>View reach</a>
+          </div>
+          <p className="muted">{fabric.data?.discoverable ? "New devices can request access with this ID using your organization’s client." : "Enroll devices first or enable discovery in Enrollment."} Existing firewall rules still apply.</p>
+        </section>
+        {canEdit && <div><button className="danger" onClick={() => confirmAction({ title: "Delete " + data.network.name + "?", body: "The network and all its memberships are deleted.", action: "Delete network", danger: true })
+          .then(async (ok) => ok && act(setErr, () => navigate("/networks"))(() => api.del(path)))}>Delete network</button></div>}
       </>}
-      {tab==="dns"&&<NetworkDns key={id+JSON.stringify(data.dns)} path={path} rules={data.dns??{}} canEdit={canEdit&&canRule} reload={reload}/>}
-      {fabric.data&&["ip","enrollment"].includes(tab)&&<NetworkSettings key={tab+JSON.stringify(fabric.data)} tab={tab} id={id} config={fabric.data} devices={devices.data||[]} canConfigure={canRule&&canEdit} canInvite={canEdit&&canKeys} reload={fabric.reload}/>}
-      {tab==="routing"&&fabric.data&&<Routing config={fabric.data} devices={devices.data||[]} id={id} rules={related||[]} canRule={canRule}/>}
-      {(tab==="overview"||tab==="members")&&<section className="sec-box">
-      <h2>Members · {data.members.filter(m => m.approved).length} approved</h2>
-      {canEdit && !!available?.length && <div className="row wrap">
-        <select aria-label="Device to add" value={choice} onChange={e => choose(e.target.value)}>
-          <option value="">Select an enrolled device</option>
-          {available.map(d => <option key={d.id} value={d.id}>{d.name} · {d.ip}</option>)}
-        </select>
-        <button disabled={!choice} onClick={() => approve(choice)}>Add device</button>
-      </div>}
-      {data.members.length ? <div className="sec-scroll"><table><thead><tr><th>Device</th><th>Network IP</th><th>Mesh address</th><th>Membership</th><th>Device health</th><th>Requested</th><th /></tr></thead>
-        <tbody>{data.members.map(m => {
-          const d = devices.data?.find(d => d.id === m.device_id);
-          return <tr key={m.device_id}>
-            <td><a href={"/devices?device=" + m.device_id}>{d?.name ?? m.device_id}</a> {d && (d.online ? " · Online" : " · Offline")}</td>
-            <td>{fabric.data?.addresses[m.device_id]||"—"}</td>
-            <td>{d?.ip}</td><td><Badge kind={m.approved ? "approved" : "pending"}>{m.approved ? "Approved" : "Pending"}</Badge></td>
-            <td>{d?.quarantine ? <Badge kind="revoked">Quarantined</Badge> :
-              d?.posture?.length ? <span title={d.posture.map(p => p.name + " · " + p.detail).join("\n")}>
-                {d.posture.filter(p => p.ok).length} of {d.posture.length} passed
-              </span> : "Awaiting report"}</td>
-            <td>{when(m.requested_at)}</td>
-            <td className="row-actions">{canEdit && <>
-              {d?.state==="pending"?<a href={"/devices?device="+d.id}>Review device</a>:!m.approved && <button onClick={() => approve(m.device_id)}>Approve</button>}
-              <button className="ghost" onClick={() => confirm("Remove this membership or request?") && run(() => api.del(path + "/members/" + m.device_id))}>{m.approved ? "Remove" : "Reject"}</button>
-            </>}</td>
-          </tr>;
-        })}</tbody>
-      </table></div> : <p className="muted">No devices or pending requests.</p>}
+      {tab === "members" && <section className="sec-box">
+        <h2>Members · {approved.length} approved</h2>
+        {canEdit && !!available?.length && <div className="row wrap">
+          <select aria-label="Device to add" value={choice} onChange={e => choose(e.target.value)}>
+            <option value="">Select an enrolled device</option>
+            {available.map(d => <option key={d.id} value={d.id}>{d.name} · {d.ip}</option>)}
+          </select>
+          <button disabled={!choice} onClick={() => approve(choice)}>Add device</button>
+        </div>}
+        {data.members.length ? <Table><thead><tr><th>Device</th><th>Pool address</th><th>Network IP</th><th>Membership</th><th>Health checks</th><th>Requested</th><th /></tr></thead>
+          <tbody>{data.members.map(m => {
+            const d = devices.data?.find(d => d.id === m.device_id);
+            return <tr key={m.device_id}>
+              <td><a href={"/devices?device=" + m.device_id}>{d?.name ?? m.device_id}</a> {d && (d.online ? " · Online" : " · Offline")}</td>
+              <td>{fabric.data?.addresses[m.device_id] || "—"}</td>
+              <td>{d?.ip}</td><td><Badge kind={m.approved ? "approved" : "pending"}>{m.approved ? "Approved" : "Pending"}</Badge></td>
+              <td>{d?.quarantine ? <Badge kind="revoked">Quarantined</Badge> :
+                d?.posture?.length ? <span title={d.posture.map(p => p.name + " · " + p.detail).join("\n")}>
+                  {d.posture.filter(p => p.ok).length} of {d.posture.length} passed
+                </span> : "Awaiting report"}</td>
+              <td>{when(m.requested_at)}</td>
+              <td className="row-actions">{canEdit && <>
+                {d?.state === "pending" ? <a href={"/devices?device=" + d.id}>Review device</a> : !m.approved && <button onClick={() => approve(m.device_id)}>Approve</button>}
+                <button className="ghost" onClick={() => confirmAction({ title: (m.approved ? "Remove " : "Reject ") + (d?.name ?? m.device_id) + "?",
+                  body: m.approved ? "The device leaves this network." : "The request to join this network is rejected.", action: m.approved ? "Remove" : "Reject", danger: true })
+                  .then(async (ok) => ok && run(() => api.del(path + "/members/" + m.device_id)))}>{m.approved ? "Remove" : "Reject"}</button>
+              </>}</td>
+            </tr>;
+          })}</tbody>
+        </Table> : <Empty title="No members yet" action={canEdit && canKeys && <button className="ghost" onClick={() => change({tab: "enrollment"})}>Invite a device</button>}>
+          Members are the devices in this network. Add an enrolled device above, or let new devices ask to join with the network ID.
+        </Empty>}
       </section>}
-      {(tab==="overview"||tab==="access")&&<section className="sec-box">
-      <div className="network-heading"><h2>Network access</h2>
-        <a href={"/firewall?src=network:"+id+"&dst=network:"+id}>View firewall matrix</a>{" · "}
-        {canRule && <><a href={"/device-health?network="+id}>Network health policies</a>{" · "}<a href={"/access-rules?network=" + id}>Create policy</a></>}
+      {tab === "addressing" && <>
+        {fabric.data && <NetworkSettings key={"ip" + JSON.stringify(fabric.data)} tab="ip" id={id} config={fabric.data} devices={devices.data || []} canConfigure={canRule && canEdit} canInvite={canEdit && canKeys} reload={fabric.reload} />}
+        <NetworkDns key={id + JSON.stringify(data.dns)} path={path} rules={data.dns ?? {}} canEdit={canEdit && canRule} reload={reload} />
+      </>}
+      {tab === "routing" && fabric.data && <Routing config={fabric.data} devices={devices.data || []} id={id} rules={related || []} canRule={canRule} />}
+      {tab === "firewall" && embedded(label, <Rules canEdit={canRule} network={id} />)}
+      {tab === "health" && embedded(label, <Posture canEdit={canRule} fixedNetwork={id} />)}
+      {tab === "enrollment" && fabric.data && <NetworkSettings key={"enrollment" + JSON.stringify(fabric.data)} tab="enrollment" id={id} config={fabric.data} devices={devices.data || []} canConfigure={canRule && canEdit} canInvite={canEdit && canKeys} reload={fabric.reload} />}
+      {tab === "activity" && embedded(label, <Audit scope={id} />)}
       </div>
-      <p>Choose mesh peers, a routed subnet or an internet exit in the policy editor. Review gateway availability in the <a href={"/settings?tab=routing&network="+id}>network routing table</a>.</p>
-      {related?.length ? <div className="sec-scroll"><table><thead><tr><th>Rule</th><th>From</th><th>To</th><th>Ports</th><th>Health checks</th></tr></thead>
-        <tbody>{related.map(r => <tr key={r.id}><td>{canRule?<a href={"/access-rules?edit="+r.id}>{r.name}</a>:r.name} · {r.enabled ? r.action : "Disabled"}</td><td>{r.src.map(describe).join(", ")}</td><td>{r.dst.map(describe).join(", ")}</td><td>{r.ports.join(", ")}</td><td>{r.require_posture?.join(", ") || "—"}</td></tr>)}</tbody>
-      </table></div> : <p className="muted">No rules reference this network directly.</p>}
-      </section>}
-      </div>
-      {tab==="overview"&&canEdit && <button style={{marginTop:32}} className="danger" onClick={() => confirm("Delete this network and all its memberships?") &&
-        act(setErr, () => location.assign("/networks"))(() => api.del(path))}>Delete network</button>}
     </>}
   </Page>;
 }

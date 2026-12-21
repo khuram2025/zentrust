@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState } from "react";
 import type { Config, Link, Maintenance, Port, Snapshot } from "./Gateway";
+import { confirmAction } from "../ui";
 import "./Interfaces.css";
 
 type Props = {
@@ -70,14 +71,14 @@ export default function Interfaces({data,gateway:g,locked,busy,message,save,mana
   }
   return <section className="interfaces">
     <header className="if-title"><div><h2>Interfaces</h2><p>Manage appliance ports and IPv4 addressing.</p></div>
-      <div><a href="/settings?tab=routing">Routing table →</a><button className="ghost" onClick={refresh}><SymbolIcon kind="refresh"/>Refresh</button></div>
+      <div><a href="/routing">Routing table →</a><button className="ghost" onClick={refresh}><SymbolIcon kind="refresh"/>Refresh</button></div>
     </header>
     {trialLeft>0&&<div className="if-alert" role="status"><strong>Check management access · {trialLeft}s remaining</strong>
       <p>Verify access and DNS before keeping this configuration. The previous settings return automatically on timeout.</p>
       <button disabled={busy} onClick={()=>manage("static-confirm")}>Keep settings</button>{" "}
       <button disabled={busy} className="ghost" onClick={()=>manage("static-cancel")}>Revert now</button></div>}
     {(busy||message)&&<div className="if-info" role="status">{busy?"Applying appliance settings…":message}</div>}
-    {!g.standalone&&<p>HA and transit ports are managed under <a href="/system">Appliance</a>.</p>}
+    {!g.standalone&&<p>HA and transit ports are managed under <a href="/system">System status</a>.</p>}
     <div className="if-box">
       <div className="if-tools"><div className="if-seg">{["All","Enabled","Disabled"].map(f=>
         <button key={f} aria-pressed={filter===f} onClick={()=>choose(f)}>{f} <span>{f==="All"?g.interfaces.length:g.interfaces.filter(n=>n.enabled===(f==="Enabled")).length}</span></button>
@@ -108,7 +109,7 @@ export default function Interfaces({data,gateway:g,locked,busy,message,save,mana
     <div className="if-tip"><SymbolIcon kind="lock"/><p>The primary management port stays enabled. New adapters appear automatically after the appliance detects them.</p></div>
     {cfg.ports.filter(p=>!g.interfaces.some(n=>p.name===n.name&&p.mac===n.mac)).map(p=>
       <div className="if-alert" key={p.mac}>Missing port {p.name} · {p.mac} {cfg.routes.some(r=>r.interface===p.name)?
-        <a href="/settings?tab=routing">Review routes</a>:<button className="ghost" disabled={blocked} onClick={()=>save({...cfg,ports:cfg.ports.filter(c=>c!==p)},"Forget missing port "+p.name+"?")}>Forget port</button>}</div>)}
+        <a href="/routing">Review routes</a>:<button className="ghost" disabled={blocked} onClick={()=>save({...cfg,ports:cfg.ports.filter(c=>c!==p)},"Forget missing port "+p.name+"?")}>Forget port</button>}</div>)}
     {editor&&<PortPanel {...{editor,g,data,blocked,busy,save,manage,withPort,message}} close={()=>open(undefined)}/>}
   </section>;
 }
@@ -136,7 +137,7 @@ function PortPanel({editor,g,data,blocked,busy,save,manage,withPort,message,clos
     if(disabled)return;
     submit(true);
     if(n.primary){
-      if(!confirm("Test the management address for 90 seconds? The browser may briefly disconnect."))return;
+      if(!await confirmAction({title:"Test the management address?",body:"The new settings are tried for 90 seconds. The browser may briefly disconnect.",action:"Start test"}))return;
       if(await manage("static-trial",mode==="dhcp"?{mode}:{prefix:Number(prefix),gateway,dns}))close();
       return;
     }
@@ -161,7 +162,7 @@ function PortPanel({editor,g,data,blocked,busy,save,manage,withPort,message,clos
             <label>DNS server<input required maxLength={15} value={dns} placeholder="DNS server IPv4" onChange={e=>setDNS(e.target.value.trim())}/></label></>:<p>Use an unused private address. Set next hops individually in the routing table.</p>}
         </>:<p>{n.primary?"Reserve "+address+" for this MAC on your DHCP server first. A different address triggers automatic rollback.":"Obtain a private IPv4 address automatically. DHCP cannot replace the appliance’s management gateway or DNS."}</p>}
         {n.primary?<div className="if-info">Test for 90 seconds, then confirm or revert. Unconfirmed changes roll back automatically.</div>:<>
-          <div className="if-control"><strong>Client routes · {routes.length}</strong>{port&&on&&n.up&&n.addresses.length>0&&<a href={"/settings?tab=routing&port="+n.name}>Add route →</a>}</div>
+          <div className="if-control"><strong>Client routes · {routes.length}</strong>{port&&on&&n.up&&n.addresses.length>0&&<a href={"/routing?port="+n.name}>Add route →</a>}</div>
           {routes.map(r=><p key={r.prefix}>{r.prefix} · {r.via||"Direct"}</p>)}
           {routes.length>0&&<p>Disabling pauses forwarding. Saved routes resume when enabled on a compatible subnet.</p>}
           {!port&&<p>Saving moves this port into the isolated gateway and replaces its current OS settings.</p>}

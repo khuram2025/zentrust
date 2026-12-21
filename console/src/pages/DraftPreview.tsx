@@ -1,8 +1,9 @@
 import {useState} from "react";
-import {api,Rule,PostureCheck,when} from "../api";
-import {Err,Page,useLoad} from "../ui";
-import {Grant,useSecurity} from "./security";
-import {ordered} from "./Topology";
+import {api,when} from "../api";
+import {Err} from "../ui";
+import {Grant} from "./security";
+import "./security.css";
+import "./operations.css";
 
 type Impact={
  label:string;at:number;before:number;after:number;affected:string[];
@@ -11,6 +12,7 @@ type Impact={
 };
 const format=(g:Grant[]|null)=>g?.map(x=>x.net+" · "+x.ports.join(", ")+(x.until?" until "+when(x.until):"")).join(" / ")||"Blocked";
 
+/** Read-only "what would change" for a rule draft, a quarantine or a newly required check. Nothing is saved. */
 export function DraftPreview({scenario,disabled=false}:{scenario:object;disabled?:boolean}){
  const [result,set]=useState<{key:string;impact:Impact}|null>(null);
  const [error,err]=useState<string|null>(null);
@@ -35,30 +37,4 @@ export function DraftPreview({scenario,disabled=false}:{scenario:object;disabled
    <tbody>{r.changes.map((d,i)=><tr key={i}><td>{d.from}</td><td>{d.to}</td><td>{format(d.before)}</td><td><span className={d.after?"ops-ok":"ops-fail"}>{format(d.after)}</span></td></tr>)}</tbody></table></div>}
   </div>}
  </div>;
-}
-
-export default function Simulator({canEdit}:{canEdit:boolean}){
- const security=useSecurity();
- const rules=useLoad(()=>api.get<Rule[]>("/rules"));
- const checks=useLoad(()=>api.get<PostureCheck[]>("/posture-checks"));
- const [kind,setKind]=useState("quarantine");
- const [value,setValue]=useState(new URLSearchParams(location.search).get("device")||"");
- const choices=kind==="quarantine"?ordered(security.devices).map(n=>[n.id,n.name]):
-   kind==="toggle"?(rules.data||[]).map(r=>[r.id,(r.enabled?"Disable · ":"Enable · ")+r.name]):
-   (checks.data||[]).filter(c=>!c.required).map(c=>[c.name,c.name]);
- const item=choices.find(c=>c[0]===value)?.[0]||choices[0]?.[0]||"";
- const scenario={kind,[kind==="quarantine"?"device":kind==="toggle"?"id":"name"]:item};
- return <Page title="Policy simulator" actions={canEdit&&<a className="button" href="/access-rules">Preview a rule draft →</a>}>
-  <Err msg={security.error||checks.error||rules.error}/>
-  <div className="sec"><div className="sec-box">
-   <div className="sec-line"><h2>What would change?</h2><div className="sec-segment">
-    {[["quarantine","Quarantine device"],["toggle","Toggle rule"],["require","Require check"]].map(([id,title])=>
-     <button key={id} className="ghost" aria-pressed={id===kind} onClick={()=>{setKind(id);setValue("")}}>{title}</button>)}
-   </div></div>
-   <div className="ops-picker"><label>Scenario target <select aria-label="Scenario target" value={item} onChange={e=>setValue(e.target.value)}>
-    {!choices.length&&<option>No eligible targets</option>}{choices.map(([id,name])=><option key={id} value={id}>{name}</option>)}
-   </select></label></div>
-   <DraftPreview scenario={scenario} disabled={!item}/>
-  </div><div className="sec-line"><span className="muted">A preview never saves changes or sends updates to agents.</span><a href="/firewall">Live matrix →</a></div></div>
- </Page>;
 }

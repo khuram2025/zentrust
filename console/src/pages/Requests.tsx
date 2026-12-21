@@ -1,6 +1,6 @@
 import { useState } from "react";
 import { AccessRequest, api, Me, requestState, when } from "../api";
-import { act, Badge, Err, Page, useLoad } from "../ui";
+import { act, Badge, confirmAction, Err, Page, useLoad, Empty, Table } from "../ui";
 
 const KIND: Record<string, string> = {
   pending: "pending",
@@ -33,7 +33,7 @@ export default function Requests({ me, canDecide }: { me: Me; canDecide: boolean
         out, even on devices that lose the controller. Nobody approves their own request.
       </p>
       <Err msg={error ?? err} />
-      <table>
+      {!!data?.length && <Table>
         <thead><tr><th>Who</th><th>Rule</th><th>Reason</th><th>For</th><th>State</th><th /></tr></thead>
         <tbody>
           {(data ?? []).map((r) => {
@@ -57,15 +57,16 @@ export default function Requests({ me, canDecide }: { me: Me; canDecide: boolean
                     </>
                   )}
                   {canDecide && s === "approved" && (
-                    <button className="danger" onClick={() => confirm("End this access now?") && run(() => api.post(`/requests/${r.id}/revoke`))}>End now</button>
+                    <button className="danger" onClick={() => confirmAction({ title: "End this access now?", body: "The access granted by this request ends immediately.", action: "End access", danger: true })
+                      .then(async (ok) => ok && run(() => api.post(`/requests/${r.id}/revoke`)))}>End now</button>
                   )}
                 </td>
               </tr>
             );
           })}
         </tbody>
-      </table>
-      {data && data.length === 0 && <p className="muted">No requests.</p>}
+      </Table>}
+      {data && data.length === 0 && <Empty title={state ? "No requests in this state" : "No access requests yet"}>When a firewall rule allows access on request, users ask for it under Request access, and their requests wait here for a decision.</Empty>}
     </Page>
   );
 }

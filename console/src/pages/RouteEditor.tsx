@@ -94,7 +94,7 @@ function Editor(){
   }
   return <>
     <div className="rt-toolbar">
-      <span className={online?"zt-pass":"zt-review"}>{online?"HA monitor online":"HA monitor unavailable"}</span>
+      <span className={online?"badge approved":"badge pending"}>{online?"HA monitor online":"HA monitor unavailable"}</span>
       {current?.pending?<span role="status">Applying to both nodes…</span>:current?.result==="applied"?<span>Configuration synchronized</span>:null}
       <button onClick={open} disabled={!online||waiting||current?.pending||status?.state==="queued"||status?.state==="busy"}>Configure routing</button>
     </div>
@@ -103,7 +103,7 @@ function Editor(){
         <header><div><small>Appliance / Routing</small><h2 id="rt-title">{draft?"Review changes":"Configure routing"}</h2></div>
           <button type="button" disabled={waiting} aria-label="Close editor" onClick={()=>dialog.current?.close()}>×</button></header>
         <div className="rt-body" hidden={!!draft}>
-          <p>Both appliances use this policy. Only the active node forwards traffic.</p>
+          <p>Both appliances use this route. Only the active node forwards traffic.</p>
           {sides.map(side=>{
             const p=editing.config.ports[side],mode=modes[side];
             return <fieldset key={side}><legend>{side}</legend>

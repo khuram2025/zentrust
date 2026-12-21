@@ -24,25 +24,29 @@ export default function Overview() {
   const devices=security.devices.filter(d=>d.state!=="revoked");
   const approved=devices.filter(n=>n.state==="approved");
   const online=approved.filter(n=>n.online);
-  const alerts=devices.filter(n=>!n.online || !!n.quarantine || n.state==="pending" || n.health.some(c=>!c.ok));
+  // Being offline alone is normal for laptops and needs no action; a check counts once it has failed.
+  const alerts=devices.filter(n=>!!n.quarantine || n.state==="pending" || n.health.some(c=>c.ok===false));
   const networks=[...new Set(approved.flatMap(n=>Object.keys(n.networks||{})))];
-  const categories=[
+  // with no checks applying to any device, "0 compliant" would read as a failure
+  const unchecked=approved.every(n=>!n.health.length);
+  const categories:{title:string;icon:string;rows:typeof devices;info:string;count?:string}[]=[
     {title:"Devices",icon:"devices",rows:devices,info:online.length+" online · "+devices.filter(n=>n.state==="pending").length+" pending"},
-    {title:"Compliant",icon:"posture",rows:approved.filter(n=>status(n)==="Compliant"),info:approved.filter(n=>!n.health.length).length+" without checks"},
+    {title:"Compliant",icon:"posture",rows:approved.filter(n=>status(n)==="Compliant"),...(unchecked?{count:"—",info:"No health checks configured"}:
+      {info:approved.filter(n=>!n.health.length).length+" without checks"})},
     {title:"Quarantined",icon:"lock",rows:approved.filter(n=>n.quarantine),info:"Restricted devices"},
     {title:"Alerts",icon:"audit",rows:alerts,info:"Devices needing attention"}
   ];
   const selected=categories.find(c=>c.title===params.get("show"))??categories[0];
   const visible=selected.rows.filter(n=>[n.name,n.ip,n.os,...n.tags].join(" ").toLowerCase().includes((params.get("q")||"").toLowerCase()));
   useEffect(()=>{document.title="Security dashboard · ZenTrust"},[]);
-  return <Page title="Security dashboard" actions={<Refresh time={security.data?.at} reload={security.reload}/>}>
+  return <Page title="Overview" description="Devices across all networks: who is compliant, who is online, and what needs attention." actions={<Refresh time={security.data?.at} reload={security.reload}/>}>
     <Err msg={error || security.error}/>
     {security.data && <div className="sec">
       <div className="sec-cards">{categories.map(c=><button key={c.title} className="ghost" aria-pressed={c===selected}
         onClick={()=>change({show:c.title,q:""})}><div><Icon name={c.icon} size={18}/>{c.title}</div>
-        <b>{c.rows.length}</b><span>{c.info}</span></button>)}</div>
+        <b>{c.count??c.rows.length}</b><span>{c.info}</span></button>)}</div>
       <section className="sec-box">
-        <div className="sec-line"><h2>Network health</h2><a href="/firewall">Firewall matrix →</a></div>
+        <div className="sec-line"><h2>Network health</h2><a href="/policy?tab=reach">Reach →</a></div>
         {[...networks,""].map(id=>{
           const nodes=approved.filter(n=>id?n.networks?.[id]:!Object.keys(n.networks||{}).length);
           if(!nodes.length)return null;
@@ -65,7 +69,7 @@ export default function Overview() {
         <tbody>{visible.map(n=><tr key={n.id}>
           <td><DeviceName node={n}/></td><td><State value={n.online?"Online":"Offline"}/></td>
           <td><State value={status(n)}/></td><td>{n.health.length?n.health.filter(h=>h.ok).length+" / "+n.health.length:"—"}</td>
-          <td><Issues node={n}/></td><td><a href={"/audit-trail?q="+n.id}>Activity</a></td>
+          <td><Issues node={n}/></td><td><a href={"/monitor?tab=activity&q="+n.id}>Activity</a></td>
         </tr>)}</tbody>
       </table></div>
       {!visible.length&&<p className="empty">No matching devices.</p>}
@@ -82,7 +86,7 @@ export default function Overview() {
           <h2>Controller</h2>
           <dl className="facts">
             <dt>Version</dt><dd>{data.version}</dd>
-            <dt>Overlay network</dt><dd>{data.overlay_net}</dd>
+            <dt>Network IP range</dt><dd>{data.overlay_net}</dd>
             <dt>Relays</dt><dd>{data.edges.join(", ")}</dd>
             <dt>Map signing key</dt><dd><code>{data.map_key}</code></dd>
           </dl>

@@ -1,9 +1,10 @@
-import { status, type Client } from "./Updates";
-import { useState, useEffect } from "react";
+import { requestUpdate, status, UpdateSummary, type Client, type UpdateFeed } from "./Updates";
+import { ReactNode, useState, useEffect, useRef } from "react";
 import { api, Device, when } from "../api";
-import { act, Badge, Err, FilterGroup, Page, Search, useLoad } from "../ui";
+import { act, Badge, confirmAction, Err, FilterGroup, Page, Search, useLoad, Empty } from "../ui";
 
 import DeviceDetail from "./DeviceDetail";
+import { useLocation } from "../nav";
 
 const STATUS: [string, string, (d: Device) => boolean][] = [
   ["online", "Online", (d) => d.online],
@@ -15,11 +16,39 @@ const STATE: [string, string, (d: Device) => boolean][] = [
   ["revoked", "Revoked", (d) => d.state === "revoked"],
 ];
 const failing = (d: Device) => [...(d.posture ?? []), ...d.server_posture].some((r) => !r.ok);
+// quarantined, failing a check or waiting for approval
+const attention = (d: Device) => !!d.quarantine || failing(d) || d.state === "pending";
 const HEALTH: [string, string, (d: Device) => boolean][] = [
+  ["attention", "Needs attention", attention],
   ["quarantined", "In quarantine", (d) => !!d.quarantine],
   ["failing", "Failing a check", failing],
   ["routes", "Routes waiting", (d) => d.advertised_routes.some((r) => !d.approved_routes.includes(r))],
 ];
+
+/** Rarely needed, consequential row actions, kept apart from everyday ones until asked for. */
+function RowMenu({ label, children }: { label: string; children: ReactNode }) {
+  const [open, setOpen] = useState(false);
+  const box = useRef<HTMLDivElement>(null);
+  useEffect(() => {
+    if (!open) return;
+    const away = (e: Event) => { if (!box.current?.contains(e.target as Node)) setOpen(false); };
+    const key = (e: KeyboardEvent) => { if (e.key === "Escape") setOpen(false); };
+    document.addEventListener("mousedown", away);
+    document.addEventListener("focusin", away);
+    document.addEventListener("keydown", key);
+    return () => {
+      document.removeEventListener("mousedown", away);
+      document.removeEventListener("focusin", away);
+      document.removeEventListener("keydown", key);
+    };
+  }, [open]);
+  return (
+    <div className="row-menu" ref={box}>
+      <button type="button" className="ghost" aria-label={label} title={label} aria-expanded={open} onClick={() => setOpen(!open)}>⋯</button>
+      {open && <div className="row-menu-list" onClick={() => setOpen(false)}>{children}</div>}
+    </div>
+  );
+}
 
 type Installer = { version: string; size: number; sha256: string; lab_only: boolean };
 
@@ -39,7 +68,7 @@ function WindowsDownload() {
           strokeWidth="1.65" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
           <path d="M10 2v10m-4-4 4 4 4-4M3 12v4a1 1 0 0 0 1 1h12a1 1 0 0 0 1-1v-4" />
         </svg>
-        Download Windows agent
+        Download Windows Connect
       </a>
     </div>
   );
@@ -49,10 +78,15 @@ export default function Devices({ canEdit, canTag, canRule, canUpdate }: { canUp
   const { data, error, reload } = useLoad(() => api.get<Device[]>("/devices"));
   const [err, setErr] = useState<string | null>(null);
   const [filter, setFilter] = useState("");
-  const open = new URLSearchParams(location.search).get("device");
-  const [picked, setPicked] = useState<Record<string, string[]>>({});
-  const feed = useLoad(() => api.get<{clients:Client[]}>("/updates"));
+  const { params } = useLocation();
+  const open = params.get("device");
+  // ?attention=1 opens the list filtered to the devices that need attention
+  const wanted = params.get("attention") === "1";
+  const [picked, setPicked] = useState<Record<string, string[]>>(() => (wanted ? { Health: ["attention"] } : {}) as Record<string, string[]>);
+  useEffect(() => { if (wanted) setPicked((p) => ({ ...p, Health: ["attention"] })); }, [wanted]);
+  const feed = useLoad(() => api.get<UpdateFeed>("/updates"));
   const [sending,send] = useState("");
+  const [chosen,choose] = useState<string[]>([]);
   const [requests,setRequests] = useState<Record<string,{version:string;at:number}>>({});
   const clients = new Map(feed.data?.clients.map(c=>[c.id,c]));
   const run = act(setErr, () => {reload();feed.reload();});
@@ -62,12 +96,32 @@ export default function Devices({ canEdit, canTag, canRule, canUpdate }: { canUp
     return ()=>clearInterval(timer);
   },[open,reload,feed.reload]);
   async function request(c:Client){
-    if(!confirm("Update "+c.name+" from zentryc.com? A new release may briefly disconnect the device."))return;
+    if(!await confirmAction({title:"Update "+c.name+"?",body:"The device updates from zentryc.com. A new release may briefly disconnect it.",action:"Update"}))return;
     send(c.id);
     try {
       await run(async()=>{
-        await api.post("/updates/portal/"+c.id);
+        await requestUpdate(c.id);
         setRequests(old=>({...old,[c.id]:{version:c.version,at:Date.now()}}));
+      });
+    } finally {send("");}
+  }
+  // online Windows clients that can take an update request now
+  const updatable = (d:Device) => {
+    const c = clients.get(d.id), last = c?.connection?.last;
+    return !!c && d.state==="approved" && d.online && !!c.connection?.enabled && !(last && Date.now()/1000-last.at<60);
+  };
+  async function requestSelected(){
+    const targets = (data ?? []).filter(d => chosen.includes(d.id) && updatable(d)).map(d => clients.get(d.id)!);
+    if(!targets.length || !await confirmAction({title:"Update "+targets.length+(targets.length===1?" device?":" devices?"),
+      body:targets.map(c=>c.name).join(", ")+". Each device updates from zentryc.com. A new release may briefly disconnect it.",action:"Update"}))return;
+    send("selected");
+    try {
+      await run(async()=>{
+        for (const c of targets) {
+          await requestUpdate(c.id);
+          setRequests(old=>({...old,[c.id]:{version:c.version,at:Date.now()}}));
+        }
+        choose([]);
       });
     } finally {send("");}
   }
@@ -116,9 +170,14 @@ export default function Devices({ canEdit, canTag, canRule, canUpdate }: { canUp
       }
     >
       <Err msg={error ?? err ?? feed.error} />
-      <div className="sec-scroll"><table>
+      {canUpdate && <div className="row wrap device-bulk">
+        <button disabled={!chosen.some(id => shown.some(d => d.id === id && updatable(d))) || !!sending} onClick={requestSelected}>
+          {sending==="selected" ? "Sendingâ€¦" : "Update selected" + (chosen.length ? " (" + chosen.length + ")" : "")}</button>
+        <span className="muted small">Select online Windows clients to update them from Zentryc together.</span>
+      </div>}
+      {(!data || shown.length > 0) && <div className="sec-scroll"><table>
         <thead>
-          <tr><th>Name</th><th>Version</th><th>Status</th><th>Owner or tags</th><th>Address</th><th>State</th><th>Last seen</th><th style={{textAlign:"right"}}>Actions</th></tr>
+          <tr>{canUpdate && <th aria-label="Select for update" />}<th>Name</th><th>Version</th><th>Status</th><th>Owner or tags</th><th>Address</th><th>State</th><th>Last seen</th><th style={{textAlign:"right"}}>Actions</th></tr>
         </thead>
         <tbody>
           {shown.map((d) => {
@@ -126,14 +185,16 @@ export default function Devices({ canEdit, canTag, canRule, canUpdate }: { canUp
             const last=client?.connection?.last;
             const label=updateStatus(d,client);
             return (
-            <tr key={d.id} className={open === d.id ? "on" : ""}>
+            <tr key={d.id}>
+              {canUpdate && <td>{updatable(d) && <input type="checkbox" aria-label={"Select " + d.name + " for update"} checked={chosen.includes(d.id)}
+                onChange={e => choose(e.target.checked ? [...chosen, d.id] : chosen.filter(x => x !== d.id))} />}</td>}
               <td>
 
                 <a href={"/devices?device=" + d.id}>{d.name}</a>
                 <div className="muted small">{d.os}</div>
               </td>
               <td><code>{d.client_version || "—"}</code>
-                {label && label!=="Ready" && <div role="status" className="small muted" style={{maxWidth:180}}>{label}</div>}
+                {label && <div role="status" className="small muted" style={{maxWidth:180}}>{label}{last && " Â· requested " + when(last.at)}</div>}
               </td>
               <td style={{whiteSpace:"nowrap"}}><span className={d.online?"dot on":"dot"} />{d.online?"Online":"Offline"}</td>
               <td>{d.user ?? d.tags.map((t) => <Badge key={t} kind="tag">tag:{t}</Badge>)}</td>
@@ -150,20 +211,24 @@ export default function Devices({ canEdit, canTag, canRule, canUpdate }: { canUp
                     title={!d.online?"Connect the device first":!client.connection?.enabled?"Install Windows Connect 0.0.46 or later":last && Date.now()/1000-last.at<60?"Wait a minute before checking again":"Update from Zentryc"}
                     onClick={()=>request(client)}>{sending===d.id?"Sending…":"Update"}</button>}
                 {canEdit && d.state === "pending" && <button onClick={() => run(() => api.post(`/devices/${d.id}/approve`))}>Approve</button>}
-                {canEdit && d.state !== "revoked" && (
-                  <button className="danger" onClick={() => confirm(`Revoke ${d.name}? It loses all access at once.`) && run(() => api.post(`/devices/${d.id}/revoke`))}>Revoke</button>
-                )}
-                {canEdit && d.state === "revoked" && (
-                  <button className="ghost" onClick={() => run(() => api.del(`/devices/${d.id}`))}>Remove</button>
-                )}
+                {canEdit && <RowMenu label={"More actions for " + d.name}>
+                  {d.state !== "revoked" ? (
+                    <button className="danger" onClick={() => confirmAction({ title: `Revoke ${d.name}?`, body: "The device loses all access at once.", action: "Revoke", danger: true })
+                      .then(async (ok) => ok && run(() => api.post(`/devices/${d.id}/revoke`)))}>Revoke</button>
+                  ) : (
+                    <button className="ghost" onClick={() => confirmAction({ title: `Remove ${d.name}?`, body: "The revoked device and its record are deleted from the controller.", action: "Remove", danger: true })
+                      .then(async (ok) => ok && run(() => api.del(`/devices/${d.id}`)))}>Remove</button>
+                  )}
+                </RowMenu>}
               </td>
             </tr>
           );})}
         </tbody>
-      </table></div>
+      </table></div>}
       {data && shown.length === 0 && (
-        <p className="empty">{data.length ? "No devices match these filters." : "No devices yet. Create a setup key or ask a user to enrol."}</p>
+        (data.length ? <p className="empty">No devices match these filters.</p> : <Empty title="No devices yet" action={<a className="button" href="/devices?tab=keys">Create a setup key</a>}>Devices appear here once they enroll: install Windows Connect and sign in, or enroll a server with a setup key. New devices wait here for approval.</Empty>)
       )}
+      {feed.data && <UpdateSummary data={feed.data} canEdit={canUpdate} reload={feed.reload} />}
     </Page>
   );
 }
