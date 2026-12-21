@@ -47,6 +47,8 @@ struct Network {
     description: String,
     created_at: i64,
     pool: String,
+    /// The "members can reach each other" default (see `firewall_api`).
+    members_can_reach: bool,
 }
 #[derive(Deserialize)]
 struct Input {
@@ -74,7 +76,7 @@ async fn list(State(app): State<Arc<App>>, s: Session) -> ApiResult<Json<Vec<Net
     s.require(Perm::View)?;
     Ok(Json(
         sqlx::query_as(
-            "SELECT id,name,description,created_at,pool FROM mesh_networks ORDER BY lower(name),id",
+            "SELECT id,name,description,created_at,pool,members_reach AS members_can_reach FROM mesh_networks ORDER BY lower(name),id",
         )
         .fetch_all(&app.db)
         .await?,
@@ -88,7 +90,7 @@ async fn detail(
 ) -> ApiResult<Json<Value>> {
     s.require(Perm::View)?;
     let net: Network =
-        sqlx::query_as("SELECT id,name,description,created_at,pool FROM mesh_networks WHERE id=$1")
+        sqlx::query_as("SELECT id,name,description,created_at,pool,members_reach AS members_can_reach FROM mesh_networks WHERE id=$1")
             .bind(&id)
             .fetch_optional(&app.db)
             .await?
@@ -269,15 +271,27 @@ async fn create_network(
         crate::fabric::check_pool(&mut tx, "", pool, overlay).await?;
     }
     // A network made here starts with "members can reach each other" on, as in
-    // ZeroTier. Networks that existed before the switch keep it off (migration 0019).
-    let net = sqlx::query_as("INSERT INTO mesh_networks(id,name,description,created_at,pool,members_reach) VALUES($1,$2,$3,$4,$5,true) RETURNING id,name,description,created_at,pool")
-        .bind(&id).bind(input.name.trim()).bind(input.description.trim()).bind(now()).bind(pool).fetch_one(&mut *tx).await?;
+    // ZeroTier, unless two-person approval is on: approving members is a
+    // one-person action, so with the default on one account could open access
+    // between devices alone. Turning it on later is a change a second
+    // administrator approves. The setting is read under a share lock so a
+    // concurrent save waits for this network. Networks that existed before
+    // migration 0019 keep it off.
+    let two_person: bool = sqlx::query_scalar(
+        "SELECT coalesce((SELECT (value->>'two_person_approval')::boolean FROM settings
+                           WHERE key = 'general' FOR SHARE), false)",
+    )
+    .fetch_one(&mut *tx)
+    .await?;
+    let reach = !two_person;
+    let net: Network = sqlx::query_as("INSERT INTO mesh_networks(id,name,description,created_at,pool,members_reach) VALUES($1,$2,$3,$4,$5,$6) RETURNING id,name,description,created_at,pool,members_reach AS members_can_reach")
+        .bind(&id).bind(input.name.trim()).bind(input.description.trim()).bind(now()).bind(pool).bind(reach).fetch_one(&mut *tx).await?;
     audit::append(
         &mut tx,
         actor,
         "network.create",
         &id,
-        json!({"name":input.name,"pool":pool,"members_can_reach":true}),
+        json!({"name":input.name,"pool":pool,"members_can_reach":net.members_can_reach}),
     )
     .await?;
     tx.commit().await?;

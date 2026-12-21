@@ -620,9 +620,71 @@ async fn rule_sets_deny_health_defaults_and_explain() {
     }
 
     // two-person approval covers rule sets and defaults
+    let create = |name: &'static str| {
+        let a = &a;
+        async move {
+            let (s, n) = a
+                .call("POST", "/api/networks", Some(json!({ "name": name })))
+                .await;
+            assert_eq!(s, 200, "{n}");
+            n
+        }
+    };
+    let green = create("Green").await;
+    assert_eq!(green["members_can_reach"], true, "approval off: on");
+    let green = green["id"].as_str().unwrap().to_string();
     let mut st = zt_controller::db::settings(&pool).await.unwrap();
     st.two_person_approval = true;
     zt_controller::db::save_settings(&pool, &st).await.unwrap();
+    // with approval on a new network starts off, and the list says so
+    let amber = create("Amber").await;
+    assert_eq!(amber["members_can_reach"], false, "approval on: off");
+    let amber = amber["id"].as_str().unwrap().to_string();
+    let (_, r) = a
+        .call("GET", &format!("/api/networks/{amber}/firewall"), None)
+        .await;
+    assert_eq!(r["members_can_reach"], false);
+    let (_, list) = a.call("GET", "/api/networks", None).await;
+    let listed = |id: &str| {
+        list.as_array()
+            .unwrap()
+            .iter()
+            .find(|n| n["id"] == id)
+            .unwrap()["members_can_reach"]
+            .clone()
+    };
+    assert_eq!(listed(&amber), false);
+    // a network created before approval was turned on keeps its setting
+    assert_eq!(listed(&green), true, "no silent change");
+    let created: Value = sqlx::query_scalar(
+        "SELECT detail::jsonb FROM audit_log WHERE action = 'network.create' AND target = $1",
+    )
+    .bind(&amber)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(created["members_can_reach"], false, "{created}");
+    // turning it on is a pending change
+    let (s, p) = a
+        .call(
+            "PUT",
+            &format!("/api/networks/{amber}/firewall/default"),
+            Some(json!({ "members_can_reach": true })),
+        )
+        .await;
+    assert_eq!(s, 202, "{p}");
+    let (_, r) = a
+        .call("GET", &format!("/api/networks/{amber}/firewall"), None)
+        .await;
+    assert_eq!(r["members_can_reach"], false, "unchanged until approved");
+    let (s, e) = a
+        .call(
+            "POST",
+            &format!("/api/changes/{}/cancel", p["pending"].as_str().unwrap()),
+            Some(json!({})),
+        )
+        .await;
+    assert!((200..300).contains(&s), "{e}");
     let (s, p) = a
         .call(
             "PUT",

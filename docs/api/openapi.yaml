@@ -782,6 +782,9 @@ paths:
         A new network starts with "members can reach each other" on: its
         approved members reach each other without a rule until an
         administrator turns it off (PUT /api/networks/{id}/firewall/default).
+        While two-person approval is on it starts off instead, and turning
+        it on is a change a second administrator approves; the response and
+        GET /api/networks carry members_can_reach with the value stored.
         It starts with no members, not discoverable and without auto join.
       x-zentrust-permission: groups
       requestBody:
@@ -1378,8 +1381,10 @@ paths:
         rule, as in ZeroTier; deny and isolation rules, quarantine and a
         health requirement still take precedence. Off keeps default deny
         between members. Networks created through the API or the command
-        line start with it on; networks that existed before the upgrade to
-        schema 19 keep it off until an administrator turns it on.
+        line start with it on, or off while two-person approval is on;
+        networks that existed before the upgrade to schema 19 keep it off
+        until an administrator turns it on, and turning two-person approval
+        on or off changes no existing network.
       x-zentrust-permission: rules
       parameters:
         - { in: path, name: id, required: true, schema: { type: string } }
