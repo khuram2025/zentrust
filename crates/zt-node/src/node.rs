@@ -196,6 +196,11 @@ pub struct Status {
     /// Protections in force: `"lan"` (LAN lockdown) and `"kill-switch"`.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub lockdown: Vec<String>,
+    /// Health per network from the current signed map, with grace warnings:
+    /// a check with `grace_until` fails now and will count against the
+    /// device from then on.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub health: Vec<zt_wire::control::NetworkHealth>,
 }
 
 /// A running node.
@@ -1508,6 +1513,11 @@ impl Runtime {
                 .to_string()
             }),
             lockdown: self.lockdown_status(),
+            health: self
+                .map
+                .as_ref()
+                .map(|m| m.health.clone())
+                .unwrap_or_default(),
         };
         if let Some(path) = &self.cfg.status_file {
             write_status_file(path, &status);

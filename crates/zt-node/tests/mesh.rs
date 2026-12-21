@@ -555,10 +555,23 @@ async fn expired_map_fails_closed() {
         update: None,
         lock: vec![],
         lockdown: None,
+        health: vec![zt_wire::control::NetworkHealth {
+            network_id: "0123456789abcdef".into(),
+            status: "at_risk".into(),
+            consequence: "warn".into(),
+            checks: vec![zt_wire::control::HealthCheck {
+                name: "patch".into(),
+                severity: "warning".into(),
+                outcome: "fail".into(),
+                failing_since: Some(now),
+                grace_until: Some(now + 600),
+            }],
+        }],
     };
+    let health = map.health.clone();
     h.control.send(Update::Map(Box::new(map))).await.unwrap();
     wait_status(&h, "map applied", |s| {
-        s.state == MeshState::Up && s.peers.len() == 1
+        s.state == MeshState::Up && s.peers.len() == 1 && s.health == health
     })
     .await;
     wait_status(&h, "map expired", |s| {
@@ -618,6 +631,7 @@ async fn required_lockdown_is_reported_only_once_in_force() {
         update: None,
         lock: vec![],
         lockdown: Some(required.clone()),
+        health: vec![],
     };
     h.control
         .send(Update::Map(Box::new(map.clone())))
