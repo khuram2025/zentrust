@@ -1,4 +1,4 @@
-// End-to-end walkthrough of the admin console in Chromium: sign-in and TOTP,
+// End-to-end walkthrough of the admin console in Chromium: sign-in and TOTP, in-place navigation of every page,
 // health checks, every kind of rule, recent MFA, two-person approval, just-in-time requests, settings, passkeys
 // (virtual authenticator), enrolling a device by code, quarantine.
 // Run through run.sh, which starts a controller against a scratch database.
@@ -36,7 +36,7 @@ const PIN = process.env.PIN;
   const secret = (await p.textContent('code.copy')).trim();
   await p.fill('input[autocomplete=one-time-code]', totp(secret));
   await p.click('button:has-text("Confirm")');
-  await p.waitForSelector('a.nav:has-text("Device health")');
+  await p.waitForSelector('a.nav:has-text("Health policies")');
 
   // Check the URL, selection and history against the controller's SPA fallback.
   const expectRoute = async path => {
@@ -56,8 +56,36 @@ const PIN = process.env.PIN;
   await expectRoute('/users');
   console.log('navigation and refresh ok');
 
+  // Every rail page, and the first console link on each, opens without loading the document again.
+  // A full load would drop this marker from the window.
+  await p.evaluate(() => { window.__ztSameDocument = true; });
+  const sameDocument = async (what) => {
+    if (!(await p.evaluate(() => window.__ztSameDocument === true))) throw new Error('full page reload after ' + what);
+  };
+  const rail = await p.$$eval('a.nav', (as) => as.map((a) => [a.getAttribute('href'), a.textContent.trim()]));
+  if (rail.length < 10) throw new Error('rail has only ' + rail.length + ' pages');
+  let followed = 0;
+  for (const [path, label] of rail) {
+    await p.click(`a.nav[href="${path}"]`);
+    await expectRoute(path);
+    await sameDocument('rail link ' + label);
+    await p.waitForLoadState('networkidle').catch(() => {});
+    const link = await p.$$eval('main a[href^="/"]:not([download]):not([target])',
+      (as) => as.map((a) => a.getAttribute('href'))
+        .find((h) => !h.startsWith('/api/') && !h.includes('#') && h !== location.pathname + location.search));
+    if (!link) continue;
+    await p.locator(`main a[href="${link}"]`).first().click();
+    await p.waitForURL((url) => url.href === new URL(link, url).href);
+    await sameDocument('link ' + link + ' on ' + label);
+    await p.goBack();
+    await expectRoute(path);
+    await sameDocument('Back from ' + link);
+    followed++;
+  }
+  console.log('in-place navigation ok:', rail.length, 'rail pages,', followed, 'page links');
+
   // health checks
-  await nav('Device health');
+  await nav('Health policies');
   await p.click('button:has-text("New check")');
   await p.fill('input[placeholder="edr-running"]','firewall-on');
   await p.fill('label:has-text("Description") input','Host firewall must be on');
@@ -192,7 +220,7 @@ const PIN = process.env.PIN;
   await p.waitForSelector('text=Sign in with SAML');
   await p.screenshot({path:S('09-login-sso')});
   await p.click('button:has-text("Sign in with a passkey")');
-  await p.waitForSelector('a.nav:has-text("Device health")');
+  await p.waitForSelector('a.nav:has-text("Health policies")');
   console.log('passkey sign-in ok');
 
   // device enrolment by code
