@@ -6,7 +6,7 @@ import { useEffect, useRef, useState } from "react";
 export type LiveState = "off" | "connecting" | "live" | "reconnecting" | "polling";
 export type LiveEvent =
   | "device_online" | "device_offline" | "path_changed" | "policy_changed" | "health_changed"
-  | "approval_pending" | "snapshot_invalidated";
+  | "approval_pending" | "network_changed" | "snapshot_invalidated";
 
 type Listener = { kinds: LiveEvent[]; fire: (kind: LiveEvent, data: unknown) => void };
 
@@ -17,6 +17,13 @@ let source: EventSource | null = null;
 let retry: number | undefined;
 let failures = 0;
 let enabled = false;
+/** The stream ended as planned (`bye` with reason lifetime): reconnect at once and stay live. */
+let planned = false;
+/** The snapshot generation and pending counts last heard, to tell after a planned reconnect whether anything
+ * changed in the moment between two streams. */
+let known: { generation?: unknown; pending?: unknown } = {};
+const same = (h: { generation?: unknown; pending?: unknown }) =>
+  JSON.stringify([h.generation, h.pending]) === JSON.stringify([known.generation, known.pending]);
 
 /** After this many failed attempts in a row the console says it polls; it keeps trying in the background. */
 const GIVE_UP = 3;
@@ -38,22 +45,41 @@ function connect() {
     if (typeof EventSource === "undefined") set("polling");
     return;
   }
-  set(failures ? (failures >= GIVE_UP ? "polling" : "reconnecting") : "connecting");
+  if (!planned) set(failures ? (failures >= GIVE_UP ? "polling" : "reconnecting") : "connecting");
   const es = new EventSource("/api/events", { withCredentials: true });
   source = es;
-  es.addEventListener("hello", () => {
-    // anything may have changed while the stream was down: every page refetches once
-    if (failures) listeners.forEach((l) => l.fire("snapshot_invalidated", null));
+  es.addEventListener("hello", (e) => {
+    let h: { generation?: unknown; pending?: unknown } = {};
+    try { h = JSON.parse((e as MessageEvent).data); } catch { /* an unreadable hello counts as a change */ }
+    // After a failure anything may have changed: every page refetches once. After a planned end only if the
+    // snapshot generation or the pending counts moved in the moment between the two streams.
+    if (failures || (planned && !same(h))) listeners.forEach((l) => l.fire("snapshot_invalidated", null));
+    known = { generation: h.generation, pending: h.pending };
     failures = 0;
+    planned = false;
     set("live");
   });
   for (const kind of ["device_online", "device_offline", "path_changed", "policy_changed", "health_changed",
-    "approval_pending", "snapshot_invalidated"] as LiveEvent[])
+    "approval_pending", "network_changed", "snapshot_invalidated"] as LiveEvent[])
     es.addEventListener(kind, (e) => {
       let data: unknown = null;
       try { data = JSON.parse((e as MessageEvent).data); } catch { /* ids only; a page refetches anyway */ }
+      const d = data as { generation?: unknown } | null;
+      if (kind === "snapshot_invalidated" && d) known.generation = d.generation;
+      if (kind === "approval_pending") known.pending = data;
       emit(kind, data);
     });
+  // The server ends each stream after its lifetime with `bye`: a planned end, not a failure. Reconnect at once
+  // and keep saying live. On `shutdown`, the end that follows is handled as a failure, as before.
+  es.addEventListener("bye", (e) => {
+    let reason = "";
+    try { reason = JSON.parse((e as MessageEvent).data).reason; } catch { /* treated as a failure */ }
+    if (reason !== "lifetime" || source !== es) return;
+    es.close();
+    source = null;
+    planned = true;
+    connect();
+  });
   // too far behind: refetch everything
   es.addEventListener("resync", () => listeners.forEach((l) => l.fire("snapshot_invalidated", null)));
   es.onerror = () => {
@@ -62,6 +88,7 @@ function connect() {
     es.close();
     if (source === es) source = null;
     if (!enabled) return;
+    planned = false;
     failures++;
     set(failures >= GIVE_UP ? "polling" : "reconnecting");
     const delay = Math.min(30, 2 ** Math.min(failures - 1, 5)) * 1000;
@@ -84,6 +111,8 @@ export function stopLive() {
   source?.close();
   source = null;
   failures = 0;
+  planned = false;
+  known = {};
   set("off");
 }
 
