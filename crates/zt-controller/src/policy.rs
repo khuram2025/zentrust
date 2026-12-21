@@ -11,7 +11,11 @@
 //! - a device passes the posture checks whose latest fresh result is a pass,
 //!   plus every check that does not apply to its platform;
 //! - a device is quarantined if an administrator said so or if it fails a
-//!   required check;
+//!   required check, anywhere in the mesh, as before health profiles;
+//! - in each network with a health profile, the member's health status
+//!   (see `health.rs`) may limit the grants it gets through that network
+//!   (remediation only, or none), or quarantine it everywhere, as the
+//!   network says;
 //! - a rule that needs recent MFA becomes one copy per user whose last MFA
 //!   is recent enough, limited to that user's devices and ending when the
 //!   MFA grows too old. Devices without a user never satisfy it.
@@ -30,8 +34,11 @@ pub struct Inputs {
     pub devices: Vec<Device>,
     /// Why each quarantined device is quarantined.
     pub quarantine: BTreeMap<Uuid, String>,
-    /// The next time a rule starts or stops applying (Unix seconds).
+    /// The next time a rule starts or stops applying, or a grace period
+    /// ends (Unix seconds).
     pub next_change: Option<i64>,
+    /// Each device's health in its networks that have a health profile.
+    pub health: BTreeMap<Uuid, Vec<crate::health::NetworkHealth>>,
 }
 
 /// `linux`, `windows`, `macos` or `other`, from a device's OS string.
@@ -189,11 +196,20 @@ fn earliest(a: Option<i64>, b: Option<i64>) -> Option<i64> {
 /// Builds the inputs for [`zt_policy::compile`].
 pub fn build(snap: &Snapshot, posture_interval: u64, online: &BTreeSet<Uuid>, now: i64) -> Inputs {
     let mut quarantine = BTreeMap::new();
+    let health = crate::health::evaluate_all(snap, posture_interval, now);
+    let mut next_change = health
+        .values()
+        .flatten()
+        .filter_map(|h| h.next_change)
+        .min();
     let devices: Vec<Device> = snap
         .devices
         .values()
         .map(|d| {
             let (posture_ok, failing) = posture_of(snap, d, posture_interval, now);
+            let nets = health.get(&d.id).map(Vec::as_slice).unwrap_or_default();
+            // required checks keep their mesh-wide quarantine; health
+            // profiles add to it, never relax it
             let reason = if d.quarantined {
                 Some(if d.quarantine_reason.is_empty() {
                     "quarantined by an administrator".to_string()
@@ -203,7 +219,7 @@ pub fn build(snap: &Snapshot, posture_interval: u64, online: &BTreeSet<Uuid>, no
             } else if !failing.is_empty() {
                 Some(format!("fails required posture: {}", failing.join(", ")))
             } else {
-                None
+                crate::health::quarantine_reason(nets)
             };
             if let Some(r) = &reason {
                 quarantine.insert(d.id, r.clone());
@@ -233,12 +249,27 @@ pub fn build(snap: &Snapshot, posture_interval: u64, online: &BTreeSet<Uuid>, no
                 posture_ok,
                 routes,
                 online: online.contains(&d.id),
+                health: nets
+                    .iter()
+                    .map(|h| (h.network_id.clone(), h.status))
+                    .collect(),
+                network_limits: nets
+                    .iter()
+                    .filter_map(|h| Some((h.network_id.clone(), h.consequence.limit()?)))
+                    .collect(),
+                route_scopes: snap
+                    .appliance_routes
+                    .get(&d.id)
+                    .into_iter()
+                    .flatten()
+                    .filter(|(_, scope)| !scope.is_empty())
+                    .filter_map(|(prefix, scope)| Some((prefix.parse().ok()?, scope.clone())))
+                    .collect(),
             }
         })
         .collect();
 
     let mut rules = Vec::new();
-    let mut next_change = None;
     for row in snap.rules.iter().filter(|r| r.enabled) {
         if let Some(from) = row.valid_from
             && from > now
@@ -318,6 +349,7 @@ pub fn build(snap: &Snapshot, posture_interval: u64, online: &BTreeSet<Uuid>, no
         devices,
         quarantine,
         next_change,
+        health,
     }
 }
 
@@ -508,6 +540,7 @@ mod tests {
             adapters: Default::default(),
             appliance_routes: Default::default(),
             split_dns: Default::default(),
+            health: Default::default(),
         }
     }
 

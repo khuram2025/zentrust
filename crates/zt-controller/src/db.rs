@@ -296,6 +296,8 @@ pub struct Snapshot {
     pub split_dns: BTreeMap<String, crate::networks::Resolvers>,
     /// Dedicated gateways have an explicit list of active prefixes. Empty scope means global.
     pub appliance_routes: BTreeMap<Uuid, BTreeMap<String, String>>,
+    /// Health profiles, network health requirements and failure starts.
+    pub health: crate::health::Config,
 }
 
 pub async fn snapshot(db: &PgPool) -> sqlx::Result<Snapshot> {
@@ -350,6 +352,7 @@ pub async fn snapshot(db: &PgPool) -> sqlx::Result<Snapshot> {
         sqlx::query_as("SELECT device_id, attribute, value, source, at FROM device_signals")
             .fetch_all(&mut *tx)
             .await?;
+    let health = crate::health::load(&mut tx).await?;
     tx.commit().await?;
     let mut signals = crate::signals::Signals::new();
     for (d, attribute, value, source, at) in signal_rows {
@@ -405,6 +408,7 @@ pub async fn snapshot(db: &PgPool) -> sqlx::Result<Snapshot> {
         networks,
         appliance_routes,
         adapters,
+        health,
     })
 }
 

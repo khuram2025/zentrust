@@ -470,6 +470,11 @@ pub async fn recompute(app: &App) -> anyhow::Result<Option<i64>> {
             Default::default()
         };
         let posture = policy::checks_for(&snap, dev);
+        let health = inputs
+            .health
+            .get(id)
+            .map(|h| crate::health::wire(h))
+            .unwrap_or_default();
         let update = crate::updates::pick(&offers, &dev.platform, &dev.client_version);
         let dns = settings.dns_enabled.then(|| DnsConfig {
             domain: settings.dns_domain.clone(),
@@ -499,6 +504,7 @@ pub async fn recompute(app: &App) -> anyhow::Result<Option<i64>> {
                     &update,
                     lock_chain.len(),
                     lockdowns.get(id),
+                    &health,
                 ))
                 .unwrap_or_default(),
             );
@@ -529,6 +535,7 @@ pub async fn recompute(app: &App) -> anyhow::Result<Option<i64>> {
             update,
             lock: lock_chain.clone(),
             lockdown: lockdowns.get(id).cloned(),
+            health,
         };
         let peer_ids: BTreeSet<Uuid> = map.peers.iter().map(|p| p.id).collect();
         let endpoints = ControllerMsg::Endpoints {
@@ -566,6 +573,9 @@ pub async fn recompute(app: &App) -> anyhow::Result<Option<i64>> {
     // Logging must never hold the connection lock or delay map delivery.
     if let Err(e) = crate::security::record(&app.db, &snap, &views, &inputs.quarantine).await {
         warn!(error=%e,"could not record access changes");
+    }
+    if let Err(e) = crate::health::record(&app.db, &snap, &inputs.health, now as i64).await {
+        warn!(error=%e,"could not record health changes");
     }
     Ok(inputs.next_change)
 }

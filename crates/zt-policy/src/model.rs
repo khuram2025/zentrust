@@ -694,8 +694,16 @@ mod tests {
         let mut red_fix = rule(&format!("network:{red}"), "tag:patch", "tcp:443");
         red_fix.remediation = true;
         let rules = vec![
-            rule(&format!("network:{red}"), &format!("network:{red}"), "tcp:22"),
-            rule(&format!("network:{blue}"), &format!("network:{blue}"), "tcp:22"),
+            rule(
+                &format!("network:{red}"),
+                &format!("network:{red}"),
+                "tcp:22",
+            ),
+            rule(
+                &format!("network:{blue}"),
+                &format!("network:{blue}"),
+                "tcp:22",
+            ),
             rule("group:eng", "tag:wiki", "tcp:443"),
             red_fix,
         ];
@@ -711,9 +719,8 @@ mod tests {
                 ],
             )
         };
-        let reach = |l: &Device| -> BTreeSet<Uuid> {
-            all(l)[&l.id].peers.keys().copied().collect()
-        };
+        let reach =
+            |l: &Device| -> BTreeSet<Uuid> { all(l)[&l.id].peers.keys().copied().collect() };
         let every: BTreeSet<Uuid> = [red_srv.id, blue_srv.id, wiki.id, patch.id].into();
         assert_eq!(reach(&laptop), every);
 
@@ -778,7 +785,10 @@ mod tests {
     fn health_status_orders_from_best_to_worst() {
         use HealthStatus::*;
         assert!(Healthy < AtRisk && AtRisk < Unknown && Unknown < Unhealthy);
-        assert_eq!([AtRisk, Unhealthy, Healthy].into_iter().max(), Some(Unhealthy));
+        assert_eq!(
+            [AtRisk, Unhealthy, Healthy].into_iter().max(),
+            Some(Unhealthy)
+        );
         assert_eq!(serde_json::to_value(AtRisk).unwrap(), "at_risk");
         assert_eq!(AtRisk.as_str(), "at_risk");
     }
