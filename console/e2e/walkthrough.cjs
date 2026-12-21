@@ -1,8 +1,9 @@
 // End-to-end walkthrough of the admin console in Chromium: sign-in and TOTP, in-place navigation of every page,
 // health checks, every kind of rule, recent MFA, two-person approval, just-in-time requests, settings, passkeys
 // (virtual authenticator), enrolling a device by code, quarantine.
-// Run through run.sh, which starts a controller against a scratch database.
-const { chromium } = require('playwright');
+// Run through run.sh (Linux) or run.ps1 (Windows), which start a controller against a scratch database.
+// playwright-core with an installed Chrome (ZT_E2E_CHANNEL=chrome) works as well as playwright.
+const { chromium } = (() => { try { return require('playwright'); } catch { return require('playwright-core'); } })();
 const crypto = require('crypto');
 const { spawn } = require('child_process');
 function b32d(s){const a='ABCDEFGHIJKLMNOPQRSTUVWXYZ234567';let bits=0,v=0,out=[];for(const c of s.replace(/=+$/,'')){v=(v<<5)|a.indexOf(c);bits+=5;if(bits>=8){bits-=8;out.push((v>>bits)&255);}}return Buffer.from(out);}
@@ -14,18 +15,22 @@ const NODE_BIN = process.env.ZT_NODE_BIN;
 const NODE_STATE = process.env.ZT_NODE_STATE;
 const ADMIN_PASSWORD = process.env.ZT_ADMIN_PASSWORD;
 const PIN = process.env.PIN;
+const CONSOLE = process.env.ZT_E2E_CONSOLE || 'https://localhost:9443/';
+const DEVICE_API = process.env.ZT_E2E_DEVICE_API || 'https://127.0.0.1:8443';
+let failing; // the page to capture when a step fails
 (async()=>{
-  const b = await chromium.launch({ args: ['--ignore-certificate-errors'] });
+  const b = await chromium.launch({ channel: process.env.ZT_E2E_CHANNEL || undefined, args: ['--ignore-certificate-errors'] });
   const ctx = await b.newContext({ ignoreHTTPSErrors: true, viewport:{width:1360,height:900}, deviceScaleFactor: 1 });
-  const p = await ctx.newPage();
+  const p = failing = await ctx.newPage();
   const errs=[]; p.on('console', m=>{ if(m.type()==='error') errs.push(m.text()); }); p.on('pageerror', e=>errs.push(String(e)));
-  p.on('dialog', d => d.accept());
+  // confirmations are in the page now; a native browser dialog is a regression
+  p.on('dialog', d => { errs.push('native dialog: ' + d.message()); d.dismiss(); });
   const cdp = await ctx.newCDPSession(p);
   await cdp.send('WebAuthn.enable');
   await cdp.send('WebAuthn.addVirtualAuthenticator', { options: { protocol: 'ctap2', transport: 'internal', hasResidentKey: true, hasUserVerification: true, isUserVerified: true, automaticPresenceSimulation: true } });
   const nav = (t) => p.click(`a.nav:has-text("${t}")`);
 
-  await p.goto('https://localhost:9443/');
+  await p.goto(CONSOLE);
   await p.waitForSelector('text=Sign in to the controller');
   await p.screenshot({path:S('01-login')});
   await p.fill('input[autocomplete=username]','admin');
@@ -131,45 +136,94 @@ const PIN = process.env.PIN;
   await p.waitForSelector('td:has-text("edr_healthy reported true within 60 min")');
   await p.screenshot({path:S('02-health')});
 
-  // rules
+  // rules, in the policy editor: objects are picked from a list or typed as tag:name
+  const pick = async (label, value) => {
+    const field = p.locator('.pf-row', { has: p.locator(`button[aria-label="Select ${label}"]`) });
+    await field.locator(`button[aria-label="Select ${label}"]`).click();
+    await field.locator(`input[aria-label="Search ${label}"]`).fill(value === '*' ? 'All devices' : value);
+    await field.locator(`input[aria-label="Search ${label}"]`).press('Enter');
+    await field.locator(`button[aria-label="Select ${label}"]`).click();
+  };
+  const service = async (key) => {
+    const preset = p.locator(`.pf-services button[title="${key}"]`);
+    if (await preset.count()) return preset.click();
+    const [proto, port] = key.split(':');
+    await p.click('.pf-services button:has-text("+ Custom")');
+    await p.selectOption('select[aria-label="Protocol"]', proto);
+    await p.fill('input[aria-label="Port or range"]', port);
+    await p.press('input[aria-label="Port or range"]', 'Enter');
+  };
+  const newPolicy = async (name, src, dst, port) => {
+    await p.click('button:has-text("+ Create policy")');
+    await p.fill('#pf-name', name);
+    await pick('source', src);
+    await pick('destination', dst);
+    if (port) await service(port);
+  };
+  const savePolicy = async (name) => {
+    await p.click('form.pf-form button:has-text("Create policy")');
+    await p.waitForSelector(`td strong:text-is("${name}")`);
+  };
   await nav('Access rules');
-  await p.click('button:has-text("New rule")');
-  await p.fill('input[placeholder="Engineers to databases"]','Office-hours SSH');
-  await p.fill('input[placeholder="group:eng"]','*');
-  await p.fill('input[placeholder^="tag:db"]','tag:servers');
-  await p.fill('input[placeholder^="tcp:5432"]','tcp:22');
+  await newPolicy('Office-hours SSH', '*', 'tag:servers', 'tcp:22');
+  await p.click('summary:has-text("Schedule")');
   await p.check('label:has-text("Only during set hours") input');
   await p.fill('label:has-text("Time zone") input','Asia/Riyadh');
+  await p.click('summary:has-text("Security conditions")');
   await p.check('label.check:has-text("firewall-on") input');
   await p.screenshot({path:S('03-rule-editor'), fullPage: true});
-  await p.click('button:has-text("Add rule")');
-  await p.waitForSelector('td:has-text("Office-hours SSH")');
-  await p.click('button:has-text("New rule")');
-  await p.fill('input[placeholder="Engineers to databases"]','Database on request');
-  await p.fill('input[placeholder="group:eng"]','*');
-  await p.fill('input[placeholder^="tag:db"]','tag:db');
-  await p.fill('input[placeholder^="tcp:5432"]','tcp:5432');
-  await p.check('label:has-text("Just in time") input');
+  await savePolicy('Office-hours SSH');
+  await newPolicy('Database on request', '*', 'tag:db', 'tcp:5432');
+  await p.click('summary:has-text("Security conditions")');
+  await p.check('label:has-text("time-limited access request") input');
   await p.fill('label:has-text("Longest request") input','120');
-  await p.click('button:has-text("Add rule")');
-  await p.waitForSelector('td:has-text("Database on request")');
-  await p.click('button:has-text("New rule")');
-  await p.fill('input[placeholder="Engineers to databases"]','Admin consoles with recent MFA');
-  await p.fill('input[placeholder="group:eng"]','*');
-  await p.fill('input[placeholder^="tag:db"]','tag:admin');
-  await p.fill('input[placeholder^="tcp:5432"]','tcp:443');
-  await p.check('label:has-text("Recent MFA") input');
+  await savePolicy('Database on request');
+  await newPolicy('Admin consoles with recent MFA', '*', 'tag:admin', 'tcp:443');
+  await p.click('summary:has-text("Security conditions")');
+  await p.check('label:has-text("Require recent MFA") input');
   await p.fill('label:has-text("MFA within (hours)") input','2');
-  await p.click('button:has-text("Add rule")');
+  await savePolicy('Admin consoles with recent MFA');
   await p.waitForSelector('td:has-text("MFA within 2 h")');
-  await p.click('button:has-text("New rule")');
-  await p.fill('input[placeholder="Engineers to databases"]','Keep guests apart');
-  await p.selectOption('label:has-text("Kind") select','isolate');
-  await p.fill('input[placeholder="group:eng"]','tag:guest');
-  await p.fill('input[placeholder^="tag:db"]','tag:guest');
-  await p.click('button:has-text("Add rule")');
-  await p.waitForSelector('td:has-text("Keep guests apart")');
+  await newPolicy('Keep guests apart', 'tag:guest', 'tag:guest');
+  await p.click('[aria-label="Policy action"] button:has-text("Isolate")');
+  await savePolicy('Keep guests apart');
+  // no "Order N" label on the list any more (display order is not evaluated)
+  if (await p.locator('.pf-policies small', { hasText: /Order \d/ }).count()) throw new Error('rule list still shows display order');
   await p.screenshot({path:S('04-rules'), fullPage: true});
+
+  // the shared confirmation: it opens on a delete with focus on Cancel, Escape cancels, nothing is deleted
+  await p.click('tr:has(td strong:text-is("Keep guests apart")) button:has-text("Delete")');
+  await p.waitForSelector('dialog.confirm[open] >> text=Delete policy');
+  if ((await p.evaluate(() => document.activeElement?.textContent)) !== 'Cancel') throw new Error('confirmation does not start on Cancel');
+  await p.keyboard.press('Escape');
+  await p.waitForSelector('dialog.confirm', { state: 'detached' });
+  await p.waitForTimeout(500);
+  await p.waitForSelector('td strong:text-is("Keep guests apart")');
+  console.log('confirmation dialog ok');
+
+  // users: group membership waits for Save, a role change asks first
+  await nav('Users and groups');
+  for (const g of ['eng', 'ops']) {
+    await p.fill('input[placeholder="group name"]', g);
+    await p.click('button:has-text("Add group")');
+    await p.waitForSelector(`.badge:text-is("group:${g}")`);
+  }
+  const admin = p.locator('tr', { has: p.locator('b:text-is("admin")') });
+  await admin.locator('input[aria-label="Groups of admin"]').fill('ops,  eng');
+  await admin.locator('input[aria-label="Groups of admin"]').blur();
+  await admin.locator('button:has-text("Save")').waitFor();
+  await admin.locator('button:has-text("Save")').click();
+  await admin.locator('button:has-text("Save")').waitFor({ state: 'detached' });
+  await admin.locator('select[aria-label="Role of admin"]').selectOption('auditor');
+  await p.waitForSelector('dialog.confirm[open] >> text=Change admin');
+  await p.keyboard.press('Escape');
+  await p.waitForSelector('dialog.confirm', { state: 'detached' });
+  if (await admin.locator('select[aria-label="Role of admin"]').inputValue() !== 'owner') throw new Error('role changed without confirmation');
+  await p.reload();
+  await p.waitForSelector('input[aria-label="Groups of admin"]');
+  const saved = (await p.inputValue('input[aria-label="Groups of admin"]')).split(/,\s*/).sort().join(',');
+  if (saved !== 'eng,ops') throw new Error('groups not saved: ' + saved);
+  console.log('users save and role confirmation ok');
 
   // recent MFA: open after sign-in, and a fresh code renews it
   await nav('Request access');
@@ -224,7 +278,7 @@ const PIN = process.env.PIN;
   console.log('passkey sign-in ok');
 
   // device enrolment by code
-  const node = spawn(NODE_BIN, ['--state-dir',NODE_STATE,'enrol','--controller','https://127.0.0.1:8443','--pin',PIN,'--name','lab-laptop']);
+  const node = spawn(NODE_BIN, ['--state-dir',NODE_STATE,'enrol','--controller',DEVICE_API,'--pin',PIN,'--name','lab-laptop']);
   let out = '';
   node.stdout.on('data', d => out += d); node.stderr.on('data', d => out += d);
   for (let i=0;i<50 && !/[A-Z0-9]{4}-[A-Z0-9]{4}/.test(out);i++) await new Promise(r=>setTimeout(r,200));
@@ -247,10 +301,14 @@ const PIN = process.env.PIN;
   });
   if (report.updated !== 1) throw new Error('signal report: ' + JSON.stringify(report));
   await nav('Devices');
-  await p.click('button.link:has-text("lab-laptop")');
-  await p.waitForSelector('h3:has-text("Checked by the controller")');
-  await p.waitForSelector('td:has-text("edr_healthy reported by edr-server")');
+  await p.click('main td a:text-is("lab-laptop")');
+  await p.click('a[aria-current]:has-text("Overview") >> xpath=.. >> a:has-text("Health")');
+  await p.waitForSelector('h2:has-text("Health checks")');
+  await p.waitForSelector('.dd-health:has-text("edr-report")');
   await p.waitForSelector('h3:has-text("Reported by other systems")');
+  await p.waitForSelector('tr:has(td:text-is("edr_healthy")) td:text-is("edr-server")');
+  await p.click('a:has-text("Overview") >> xpath=.. >> a:has-text("Settings")');
+  await p.waitForSelector('h2:has-text("Device settings")');
   await p.fill('input[placeholder^="reason"]','suspected malware');
   await p.click('button:has-text("Quarantine")');
   await p.waitForSelector('button:has-text("Release")');
@@ -258,8 +316,24 @@ const PIN = process.env.PIN;
   await p.click('button:has-text("Release")');
   await p.waitForSelector('button:has-text("Quarantine")');
   await p.screenshot({path:S('13-device-released'), fullPage: true});
+
+  // revoke and remove sit in the row menu and ask first
+  await p.click('main a:text-is("Devices")');
+  const row = p.locator('tr', { has: p.locator('td a:text-is("lab-laptop")') });
+  await row.waitFor();
+  if (await row.locator('button:has-text("Revoke")').count()) throw new Error('revoke shown next to everyday actions');
+  await row.locator('button[aria-label="More actions for lab-laptop"]').click();
+  await row.locator('button:has-text("Revoke")').click();
+  await p.click('dialog.confirm button:has-text("Revoke")');
+  await row.locator('.badge:has-text("revoked")').waitFor();
+  await row.locator('button[aria-label="More actions for lab-laptop"]').click();
+  await row.locator('button:has-text("Remove")').click();
+  await p.click('dialog.confirm button:has-text("Remove")');
+  await row.waitFor({ state: 'detached' });
+  console.log('device row menu ok');
   await nav('Client updates');
-  await p.waitForSelector('text=built without release keys');
+  await p.waitForSelector('main :text-is("Windows Connect")');
+  await p.waitForSelector('text=No approved Windows clients.');
   await p.screenshot({path:S('14-updates')});
   await nav('Network lock');
   await p.waitForSelector('text=never set up');
@@ -284,7 +358,7 @@ const PIN = process.env.PIN;
   if (made.status !== 200) throw new Error('create bob: ' + JSON.stringify(made));
   const ctx2 = await b.newContext({ ignoreHTTPSErrors: true, viewport:{width:1360,height:900}, deviceScaleFactor: 1 });
   const q = await ctx2.newPage();
-  await q.goto('https://localhost:9443/');
+  await q.goto(CONSOLE);
   await q.waitForSelector('text=Sign in to the controller');
   const bobPw = 'second admin phrase 4471';
   await post(q, '/login', { username: 'bob', password: made.body.temporary_password });
@@ -301,12 +375,8 @@ const PIN = process.env.PIN;
   await p.click('button:has-text("Save settings")');
   await p.waitForSelector('text=Saved.');
   await nav('Access rules');
-  await p.click('button:has-text("New rule")');
-  await p.fill('input[placeholder="Engineers to databases"]','Printers for everyone');
-  await p.fill('input[placeholder="group:eng"]','*');
-  await p.fill('input[placeholder^="tag:db"]','tag:printer');
-  await p.fill('input[placeholder^="tcp:5432"]','tcp:631');
-  await p.click('button:has-text("Add rule")');
+  await newPolicy('Printers for everyone', '*', 'tag:printer', 'tcp:631');
+  await p.click('form.pf-form button:has-text("Create policy")');
   await p.waitForSelector('text=Sent to a second administrator for approval');
   if (await p.$('td:has-text("Printers for everyone")')) throw new Error('rule applied without approval');
   await nav('Pending changes');
@@ -340,14 +410,33 @@ const PIN = process.env.PIN;
     await p.screenshot({path:S('18-ldap-preview'), fullPage: true});
     await p.click('button:has-text("Sync now")');
     await p.waitForSelector('text=Applied at');
-    await nav('Users');
+    await nav('Users and groups');
     await p.waitForSelector('.badge:has-text("LDAP")');
     await p.screenshot({path:S('19-ldap-users'), fullPage: true});
-  }
+  } else console.log('skipped: LDAP directory sync, it needs a test LDAP server (set ZT_TEST_LDAP_URL)');
+
+  // a session check that fails without a 401 keeps the console and retries instead of showing sign-in
+  await p.route('**/api/me', (r) => r.abort());
+  const before = errs.length;
+  await p.reload();
+  await p.waitForSelector('text=Controller unreachable, retrying');
+  if (await p.locator('text=Sign in to the controller').count()) throw new Error('sign-in shown for an unreachable controller');
+  await p.unroute('**/api/me');
+  await p.click('button:has-text("Retry now")');
+  await p.waitForSelector('a.nav:has-text("Health policies")');
+  errs.splice(before);  // the aborted requests are logged as console errors
+  console.log('unreachable controller notice ok');
 
   // the only expected error is the 401 from /api/me before signing in
   const unexpected = errs.filter((e) => !e.includes('status of 401'));
   if (unexpected.length) throw new Error('console errors: ' + JSON.stringify(unexpected));
   console.log('walkthrough passed');
   await b.close();
-})().catch(e=>{console.error(e);process.exit(1);});
+})().catch(async e=>{
+  console.error(e);
+  if (failing) {
+    await failing.screenshot({path:S('failure'), fullPage: true}).catch(() => {});
+    console.error('page errors shown:', await failing.locator('.error').allTextContents().catch(() => []));
+  }
+  process.exit(1);
+});
