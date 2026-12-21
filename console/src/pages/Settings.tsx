@@ -46,7 +46,7 @@ export default function Settings({ canEdit }: { canEdit: boolean }) {
     <nav className="settings-tabs" aria-label="Settings">
       {Object.entries(tabs).map(([id,label])=><a href={"/settings?tab="+id} key={id} aria-current={tab===id?"page":undefined}>{label}</a>)}
     </nav>
-    {tab==="general"||!Object.keys(tabs).includes(tab)?<General canEdit={canEdit}/>:<Page title="Settings">{tab==="interfaces"||tab==="routing"?<Gateway routes={tab==="routing"}/>:<CloudSettings tab={tab}/>}</Page>}
+    {tab==="general"||!Object.keys(tabs).includes(tab)?<General canEdit={canEdit}/>:<Page title="Settings">{tab==="interfaces"||tab==="routing"?<Gateway key={tab} routes={tab==="routing"}/>:<CloudSettings tab={tab}/>}</Page>}
   </>;
 }
 function General({ canEdit }: { canEdit:boolean }) {
