@@ -1,3 +1,4 @@
+import NetworkDns from "./NetworkDns";
 import { Fabric, NetworkSettings, Routing, NetworkTabs } from "./NetworkSettings";
 import {useParams} from "./security";
 import { useEffect, useState } from "react";
@@ -89,7 +90,7 @@ function Detail({id, canEdit, canRule,canKeys}: Permissions & {id: string}) {
   const {params,change}=useParams();
   const tab=params.get("tab")||"overview";
   const fabric=useLoad(()=>api.get<Fabric>(path+"/fabric"),[id]);
-  const {data, error, reload} = useLoad(() => api.get<{network: Network; members: Member[]}>(path), [id]);
+  const {data, error, reload} = useLoad(() => api.get<{network: Network; dns:Record<string,string>; members: Member[]}>(path), [id]);
   const devices = useLoad(() => api.get<Device[]>("/devices"));
   const rules = useLoad(() => api.get<Rule[]>("/rules"));
   const [editing, edit] = useState(false);
@@ -118,6 +119,10 @@ function Detail({id, canEdit, canRule,canKeys}: Permissions & {id: string}) {
       <NetworkTabs tab={tab} select={tab=>change({tab})} id={id}/>
       <div className="sec">
       {tab==="overview"&&<>
+      <div className="row wrap">
+        {canEdit && !editing && <button className="ghost" onClick={()=>edit(true)}>Edit name and description</button>}
+        <button className="ghost" onClick={()=>change({tab:"dns"})}>DNS settings · {Object.keys(data.dns??{}).length} rules</button>
+      </div>
       {data.network.description&&<p>{data.network.description}</p>}
       <div className="card network-overview">
         <div className="row wrap"><strong>Network ID</strong><code>{id}</code>
@@ -135,6 +140,7 @@ function Detail({id, canEdit, canRule,canKeys}: Permissions & {id: string}) {
         <div className="muted">{fabric.data?.discoverable?"New devices can request access with this ID using your organization’s agent.":"Enroll devices first or enable discovery in Enrollment."} Existing access rules still apply.</div>
       </div>
       </>}
+      {tab==="dns"&&<NetworkDns key={id+JSON.stringify(data.dns)} path={path} rules={data.dns??{}} canEdit={canEdit&&canRule} reload={reload}/>}
       {fabric.data&&["ip","enrollment"].includes(tab)&&<NetworkSettings key={tab+JSON.stringify(fabric.data)} tab={tab} id={id} config={fabric.data} devices={devices.data||[]} canConfigure={canRule&&canEdit} canInvite={canEdit&&canKeys} reload={fabric.reload}/>}
       {tab==="routing"&&fabric.data&&<Routing config={fabric.data} devices={devices.data||[]} id={id} rules={related||[]} canRule={canRule}/>}
       {(tab==="overview"||tab==="members")&&<section className="sec-box">

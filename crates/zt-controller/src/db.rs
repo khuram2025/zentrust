@@ -293,6 +293,7 @@ pub struct Snapshot {
     pub signals: crate::signals::Signals,
     pub networks: BTreeMap<Uuid, BTreeMap<String, String>>,
     pub adapters: crate::fabric::Adapters,
+    pub split_dns: BTreeMap<String, crate::networks::Resolvers>,
     /// Dedicated gateways have an explicit list of active prefixes. Empty scope means global.
     pub appliance_routes: BTreeMap<Uuid, BTreeMap<String, String>>,
 }
@@ -321,6 +322,14 @@ pub async fn snapshot(db: &PgPool) -> sqlx::Result<Snapshot> {
     .await?
     .map(|v| v.0)
     .unwrap_or_default();
+    let split_dns = sqlx::query_as::<_, (String, sqlx::types::Json<crate::networks::Resolvers>)>(
+        "SELECT n.id,s.value FROM mesh_networks n JOIN settings s ON s.key='network_dns:'||n.id",
+    )
+    .fetch_all(&mut *tx)
+    .await?
+    .into_iter()
+    .map(|(id, rules)| (id, rules.0))
+    .collect();
     let memberships: Vec<(Uuid, String,String,String,Option<String>)> =
         sqlx::query_as("SELECT m.device_id,m.network_id,n.name,n.pool,m.address FROM mesh_members m JOIN mesh_networks n ON n.id=m.network_id WHERE m.approved")
             .fetch_all(&mut *tx)
@@ -385,6 +394,7 @@ pub async fn snapshot(db: &PgPool) -> sqlx::Result<Snapshot> {
         }
     }
     Ok(Snapshot {
+        split_dns,
         devices,
         groups_of,
         rules,

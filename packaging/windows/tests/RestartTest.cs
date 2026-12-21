@@ -45,7 +45,9 @@ sealed partial class ConnectClient {
                     if(Command(new[]{"--restart","cancel"})!=0||key.GetValue("Due")!=null)return 8;
                     if(Command(new[]{"--restart","0"})==0)return 9;
                     if(Command(new[]{"--restart",DateTimeOffset.UtcNow.AddDays(8).ToUnixTimeSeconds().ToString()})==0)return 10;
-                    Console.WriteLine("Passed restart prompt, defer, schedule, cancellation and invalid times");
+                    if(Command(new[]{"--restart","now"})!=0||Restart(out due)==""||Math.Abs(due-DateTimeOffset.UtcNow.ToUnixTimeSeconds())>3)return 11;
+                    if(Command(new[]{"--restart","cancel"})!=0)return 12;
+                    Console.WriteLine("Passed restart now, defer, schedule, cancellation and invalid times");
                 }
             }
         }

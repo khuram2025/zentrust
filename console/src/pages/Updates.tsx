@@ -14,7 +14,7 @@ interface Release {
   created_at: number;
 }
 
-interface Client {
+export interface Client {
   id: string;
   name: string;
   ip: string;
@@ -35,7 +35,7 @@ const messages: Record<string, string> = {
   restart_pending: "Restart pending",
 };
 
-function status(client: Client) {
+export function status(client: Client) {
   if (!client.connection) return "Offline";
   if (!client.connection.enabled) return "Requires Connect 0.0.46 or later";
   const last = client.connection.last;

@@ -445,6 +445,16 @@ pub async fn recompute(app: &App) -> anyhow::Result<Option<i64>> {
                     .and_then(|v| serde_json::from_value(v).ok()),
             });
         }
+        let split_dns = if conn.connect_updates && !inputs.quarantine.contains_key(id) {
+            snap.networks
+                .get(id)
+                .into_iter()
+                .flat_map(|nets| nets.keys())
+                .filter_map(|net| snap.split_dns.get(net).map(|r| (net.clone(), r.clone())))
+                .collect()
+        } else {
+            Default::default()
+        };
         let posture = policy::checks_for(&snap, dev);
         let update = crate::updates::pick(&offers, &dev.platform, &dev.client_version);
         let dns = settings.dns_enabled.then(|| DnsConfig {
@@ -471,6 +481,7 @@ pub async fn recompute(app: &App) -> anyhow::Result<Option<i64>> {
                     &posture,
                     settings.posture_interval_secs,
                     &dns,
+                    &split_dns,
                     &update,
                     lock_chain.len(),
                     lockdowns.get(id),
@@ -500,6 +511,7 @@ pub async fn recompute(app: &App) -> anyhow::Result<Option<i64>> {
             posture,
             posture_interval_secs: settings.posture_interval_secs,
             dns,
+            split_dns,
             update,
             lock: lock_chain.clone(),
             lockdown: lockdowns.get(id).cloned(),

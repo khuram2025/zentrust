@@ -1,6 +1,6 @@
 # ZenTrust Connect Windows releases
 
-Connect 0.0.46 supports the cloud directory and earlier HA station gateway. The Windows x64 Connect MSI has its own product identity and service. Keep the independent ZenTrust node installer and its update channel separate.
+Connect 0.0.47 supports the cloud directory and earlier HA station gateway. The Windows x64 Connect MSI has its own product identity and service. Keep the independent ZenTrust node installer and its update channel separate.
 
 ## Ask a device to check Zentryc
 
@@ -9,6 +9,18 @@ On controller 0.0.46-1 or later, open **Client updates** as an administrator. Ch
 The authenticated connection carries a request ID. The Windows service contacts its fixed Zentryc endpoint using the active profile. It checks the signed stable offer, version, package hash and publisher. The device must be eligible for the rollout. Controller-only policy blocks internet checks. If automatic updates are off, approve the installation locally. A pending restart needs a local decision. Allow a minute before requesting another check.
 
 The device may disconnect during installation. Verify the version and connection after it returns. The trigger expires and is never queued for offline devices. The separate upload feature uses the controller's local release keys. A controller without those keys can still request a portal check.
+
+## Devices and restart controls in 0.0.47
+
+On controller 0.0.47-1 or later, administrators can also select **Update** on the Devices row. Check the name and installed version first. Devices with Connect 0.0.46 or later can handle the request. A successful in-place installation restarts the service, so the row can temporarily show Offline. Confirm the same device returns Online with the expected version. A device that stays offline may require local troubleshooting.
+
+The Connect service starts automatically with Windows. The tray launches at sign-in. If Windows Installer requires a reboot, the tray offers **Restart now**, **Later** and **Schedule restart**. Save work before confirming. Changes may require administrator approval. A scheduled restart can be cancelled. The service skips a missed schedule after a minute. The tray from 0.0.46 can remain open through an upgrade. Exit and reopen the tray or sign in again to pick up the new UI.
+
+## Per-network split DNS
+
+Under **Networks**, open the network and select **DNS**. An administrator with both groups and rules permissions can save up to 16 domain and IPv4 resolver pairs. Type the bare domain without a wildcard. Each rule covers the exact domain and descendants. Verify the resolver is reachable, including route and policy for UDP and TCP port 53. Saving an empty list withdraws the rules. Check the network activity log for changes.
+
+The controller distributes this configuration in signed maps to approved Connect members outside quarantine. Windows Connect 0.0.47 uses only the active profile's rules. It manages Windows NRPT entries tagged `ZenTrust Connect split DNS v1` and leaves unrelated entries alone. Local rules can conflict with Group Policy. Check `Get-DnsClientNrptPolicy -Effective`, `Resolve-DnsName` and the Connect tray. Applications using an independent resolver can ignore the Windows DNS policy.
 
 ## Transition and verification
 

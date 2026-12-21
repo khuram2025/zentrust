@@ -524,6 +524,7 @@ async fn expired_map_fails_closed() {
         ),
         posture: vec![],
         networks: Default::default(),
+        split_dns: Default::default(),
         adapters: Default::default(),
         posture_interval_secs: 300,
         dns: None,
@@ -586,6 +587,7 @@ async fn required_lockdown_is_reported_only_once_in_force() {
         ),
         posture: vec![],
         networks: Default::default(),
+        split_dns: Default::default(),
         adapters: Default::default(),
         posture_interval_secs: 300,
         dns: None,
@@ -1212,6 +1214,66 @@ async fn portal_update_roundtrip() {
     assert_eq!(code, 200);
     assert_eq!(list["accepts_updates"], false);
     assert_eq!(list["clients"][0]["connection"]["enabled"], true);
+    let (code, net) = testing::admin_call(
+        &ctl,
+        "POST",
+        "/api/networks",
+        Some(&cookie),
+        Some(serde_json::json!({"name":"Test split DNS"})),
+    )
+    .await;
+    assert_eq!(code, 200);
+    let net = net["id"].as_str().unwrap();
+    let dns = format!("/api/networks/{net}/dns");
+    let rule = serde_json::json!([{"domain":"Lab.Test.","server":"10.10.0.53"}]);
+    assert_eq!(
+        testing::admin_call(&ctl, "PUT", &dns, Some(&view), Some(rule.clone()))
+            .await
+            .0,
+        403
+    );
+    assert_eq!(
+        testing::admin_call(&ctl, "PUT", &dns, Some(&cookie), Some(rule))
+            .await
+            .0,
+        204
+    );
+    let member = format!("/api/networks/{net}/members/{id}");
+    for (method, present) in [("PUT", true), ("DELETE", false)] {
+        assert_eq!(
+            testing::admin_call(&ctl, method, &member, Some(&cookie), None)
+                .await
+                .0,
+            204
+        );
+        timeout(Duration::from_secs(12), async {
+            loop {
+                if let Update::Map(m) = rx.recv().await.unwrap()
+                    && m.networks.contains_key(net) == present
+                {
+                    assert_eq!(m.split_dns.contains_key(net), present);
+                    if present {
+                        assert_eq!(m.split_dns[net]["lab.test"].to_string(), "10.10.0.53");
+                    }
+                    break;
+                }
+            }
+        })
+        .await
+        .unwrap();
+    }
+    assert_eq!(
+        testing::admin_call(
+            &ctl,
+            "PUT",
+            &dns,
+            Some(&cookie),
+            Some(serde_json::json!([]))
+        )
+        .await
+        .0,
+        204
+    );
     assert_eq!(
         testing::admin_call(&ctl, "POST", &path, Some(&view), None)
             .await

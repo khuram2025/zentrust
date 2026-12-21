@@ -192,7 +192,7 @@ function Console({ me, logout }: { me: Me; logout: () => void }) {
         {page === "recovery" && <Recovery canEdit={can(me,"devices")}/>}
         {page === "matrix" && <Matrix canEdit={can(me,"rules")} />}
         {page === "networks" && <Networks canKeys={can(me,"keys")} canEdit={can(me, "groups")} canRule={can(me, "rules")} />}
-        {page === "devices" && <Devices canRule={can(me, "rules")} canEdit={can(me, "devices")} canTag={can(me, "keys")} />}
+        {page === "devices" && <Devices canUpdate={can(me, "admins")} canRule={can(me, "rules")} canEdit={can(me, "devices")} canTag={can(me, "keys")} />}
         {page === "users" && <Users me={me} />}
         {page === "rules" && <Rules canEdit={can(me, "rules")} />}
         {page === "keys" && <SetupKeys canEdit={can(me, "keys")} />}

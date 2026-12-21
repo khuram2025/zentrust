@@ -1,6 +1,7 @@
 using System;
 using System.IO;
 using System.Reflection;
+using System.Collections.Generic;
 
 class ReleaseTest {
     static Type type=Assembly.LoadFrom(Path.Combine(AppDomain.CurrentDomain.BaseDirectory,"ConnectService.exe")).GetType("ConnectUpdates");
@@ -30,6 +31,22 @@ class ReleaseTest {
         Reject(()=>Call("Publisher",Path.Combine(dir,"bin","wintun.dll")));
         foreach(int code in new[]{0,1603,1618,1641,3010})
             if((bool)Call("NeedsRestart",code)!=(code==1641||code==3010))throw new Exception("Restart policy failed");
+        var dns=type.Assembly.GetType("ConnectService").GetMethod("DnsPlan",BindingFlags.NonPublic|BindingFlags.Static);
+        const string network="0123456789abcdef";
+        var rows=new Dictionary<string,object>{{"corp.example","10.0.0.53"}};
+        var state=new Dictionary<string,object>{{"split_dns",new Dictionary<string,object>{{network,rows}}}};
+        Func<string,string> plan=id=>(string)dns.Invoke(null,new object[]{state,id});
+        if(plan("ffffffffffffffff")!="{}"||!plan(network).Contains("10.0.0.53"))throw new Exception("DNS network scope");
+        foreach(string invalid in new[]{".","*.example","a..test","local","corp.local","x.zentryc.com","zentryc.com","1.2.3.4","a'.test"}){
+            rows.Clear();rows.Add(invalid,"10.0.0.53");Reject(()=>plan(network));
+        }
+        foreach(string server in new[]{"::1","0.0.0.0","127.0.0.1","169.254.0.1","100.100.100.100","255.255.255.255","10.0.0.1,10.0.0.2"}){
+            rows.Clear();rows.Add("corp.example",server);Reject(()=>plan(network));
+        }
+        rows.Clear();
+        for(int i=0;i<17;i++)rows.Add("host"+i+".example","10.0.0.53");
+        Reject(()=>plan(network));
+        Console.WriteLine("Verified active DNS profile, domain validation, server validation and rule limit");
         Console.WriteLine("Verified "+version+" package, bad signature, digest, wrong publisher and restart handling");
     }
 }

@@ -698,6 +698,32 @@ paths:
       x-zentrust-permission: groups
       responses:
         "204": { description: Success }
+  /api/networks/{id}/dns:
+    parameters:
+      - { in: path, name: id, required: true, schema: { type: string } }
+    put:
+      tags: [Networks]
+      summary: Replace split DNS rules for Windows Connect on this network
+      description: Requires both groups and rules permissions. Send an empty array to clear the policy.
+      x-zentrust-permission: rules
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: array
+              maxItems: 16
+              items:
+                type: object
+                additionalProperties: false
+                required: [domain, server]
+                properties:
+                  domain: { type: string, example: corp.example }
+                  server: { type: string, format: ipv4, example: 10.0.0.53 }
+      responses:
+        "204": { description: Saved for approved members }
+        "400": { description: Invalid domain or server }
+        "403": { description: Requires both groups and rules permissions }
   /api/networks/{id}/fabric:
     parameters:
       - { in: path, name: id, required: true, schema: { type: string } }

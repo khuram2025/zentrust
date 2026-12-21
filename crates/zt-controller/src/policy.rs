@@ -507,6 +507,7 @@ mod tests {
             networks: BTreeMap::new(),
             adapters: Default::default(),
             appliance_routes: Default::default(),
+            split_dns: Default::default(),
         }
     }
 

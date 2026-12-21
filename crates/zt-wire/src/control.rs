@@ -341,6 +341,9 @@ pub struct NetworkMap {
     /// Approved membership names by ID, scoped to this recipient.
     #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
     pub networks: std::collections::BTreeMap<String, String>,
+    /// Domain suffixes and IPv4 resolvers for approved networks only.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub split_dns: std::collections::BTreeMap<String, std::collections::BTreeMap<String, Ipv4Addr>>,
     /// Approved virtual adapters keyed by network ID. Address and subnet.
     #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
     pub adapters: std::collections::BTreeMap<String, (Ipv4Addr, Ipv4Net)>,
@@ -798,6 +801,7 @@ mod tests {
                 },
             }],
             networks: Default::default(),
+            split_dns: Default::default(),
             adapters: Default::default(),
             posture_interval_secs: 300,
             dns: None,

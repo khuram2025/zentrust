@@ -148,6 +148,9 @@ pub struct Status {
     /// Memberships from the current controller-signed map.
     #[serde(default)]
     pub networks: std::collections::BTreeMap<String, String>,
+    /// Domain suffixes and IPv4 resolvers for approved networks only.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub split_dns: std::collections::BTreeMap<String, std::collections::BTreeMap<String, Ipv4Addr>>,
     /// Assigned virtual interfaces from the signed map.
     #[serde(default)]
     pub adapters: std::collections::BTreeMap<String, (Ipv4Addr, Ipv4Net)>,
@@ -1413,6 +1416,11 @@ impl Runtime {
                 .map
                 .as_ref()
                 .map(|m| m.networks.clone())
+                .unwrap_or_default(),
+            split_dns: self
+                .map
+                .as_ref()
+                .map(|m| m.split_dns.clone())
                 .unwrap_or_default(),
             map_serial: self.map.as_ref().map(|m| m.serial),
             map_expires_at: self.map.as_ref().map(|m| m.expires_at),

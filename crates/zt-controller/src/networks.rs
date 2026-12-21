@@ -23,6 +23,7 @@ pub fn routes() -> Router<Arc<App>> {
     Router::new()
         .route("/networks", get(list).post(create))
         .route("/networks/suggest-pool", get(crate::fabric::suggest))
+        .route("/networks/{id}/dns", put(save_dns))
         .route("/networks/{id}", get(detail).put(update).delete(remove))
         .route(
             "/networks/{id}/members/{device}",
@@ -93,7 +94,137 @@ async fn detail(
             .await?
             .ok_or_else(ApiError::not_found)?;
     let members:Vec<Value>=sqlx::query_scalar("SELECT jsonb_build_object('device_id',device_id,'approved',approved,'requested_at',requested_at) FROM mesh_members WHERE network_id=$1 ORDER BY requested_at").bind(&id).fetch_all(&app.db).await?;
-    Ok(Json(json!({"network":net,"members":members})))
+    let dns: Option<Value> = sqlx::query_scalar("SELECT value FROM settings WHERE key=$1")
+        .bind(format!("network_dns:{id}"))
+        .fetch_optional(&app.db)
+        .await?;
+    Ok(Json(
+        json!({"network":net,"members":members,"dns":dns.unwrap_or_else(||json!({}))}),
+    ))
+}
+
+pub(crate) type Resolvers = std::collections::BTreeMap<String, std::net::Ipv4Addr>;
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct DnsRule {
+    domain: String,
+    server: std::net::Ipv4Addr,
+}
+
+fn validate_dns(rows: Vec<DnsRule>) -> ApiResult<Resolvers> {
+    if rows.len() > 16 {
+        return Err(ApiError::bad("Use up to 16 DNS rules per network."));
+    }
+    let mut rules = Resolvers::new();
+    for row in rows {
+        let name = row.domain.trim().to_ascii_lowercase();
+        let name = name.strip_suffix('.').unwrap_or(&name);
+        let ip = row.server;
+        if !crate::util::valid_domain(name)
+            || !name.contains('.')
+            || !name
+                .rsplit('.')
+                .next()
+                .is_some_and(|t| t.bytes().any(|b| b.is_ascii_alphabetic()))
+            || ["zentryc.com", "localhost", "local", "arpa"]
+                .iter()
+                .any(|d| name == *d || name.ends_with(&format!(".{d}")))
+        {
+            return Err(ApiError::bad(
+                "Use a domain such as corp.example without wildcards. Local and Zentryc domains are reserved.",
+            ));
+        }
+        if ip.octets()[0] == 0
+            || ip.octets()[0] >= 224
+            || ip.is_loopback()
+            || ip.is_link_local()
+            || ip == zt_wire::control::DNS_IP
+        {
+            return Err(ApiError::bad("Enter a reachable unicast IPv4 DNS server."));
+        }
+        if rules.insert(name.to_string(), ip).is_some() {
+            return Err(ApiError::bad("Each domain can appear only once."));
+        }
+    }
+    Ok(rules)
+}
+
+async fn save_dns(
+    State(app): State<Arc<App>>,
+    s: Session,
+    Path(id): Path<String>,
+    Json(rows): Json<Vec<DnsRule>>,
+) -> ApiResult<StatusCode> {
+    s.require(Perm::Rules)?;
+    s.require(Perm::Groups)?;
+    let rules = validate_dns(rows)?;
+    let mut tx = app.db.begin().await?;
+    sqlx::query("SELECT id FROM mesh_networks WHERE id=$1 FOR UPDATE")
+        .bind(&id)
+        .fetch_optional(&mut *tx)
+        .await?
+        .ok_or_else(ApiError::not_found)?;
+    let key = format!("network_dns:{id}");
+    if rules.is_empty() {
+        sqlx::query("DELETE FROM settings WHERE key=$1")
+            .bind(&key)
+            .execute(&mut *tx)
+            .await?;
+    } else {
+        sqlx::query("INSERT INTO settings(key,value) VALUES($1,$2) ON CONFLICT(key) DO UPDATE SET value=EXCLUDED.value")
+            .bind(&key).bind(json!(rules)).execute(&mut *tx).await?;
+    }
+    audit::append(
+        &mut tx,
+        &s.actor(),
+        "network.dns",
+        &id,
+        json!({"rules":rules}),
+    )
+    .await?;
+    tx.commit().await?;
+    app.hub.mark_dirty();
+    Ok(StatusCode::NO_CONTENT)
+}
+
+#[test]
+fn dns_rules_require_specific_unique_domains_and_unicast_servers() {
+    let row = |s: &str, ip: &str| DnsRule {
+        domain: s.into(),
+        server: ip.parse().unwrap(),
+    };
+    let valid = |s: &str| row(s, "10.2.3.4");
+    assert!(
+        validate_dns(vec![valid("Corp.Example.")])
+            .unwrap()
+            .contains_key("corp.example")
+    );
+    assert!(validate_dns(vec![valid("corp.example"), valid("CORP.EXAMPLE.")]).is_err());
+    for s in [
+        ".",
+        "*",
+        "com",
+        "*.corp.example",
+        "a..b",
+        "bad'.test",
+        "zentryc.com",
+        "x.zentryc.com",
+        "corp.local",
+        "12.34.56.78",
+    ] {
+        assert!(validate_dns(vec![valid(s)]).is_err(), "{s}");
+    }
+    for ip in [
+        "0.0.0.0",
+        "127.0.0.1",
+        "169.254.1.1",
+        "224.0.0.1",
+        "255.255.255.255",
+    ] {
+        assert!(validate_dns(vec![row("corp.example", ip)]).is_err());
+    }
+    assert!(validate_dns(vec![]).unwrap().is_empty());
 }
 
 async fn create(
@@ -212,6 +343,10 @@ async fn remove(
     {
         return Err(ApiError::not_found());
     }
+    sqlx::query("DELETE FROM settings WHERE key=$1")
+        .bind(format!("network_dns:{id}"))
+        .execute(&mut *tx)
+        .await?;
     audit::append(&mut tx, &s.actor(), "network.delete", &id, json!({})).await?;
     tx.commit().await?;
     app.hub.mark_dirty();

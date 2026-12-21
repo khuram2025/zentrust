@@ -1,4 +1,5 @@
-import { useState } from "react";
+import { status, type Client } from "./Updates";
+import { useState, useEffect } from "react";
 import { api, Device, when } from "../api";
 import { act, Badge, Err, FilterGroup, Page, Search, useLoad } from "../ui";
 
@@ -25,7 +26,7 @@ type Installer = { version: string; size: number; sha256: string; lab_only: bool
 function WindowsDownload() {
   const { data, error } = useLoad(() => api.get<Installer | null>("/downloads/windows-x64"));
   if (error) return <span className="small muted">Installer unavailable</span>;
-  if (!data) return null;
+  if (!data) return <a className="button" href="https://zentryc.com/ota/zentrust/downloads/windows/">Download Windows Connect</a>;
   return (
     <div className="agent-download">
       <div className="small">
@@ -44,19 +45,47 @@ function WindowsDownload() {
   );
 }
 
-export default function Devices({ canEdit, canTag, canRule }: { canRule: boolean; canEdit: boolean; canTag: boolean }) {
+export default function Devices({ canEdit, canTag, canRule, canUpdate }: { canUpdate: boolean; canRule: boolean; canEdit: boolean; canTag: boolean }) {
   const { data, error, reload } = useLoad(() => api.get<Device[]>("/devices"));
   const [err, setErr] = useState<string | null>(null);
   const [filter, setFilter] = useState("");
   const open = new URLSearchParams(location.search).get("device");
   const [picked, setPicked] = useState<Record<string, string[]>>({});
-  const run = act(setErr, reload);
+  const feed = useLoad(() => api.get<{clients:Client[]}>("/updates"));
+  const [sending,send] = useState("");
+  const [requests,setRequests] = useState<Record<string,{version:string;at:number}>>({});
+  const clients = new Map(feed.data?.clients.map(c=>[c.id,c]));
+  const run = act(setErr, () => {reload();feed.reload();});
+  useEffect(()=>{
+    if(open)return;
+    const timer=setInterval(()=>{if(!document.hidden){reload();feed.reload();}},5000);
+    return ()=>clearInterval(timer);
+  },[open,reload,feed.reload]);
+  async function request(c:Client){
+    if(!confirm("Update "+c.name+" from zentryc.com? A new release may briefly disconnect the device."))return;
+    send(c.id);
+    try {
+      await run(async()=>{
+        await api.post("/updates/portal/"+c.id);
+        setRequests(old=>({...old,[c.id]:{version:c.version,at:Date.now()}}));
+      });
+    } finally {send("");}
+  }
+  function updateStatus(d:Device,c?:Client){
+    const last=requests[d.id];
+    if(last && Date.now()-last.at<300000){
+      if(d.online && d.client_version && d.client_version!==last.version)return "Updated to "+d.client_version;
+      if(!d.online)return "Waiting for reconnection";
+      if(!c?.connection?.last && Date.now()-last.at<15000)return "Request sent";
+    }
+    return c?.connection ? status(c) : "";
+  }
 
 
   const groups: [string, typeof STATUS][] = [["Status", STATUS], ["State", STATE], ["Health", HEALTH]];
   const shown = (data ?? []).filter(
     (d) =>
-      `${d.name} ${d.user ?? ""} ${d.ip} ${d.tags.join(" ")} ${d.state}`.toLowerCase().includes(filter.toLowerCase()) &&
+      `${d.name} ${d.user ?? ""} ${d.ip} ${d.tags.join(" ")} ${d.state} ${d.client_version}`.toLowerCase().includes(filter.toLowerCase()) &&
       groups.every(([g, opts]) => !picked[g]?.length || opts.some(([id, , is]) => picked[g].includes(id) && is(d))),
   );
   const selected = data?.find((d) => d.id === open);
@@ -86,19 +115,27 @@ export default function Devices({ canEdit, canTag, canRule }: { canRule: boolean
         </>
       }
     >
-      <Err msg={error ?? err} />
-      <table>
+      <Err msg={error ?? err ?? feed.error} />
+      <div className="sec-scroll"><table>
         <thead>
-          <tr><th>Name</th><th>Owner or tags</th><th>Address</th><th>State</th><th>Last seen</th><th /></tr>
+          <tr><th>Name</th><th>Version</th><th>Status</th><th>Owner or tags</th><th>Address</th><th>State</th><th>Last seen</th><th style={{textAlign:"right"}}>Actions</th></tr>
         </thead>
         <tbody>
-          {shown.map((d) => (
+          {shown.map((d) => {
+            const client=clients.get(d.id);
+            const last=client?.connection?.last;
+            const label=updateStatus(d,client);
+            return (
             <tr key={d.id} className={open === d.id ? "on" : ""}>
               <td>
-                <span className={d.online ? "dot on" : "dot"} title={d.online ? "online" : "offline"} />
+
                 <a href={"/devices?device=" + d.id}>{d.name}</a>
                 <div className="muted small">{d.os}</div>
               </td>
+              <td><code>{d.client_version || "—"}</code>
+                {label && label!=="Ready" && <div role="status" className="small muted" style={{maxWidth:180}}>{label}</div>}
+              </td>
+              <td style={{whiteSpace:"nowrap"}}><span className={d.online?"dot on":"dot"} />{d.online?"Online":"Offline"}</td>
               <td>{d.user ?? d.tags.map((t) => <Badge key={t} kind="tag">tag:{t}</Badge>)}</td>
               <td><code>{d.ip}</code></td>
               <td>
@@ -108,6 +145,10 @@ export default function Devices({ canEdit, canTag, canRule }: { canRule: boolean
               </td>
               <td>{d.online ? "now" : when(d.last_seen)}</td>
               <td className="row-actions">
+                {canUpdate && client && d.state==="approved" &&
+                  <button disabled={!d.online || !client.connection?.enabled || !!sending || !!(last && Date.now()/1000-last.at<60)}
+                    title={!d.online?"Connect the device first":!client.connection?.enabled?"Install Windows Connect 0.0.46 or later":last && Date.now()/1000-last.at<60?"Wait a minute before checking again":"Update from Zentryc"}
+                    onClick={()=>request(client)}>{sending===d.id?"Sending…":"Update"}</button>}
                 {canEdit && d.state === "pending" && <button onClick={() => run(() => api.post(`/devices/${d.id}/approve`))}>Approve</button>}
                 {canEdit && d.state !== "revoked" && (
                   <button className="danger" onClick={() => confirm(`Revoke ${d.name}? It loses all access at once.`) && run(() => api.post(`/devices/${d.id}/revoke`))}>Revoke</button>
@@ -117,9 +158,9 @@ export default function Devices({ canEdit, canTag, canRule }: { canRule: boolean
                 )}
               </td>
             </tr>
-          ))}
+          );})}
         </tbody>
-      </table>
+      </table></div>
       {data && shown.length === 0 && (
         <p className="empty">{data.length ? "No devices match these filters." : "No devices yet. Create a setup key or ask a user to enrol."}</p>
       )}

@@ -95,7 +95,81 @@ class ConnectService : ServiceBase {
         }
         return items;
     }
-    static void Publish(bool running){
+    // Use only the signed map projected into the protected status file by
+    // the current agent. Never interpolate network input into PowerShell.
+    internal static string DnsPlan(Dictionary<string,object> state,string network) {
+        var rules=new SortedDictionary<string,string>(StringComparer.Ordinal);
+        object all,rows;
+        if(state!=null && Valid(network) && state.TryGetValue("split_dns",out all)){
+            var configs=all as Dictionary<string,object>;
+            if(configs!=null && configs.TryGetValue(network,out rows)){
+                var data=rows as Dictionary<string,object>;
+                if(data==null||data.Count>16)throw new InvalidDataException();
+                foreach(var pair in data){
+                    string name=pair.Key;
+                    IPAddress addr;
+                    if(name.Length>200 || !System.Text.RegularExpressions.Regex.IsMatch(name,
+                        @"\A(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\z") ||
+                        System.Text.RegularExpressions.Regex.IsMatch(name,@"(?:^|\.)(?:zentryc\.com|local|localhost|arpa|[0-9]+)\z") ||
+                        !IPAddress.TryParse(pair.Value as string,out addr) ||
+                        addr.AddressFamily!=System.Net.Sockets.AddressFamily.InterNetwork ||
+                        addr.ToString()!=pair.Value as string)throw new InvalidDataException();
+                    var b=addr.GetAddressBytes();
+                    if(b[0]==0||b[0]==127||b[0]>=224||(b[0]==169&&b[1]==254)||addr.ToString()=="100.100.100.100")
+                        throw new InvalidDataException();
+                    rules.Add(name,addr.ToString());
+                }
+            }
+        }
+        return new JavaScriptSerializer().Serialize(rules);
+    }
+    // Only manage rules carrying our product marker. Leave mesh and admin
+    // rules intact. A failed change is retried without stopping the tunnel.
+    const string DnsCommand=@"
+$ErrorActionPreference='Stop'
+$tag='ZenTrust Connect split DNS v1'
+$plan=ConvertFrom-Json -InputObject $env:ZT_DNS_PLAN
+$existing=@(Get-DnsClientNrptRule)
+$owned=@($existing | Where-Object Comment -eq $tag)
+$other=@($existing | Where-Object Comment -ne $tag | ForEach-Object {$_.Namespace})
+$keep=@()
+try {
+ foreach($r in $plan.PSObject.Properties){
+  $names=@($r.Name,('.'+$r.Name))
+  if($other -contains $names[0] -or $other -contains $names[1]){throw 'DNS rule conflict'}
+  $match=$owned | Where-Object { $_.Namespace.Count -eq 2 -and $_.Namespace -contains $names[0] -and $_.Namespace -contains $names[1] -and ($_.NameServers -join ',') -eq $r.Value } | Select-Object -First 1
+  if($match){$keep+=$match.Name}
+  else {Add-DnsClientNrptRule -Namespace $names -NameServers $r.Value -Comment $tag}
+ }
+ foreach($item in $owned){if($keep -notcontains $item.Name){Remove-DnsClientNrptRule -Name $item.Name -Force}}
+} catch {
+ Get-DnsClientNrptRule | Where-Object Comment -eq $tag | Remove-DnsClientNrptRule -Force
+ throw
+}";
+    string lastDns=null,failedDns=null;
+    DateTime retryDns=DateTime.MinValue;
+    void SyncDns(string plan) {
+        if(plan==lastDns || (plan==failedDns && DateTime.UtcNow<retryDns))return;
+        try{
+            var start=new ProcessStartInfo(Path.Combine(Environment.SystemDirectory,@"WindowsPowerShell\v1.0\powershell.exe"),
+                "-NoProfile -NonInteractive -Command \""+DnsCommand+"\""){
+                WorkingDirectory=bin,UseShellExecute=false,CreateNoWindow=true};
+            start.EnvironmentVariables["ZT_DNS_PLAN"]=plan;
+            using(var ps=Process.Start(start)){
+                if(!ps.WaitForExit(8000)){ps.Kill();throw new System.TimeoutException();}
+                if(ps.ExitCode!=0)throw new InvalidOperationException();
+            }
+            lastDns=plan;
+            retryDns=DateTime.MinValue;
+            Put("DnsStatus",plan=="{}"?"System DNS":"Split DNS active");
+        }catch(Exception){
+            lastDns=null;failedDns=plan;
+            retryDns=DateTime.UtcNow.AddMinutes(1);
+            Put("DnsStatus","Could not apply split DNS. Check Windows DNS policy.");
+        }
+    }
+    static string Publish(bool running){
+        string plan="{}";
         var path=Profile(active);
         string network=Enrolled(path)?Network(path):"";
         string result=network==""?"Ready to join":"Connecting";
@@ -127,6 +201,10 @@ class ConnectService : ServiceBase {
                 if(running && File.GetLastWriteTimeUtc(file)>DateTime.UtcNow.AddSeconds(-12)){
                     if(Field(state,"state")=="up" && nets!=null && nets.ContainsKey(network)){
                         result=Convert.ToInt64(state["map_expires_at"])>DateTimeOffset.UtcNow.ToUnixTimeSeconds()?"Connected":"Reconnecting";
+                        if(result=="Connected" && phase==""){
+                            try {plan=DnsPlan(state,network);}
+                            catch(InvalidDataException){view["notice"]="Invalid DNS policy.";}
+                        }
                     } else result="Awaiting approval";
                 }
             }catch(Exception){
@@ -135,6 +213,7 @@ class ConnectService : ServiceBase {
         }
         view["status"]=phase!=""?phase:result;
         Put("View",new JavaScriptSerializer().Serialize(view));
+        return plan;
     }
     static void Progress(string label,string text){
         phase=label;notice=text;Publish(false);
@@ -315,6 +394,7 @@ class ConnectService : ServiceBase {
     void RunAgent(){
         ServicePointManager.SecurityProtocol=SecurityProtocolType.Tls12;
         SecureProfile();
+        SyncDns("{}");
         active=Get("ActiveProfile");
         if(!Valid(active)||!Enrolled(Profile(active)))active="";
         Put("UpdateStatus","Ready to check");Put("Offer","");
@@ -330,7 +410,7 @@ class ConnectService : ServiceBase {
                 }
                 while(!stop.WaitOne(0)){
                     bool running=node!=null&&!node.HasExited&&!link.HasExited;
-                    Publish(running);
+                    SyncDns(Publish(running));
                     var request=Get("NetworkRequest");
                     if(request!=""&&!updating){
                         Put("NetworkRequest","");
@@ -342,7 +422,7 @@ class ConnectService : ServiceBase {
                 }
             }catch(Exception e){
                 EventLog.WriteEntry("Profile unavailable: "+e.GetType().Name,EventLogEntryType.Warning);
-            }finally{Close(node);Close(link);stop.WaitOne(900);}
+            }finally{Close(node);Close(link);SyncDns("{}");stop.WaitOne(900);}
         }
     }
     protected override void OnStart(string[] args) {

@@ -7,7 +7,7 @@ export type Fabric={pool:string;addresses:Record<string,string>;auto_join:boolea
 
 export function NetworkTabs({tab,select,id}:{tab:string;select:(s:string)=>void;id:string}){
  return <nav className="net-tabs" aria-label="Network sections">
-  {[["overview","Overview"],["members","Members"],["ip","IP management"],["routing","Routing"],["access","Access rules"],["enrollment","Enrollment"]].map(([value,label])=>
+  {[["overview","Overview"],["members","Members"],["ip","IP management"],["dns","DNS"],["routing","Routing"],["access","Access rules"],["enrollment","Enrollment"]].map(([value,label])=>
     <button key={value} className="ghost" aria-current={tab===value?"page":undefined} onClick={()=>select(value)}>{label}</button>)}
   <a href={"/device-health?network="+id}>Health policies</a><a href={"/audit-trail?q="+id}>Activity</a>
  </nav>

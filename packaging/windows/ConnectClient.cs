@@ -34,6 +34,7 @@ sealed class ConnectClient : Form {
     string saved="",last="",localNote="";
     DateTime until=DateTime.MinValue;
     bool quit,refreshing;
+    static bool replaced;
     static string Read(string name){
         using(var key=Registry.LocalMachine.OpenSubKey(Key))return key==null?"":key.GetValue(name,"").ToString();
     }
@@ -56,6 +57,7 @@ sealed class ConnectClient : Form {
                 using(var pending=key.OpenSubKey("PendingRestart",true)){
                     if(pending==null||pending.GetValue("Version")==null)return 3;
                     if(args[1]=="cancel")pending.DeleteValue("Due",false);
+                    else if(args[1]=="now")pending.SetValue("Due",DateTimeOffset.UtcNow.ToUnixTimeSeconds().ToString());
                     else{
                         long due,now=DateTimeOffset.UtcNow.ToUnixTimeSeconds();
                         if(!long.TryParse(args[1],out due)||due<=now||due>now+7*86400)return 2;
@@ -174,8 +176,15 @@ sealed class ConnectClient : Form {
             var picker=new DateTimePicker{Format=DateTimePickerFormat.Custom,CustomFormat="ddd, dd MMM yyyy  HH:mm",
                 Value=DateTime.Now.AddHours(1),Bounds=new Rectangle(22,80,388,32),AccessibleName="Local restart time"};
             dialog.Controls.Add(picker);
+            var nowButton=new Button();
+            ActionAt(dialog,nowButton,"Restart now",15,138,122,40,false);
+            nowButton.Click+=delegate{
+                if(MessageBox.Show(dialog,"Restart Windows now? Save your work first.","ZenTrust Connect",
+                    MessageBoxButtons.YesNo,MessageBoxIcon.Warning,MessageBoxDefaultButton.Button2)==DialogResult.Yes)
+                    dialog.DialogResult=DialogResult.Yes;
+            };
             var later=new Button();var schedule=new Button();
-            ActionAt(dialog,later,"Later",121,138,100,40,false);
+            ActionAt(dialog,later,"Later",143,138,79,40,false);
             ActionAt(dialog,schedule,"Schedule restart",230,138,180,40,true);
             later.DialogResult=DialogResult.Cancel;dialog.CancelButton=later;
             schedule.Click+=delegate{
@@ -185,7 +194,9 @@ sealed class ConnectClient : Form {
                 }
                 due=new DateTimeOffset(date).ToUnixTimeSeconds();dialog.DialogResult=DialogResult.OK;
             };
-            if(dialog.ShowDialog()==DialogResult.OK)Submit("--restart "+due);
+            var choice=dialog.ShowDialog();
+            if(choice==DialogResult.OK)Submit("--restart "+due);
+            else if(choice==DialogResult.Yes)Submit("--restart now");
         }
     }
     void RefreshState(){
@@ -195,6 +206,15 @@ sealed class ConnectClient : Form {
             view=raw==""?new Dictionary<string,string>():new JavaScriptSerializer().Deserialize<Dictionary<string,string>>(raw);
             long time;
             bool live=long.TryParse(Value("time"),out time)&&DateTimeOffset.UtcNow.ToUnixTimeSeconds()-time<18;
+            // A major MSI upgrade can leave the old tray process alive.
+            // Relaunch the installed application once the new service reports in.
+            Version newer;
+            if(timer.Enabled && live && !quit && !Visible && Version.TryParse(Value("version"),out newer) &&
+                newer>Version.Parse(BuildInfo.Version) && AssemblyName.GetAssemblyName(Application.ExecutablePath).Version>=newer){
+                replaced=true;quit=true;timer.Stop();
+                Application.Exit();
+                return;
+            }
             string status=live?Value("status","Connecting"):"Service offline";
             bool connected=status=="Connected",enrolled=Value("network")!="";
             bool busy=status=="Discovering network"||status=="Switching network"||status=="Verifying controller";
@@ -220,6 +240,8 @@ sealed class ConnectClient : Form {
             note.Text=DateTime.UtcNow<until?localNote:Value("notice",help);
             automatic.Checked=Read("Automatic")!="0";automatic.Enabled=live;
             if(!source.DroppedDown)source.SelectedIndex=Math.Max(0,Array.IndexOf(sources,Read("UpdateSource")));
+            string dnsStatus=Read("DnsStatus");
+            if(dnsStatus.StartsWith("Could not apply"))note.Text=dnsStatus;
             string result=Read("UpdateStatus");
             updates.Text=result==""?"Signed updates require an active profile.":result;
             checkedAt.Text="Last check   "+LocalTime(Read("Checked"));
@@ -331,6 +353,7 @@ sealed class ConnectClient : Form {
                     Application.Run(ctx);
                 }
             }
+            if(replaced)Process.Start(new ProcessStartInfo(Application.ExecutablePath,"--tray"){UseShellExecute=false});
             return 0;
         }catch(Exception){return 1;}
     }
