@@ -1,5 +1,5 @@
-import {useEffect,useState} from "react";
-import {api,AuditEntry,when} from "../api";
+import {Fragment,useEffect,useState} from "react";
+import {api,AuditEntry,Device,Rule,User,when} from "../api";
 import {Err,Page,Panel} from "../ui";
 import {useParams} from "./security";
 
@@ -7,19 +7,91 @@ const groups=[
  ["","All activity"],["access","Access decisions"],["rule,posture,network,change","Policy changes"],
  ["device","Device events"],["access,device,posture","Health & access"],["user,auth,session","Identity"]
 ];
-function details(e:AuditEntry){
+// plain words for the controller's event codes; the code itself stays visible as secondary text
+const LABELS:Record<string,string>={
+ "access.approve":"Access request approved","access.baseline":"Access baseline recorded","access.changed":"Effective access changed",
+ "access.deny":"Access request denied","access.end":"Temporary access ended","access.quarantined":"Access cut by quarantine",
+ "access.released":"Access restored after quarantine","access.request":"Access requested",
+ "appliance.backup.download":"Backup downloaded","appliance.request":"Appliance action requested",
+ "change.approve":"Pending change approved","change.cancel":"Pending change cancelled","change.failed":"Pending change failed",
+ "change.reject":"Pending change rejected","change.request":"Change submitted for approval","controller.restore":"Controller restored from backup",
+ "device.client_version":"Agent version reported","device.delete":"Device removed","device.enrol":"Device enrolled",
+ "device.enrol_refused":"Enrollment refused","device.posture":"Health report received","device.quarantine":"Device quarantined",
+ "device.recheck":"Health recheck requested","device.rechecked":"Health rechecked","device.release":"Device released from quarantine",
+ "device.routes_advertised":"Routes advertised","device.routes_approved":"Route approval changed","device.signals":"Device signals reported",
+ "device.update":"Device updated","group.create":"Group created","group.delete":"Group deleted","ldap.sync":"Directory synced",
+ "lock.sign_device":"Device signed for network lock","lock.update":"Network lock changed",
+ "network.approve":"Network member approved","network.auto_approve":"Network member approved automatically",
+ "network.configure":"Network settings changed","network.create":"Network created","network.delete":"Network deleted",
+ "network.detach":"Device left network","network.dns":"Network DNS changed","network.invite":"Network invitation created",
+ "network.invites_revoked":"Network invitations cancelled","network.update":"Network updated","node.log":"Agent log entry",
+ "posture.create":"Health check created","posture.delete":"Health check deleted","posture.update":"Health check changed",
+ "rule.create":"Access rule created","rule.delete":"Access rule deleted","rule.update":"Access rule changed",
+ "scim.group.create":"Group created by SCIM","scim.group.delete":"Group deleted by SCIM","scim.group.replace":"Group replaced by SCIM",
+ "scim.group.update":"Group changed by SCIM","scim.user.create":"User created by SCIM","scim.user.delete":"User deleted by SCIM",
+ "scim.user.update":"User changed by SCIM","session.mfa":"Second factor verified","session.passkey_refused":"Passkey sign-in refused",
+ "session.sso_refused":"Single sign-on refused","session.start":"Signed in","settings.console_mfa":"Console MFA setting changed",
+ "settings.min_password_length":"Minimum password length changed","settings.update":"Settings changed",
+ "setup_key.create":"Setup key created","setup_key.revoke":"Setup key revoked","token.create":"API token created","token.revoke":"API token revoked",
+ "update.add":"Client update added","update.offer":"Client update offered","update.portal.request":"Device update requested",
+ "update.portal.result":"Device update result","user.create":"User created","user.delete":"User deleted","user.locked":"User locked out",
+ "user.passkey_added":"Passkey added","user.passkey_removed":"Passkey removed","user.password_changed":"Password changed",
+ "user.password_set":"Password set","user.reset_mfa":"Authenticator reset","user.reset_password":"Password reset",
+ "user.sso_linked":"Single sign-on linked","user.totp_enabled":"Authenticator enabled","user.update":"User changed",
+};
+const label=(code:string)=>LABELS[code]??(code.charAt(0).toUpperCase()+code.slice(1)).replace(/[._]/g," ");
+const clip=(s:string)=>s.length>160?s.slice(0,159)+"…":s;
+const words=(key:string)=>(key.charAt(0).toUpperCase()+key.slice(1)).replace(/_/g," ");
+
+/** Names for the ids an event mentions, from lists the console already loads elsewhere. */
+type Names=(id:string)=>string;
+function useNames():Names{
+ const [known,setKnown]=useState<Map<string,string>>(new Map());
+ useEffect(()=>{
+   let live=true;
+   // a role without access to one list still gets names from the others
+   const list=<T,>(path:string)=>api.get<T[]>(path).catch(()=>[] as T[]);
+   Promise.all([list<Device>("/devices"),list<User>("/users"),list<{id:string;name:string}>("/networks"),list<Rule>("/rules")])
+     .then(([devices,users,networks,rules])=>{
+       if(!live)return;
+       setKnown(new Map<string,string>([
+         ...devices.map(d=>[d.id,d.name] as [string,string]),...users.map(u=>[u.id,u.display_name||u.username] as [string,string]),
+         ...networks.map(n=>[n.id,n.name] as [string,string]),...rules.map(r=>[r.id,r.name] as [string,string]),
+       ]));
+     });
+   return ()=>{live=false};
+ },[]);
+ return (id:string)=>{
+   const [kind,rest]=id.includes(":")?[id.slice(0,id.indexOf(":")),id.slice(id.indexOf(":")+1)]:["",id];
+   const name=known.get(rest);
+   if(id==="system")return "System";
+   if(kind==="user")return name??rest;
+   if(name)return kind==="device"?name+" (device)":name;
+   return id;
+ };
+}
+function value(v:unknown,names:Names):string{
+ if(v==null||v==="")return "—";
+ if(Array.isArray(v))return v.length?v.map(x=>value(x,names)).join(", "):"none";
+ if(typeof v==="object")return Object.entries(v as Record<string,unknown>).map(([k,x])=>words(k)+": "+value(x,names)).join("; ");
+ if(typeof v==="boolean")return v?"yes":"no";
+ return typeof v==="string"?names(v):String(v);
+}
+function details(e:AuditEntry,names:Names){
  const d=e.detail as Record<string,unknown>|null;
- if(!d)return "";
- if(e.action.startsWith("access.")){
-   const changes=["added","removed","modified"].map(k=>Array.isArray(d[k])&&d[k].length?k+" "+d[k].join(", "):"");
-   return [d.reason, ...changes, String(d.peer_count)+" peers"].filter(Boolean).join(" · ");
+ if(!d||typeof d!=="object")return d==null?"":String(d);
+ if(e.action.startsWith("access.")&&("added" in d||"removed" in d||"modified" in d)){
+   const changes=["added","removed","modified"].map(k=>Array.isArray(d[k])&&d[k].length?k+" "+value(d[k],names):"");
+   return [d.reason, ...changes, d.peer_count!=null&&String(d.peer_count)+" peers"].filter(Boolean).join(" · ");
  }
  if(e.action==="device.posture"&&Array.isArray(d.failed))return d.failed.length?"Failed · "+d.failed.join(", "):"No reported failures";
  if(d.description)return String(d.description);
- return Object.keys(d).length?JSON.stringify(e.detail).slice(0,110):"—";
+ const rows=Object.entries(d);
+ return rows.length?rows.map(([k,v])=>words(k)+": "+value(v,names)).join(" · "):"—";
 }
 export default function Audit(){
  const {params,change}=useParams();
+ const names=useNames();
  const q=params.get("q")||"",category=params.get("category")||"",days=Number(params.get("days"))||0;
  const [events,setEvents]=useState<AuditEntry[]>([]);
  const [error,setError]=useState<string|null>(null);
@@ -57,8 +129,14 @@ export default function Audit(){
  }
  return <Page title="Activity logs" actions={<button className="ghost" onClick={verify}>Verify chain</button>}
   panel={entry&&<Panel title={"Event #"+entry.seq} sub={when(entry.at)} onClose={()=>setEntry(null)}>
-    <h3>{entry.action}</h3><p>{entry.actor}</p><p>{entry.target}</p>
-    <pre className="sec-json">{JSON.stringify(entry.detail,null,2)}</pre>
+    <h3>{label(entry.action)}</h3><p className="small muted"><code>{entry.action}</code></p>
+    <dl className="facts">
+     <dt>Actor</dt><dd title={entry.actor}>{names(entry.actor)}</dd>
+     <dt>Target</dt><dd title={entry.target}>{entry.target?names(entry.target):"—"}</dd>
+     {entry.detail!=null&&typeof entry.detail==="object"&&Object.entries(entry.detail as Record<string,unknown>).map(([k,v])=>
+      <Fragment key={k}><dt>{words(k)}</dt><dd>{value(v,names)}</dd></Fragment>)}
+    </dl>
+    <details><summary>Raw record</summary><pre className="sec-json">{JSON.stringify(entry.detail,null,2)}</pre></details>
     {entry.action.startsWith("access.")&&<a href={"/devices?device="+entry.target+"&tab=health"}>Device health</a>}
   </Panel>}>
   <Err msg={error}/>
@@ -78,9 +156,11 @@ export default function Audit(){
    <div className="small muted">Controller events and changes to effective permissions · Select an event for the full record.</div>
    <div className="sec-scroll"><table className="compact"><thead><tr><th>When</th><th>Event</th><th>Actor</th><th>Target</th><th>Details</th></tr></thead>
    <tbody>{events.slice(0,50).map(e=><tr key={e.seq}>
-    <td>{when(e.at)}</td><td><button className="link" onClick={()=>setEntry(e)}>{e.action}</button></td>
-    <td>{e.actor}</td><td>{String((e.detail as {device?:string})?.device||e.target||"—")}</td>
-    <td>{details(e)}</td></tr>)}</tbody></table></div>
+    <td>{when(e.at)}</td><td><button className="link" title={e.action} onClick={()=>setEntry(e)}>{label(e.action)}</button>
+     <div className="small muted"><code>{e.action}</code></div></td>
+    <td title={e.actor}>{names(e.actor)}</td>
+    <td title={String((e.detail as {device?:string})?.device||e.target||"")}>{names(String((e.detail as {device?:string})?.device||e.target||"—"))}</td>
+    <td>{clip(details(e,names))}</td></tr>)}</tbody></table></div>
     {!events.length&&<p className="empty">{busy?"Loading events…":"No events match these filters."}</p>}
     <div className="sec-line">
      <button className="ghost" disabled={busy||!pages.length} onClick={()=>setPages(pages.slice(0,-1))}>Newer</button>
