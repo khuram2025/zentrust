@@ -340,7 +340,7 @@ export default function Rules({ canEdit }: { canEdit: boolean }) {
                   <span>
                     {visible.length} of {rules.data?.length ?? 0} policies
                   </span>
-                  <span>Default deny · Isolation takes precedence over allow</span>
+                  <span>Default deny · Isolation takes precedence over allow · Listed in saved order, which does not affect access</span>
                 </div>
                 <div className="pf-table pf-policies">
                   <table>
