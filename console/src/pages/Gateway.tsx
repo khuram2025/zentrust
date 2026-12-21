@@ -3,6 +3,7 @@ import { useEffect, useState } from "react";
 import RouteEditor, {connected, type Edit} from "./ClientRouteEditor";
 import { api, ApiError, Device, Rule } from "../api";
 import { Err, isPending } from "../ui";
+import { navigate, useLocation } from "../nav";
 import "./Gateway.css";
 
 export type Port = { name:string; mac:string; address:string; mode?:"dhcp"|"static"; enabled?:boolean };
@@ -17,7 +18,6 @@ export type Snapshot = {
 export type Maintenance = {state:string; message?:string; gateway?:Snapshot; managed?:{trial?:{until:number};static?:{dns:string}};directory?:{address:string}};
 export type Network = {id:string;name:string;pool?:string};
 const endpoint="/v1/appliance/maintenance";
-const params=new URLSearchParams(location.search);
 const routeUrl="/settings?tab=routing";
 const nicUrl="/settings?tab=interfaces";
 const deviceUrl="/devices?device=";
@@ -30,8 +30,12 @@ export default function Gateway({routes}:{routes:boolean}){
   const [note,notify]=useState("");
   const [busy,saving]=useState(false);
   const [editing,edit]=useState<Edit>();
-  const [requested,request]=useState(params.get("port"));
-  const [selected,select]=useState(params.get("network")||"");
+  // the network scope and a requested port come from the address, so links and Back work without a reload
+  const {params}=useLocation();
+  const selected=params.get("network")||"";
+  const port=params.get("port");
+  const [requested,request]=useState(port);
+  useEffect(()=>request(port),[port]);
   const [tick,reload]=useState(0);
   const g=data?.gateway;
   const gateway=devices.find(d=>d.id===g?.device);
@@ -125,8 +129,8 @@ export default function Gateway({routes}:{routes:boolean}){
     data?.managed?.trial?"Finish the management address test in Interfaces first.":
     !candidates.length?"No eligible gateway port. Enable a spare Ethernet interface, connect it and assign a private IPv4 address. The primary management port is protected.":"";
   function choose(id:string){
-    select(id);edit(undefined);request(null);notify("");
-    window.history.replaceState(null,"",routeUrl+(id?"&network="+encodeURIComponent(id):""));
+    edit(undefined);request(null);notify("");
+    navigate(routeUrl+(id?"&network="+encodeURIComponent(id):""),true);
   }
   function open(mode:Edit["mode"],original?:Route,nic=candidates[0],draftIndex?:number){
     if(!g)return;
