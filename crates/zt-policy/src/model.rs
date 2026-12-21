@@ -1,7 +1,7 @@
 use crate::Ipv4Net;
 use crate::Port;
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::fmt;
 use std::net::Ipv4Addr;
 use std::str::FromStr;
@@ -310,6 +310,72 @@ pub fn route_owners(devices: &[Device]) -> BTreeMap<Ipv4Net, Uuid> {
     owners
 }
 
+/// Priority of a gateway for a route when an administrator has set none.
+/// Lower numbers are preferred.
+pub const DEFAULT_ROUTE_PRIORITY: i32 = 100;
+
+/// How one gateway ranks as the owner of one route for one source device.
+///
+/// Fields compare in declaration order and lower is better, so the derived
+/// ordering is the selection order: an eligible gateway first, then a route
+/// scoped to one of the source's networks before a global one, then the
+/// administrator's priority, then a connected gateway, then the lowest id.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct OwnerRank {
+    /// The gateway may not carry traffic now (not connected, no recent
+    /// heartbeat, or recovering within its hold-down).
+    pub ineligible: bool,
+    /// 0 for a route scoped to one of the source's networks, 1 for a
+    /// global route.
+    pub scope: u8,
+    /// Administrator priority; [`DEFAULT_ROUTE_PRIORITY`] when unset.
+    pub priority: i32,
+    /// Not connected to the controller.
+    pub offline: bool,
+    /// The gateway's id, the final tie-break.
+    pub id: Uuid,
+}
+
+impl OwnerRank {
+    /// The rank of a gateway without settings or health information:
+    /// eligible when connected, default priority. Ranking only such
+    /// gateways picks the same owner as [`route_owners`].
+    pub fn plain(gw: &Device) -> Self {
+        Self {
+            ineligible: !gw.online,
+            scope: 0,
+            priority: DEFAULT_ROUTE_PRIORITY,
+            offline: !gw.online,
+            id: gw.id,
+        }
+    }
+}
+
+/// Whether `d` can serve `route` at all: an active, unquarantined device
+/// with the route approved.
+fn serves(d: &Device, route: &Ipv4Net) -> bool {
+    d.active && !d.quarantined && d.routes.contains(route)
+}
+
+/// Every device that advertises `route` (approved), each with its rank for
+/// `source`, best first. `None` marks a gateway that cannot serve the
+/// source: inactive, quarantined, or not visible to it (`rank` returned
+/// `None`). The first entry, if ranked, is the owner the compiler uses.
+pub fn rank_owners(
+    devices: &[Device],
+    source: Uuid,
+    route: Ipv4Net,
+    rank: impl Fn(Uuid, &Device, Ipv4Net) -> Option<OwnerRank>,
+) -> Vec<(&Device, Option<OwnerRank>)> {
+    let mut out: Vec<(&Device, Option<OwnerRank>)> = devices
+        .iter()
+        .filter(|d| d.routes.contains(&route))
+        .map(|d| (d, serves(d, &route).then(|| rank(source, d, route)).flatten()))
+        .collect();
+    out.sort_by_key(|(d, r)| (r.is_none(), *r, d.id));
+    out
+}
+
 /// Compiles rules into one view per active device. A device appears as a
 /// peer of another only if some enabled rule allows traffic between them in
 /// at least one direction and no isolation rule separates them. Replies are
@@ -325,13 +391,35 @@ pub fn compile_scoped(
     devices: &[Device],
     visible: impl Fn(Uuid, Uuid, Ipv4Net) -> bool,
 ) -> BTreeMap<Uuid, View> {
+    compile_ranked(rules, devices, |source, gw, prefix| {
+        visible(source, gw.id, prefix).then(|| OwnerRank::plain(gw))
+    })
+}
+
+/// Like [`compile_scoped`], but the caller ranks the gateways of each route
+/// for each source device (`rank(source, gateway, advertised prefix)`;
+/// `None` hides the route on that gateway from the source). Each source
+/// uses the best-ranked gateway it can see, so a network-scoped route can
+/// override a global one for that network's members only.
+pub fn compile_ranked(
+    rules: &[Rule],
+    devices: &[Device],
+    rank: impl Fn(Uuid, &Device, Ipv4Net) -> Option<OwnerRank>,
+) -> BTreeMap<Uuid, View> {
     let mut out: BTreeMap<Uuid, View> = devices
         .iter()
         .filter(|d| d.active)
         .map(|d| (d.id, View::default()))
         .collect();
-    let by_id: HashMap<Uuid, &Device> = devices.iter().map(|d| (d.id, d)).collect();
-    let owners = route_owners(devices);
+    // every gateway that can serve each route; the owner is picked per source
+    let mut candidates: BTreeMap<Ipv4Net, Vec<&Device>> = BTreeMap::new();
+    for d in devices {
+        for r in &d.routes {
+            if serves(d, r) {
+                candidates.entry(*r).or_default().push(d);
+            }
+        }
+    }
 
     let isolation: Vec<(HashSet<Uuid>, HashSet<Uuid>)> = rules
         .iter()
@@ -374,15 +462,16 @@ pub fn compile_scoped(
             continue;
         }
         // destinations: devices (their overlay address) and routed networks
-        // (the gateway that serves them)
-        let mut dsts: Vec<(&Device, Ipv4Net, Option<Ipv4Net>)> = devices
+        // (the gateway that serves them, chosen per source below)
+        let hosts: Vec<(&Device, Ipv4Net)> = devices
             .iter()
             .filter(|d| usable(d) && rule.dst.iter().any(|s| s.matches(d)))
-            .map(|d| (d, Ipv4Net::host(d.ip), None))
+            .map(|d| (d, Ipv4Net::host(d.ip)))
             .collect();
+        let mut routed: Vec<(Ipv4Net, Ipv4Net)> = Vec::new();
         for sel in &rule.dst {
             let Selector::Net(want) = sel else { continue };
-            for (route, gw) in &owners {
+            for route in candidates.keys() {
                 if !route.overlaps(want) {
                     continue;
                 }
@@ -391,28 +480,30 @@ pub fn compile_scoped(
                 if route.prefix_len() == 0 && want.prefix_len() != 0 {
                     continue;
                 }
-                let Some(g) = by_id.get(gw).copied().filter(|g| usable(g)) else {
-                    continue;
-                };
                 // the smaller of the two prefixes is what is reachable
                 let net = if want.prefix_len() >= route.prefix_len() {
                     *want
                 } else {
                     *route
                 };
-                dsts.push((g, net, Some(*route)));
+                routed.push((*route, net));
             }
         }
         for s in &srcs {
-            for (d, net, route) in &dsts {
-                if route.is_some_and(|prefix| !visible(s.id, d.id, prefix)) {
-                    continue;
-                }
+            let owned = routed.iter().filter_map(|(route, net)| {
+                let gw = candidates[route]
+                    .iter()
+                    .filter_map(|g| rank(s.id, g, *route).map(|r| (r, *g)))
+                    .min_by_key(|(r, _)| *r)?
+                    .1;
+                usable(gw).then_some((gw, *net))
+            });
+            for (d, net) in hosts.iter().copied().chain(owned) {
                 if s.id == d.id || isolated(s.id, d.id) {
                     continue;
                 }
                 let grant = Grant {
-                    net: *net,
+                    net,
                     ports: rule.ports.clone(),
                     until: rule.until,
                 };
@@ -703,6 +794,114 @@ mod tests {
         let any: Ipv4Net = "0.0.0.0/0".parse().unwrap();
         assert_eq!(views[&a.id].peers[&exit.id].routed_nets(exit.ip), vec![any]);
         assert_eq!(views[&exit.id].peers[&a.id].inbound[0].net, any);
+    }
+
+    /// The gateway `src` reaches `net` through, if any.
+    fn via(views: &BTreeMap<Uuid, View>, src: &Device, net: &str) -> Vec<Uuid> {
+        let net: Ipv4Net = net.parse().unwrap();
+        views[&src.id]
+            .peers
+            .iter()
+            .filter(|(_, a)| a.outbound.iter().any(|g| g.net.overlaps(&net)))
+            .map(|(id, _)| *id)
+            .collect()
+    }
+
+    #[test]
+    fn plain_ranking_matches_route_owners() {
+        let a = dev(1, &["eng"], &[]);
+        let mut gws: Vec<Device> = (2..6).map(|n| dev(n, &[], &["gw"])).collect();
+        for g in &mut gws {
+            g.routes = vec!["10.1.0.0/16".parse().unwrap()];
+        }
+        let r = rule("group:eng", "net:10.1.0.0/16", "any");
+        for online in [[false, false, false, false], [false, true, true, false], [true; 4]] {
+            for (g, on) in gws.iter_mut().zip(online) {
+                g.online = on;
+            }
+            let mut devices = vec![a.clone()];
+            devices.extend(gws.iter().cloned());
+            let owner = route_owners(&devices)[&"10.1.0.0/16".parse().unwrap()];
+            let plain = compile(std::slice::from_ref(&r), &devices);
+            let ranked = compile_ranked(std::slice::from_ref(&r), &devices, |_, g, _| {
+                Some(OwnerRank::plain(g))
+            });
+            assert_eq!(plain, ranked, "{online:?}");
+            assert_eq!(via(&ranked, &a, "10.1.0.0/16"), vec![owner], "{online:?}");
+        }
+    }
+
+    #[test]
+    fn priority_picks_the_gateway_and_eligibility_comes_first() {
+        let a = dev(1, &["eng"], &[]);
+        let mut gw1 = dev(2, &[], &["gw"]);
+        let mut gw2 = dev(3, &[], &["gw"]);
+        for g in [&mut gw1, &mut gw2] {
+            g.routes = vec!["10.1.0.0/16".parse().unwrap()];
+            g.online = true;
+        }
+        let devices = [a.clone(), gw1.clone(), gw2.clone()];
+        let r = [rule("group:eng", "net:10.1.2.0/24", "tcp:443")];
+        let with = |prio: [i32; 2], down: [bool; 2]| {
+            compile_ranked(&r, &devices, |_, g, _| {
+                let i = usize::from(g.id == gw2.id);
+                Some(OwnerRank {
+                    ineligible: down[i],
+                    priority: prio[i],
+                    ..OwnerRank::plain(g)
+                })
+            })
+        };
+        // no priority: lowest id, as before
+        assert_eq!(via(&with([100, 100], [false, false]), &a, "10.1.2.0/24"), [gw1.id]);
+        // a lower number wins
+        let v = with([100, 10], [false, false]);
+        assert_eq!(via(&v, &a, "10.1.2.0/24"), [gw2.id]);
+        assert!(v[&gw2.id].peers.contains_key(&a.id), "the gateway gets the inbound side");
+        assert!(!v[&gw1.id].peers.contains_key(&a.id));
+        // the preferred gateway is not eligible: the next one serves
+        assert_eq!(via(&with([100, 10], [false, true]), &a, "10.1.2.0/24"), [gw1.id]);
+        // nothing eligible: priority still orders the fallbacks
+        assert_eq!(via(&with([100, 10], [true, true]), &a, "10.1.2.0/24"), [gw2.id]);
+    }
+
+    #[test]
+    fn network_route_overrides_global_for_members_only() {
+        let member = dev(1, &["eng"], &[]);
+        let outsider = dev(2, &["eng"], &[]);
+        let mut global = dev(3, &[], &["gw"]);
+        let mut scoped = dev(4, &[], &["gw"]);
+        for g in [&mut global, &mut scoped] {
+            g.routes = vec!["10.1.0.0/16".parse().unwrap()];
+            g.online = true;
+        }
+        let devices = [member.clone(), outsider.clone(), global.clone(), scoped.clone()];
+        let r = [rule("group:eng", "net:10.1.0.0/16", "any")];
+        let rank = |src: Uuid, g: &Device, _| {
+            if g.id == scoped.id {
+                // scoped to a network only `member` belongs to, at a worse priority
+                (src == member.id).then_some(OwnerRank {
+                    scope: 0,
+                    priority: 500,
+                    ..OwnerRank::plain(g)
+                })
+            } else {
+                Some(OwnerRank {
+                    scope: 1,
+                    ..OwnerRank::plain(g)
+                })
+            }
+        };
+        let v = compile_ranked(&r, &devices, rank);
+        assert_eq!(via(&v, &member, "10.1.0.0/16"), [scoped.id]);
+        assert_eq!(via(&v, &outsider, "10.1.0.0/16"), [global.id]);
+        assert!(v[&scoped.id].peers.contains_key(&member.id));
+        assert!(!v[&scoped.id].peers.contains_key(&outsider.id));
+        assert!(!v[&global.id].peers.contains_key(&member.id));
+        // the ranking the compiler used, as an explanation would show it
+        let ranked = rank_owners(&devices, outsider.id, "10.1.0.0/16".parse().unwrap(), rank);
+        assert_eq!(ranked[0].0.id, global.id);
+        assert!(ranked[0].1.is_some() && ranked[1].1.is_none());
     }
 
     #[test]
