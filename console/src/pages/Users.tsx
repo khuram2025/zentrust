@@ -62,8 +62,10 @@ export default function Users({ me }: { me: Me }) {
       <h2>Groups</h2>
       <p className="muted">
         Rules grant access to groups. A user's devices carry the user's groups. Users and groups marked "directory" come from your
-        identity provider over SCIM, and changes there reach this list, and the mesh, within seconds. Those marked "LDAP" come from
-        LDAP or Active Directory at each sync. Membership of either kind of group comes from the directory.
+        identity provider over SCIM, and changes there reach this list, and the mesh, within seconds.
+        {(users.data?.some((u) => u.ldap) || groups.data?.some((g) => g.ldap)) &&
+          ' Those marked "LDAP" come from LDAP or Active Directory at each sync.'}
+        {" "}Membership of a directory group comes from the directory.
       </p>
       {can(me, "groups") && (
         <form className="inline-form" onSubmit={(e) => { e.preventDefault(); run(async () => { await api.post("/groups", { name: ng }); setNg(""); }); }}>

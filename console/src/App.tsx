@@ -167,6 +167,21 @@ function Console({ me, logout }: { me: Me; logout: () => void }) {
   // nothing renders for an old address while it moves to the new one
   const page = moved ? null : active.id;
 
+  // Pending changes leaves the rail while two-person approval is off and nothing waits; its address still works.
+  const [quiet, setQuiet] = useState(false);
+  useEffect(() => {
+    if (!me.role) return;
+    let live = true;
+    const check = () =>
+      Promise.all([api.get<{ two_person_approval: boolean }>("/settings"), api.get<{ state: string }[]>("/changes")])
+        .then(([s, c]) => live && setQuiet(!s.two_person_approval && !c.some((x) => x.state === "pending")))
+        .catch(() => live && setQuiet(false));
+    check();
+    const timer = window.setInterval(check, 30000);
+    return () => { live = false; window.clearInterval(timer); };
+  }, [path, me.role]);
+  const rail = visible.filter((p) => !(p.id === "changes" && quiet && page !== "changes"));
+
   // Every link to a console page, not only the rail, opens without reloading the console.
   useEffect(() => followLinks((p) => p === "/" || p in MOVED || PAGES.some((x) => x.path === p)), []);
 
@@ -197,7 +212,7 @@ function Console({ me, logout }: { me: Me; logout: () => void }) {
         </div>
       </header>
       <nav className="rail">
-        {visible.map((p) => (
+        {rail.map((p) => (
           <a
             key={p.id}
             href={p.path}

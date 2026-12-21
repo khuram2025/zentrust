@@ -173,7 +173,8 @@ function General({ canEdit }: { canEdit:boolean }) {
           )}
         </fieldset>
 
-        <fieldset>
+        {/* SAML and LDAP are on hold: shown only where this controller already has them set up */}
+        {data?.saml && <fieldset>
           <legend>Single sign-on (SAML 2.0)</legend>
           <label className="check">
             <input type="checkbox" disabled={off} checked={!!saml} onChange={(e) => set({ saml: e.target.checked ? newSaml() : null })} />
@@ -216,16 +217,16 @@ function General({ canEdit }: { canEdit:boolean }) {
               </label>
             </>
           )}
-        </fieldset>
+        </fieldset>}
 
-        <fieldset>
+        {data?.ldap && <fieldset>
           <legend>Directory sync (LDAP or Active Directory)</legend>
           <label className="check">
             <input type="checkbox" disabled={off} checked={!!ldap} onChange={(e) => set({ ldap: e.target.checked ? newLdap() : null })} />
             Take users and groups from LDAP or Active Directory
           </label>
           {ldap && <LdapFields l={ldap} set={setLdap} off={off} />}
-        </fieldset>
+        </fieldset>}
 
         <fieldset>
           <legend>SIEM forwarding</legend>
