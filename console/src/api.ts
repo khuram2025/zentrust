@@ -174,7 +174,13 @@ export interface RuleBody {
   src: string[];
   dst: string[];
   ports: string[];
-  action: "allow" | "isolate";
+  action: RuleAction;
+  /** The network whose rule set holds the rule; absent or null for the global rules. */
+  network?: string | null;
+  /** Connections the rule decides go to the flow log. */
+  log?: boolean;
+  /** Allow rules of a network: the least health a source needs in that network. */
+  min_health?: "healthy" | "at_risk" | null;
   schedule: Schedule | null;
   valid_from: number | null;
   valid_until: number | null;
@@ -185,9 +191,268 @@ export interface RuleBody {
   mfa_max_age_minutes: number | null;
 }
 
+export type RuleAction = "allow" | "deny" | "isolate";
+
 export interface Rule extends RuleBody {
   id: string;
   status: "active" | "off_schedule" | "not_started" | "ended" | "disabled" | "requestable";
+  /** In the firewall views: connections reporting devices counted for the rule, and the last one. */
+  hits?: number;
+  last_hit_at?: number | null;
+  /** A network's "members can reach each other" rule, shown read-only. */
+  builtin?: boolean;
+}
+
+// ---- firewall --------------------------------------------------------------
+
+export interface NetworkFirewall {
+  network_id: string;
+  members_can_reach: boolean;
+  default_rule: Rule;
+  rules: Rule[];
+}
+
+export interface FirewallHits {
+  rules: { rule_id: string; name: string; network: string | null; hits: number; last_hit_at: number }[];
+  default_deny: { hits: number; last_hit_at: number | null };
+  reporting_devices: number;
+  lost: number;
+  rate_limited: number;
+}
+
+export interface Flow {
+  id: number;
+  at: number;
+  first_at: number;
+  reporter: string;
+  src_device: string | null;
+  dst_device: string | null;
+  src_ip: string;
+  dst_ip: string;
+  network_id: string | null;
+  proto: string;
+  port: number | null;
+  action: "allow" | "deny";
+  rule_id: string | null;
+  decided_by: string;
+  count: number;
+}
+
+export interface FirewallSettings {
+  reporting: boolean;
+  report_interval_secs: number;
+  flow_log_days: number;
+  flow_log_max_rows: number;
+  device_rows_per_minute: number;
+  log_default_denies: boolean;
+}
+
+export type HealthStatus = "healthy" | "at_risk" | "unknown" | "unhealthy";
+
+/** A rule condition a device does not meet, as an explanation gives it. */
+export type Unmet =
+  | { condition: "inactive" | "quarantined" | "other_user" }
+  | { condition: "not_member"; network: string }
+  | { condition: "network_limited"; network: string; limit: string | null }
+  | { condition: "posture"; missing: string[] }
+  | { condition: "health"; network: string; required: HealthStatus; actual: HealthStatus | null }
+  | { condition: string; [k: string]: unknown };
+
+export interface ExplainStep {
+  rule: string;
+  name: string;
+  action: RuleAction;
+  network: string | null;
+  effect: "allows" | "denies" | "isolates" | "not_applied";
+  side?: string;
+  unmet?: Unmet;
+  reason?: string;
+  log: boolean;
+}
+
+export interface Explanation {
+  allowed: boolean;
+  decision: { kind: string; rule?: string };
+  decided_by: string;
+  steps: ExplainStep[];
+  dst_ip: string;
+  dst_device: string | null;
+  gateway: string | null;
+  quarantine: string | null;
+}
+
+// ---- health profiles ---------------------------------------------------------
+
+export type Severity = "warning" | "critical";
+export type Consequence = "warn" | "remediation" | "block_network" | "quarantine";
+
+export interface ProfileCheck {
+  check: string;
+  severity: Severity;
+  grace_minutes: number;
+}
+
+export interface HealthProfile {
+  id: string;
+  name: string;
+  description: string;
+  checks: ProfileCheck[];
+  networks: string[];
+  created_at: number;
+  updated_at: number;
+}
+
+export interface NetworkRequirement {
+  profile_id: string;
+  profile: string | null;
+  on_unhealthy: Consequence;
+  on_at_risk: Consequence;
+}
+
+export interface CheckState {
+  name: string;
+  severity: Severity;
+  outcome: "pass" | "fail" | "unknown" | "not_applicable";
+  detail?: string;
+  failing_since: number | null;
+  grace_until: number | null;
+  in_grace: boolean;
+  counts: boolean;
+}
+
+export interface NetworkHealth {
+  network_id: string;
+  network: string;
+  profile_id: string;
+  profile: string;
+  status: HealthStatus;
+  consequence: Consequence;
+  on_unhealthy: Consequence;
+  on_at_risk: Consequence;
+  checks: CheckState[];
+  next_change: number | null;
+}
+
+export interface DeviceHealth {
+  device: string;
+  at: number;
+  worst: HealthStatus | null;
+  quarantine: string | null;
+  networks: NetworkHealth[];
+}
+
+export interface HealthChange {
+  at: number;
+  network_id: string;
+  profile_id: string;
+  from: HealthStatus | null;
+  to: HealthStatus;
+  consequence: Consequence;
+  checks: unknown;
+}
+
+// ---- routes ------------------------------------------------------------------
+
+export interface RouteView {
+  id: string;
+  destination: string;
+  kind: "appliance" | "subnet" | "exit";
+  gateway: string;
+  gateway_name: string;
+  gateway_online: boolean;
+  scope: "global" | "network";
+  network: string | null;
+  network_name: string | null;
+  mode: string | null;
+  priority: number;
+  priority_set: boolean;
+  approval: "approved" | "pending" | "rejected" | "draft";
+  live: "active" | "standby" | "held" | "offline" | "withdrawn" | "paused" | "not_approved" | "gateway_unavailable" | "draft";
+  reason: string | null;
+  managed_in: "appliance" | "device";
+  advertised: boolean;
+}
+
+export interface NetworkRoute extends RouteView {
+  relation: "own" | "inherited" | "overridden";
+  overridden_by: string[];
+}
+
+export interface RouteApproval {
+  id: string;
+  title: string;
+  destination: string;
+  kind: string;
+  gateway: string;
+  gateway_name: string;
+  gateway_online: boolean;
+  scope: string;
+  network: string | null;
+  network_name: string | null;
+  managed_in: string;
+  blocked: string | null;
+}
+
+export interface EffectiveRoute {
+  destination: string;
+  status: "granted" | "no_rule" | "no_gateway" | "self";
+  reason: string;
+  gateway?: string;
+  gateway_name?: string;
+  scope?: "global" | "network";
+  network_name?: string | null;
+  why_gateway?: string;
+  rules?: { id: string; name: string }[];
+  candidates: { gateway: string; name: string; chosen: boolean; reason: string }[];
+}
+
+// ---- paths -------------------------------------------------------------------
+
+export type PathPolicy = "automatic" | "direct_preferred" | "relay_only";
+export type PairState = "direct" | "relay" | "mixed" | "unknown";
+
+export interface PathSide {
+  direct: boolean;
+  rtt_us?: number | null;
+  relay_reason?: string | null;
+  policy?: PathPolicy;
+}
+
+export interface PathSummary {
+  pairs: number;
+  direct: number;
+  relay: number;
+  mixed: number;
+  unknown: number;
+  direct_ratio?: number;
+}
+
+export interface Paths {
+  at: number;
+  summary: PathSummary;
+  networks: { id: string; name: string; policy: PathPolicy; members: number; summary: PathSummary }[];
+  devices: Record<string, { name: string; online: boolean; agent: string; reported: number | null; net: { nat: string } | null }>;
+  pairs: { a: string; b: string; state: PairState; a_side?: PathSide; b_side?: PathSide; networks: string[]; policy: PathPolicy }[];
+}
+
+export interface DevicePaths {
+  id: string;
+  name: string;
+  online: boolean;
+  agent: string;
+  reported: number | null;
+  peers: {
+    peer: string;
+    name: string | null;
+    online: boolean;
+    state: PairState;
+    rtt_us: number | null;
+    relay_reason: string | null;
+    reported_policy: PathPolicy | null;
+    policy: PathPolicy;
+    networks: string[];
+    handshake_secs: number | null;
+  }[];
 }
 
 export type CheckSpec =

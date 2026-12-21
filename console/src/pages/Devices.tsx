@@ -5,6 +5,7 @@ import { act, Badge, confirmAction, Err, FilterGroup, Page, Search, useLoad, Emp
 
 import DeviceDetail from "./DeviceDetail";
 import { useLocation } from "../nav";
+import { useLive } from "../live";
 
 const STATUS: [string, string, (d: Device) => boolean][] = [
   ["online", "Online", (d) => d.online],
@@ -90,11 +91,8 @@ export default function Devices({ canEdit, canTag, canRule, canUpdate }: { canUp
   const [requests,setRequests] = useState<Record<string,{version:string;at:number}>>({});
   const clients = new Map(feed.data?.clients.map(c=>[c.id,c]));
   const run = act(setErr, () => {reload();feed.reload();});
-  useEffect(()=>{
-    if(open)return;
-    const timer=setInterval(()=>{if(!document.hidden){reload();feed.reload();}},5000);
-    return ()=>clearInterval(timer);
-  },[open,reload,feed.reload]);
+  // devices coming online, asking to join or changing health refresh the list; every 5 s while the stream is down
+  useLive(open ? [] : ["device_online","device_offline","approval_pending","health_changed","policy_changed"], ()=>{reload();feed.reload();}, open ? 0 : 5000);
   async function request(c:Client){
     if(!await confirmAction({title:"Update "+c.name+"?",body:"The device updates from zentryc.com. A new release may briefly disconnect it.",action:"Update"}))return;
     send(c.id);
