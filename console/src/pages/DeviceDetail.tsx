@@ -2,6 +2,7 @@ import { ReactNode, useEffect, useRef, useState } from "react";
 import { api, Device, PostureCheck, when } from "../api";
 import { act, Badge, Err, isPending, PendingNote, Search, splitList, useLoad } from "../ui";
 import { Icon } from "../icons";
+import { navigate as go, useLocation } from "../nav";
 import "./device.css";
 
 interface Grant {
@@ -311,11 +312,10 @@ const tabs = [
   ["overview","Overview","overview"],["software","Software","changes"],["health","Health","posture"],
   ["access","Network access","networks"],["settings","Settings","settings"]
 ];
-const getTab = () => tabs.find(([id]) => id === new URLSearchParams(location.search).get("tab"))?.[0] ?? "overview";
-
 export default function DeviceDetail(props: DeviceProps & {canRule: boolean; error: string | null}) {
   const {d,canRule,onChange} = props;
-  const [tab,setTab] = useState(getTab);
+  const linked = useLocation().params.get("tab");
+  const tab = tabs.find(([id]) => id === linked)?.[0] ?? "overview";
   const [target,setTarget] = useState<Target | null>(null);
   const [pending,setPending] = useState(false);
   const [notice,setNotice] = useState("");
@@ -326,8 +326,7 @@ export default function DeviceDetail(props: DeviceProps & {canRule: boolean; err
   const access = useLoad(() => api.get<Access>(path + "/access"), [path,d.quarantine,d.approved_routes.join()]);
   const link = (id: string) => "/devices?device=" + d.id + (id === "overview" ? "" : "&tab=" + id);
   function navigate(id: string) {
-    if (tab !== id) history.pushState(null,"",link(id));
-    setTab(id);
+    if (tab !== id) go(link(id));
     if (page.current) page.current.scrollTop = 0;
   }
   function refresh() {
@@ -335,11 +334,6 @@ export default function DeviceDetail(props: DeviceProps & {canRule: boolean; err
     inventory.reload();
     access.reload();
   }
-  useEffect(() => {
-    const update = () => setTab(getTab());
-    window.addEventListener("popstate",update);
-    return () => window.removeEventListener("popstate",update);
-  }, []);
   useEffect(() => {
     const id = window.setInterval(() => {
       if (!document.hidden) {

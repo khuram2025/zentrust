@@ -1,6 +1,7 @@
 import { useEffect, useState } from "react";
 import { api, ApiError, can, Me } from "./api";
 import { Icon, Mark } from "./icons";
+import { followLinks, navigate, useLocation } from "./nav";
 import Login from "./pages/Login";
 import Onboarding from "./pages/Onboarding";
 import Overview from "./pages/Overview";
@@ -114,24 +115,18 @@ export default function App() {
 
 function Console({ me, logout }: { me: Me; logout: () => void }) {
   const [wide, setWide] = useState(() => localStorage.getItem(WIDE) !== "0");
-  const [path, setPath] = useState(location.pathname);
+  const path = useLocation().pathname;
   const visible = PAGES.filter((p) => (p.admin ? !!me.role : true));
   // Match only routes available to this session, including on direct entry.
   const active = visible.find((p) => p.path === path.replace(/\/+$/, "")) ?? visible[0];
   const page = active.id;
 
-  useEffect(() => {
-    const followHistory = () => setPath(location.pathname);
-    window.addEventListener("popstate", followHistory);
-    return () => window.removeEventListener("popstate", followHistory);
-  }, []);
+  // Every link to a console page, not only the rail, opens without reloading the console.
+  useEffect(() => followLinks((p) => p === "/" || PAGES.some((x) => x.path === p)), []);
 
   useEffect(() => {
     // Normalize the root, unknown paths and unavailable pages without adding a Back step.
-    if (path !== active.path) {
-      window.history.replaceState(null, "", active.path);
-      setPath(active.path);
-    }
+    if (path !== active.path) navigate(active.path, true);
     document.title = active.label + " · ZenTrust";
     return () => { document.title = "ZenTrust"; };
   }, [active, path]);
@@ -161,15 +156,6 @@ function Console({ me, logout }: { me: Me; logout: () => void }) {
             className={`nav${page === p.id ? " on" : ""}${SPLIT.includes(p.id) ? " split" : ""}`}
             aria-current={page === p.id ? "page" : undefined}
             title={wide ? undefined : p.label}
-            onClick={(event) => {
-              // Let the browser handle modified clicks and opening a new tab.
-              if (event.button !== 0 || event.ctrlKey || event.metaKey || event.shiftKey || event.altKey) return;
-              if (page === p.id && location.search) return;
-              event.preventDefault();
-              if (page === p.id) return;
-              window.history.pushState(null, "", p.path);
-              setPath(p.path);
-            }}
           >
             <Icon name={p.id} />
             <span>{p.label}</span>

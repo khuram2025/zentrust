@@ -1,6 +1,7 @@
 import NetworkDns from "./NetworkDns";
 import { Fabric, NetworkSettings, Routing, NetworkTabs } from "./NetworkSettings";
 import {useParams} from "./security";
+import { navigate, useLocation } from "../nav";
 import { useEffect, useState } from "react";
 import { api, Device, Rule, when } from "../api";
 import { act, Badge, Err, Page, useLoad } from "../ui";
@@ -10,7 +11,7 @@ type Member = { device_id: string; requested_at: number; approved: boolean };
 type Permissions = { canKeys:boolean; canEdit: boolean; canRule: boolean };
 
 export default function Networks(props: Permissions) {
-  const id = new URLSearchParams(location.search).get("id");
+  const id = useLocation().params.get("id");
   return id && /^[a-f0-9]{16}$/.test(id) ? <Detail id={id} {...props} /> : <List {...props} />;
 }
 
@@ -42,7 +43,7 @@ function Editor({ network, cancel, saved, canPool }: {
         saved();
       } else {
         const created = await api.post<Network>("/networks", input);
-        location.assign("/networks?id=" + created.id);
+        navigate("/networks?id=" + created.id);
       }
     } catch (e) { setError((e as Error).message); }
     finally { setBusy(false); }
@@ -184,7 +185,7 @@ function Detail({id, canEdit, canRule,canKeys}: Permissions & {id: string}) {
       </section>}
       </div>
       {tab==="overview"&&canEdit && <button style={{marginTop:32}} className="danger" onClick={() => confirm("Delete this network and all its memberships?") &&
-        act(setErr, () => location.assign("/networks"))(() => api.del(path))}>Delete network</button>}
+        act(setErr, () => navigate("/networks"))(() => api.del(path))}>Delete network</button>}
     </>}
   </Page>;
 }

@@ -4,6 +4,7 @@ import { useEffect, useState } from "react";
 import { api, LdapConfig, OidcConfig, SamlConfig, Settings as S, SiemConfig } from "../api";
 import { LdapFields, LdapSync, newLdap } from "./Ldap";
 import { act, Err, isPending, Page, PendingNote, splitList, useLoad } from "../ui";
+import { useLocation } from "../nav";
 
 const newSiem: SiemConfig = { host: "", port: 6514, tls: true, ca_pem: null };
 
@@ -39,7 +40,7 @@ function newOidc(): OidcConfig {
 }
 
 export default function Settings({ canEdit }: { canEdit: boolean }) {
-  const tab=new URLSearchParams(location.search).get("tab")||"general";
+  const tab=useLocation().params.get("tab")||"general";
   const tabs={general:"General",controller:"Controller setup",interfaces:"Interfaces",routing:"Routing table",cloud:"Cloud connectivity",updates:"Updates",license:"License"};
   return <>
     <nav className="settings-tabs" aria-label="Settings">

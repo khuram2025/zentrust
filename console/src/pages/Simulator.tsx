@@ -1,4 +1,5 @@
-import {useState} from "react";
+import {useEffect,useState} from "react";
+import {useLocation} from "../nav";
 import {api,Rule,PostureCheck,when} from "../api";
 import {Err,Page,useLoad} from "../ui";
 import {Grant,useSecurity} from "./security";
@@ -42,7 +43,9 @@ export default function Simulator({canEdit}:{canEdit:boolean}){
  const rules=useLoad(()=>api.get<Rule[]>("/rules"));
  const checks=useLoad(()=>api.get<PostureCheck[]>("/posture-checks"));
  const [kind,setKind]=useState("quarantine");
- const [value,setValue]=useState(new URLSearchParams(location.search).get("device")||"");
+ const linked=useLocation().params.get("device")||"";
+ const [value,setValue]=useState(linked);
+ useEffect(()=>{if(linked){setKind("quarantine");setValue(linked)}},[linked]);
  const choices=kind==="quarantine"?ordered(security.devices).map(n=>[n.id,n.name]):
    kind==="toggle"?(rules.data||[]).map(r=>[r.id,(r.enabled?"Disable · ":"Enable · ")+r.name]):
    (checks.data||[]).filter(c=>!c.required).map(c=>[c.name,c.name]);

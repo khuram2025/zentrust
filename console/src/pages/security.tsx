@@ -1,5 +1,6 @@
 import { useEffect, useState } from "react";
 import { api, when } from "../api";
+import { navigate, useLocation } from "../nav";
 import "./security.css";
 import "./operations.css";
 
@@ -63,18 +64,11 @@ export function Issues({node}:{node:Node}){
 }
 
 export function useParams(){
- const [params,set]=useState(()=>new URLSearchParams(location.search));
- useEffect(()=>{
-   const back=()=>set(new URLSearchParams(location.search));
-   window.addEventListener("popstate",back);
-   return ()=>window.removeEventListener("popstate",back);
- },[]);
+ const {pathname,params}=useLocation();
  function change(fields:Record<string,string>,replace=false){
    const next=new URLSearchParams(params);
    Object.entries(fields).forEach(([k,v])=>v?next.set(k,v):next.delete(k));
-   const url=location.pathname+(next.size?"?"+next:"");
-   if(replace)history.replaceState(null,"",url);else history.pushState(null,"",url);
-   set(next);
+   navigate(pathname+(next.size?"?"+next:""),replace);
  }
  return {params,change};
 }

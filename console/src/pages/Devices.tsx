@@ -4,6 +4,7 @@ import { api, Device, when } from "../api";
 import { act, Badge, Err, FilterGroup, Page, Search, useLoad } from "../ui";
 
 import DeviceDetail from "./DeviceDetail";
+import { useLocation } from "../nav";
 
 const STATUS: [string, string, (d: Device) => boolean][] = [
   ["online", "Online", (d) => d.online],
@@ -49,7 +50,7 @@ export default function Devices({ canEdit, canTag, canRule, canUpdate }: { canUp
   const { data, error, reload } = useLoad(() => api.get<Device[]>("/devices"));
   const [err, setErr] = useState<string | null>(null);
   const [filter, setFilter] = useState("");
-  const open = new URLSearchParams(location.search).get("device");
+  const open = useLocation().params.get("device");
   const [picked, setPicked] = useState<Record<string, string[]>>({});
   const feed = useLoad(() => api.get<{clients:Client[]}>("/updates"));
   const [sending,send] = useState("");

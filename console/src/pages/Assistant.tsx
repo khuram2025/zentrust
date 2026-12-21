@@ -1,4 +1,5 @@
-import {useState} from "react";
+import {useEffect,useState} from "react";
+import {useLocation} from "../nav";
 import {api, AuditEntry,PostureCheck,when} from "../api";
 import {Err,Page,useLoad} from "../ui";
 import {Icon} from "../icons";
@@ -71,8 +72,11 @@ async function explain(question:string,model:Intent,s:Snapshot,n:Node,b:Node|und
 export default function Assistant(){
  const {data,error,devices}=useSecurity();
  const checks=useLoad(()=>api.get<PostureCheck[]>("/posture-checks"));
- const [src,source]=useState(new URLSearchParams(location.search).get("device")||"");
- const [dst,target]=useState(new URLSearchParams(location.search).get("peer")||"");
+ const {params}=useLocation();
+ const linked=params.get("device")||"",linkedPeer=params.get("peer")||"";
+ const [src,source]=useState(linked);
+ const [dst,target]=useState(linkedPeer);
+ useEffect(()=>{source(linked);target(linkedPeer)},[linked,linkedPeer]);
  const nodes=ordered(devices);
  const n=nodes.find(a=>a.id===src)||nodes[0];
  const peers=nodes.filter(a=>a!==n);
