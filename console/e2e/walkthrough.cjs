@@ -112,6 +112,8 @@ let failing; // the page to capture when a step fails
     return { status: r.status, body: await r.json().catch(() => ({})) };
   });
   if (net.status !== 200) throw new Error('create network: ' + JSON.stringify(net));
+  // with two-person approval off, a new network starts open between its members
+  if (net.body.members_can_reach !== true) throw new Error('a new network does not let members reach each other');
   const N = net.body.id;
   const MOVED = [
     // before Phase 2
@@ -194,6 +196,7 @@ let failing; // the page to capture when a step fails
   await selected('Network sections', 'Overview');
   if (await p.locator('main table').count()) throw new Error('network overview repeats a table');
   await p.waitForSelector('h2:text-is("Needs attention")');
+  await p.waitForSelector('.members-reach:has-text("Open") a[href$="tab=firewall"]');
   // Back and Forward move between tabs
   await tab('Members');
   await selected('Network sections', 'Members');
@@ -673,8 +676,8 @@ let failing; // the page to capture when a step fails
   await go('/networks?id=' + N + '&tab=firewall');
   await selected('Network sections', 'Firewall');
   await p.waitForSelector('tr.builtin td strong:text-is("Members can reach each other")');
-  // a new network starts with the default off: members reach each other only where a rule allows it
-  await p.waitForSelector('input[aria-label="Members can reach each other"]:not(:checked)');
+  // a network created while two-person approval is off starts open between its members
+  await p.waitForSelector('input[aria-label="Members can reach each other"]:checked');
   await p.click('main button:has-text("+ Create rule")');
   await p.waitForSelector('form.pf-form');
   await p.fill('#pf-name', 'No file sharing');
@@ -694,7 +697,7 @@ let failing; // the page to capture when a step fails
   await p.waitForURL((url) => url.searchParams.get('set') === N);
   await denyRow.waitFor();
   await p.screenshot({ path: S('24-rule-set'), fullPage: true });
-  // explain: by the network default, by no rule once it is off, and by the Deny rule
+  // explain: by the network default, by the Deny rule, by no rule once the default is off
   const explain = async (port) => {
     await go('/policy?tab=reach');
     const f = p.locator('form[aria-label="Explain a connection"]');
@@ -708,39 +711,48 @@ let failing; // the page to capture when a step fails
     await box.waitFor();
     return [await box.locator('.verdict .badge').textContent(), (await box.locator('.verdict > span:not(.badge)').textContent()).trim()];
   };
-  // with the default off, no rule allows the pair; the quarantined source is a notice, never a rule
-  let why = await explain(22);
-  if (why.join() !== 'Blocked,No rule allows it') throw new Error('explain with the default off: ' + why);
-  await p.waitForSelector('[aria-label="Explanation"] .quarantine-note:has-text("fails required posture: firewall-on")');
-  if (await p.locator('[aria-label="Explanation"] ol.steps li:has(strong:text-is("Quarantine"))').count()) throw new Error('quarantine listed as a rule');
-  await p.screenshot({ path: S('25-explain-quarantine-notice'), fullPage: true });
-  await go('/networks?id=' + N + '&tab=firewall');
-  await p.click('input[aria-label="Members can reach each other"]');
-  await p.waitForSelector('text=Members can now reach each other.');
-  await p.waitForSelector('input[aria-label="Members can reach each other"]:checked');
+  const setFirewallOn = async (required) => {
+    const fw = (await call('GET', '/posture-checks')).body.find((c) => c.name === 'firewall-on');
+    const r = await call('PUT', '/posture-checks/firewall-on', { network_id: fw.network_id, device_id: fw.device_id, name: fw.name,
+      description: fw.description, platforms: fw.platforms, required, spec: fw.spec });
+    if (r.status >= 300) throw new Error('set firewall-on required=' + required + ': ' + r.status);
+  };
   // neither device reports, so both fail the required firewall check: quarantine is the unmet condition
-  why = await explain(22);
+  let why = await explain(22);
   if (why.join() !== 'Blocked,Quarantine') throw new Error('explain a quarantined source: ' + why);
   await p.waitForSelector('[aria-label="Explanation"] li:has-text("the device is quarantined")');
   await p.waitForSelector('[aria-label="Explanation"] .quarantine-note');
   if (await p.locator('[aria-label="Explanation"] ol.steps li:has(strong:text-is("Quarantine"))').count()) throw new Error('quarantine listed as a rule');
   await p.screenshot({ path: S('25-explain-condition'), fullPage: true });
-  const fw = (await call('GET', '/posture-checks')).body.find((c) => c.name === 'firewall-on');
-  const relaxed = await call('PUT', '/posture-checks/firewall-on', { network_id: fw.network_id, device_id: fw.device_id, name: fw.name,
-    description: fw.description, platforms: fw.platforms, required: false, spec: fw.spec });
-  if (relaxed.status >= 300) throw new Error('relax firewall-on: ' + relaxed.status);
+  await setFirewallOn(false);
+  // allowed by the network default alone: the network has no allow rule of its own
   why = await explain(22);
   if (why.join() !== 'Allowed,Members can reach each other') throw new Error('explain within the network: ' + why);
   await p.screenshot({ path: S('26-explain-allowed'), fullPage: true });
+  // the Deny rule wins over the default
   why = await explain(445);
   if (why.join() !== 'Blocked,No file sharing') throw new Error('explain the deny rule: ' + why);
   await p.screenshot({ path: S('27-explain-denied'), fullPage: true });
-  // turning the default off asks first
+  // turning the default off asks first; then no rule allows the pair
   await go('/networks?id=' + N + '&tab=firewall');
   await p.click('input[aria-label="Members can reach each other"]');
   await p.click('dialog.confirm button:has-text("Turn off")');
   await p.waitForSelector('text=Members no longer reach each other by default.');
   await p.waitForSelector('input[aria-label="Members can reach each other"]:not(:checked)');
+  why = await explain(22);
+  if (why.join() !== 'Blocked,No rule allows it') throw new Error('explain with the default off: ' + why);
+  // with no rule allowing the pair, a quarantined source is a notice, never a rule
+  await setFirewallOn(true);
+  why = await explain(22);
+  if (why.join() !== 'Blocked,No rule allows it') throw new Error('explain a quarantined source with the default off: ' + why);
+  await p.waitForSelector('[aria-label="Explanation"] .quarantine-note:has-text("fails required posture: firewall-on")');
+  if (await p.locator('[aria-label="Explanation"] ol.steps li:has(strong:text-is("Quarantine"))').count()) throw new Error('quarantine listed as a rule');
+  await p.screenshot({ path: S('25-explain-quarantine-notice'), fullPage: true });
+  await setFirewallOn(false);
+  // the overview and the list say it once, without a second switch
+  await go('/networks?id=' + N);
+  await p.waitForSelector('.members-reach:has-text("Rules only")');
+  if (await p.locator('main input[aria-label="Members can reach each other"]').count()) throw new Error('a second switch on the overview');
   console.log('network firewall and explain ok');
 
   // flow log: no device reports connections here, so only empty results can be checked
@@ -793,10 +805,16 @@ let failing; // the page to capture when a step fails
   // a network created or deleted elsewhere shows in the list by its live event, without a reload
   await nav('Networks');
   await p.waitForSelector('main a:text-is("Lab")');
+  // the list shows each network's default; the form says what a new one starts with
+  await p.waitForSelector('tr:has(a:text-is("Lab")) .badge:has-text("Rules only")');
+  await p.click('main button:text-is("New network")');
+  await p.waitForSelector('form[aria-label="New network"] .start-note:has-text("Members will be able to reach each other on every port")');
+  await p.click('form[aria-label="New network"] button:text-is("Cancel")');
   await p.evaluate(() => { window.__ztSameDocument = true; });
   const branch = await call('POST', '/networks', { name: 'Branch', description: '' });
   if (branch.status !== 200) throw new Error('create network: ' + branch.status);
   await p.waitForSelector('main a:text-is("Branch")', { timeout: 10000 });
+  await p.waitForSelector('tr:has(a:text-is("Branch")) .badge:has-text("Open")');
   const gone = await call('DELETE', '/networks/' + branch.body.id);
   if (gone.status >= 300) throw new Error('delete network: ' + gone.status);
   await p.waitForSelector('main a:text-is("Branch")', { state: 'detached', timeout: 10000 });
@@ -892,6 +910,20 @@ let failing; // the page to capture when a step fails
   await nav('Policy');
   await p.waitForSelector('td:has-text("Printers for everyone")');
   await ctx2.close();
+  // with two-person approval on, a network created in the console starts closed, and the form says so first
+  await nav('Networks');
+  await p.click('main button:text-is("New network")');
+  const newNet = p.locator('form[aria-label="New network"]');
+  await newNet.locator('.start-note:has-text("because two-person approval is on")').waitFor();
+  await newNet.locator('label:has-text("Network name") input').fill('Guests');
+  await p.waitForFunction(() => document.querySelector('form[aria-label="New network"] label input[placeholder="10.246.0.0/24"]')?.value);
+  await newNet.locator('button:text-is("Create network")').click();
+  await p.waitForURL((url) => url.pathname === '/networks' && url.searchParams.has('id'));
+  await p.waitForSelector('.members-reach:has-text("Rules only")');
+  const guests = (await call('GET', '/networks/' + new URL(p.url()).searchParams.get('id'))).body;
+  if (guests.network.members_can_reach !== false) throw new Error('a network created under two-person approval is open');
+  await p.screenshot({ path: S('33-network-closed-under-approval'), fullPage: true });
+  console.log('new network default under two-person approval ok');
 
   // a user without an administrative role sees what they saw before: their own three pages, nothing else
   const plain = await post(p, '/users', { username: 'carol', role: null });
