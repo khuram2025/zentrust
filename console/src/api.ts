@@ -379,6 +379,12 @@ export function when(t: number | null | undefined): string {
   return new Date(t * 1000).toLocaleString();
 }
 
+/** A deadline: the time alone when it falls today, otherwise the date and time. */
+export function deadline(t: number): string {
+  const d = new Date(t * 1000);
+  return d.toDateString() === new Date().toDateString() ? d.toLocaleTimeString() : d.toLocaleString();
+}
+
 export function can(me: Me, what: "devices" | "keys" | "users" | "groups" | "rules" | "admins"): boolean {
   const r = me.role;
   if (!r) return false;

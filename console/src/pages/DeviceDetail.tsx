@@ -1,5 +1,5 @@
 import { ReactNode, useEffect, useRef, useState } from "react";
-import { api, Device, PostureCheck, when } from "../api";
+import { api, deadline, Device, PostureCheck, when } from "../api";
 import { act, Badge, Err, isPending, PendingNote, Search, splitList, useLoad } from "../ui";
 import { Icon } from "../icons";
 import { navigate as go, useLocation } from "../nav";
@@ -33,7 +33,7 @@ function grants(gs: Grant[], peerIp: string): string {
   return gs
     .map((g) => {
       const where = g.net === `${peerIp}/32` ? "" : `${g.net}: `;
-      const until = g.until ? ` (until ${new Date(g.until * 1000).toLocaleTimeString()})` : "";
+      const until = g.until ? ` (until ${deadline(g.until)})` : "";
       return `${where}${g.ports.join(", ")}${until}`;
     })
     .join("; ");
