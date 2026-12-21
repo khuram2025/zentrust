@@ -60,7 +60,7 @@ export function DeviceName({node}:{node:Node}){
 export function Issues({node}:{node:Node}){
  const failed=node.health.filter(r=>!r.ok);
  return <div>{node.quarantine || failed.map(r=>r.name).join(", ") || (node.health.length?"All checks passed":"No applicable checks")}
- <div className="muted small">{node.reported?"Agent report "+when(node.reported):node.os}</div></div>;
+ <div className="muted small">{node.reported?"Client report "+when(node.reported):node.os}</div></div>;
 }
 
 export function useParams(){

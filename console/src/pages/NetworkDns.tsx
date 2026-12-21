@@ -26,7 +26,7 @@ export default function NetworkDns({path,rules,canEdit,reload}:Props) {
   }}>
     <h2>Split DNS</h2>
     <p>Windows Connect 0.0.47 and later sends queries for each listed domain and its subdomains to the specified DNS server while this network is active. Other names keep using the device’s DNS settings.</p>
-    <p className="muted">Use a reachable IPv4 address. For private servers, allow both UDP and TCP on port 53 through the appropriate route and access rules.</p>
+    <p className="muted">Use a reachable IPv4 address. For private servers, allow both UDP and TCP on port 53 through the appropriate route and firewall rules.</p>
     <Err msg={error}/>
     {!rows.length && <p>{dirty?"Saving will remove all DNS rules for this network.":"No custom DNS rules."}</p>}
     {rows.map((rule,i)=><div className="row wrap" key={i} style={{alignItems:"end",marginBottom:14}}>

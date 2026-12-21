@@ -4,7 +4,7 @@ import {Err,Page,Panel} from "../ui";
 import {useParams} from "./security";
 
 const groups=[
- ["","All activity"],["access","Access decisions"],["rule,posture,network,change","Policy changes"],
+ ["","All activity"],["access","Access decisions"],["rule,posture,network,change","Rule and check changes"],
  ["device","Device events"],["access,device,posture","Health & access"],["user,auth,session","Identity"]
 ];
 // plain words for the controller's event codes; the code itself stays visible as secondary text
@@ -15,7 +15,7 @@ const LABELS:Record<string,string>={
  "appliance.backup.download":"Backup downloaded","appliance.request":"Appliance action requested",
  "change.approve":"Pending change approved","change.cancel":"Pending change cancelled","change.failed":"Pending change failed",
  "change.reject":"Pending change rejected","change.request":"Change submitted for approval","controller.restore":"Controller restored from backup",
- "device.client_version":"Agent version reported","device.delete":"Device removed","device.enrol":"Device enrolled",
+ "device.client_version":"Client version reported","device.delete":"Device removed","device.enrol":"Device enrolled",
  "device.enrol_refused":"Enrollment refused","device.posture":"Health report received","device.quarantine":"Device quarantined",
  "device.recheck":"Health recheck requested","device.rechecked":"Health rechecked","device.release":"Device released from quarantine",
  "device.routes_advertised":"Routes advertised","device.routes_approved":"Route approval changed","device.signals":"Device signals reported",
@@ -24,9 +24,9 @@ const LABELS:Record<string,string>={
  "network.approve":"Network member approved","network.auto_approve":"Network member approved automatically",
  "network.configure":"Network settings changed","network.create":"Network created","network.delete":"Network deleted",
  "network.detach":"Device left network","network.dns":"Network DNS changed","network.invite":"Network invitation created",
- "network.invites_revoked":"Network invitations cancelled","network.update":"Network updated","node.log":"Agent log entry",
+ "network.invites_revoked":"Network invitations cancelled","network.update":"Network updated","node.log":"Client log entry",
  "posture.create":"Health check created","posture.delete":"Health check deleted","posture.update":"Health check changed",
- "rule.create":"Access rule created","rule.delete":"Access rule deleted","rule.update":"Access rule changed",
+ "rule.create":"Firewall rule created","rule.delete":"Firewall rule deleted","rule.update":"Firewall rule changed",
  "scim.group.create":"Group created by SCIM","scim.group.delete":"Group deleted by SCIM","scim.group.replace":"Group replaced by SCIM",
  "scim.group.update":"Group changed by SCIM","scim.user.create":"User created by SCIM","scim.user.delete":"User deleted by SCIM",
  "scim.user.update":"User changed by SCIM","session.mfa":"Second factor verified","session.passkey_refused":"Passkey sign-in refused",
@@ -127,7 +127,7 @@ export default function Audit(){
    setVerified(r.broken_at===null?"Intact · "+r.entries+" entries verified":"Broken chain at "+r.broken_at);
   }catch(e){setError((e as Error).message)}
  }
- return <Page title="Activity logs" actions={<button className="ghost" onClick={verify}>Verify chain</button>}
+ return <Page title="Activity" actions={<button className="ghost" onClick={verify}>Verify chain</button>}
   panel={entry&&<Panel title={"Event #"+entry.seq} sub={when(entry.at)} onClose={()=>setEntry(null)}>
     <h3>{label(entry.action)}</h3><p className="small muted"><code>{entry.action}</code></p>
     <dl className="facts">
@@ -137,14 +137,14 @@ export default function Audit(){
       <Fragment key={k}><dt>{words(k)}</dt><dd>{value(v,names)}</dd></Fragment>)}
     </dl>
     <details><summary>Raw record</summary><pre className="sec-json">{JSON.stringify(entry.detail,null,2)}</pre></details>
-    {entry.action.startsWith("access.")&&<a href={"/devices?device="+entry.target+"&tab=health"}>Device health</a>}
+    {entry.action.startsWith("access.")&&<a href={"/devices?device="+entry.target+"&tab=health"}>Health checks</a>}
   </Panel>}>
   <Err msg={error}/>
   {verified&&<p className={verified.startsWith("Intact")?"ok":"error"}>{verified}</p>}
   <div className="sec">
    <div className="sec-line">
     <div className="row wrap">
-     <input type="search" aria-label="Search activity" placeholder="Device, policy, actor or detail" value={q} onChange={e=>change({q:e.target.value},true)}/>
+     <input type="search" aria-label="Search activity" placeholder="Device, rule, actor or detail" value={q} onChange={e=>change({q:e.target.value},true)}/>
      <select aria-label="Activity category" value={category} onChange={e=>change({category:e.target.value})}>{groups.map(([id,title])=><option key={id} value={id}>{title}</option>)}</select>
      <select aria-label="Time range" value={days} onChange={e=>change({days:e.target.value})}>
       <option value="0">All time</option><option value="1">24 hours</option><option value="7">7 days</option><option value="30">30 days</option>

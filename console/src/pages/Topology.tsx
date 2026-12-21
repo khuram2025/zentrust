@@ -37,14 +37,14 @@ export default function Topology(){
     <div className="sec-segment">{["peers","all"].map(k=><button key={k} className="ghost" aria-pressed={filter===k} onClick={()=>change({scope:k,peer:""})}>{k==="peers"?"Allowed peers":"All devices"}</button>)}</div>
    </div>
    <section className="sec-box">
-    <div className="sec-line"><h2>Mesh paths</h2><small className="muted">{source.observation?.at?"Reported "+when(source.observation.at):"Awaiting telemetry · Requires agent 0.0.29+"}</small></div>
+    <div className="sec-line"><h2>Mesh paths</h2><small className="muted">{source.observation?.at?"Reported "+when(source.observation.at):"Awaiting telemetry · Requires client 0.0.29+"}</small></div>
     <div className="ops-map">
      <div className="ops-origin"><Icon name="devices" size={30}/><strong>{source.name}</strong><span>{source.ip}</span><small>{source.online?"Online":"Offline"} · {Object.values(source.networks||{}).join(", ")||"Ungrouped"}</small></div>
      <div>{paths.map(({n,state,rtt})=><div key={n.id} className={"ops-path "+(state==="Direct"?"direct":state==="Blocked"?"blocked":"unknown")}>
        <div><span>{state}{rtt!=="—"&&" · "+rtt}</span></div>
        <button className="ghost" aria-pressed={n===selected} onClick={()=>change({peer:n.id})}><Icon name="devices" size={19}/><span>{n.name}<small>{n.ip}</small></span></button>
       </div>)}
-      {!targets.length&&<p className="empty">{source.quarantine||"No peers permitted by current policy."}</p>}</div>
+      {!targets.length&&<p className="empty">{source.quarantine||"No peers permitted by the current firewall rules."}</p>}</div>
     </div>
     <div className="sec-line small muted"><span>Direct latency uses authenticated discovery probes. A relay selection alone does not confirm delivery.</span></div>
    </section>

@@ -46,7 +46,7 @@ export default function Overview() {
         onClick={()=>change({show:c.title,q:""})}><div><Icon name={c.icon} size={18}/>{c.title}</div>
         <b>{c.count??c.rows.length}</b><span>{c.info}</span></button>)}</div>
       <section className="sec-box">
-        <div className="sec-line"><h2>Network health</h2><a href="/firewall-rules?tab=reach">Firewall matrix →</a></div>
+        <div className="sec-line"><h2>Network health</h2><a href="/firewall-rules?tab=reach">Reach →</a></div>
         {[...networks,""].map(id=>{
           const nodes=approved.filter(n=>id?n.networks?.[id]:!Object.keys(n.networks||{}).length);
           if(!nodes.length)return null;
@@ -86,7 +86,7 @@ export default function Overview() {
           <h2>Controller</h2>
           <dl className="facts">
             <dt>Version</dt><dd>{data.version}</dd>
-            <dt>Overlay network</dt><dd>{data.overlay_net}</dd>
+            <dt>Network IP range</dt><dd>{data.overlay_net}</dd>
             <dt>Relays</dt><dd>{data.edges.join(", ")}</dd>
             <dt>Map signing key</dt><dd><code>{data.map_key}</code></dd>
           </dl>

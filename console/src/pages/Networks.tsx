@@ -59,7 +59,7 @@ function Editor({ network, cancel, saved, canPool }: {
         {suggested && <button type="button" className="ghost" onClick={()=>setPool(suggested)}>Use suggested {suggested}</button>}
       </div>
     </div>}
-    {!network && !canPool && <p className="muted">An administrator with policy permission can assign a dedicated subnet in IP management.</p>}
+    {!network && !canPool && <p className="muted">An administrator who may edit firewall rules can assign a dedicated subnet in IP management.</p>}
     <Err msg={error} />
     <div className="row">
       <button disabled={!name.trim() || (withPool && !pool.trim()) || busy}>{network ? "Save changes" : "Create network"}</button>
@@ -140,7 +140,7 @@ function Detail({id, canEdit, canRule,canKeys}: Permissions & {id: string}) {
           <span><strong>{data.members.length - approved.length}</strong> Pending</span>
           <span><strong>{related?.filter(r => r.enabled).length ?? 0}</strong> Active rules</span>
         </div>
-        <div className="muted">{fabric.data?.discoverable?"New devices can request access with this ID using your organization’s agent.":"Enroll devices first or enable discovery in Enrollment."} Existing access rules still apply.</div>
+        <div className="muted">{fabric.data?.discoverable?"New devices can request access with this ID using your organization’s client.":"Enroll devices first or enable discovery in Enrollment."} Existing firewall rules still apply.</div>
       </div>
       </>}
       {tab==="dns"&&<NetworkDns key={id+JSON.stringify(data.dns)} path={path} rules={data.dns??{}} canEdit={canEdit&&canRule} reload={reload}/>}
@@ -155,7 +155,7 @@ function Detail({id, canEdit, canRule,canKeys}: Permissions & {id: string}) {
         </select>
         <button disabled={!choice} onClick={() => approve(choice)}>Add device</button>
       </div>}
-      {data.members.length ? <div className="sec-scroll"><table><thead><tr><th>Device</th><th>Network IP</th><th>Mesh address</th><th>Membership</th><th>Device health</th><th>Requested</th><th /></tr></thead>
+      {data.members.length ? <div className="sec-scroll"><table><thead><tr><th>Device</th><th>Pool address</th><th>Network IP</th><th>Membership</th><th>Health checks</th><th>Requested</th><th /></tr></thead>
         <tbody>{data.members.map(m => {
           const d = devices.data?.find(d => d.id === m.device_id);
           return <tr key={m.device_id}>
@@ -179,10 +179,10 @@ function Detail({id, canEdit, canRule,canKeys}: Permissions & {id: string}) {
       </section>}
       {(tab==="overview"||tab==="access")&&<section className="sec-box">
       <div className="network-heading"><h2>Network access</h2>
-        <a href={"/firewall-rules?tab=reach&src=network:"+id+"&dst=network:"+id}>View firewall matrix</a>{" · "}
-        {canRule && <><a href={"/health-checks?network="+id}>Network health policies</a>{" · "}<a href={"/firewall-rules?network=" + id}>Create policy</a></>}
+        <a href={"/firewall-rules?tab=reach&src=network:"+id+"&dst=network:"+id}>View reach</a>{" · "}
+        {canRule && <><a href={"/health-checks?network="+id}>Network health checks</a>{" · "}<a href={"/firewall-rules?network=" + id}>Create rule</a></>}
       </div>
-      <p>Choose mesh peers, a routed subnet or an internet exit in the policy editor. Review gateway availability in the <a href={"/settings?tab=routing&network="+id}>network routing table</a>.</p>
+      <p>Choose mesh peers, a routed subnet or an internet exit in the rule editor. Review gateway availability in the <a href={"/settings?tab=routing&network="+id}>network routing table</a>.</p>
       {related?.length ? <div className="sec-scroll"><table><thead><tr><th>Rule</th><th>From</th><th>To</th><th>Ports</th><th>Health checks</th></tr></thead>
         <tbody>{related.map(r => <tr key={r.id}><td>{canRule?<a href={"/firewall-rules?edit="+r.id}>{r.name}</a>:r.name} · {r.enabled ? r.action : "Disabled"}</td><td>{r.src.map(describe).join(", ")}</td><td>{r.dst.map(describe).join(", ")}</td><td>{r.ports.join(", ")}</td><td>{r.require_posture?.join(", ") || "—"}</td></tr>)}</tbody>
       </table></div> : <p className="muted">No rules reference this network directly.</p>}

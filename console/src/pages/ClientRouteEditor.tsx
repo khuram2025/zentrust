@@ -57,7 +57,7 @@ export default function RouteEditor({edit,g,ports,networks,busy,locked,approved,
   const gatewayIp=port?.addresses[0]?.split("/")[0];
   const sourceHint=draft.mode==="nat"
     ?"The firewall sees the gateway address ("+(gatewayIp||"interface IPv4")+"). No client return route is needed."
-    :"The firewall sees each client's "+(draft.network?"network":"tunnel")+" IP. On the LAN router, route "+(sourcePool||"the client subnet")+" back via "+(gatewayIp||"this interface's IPv4 address")+". Allow that source in the firewall policy.";
+    :"The firewall sees each client's "+(draft.network?"network":"tunnel")+" IP. On the LAN router, route "+(sourcePool||"the client subnet")+" back via "+(gatewayIp||"this interface's IPv4 address")+". Allow that source in your LAN firewall.";
   const target=draft.network?(network?.name||draft.network)+" only":"all current and future networks";
   const needsWithdrawal=!offline&&original&&approved.includes(original.prefix);
   const changed=g.revision!==edit.revision;
@@ -102,7 +102,7 @@ export default function RouteEditor({edit,g,ports,networks,busy,locked,approved,
     }
     const routes=cfg.routes.filter(r=>r.prefix!==original?.prefix);
     if(deleting){
-      submit({...cfg,routes},"Delete "+draft.prefix+" from "+target+"? Existing access rules will be retained.");
+      submit({...cfg,routes},"Delete "+draft.prefix+" from "+target+"? Existing firewall rules are kept.");
       return;
     }
     if(!port)return;
@@ -111,7 +111,7 @@ export default function RouteEditor({edit,g,ports,networks,busy,locked,approved,
     const newPorts=adopt?[...cfg.ports,{name:port.name,mac:port.mac,enabled:true,mode:"dhcp" as const,address:""}]:cfg.ports;
     const move=adopt?"Move "+port.name+" to the isolated gateway and replace its current system address and routes?\n\n":"";
     const updated=original&&!offline?cfg.routes.map(r=>r.prefix===original.prefix?next:r):[...routes,next];
-    submit({...cfg,ports:newPorts,routes:updated,...(offline?{drafts:rest}:{})},move+(original&&!offline?"Update ":"Publish ")+draft.prefix+" via "+port.name+" for "+target+" in "+(draft.mode==="nat"?"NAT":"routed")+" mode? "+sourceHint+" Check route approval and access rules after saving.",draft.network||"");
+    submit({...cfg,ports:newPorts,routes:updated,...(offline?{drafts:rest}:{})},move+(original&&!offline?"Update ":"Publish ")+draft.prefix+" via "+port.name+" for "+target+" in "+(draft.mode==="nat"?"NAT":"routed")+" mode? "+sourceHint+" Check route approval and firewall rules after saving.",draft.network||"");
   }
   return <dialog ref={el} className="gw-editor" aria-label={title} onCancel={e=>{e.preventDefault();if(!busy)close()}}>
     <form onSubmit={e=>{e.preventDefault();apply()}}>
@@ -119,13 +119,13 @@ export default function RouteEditor({edit,g,ports,networks,busy,locked,approved,
         <button type="button" className="ghost" aria-label="Close route editor" disabled={busy} onClick={close}>×</button></header>
       <div className="gw-content">
       {deleting?<><strong>{draft.prefix}</strong><p>{draft.interface} · {draft.via||"Directly connected"} · {target}</p>
-        <p>{offline?"This draft has never been published. Live routing will stay unchanged.":"Removing this route stops publication to clients. Access rules stay saved and may apply again if this destination is republished."}</p></>:<>
+        <p>{offline?"This draft has never been published. Live routing will stay unchanged.":"Removing this route stops publication to clients. Firewall rules stay saved and may apply again if this destination is republished."}</p></>:<>
         <label>Route scope<select value={draft.network||""} onChange={e=>patch({network:e.target.value||undefined})}>
           <option value="">Appliance · All networks</option>
           {draft.network&&!network&&<option value={draft.network} disabled>Missing network</option>}
           {networks.map(n=><option key={n.id} value={n.id}>{n.name} · {n.id}</option>)}
         </select></label>
-        <p>Available to {target}, subject to approval and access rules.</p>
+        <p>Available to {target}, subject to approval and firewall rules.</p>
         <label>Interface<select required value={draft.interface} onChange={e=>{
           const n=ports.find(p=>p.name===e.target.value);
           patch({interface:e.target.value,prefix:remote?draft.prefix:connected(n),via:""});
@@ -151,7 +151,7 @@ export default function RouteEditor({edit,g,ports,networks,busy,locked,approved,
           <p>Use {connected(port)||"the connected LAN"} or a smaller subnet within it.</p>}
         {remote&&port&&lan&&<p>Use the IP of a router on {lan.prefix} that can reach this destination. The appliance’s own IP and the remote host are not next hops.</p>}
         {dst&&dst.start!==dst.addr&&<button className="ghost" type="button" onClick={()=>patch({prefix:dst.prefix})}>Use {dst.prefix}</button>}
-        {original&&!offline&&<p>Changes replace the selected route. Check the existing access rules before approving the updated destination.</p>}
+        {original&&!offline&&<p>Changes replace the selected route. Check the existing firewall rules before approving the updated destination.</p>}
       </>}
       {needsWithdrawal&&<div className="gw-assignment"><p>Withdraw approval for {original.prefix} before {deleting?"deleting":"saving changes"}. This interrupts routed traffic.</p>
         <button type="button" className="ghost" disabled={locked||changed} onClick={()=>withdraw(original.prefix)}>Withdraw approval</button></div>}

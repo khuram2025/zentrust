@@ -225,16 +225,16 @@ export default function Rules({ canEdit }: { canEdit: boolean }) {
   const back = () => navigate({}, true);
   return (
     <Page
-      title={initial ? (editing ? "Edit policy" : "New policy") : "Access rules"}
+      title={initial ? (editing ? "Edit rule" : "New rule") : "Firewall rules"}
       actions={
         initial ? (
           <button type="button" className="ghost" disabled={saving} onClick={back}>
-            All policies
+            All rules
           </button>
         ) : (
           canEdit && (
             <button disabled={saving} onClick={() => navigate(scope ? { network: scope } : { new: "1" })}>
-              + Create policy
+              + Create rule
             </button>
           )
         )
@@ -261,21 +261,21 @@ export default function Rules({ canEdit }: { canEdit: boolean }) {
             submit={(body) =>
               run(
                 () => (editing ? api.put("/rules/" + editing, body) : api.post("/rules", body)),
-                editing ? "Policy updated." : "Policy created.",
+                editing ? "Rule updated." : "Rule created.",
               )
             }
           />
         ) : editing || copying ? (
           <div className="pf-empty">
-            {rules.data ? "Policy unavailable." : "Loading policy…"}{" "}
+            {rules.data ? "Rule unavailable." : "Loading rule…"}{" "}
             <button className="link" onClick={back}>
-              All policies
+              All rules
             </button>
           </div>
         ) : (
           <>
             <Err msg={err} />
-            <nav className="net-tabs" aria-label="Policy views">
+            <nav className="net-tabs" aria-label="Rule views">
               <button
                 className="ghost"
                 aria-current={!reach ? "page" : undefined}
@@ -296,7 +296,7 @@ export default function Rules({ canEdit }: { canEdit: boolean }) {
             ) : (
               <>
                 <div className="pf-tools">
-                  <Search value={q} onChange={query} label="Search policies, devices or services" />
+                  <Search value={q} onChange={query} label="Search rules, devices or services" />
                   <select aria-label="Filter network" value={scope} onChange={(e) => limit(e.target.value)}>
                     <option value="">All networks</option>
                     {objects.networks.map((n) => (
@@ -338,7 +338,7 @@ export default function Rules({ canEdit }: { canEdit: boolean }) {
                 </div>
                 <div className="pf-info">
                   <span>
-                    {visible.length} of {rules.data?.length ?? 0} policies
+                    {visible.length} of {rules.data?.length ?? 0} rules
                   </span>
                   <span>Default deny · Isolation takes precedence over allow · Listed in saved order, which does not affect access</span>
                 </div>
@@ -346,7 +346,7 @@ export default function Rules({ canEdit }: { canEdit: boolean }) {
                   <table>
                     <thead>
                       <tr>
-                        <th>Policy</th>
+                        <th>Rule</th>
                         <th>Source</th>
                         <th>Destination</th>
                         <th>Service</th>
@@ -387,7 +387,7 @@ export default function Rules({ canEdit }: { canEdit: boolean }) {
                             {r.valid_from && <small>From {when(r.valid_from)}</small>}
                             {r.valid_until && <small>Until {when(r.valid_until)}</small>}
                             {!!r.require_posture.length && <small>Requires {r.require_posture.join(", ")}</small>}
-                            {r.remediation && <small>Remediation</small>}
+                            {r.remediation && <small>Open while quarantined</small>}
                             {r.requestable && <small>Request up to {r.max_request_minutes} min</small>}
                             {r.mfa_max_age_minutes != null && (
                               <small>MFA within {minutesText(r.mfa_max_age_minutes)}</small>
@@ -412,11 +412,11 @@ export default function Rules({ canEdit }: { canEdit: boolean }) {
                                   disabled={saving}
                                   onClick={() =>
                                     confirmAction({
-                                      title: "Delete policy “" + r.name + "”?",
-                                      body: "The policy is removed and stops applying to the devices it covers.",
-                                      action: "Delete policy",
+                                      title: "Delete rule “" + r.name + "”?",
+                                      body: "The rule is removed and stops applying to the devices it covers.",
+                                      action: "Delete rule",
                                       danger: true,
-                                    }).then(async (ok) => ok && run(() => api.del("/rules/" + r.id), "Policy deleted."))
+                                    }).then(async (ok) => ok && run(() => api.del("/rules/" + r.id), "Rule deleted."))
                                   }
                                 >
                                   Delete
@@ -430,7 +430,7 @@ export default function Rules({ canEdit }: { canEdit: boolean }) {
                   </table>
                 </div>
                 {!visible.length && (
-                  <div className="pf-empty">{rules.data ? "No matching policies." : "Loading policies…"}</div>
+                  <div className="pf-empty">{rules.data ? "No matching rules." : "Loading rules…"}</div>
                 )}
               </>
             )}
@@ -478,7 +478,7 @@ function RuleForm(props: {
     setWindow(i, { days: w.days.includes(day) ? w.days.filter((x) => x !== day) : [...w.days, day] });
   };
   const problem = !body.name
-    ? "Enter a policy name."
+    ? "Enter a rule name."
     : !body.src.length
       ? "Select a source."
       : !body.dst.length
@@ -540,7 +540,7 @@ function RuleForm(props: {
         <section className="pf-section">
           <header>
             <Icon name="rules" size={18} />
-            <h2>Policy details</h2>
+            <h2>Rule details</h2>
             <label className="check pf-enable">
               <input type="checkbox" checked={d.enabled} onChange={(e) => set({ enabled: e.target.checked })} />
               {d.enabled ? "Enabled" : "Disabled"}
@@ -559,7 +559,7 @@ function RuleForm(props: {
           <div className="pf-row">
             <span>Action</span>
             <div>
-              <div className="pf-seg" role="group" aria-label="Policy action">
+              <div className="pf-seg" role="group" aria-label="Rule action">
                 <button type="button" aria-pressed={!isolate} onClick={() => set({ action: "allow" })}>
                   <i className="pf-dot" />
                   Allow
@@ -576,7 +576,7 @@ function RuleForm(props: {
                 </button>
               </div>
               {path !== "Mesh" && <small>Isolation is available between mesh objects.</small>}
-              {isolate && <small>Blocks all services in both directions, including existing allow policies.</small>}
+              {isolate && <small>Blocks all services in both directions, including existing allow rules.</small>}
             </div>
           </div>
         </section>
@@ -672,7 +672,7 @@ function RuleForm(props: {
                 )}
                 {!!missing.length && (
                   <div className="pf-note">
-                    No ready gateway for {missing.join(", ")}. The policy can be saved in advance. Traffic requires an
+                    No ready gateway for {missing.join(", ")}. The rule can be saved in advance. Traffic requires an
                     approved route and a reachable gateway.
                   </div>
                 )}
@@ -856,13 +856,13 @@ function RuleForm(props: {
             </details>
           )}
           {/* The stored position only sorts the list and is saved unchanged; it never decides access. */}
-          <small>Isolation takes precedence over every allow policy.</small>
+          <small>Isolation takes precedence over every allow rule.</small>
         </section>
       </div>
-      <aside className="pf-side" aria-label="Policy summary">
+      <aside className="pf-side" aria-label="Rule summary">
         <section className="pf-section">
           <header>
-            <h2>Policy summary</h2>
+            <h2>Rule summary</h2>
             <span className={"pf-state " + (!d.enabled ? "" : isolate ? "block" : "good")}>
               {!d.enabled ? "Disabled" : isolate ? "Isolate" : "Allow"}
             </span>
@@ -924,7 +924,7 @@ function RuleForm(props: {
               (!isolate && body.ports.includes("any")) ||
               (d.remediation && !isolate)) && (
               <div className="pf-note">
-                Review this broad policy before saving.{" "}
+                Review this broad rule before saving.{" "}
                 {d.remediation && !isolate ? "It also applies to quarantined devices." : ""}
               </div>
             )}
@@ -941,7 +941,7 @@ function RuleForm(props: {
                 Cancel
               </button>
               <button disabled={!!problem || props.busy}>
-                {props.busy ? "Saving…" : props.ruleId ? "Save changes" : "Create policy"}
+                {props.busy ? "Saving…" : props.ruleId ? "Save changes" : "Create rule"}
               </button>
             </div>
           </div>

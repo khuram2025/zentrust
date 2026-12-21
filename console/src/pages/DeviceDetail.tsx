@@ -117,8 +117,8 @@ function Connections({ d, data, canTag, onChange }: DeviceProps & { data: Access
         </>
       )}
 
-      <h3>What policy allows</h3>
-      {data && data.peers.length === 0 && <p className="muted">Nothing. No rule lets this device talk to any other.</p>}
+      <h3>What the firewall rules allow</h3>
+      {data && data.peers.length === 0 && <p className="muted">Nothing. No firewall rule lets this device talk to any other.</p>}
       {data && data.peers.length > 0 && (
         <table className="compact">
           <thead><tr><th>Peer</th><th>This device may open</th><th>Peer may open</th></tr></thead>
@@ -194,7 +194,7 @@ function HealthChecks({ d, checks, networks, canEdit, canRule, reload, tools }: 
         <td><Badge kind={c.ok == null ? "pending" : c.ok ? "approved" : "revoked"}>{c.ok == null ? "Awaiting report" : c.ok ? "Passed" : "Failed"}</Badge></td>
         <td>{c.detail || "No fresh evidence"}</td>
         <td>{c.ok ? "None" : advice(specs.data?.find((s) => s.name === c.name))}</td>
-        {canRule && <td><a href={"/firewall-rules?" + (c.network_id ? "network=" + c.network_id : "device=" + d.id) + "&check=" + encodeURIComponent(c.name)}>Create access rule</a></td>}
+        {canRule && <td><a href={"/firewall-rules?" + (c.network_id ? "network=" + c.network_id : "device=" + d.id) + "&check=" + encodeURIComponent(c.name)}>Create firewall rule</a></td>}
       </tr>)}</tbody></table></div>}
     <p className="muted small">Clients 0.0.29 and later retry failed checks within about a minute. A fresh pass restores eligible access once every requirement is met; a quarantine set by an administrator stays until it is released.
       {" "}<a href={"/activity?q=" + d.id}>Review activity</a> · <a href={"/topology?device=" + d.id}>Check mesh paths</a></p>
@@ -298,8 +298,8 @@ function CheckDialog({ d, target, close, saved }: {
       <label className="check"><input type="checkbox" checked={required} onChange={e => setRequired(e.target.checked)} />
         Quarantine this device if the check fails</label>
       <div className={required ? "dd-warning" : "muted"}>{required
-        ? "Access may stop immediately until the agent reports a pass."
-        : "This check reports health. Add it to an access rule to restrict connections."}</div>
+        ? "Access may stop immediately until the client reports a pass."
+        : "This check reports health. Add it to a firewall rule to restrict connections."}</div>
       <Err msg={error} />
       <footer><button type="button" className="ghost" onClick={close} disabled={busy}>Cancel</button>
         <button disabled={busy}>{busy ? "Saving…" : "Save check"}</button></footer>
@@ -341,7 +341,7 @@ function SoftwareTable({apps, create}: {apps: Software[]; create?: (target: Targ
       {cols.map(([key,title]) => <th key={key} aria-sort={order !== key ? "none" : desc ? "descending" : "ascending"}>
         <button className="link" onClick={() => {setOrder(key); setDesc(order === key && !desc); setPage(0);}}>
           {title}{order === key && (desc ? " ↓" : " ↑")}</button></th>)}
-      {create && <th>Health policy</th>}</tr></thead>
+      {create && <th>Health check</th>}</tr></thead>
       <tbody>{shown.slice(offset,offset+size).map(a => <tr key={JSON.stringify([a.name,a.version])}>
         <td><strong>{a.name}</strong></td><td className="dd-version">{a.version || "Unknown"}</td>
         <td>{a.publisher || "—"}</td><td>{a.installed_on || "—"}</td>
@@ -427,8 +427,8 @@ export default function DeviceDetail(props: DeviceProps & {canRule: boolean; err
     kind:"os_version",name:"Windows build",version:String(p.build || "")
   })}>Check OS build</button>;
   const agentCheck = editable && <button className="link" onClick={() => setTarget({
-    kind:"client_version",name:"ZenTrust agent",version:d.client_version
-  })}>Check agent version</button>;
+    kind:"client_version",name:"ZenTrust client",version:d.client_version
+  })}>Check client version</button>;
   return <div className="view"><div ref={page} className="page device-detail"><div className="dd-wrap">
     <header className="dd-title dd-top">
       <div><a href="/devices">Devices</a><span aria-hidden="true"> / </span><strong>{d.name}</strong></div>
@@ -446,7 +446,7 @@ export default function DeviceDetail(props: DeviceProps & {canRule: boolean; err
             <Badge kind={d.state}>{d.state}</Badge></div>
         </div>
         <Facts rows={[
-          ["Mesh IP",<code>{d.ip}</code>],["Mesh DNS",d.dns_name],["Agent",d.client_version],
+          ["Network IP",<code>{d.ip}</code>],["DNS name",d.dns_name],["Client",d.client_version],
           ["Last seen",d.online ? "Now" : when(d.last_seen)],["Owner",d.user],["Tags",d.tags.join(", ")],
           ["Networks",networks.join(", ")],["Enrolled",new Date(d.created_at*1000).toLocaleDateString()]
         ]} />
@@ -481,7 +481,7 @@ export default function DeviceDetail(props: DeviceProps & {canRule: boolean; err
             <Facts rows={[
               ["Edition",os],["Host name",p.hostname],["Architecture",p.architecture],
               ...(win ? [["Windows build",build] as [string,ReactNode]] : []),
-              ["Last boot",stamp(p.last_boot)],["ZenTrust agent",<>{d.client_version || "Unknown"} {agentCheck}</>]
+              ["Last boot",stamp(p.last_boot)],["ZenTrust client",<>{d.client_version || "Unknown"} {agentCheck}</>]
             ]} />
           </div>
           {p.model || p.processor || p.memory_total || p.disk_total ? <div className="dd-box">
@@ -489,11 +489,11 @@ export default function DeviceDetail(props: DeviceProps & {canRule: boolean; err
             <Facts rows={[["Manufacturer",p.manufacturer],["Model",p.model],["Processor",p.processor],["Logical processors",p.processors]]} />
             <div className="dd-meters"><Meter title="Memory" total={p.memory_total} free={p.memory_free}/>
               <Meter title="System drive" total={p.disk_total} free={p.disk_free}/></div>
-          </div> : <div className="dd-box">Hardware details require a Windows agent running 0.0.26 or later.</div>}
+          </div> : <div className="dd-box">Hardware details require a Windows client running 0.0.26 or later.</div>}
         </>}
         {tab === "software" && <div className="dd-box">
           {inv ? <SoftwareTable apps={inv.software} create={editable && win ? setTarget : undefined}/> :
-            <><h2>Software inventory</h2><p>{win ? "No inventory reported yet. The Windows agent reports at startup and hourly." :
+            <><h2>Software inventory</h2><p>{win ? "No inventory reported yet. The Windows client reports at startup and hourly." :
               "Application inventory is currently available on Windows."}</p></>}
         </div>}
         {(tab === "overview" || tab === "software") && inv && <div className="dd-caption">

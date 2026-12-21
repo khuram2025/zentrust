@@ -68,7 +68,7 @@ function WindowsDownload() {
           strokeWidth="1.65" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
           <path d="M10 2v10m-4-4 4 4 4-4M3 12v4a1 1 0 0 0 1 1h12a1 1 0 0 0 1-1v-4" />
         </svg>
-        Download Windows agent
+        Download Windows Connect
       </a>
     </div>
   );
@@ -226,7 +226,7 @@ export default function Devices({ canEdit, canTag, canRule, canUpdate }: { canUp
         </tbody>
       </table></div>
       {data && shown.length === 0 && (
-        <p className="empty">{data.length ? "No devices match these filters." : "No devices yet. Create a setup key or ask a user to enrol."}</p>
+        <p className="empty">{data.length ? "No devices match these filters." : "No devices yet. Create a setup key or ask a user to enroll."}</p>
       )}
       {feed.data && <UpdateSummary data={feed.data} canEdit={canUpdate} reload={feed.reload} />}
     </Page>

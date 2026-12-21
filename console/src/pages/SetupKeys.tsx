@@ -12,7 +12,7 @@ export default function SetupKeys({ canEdit }: { canEdit: boolean }) {
 
   return (
     <Page title="Setup keys">
-      <p className="muted">Servers and other unattended devices enrol with a setup key. They carry the key's tags, which rules use to grant access.</p>
+      <p className="muted">Servers and other unattended devices enroll with a setup key. They carry the key's tags, which rules use to grant access.</p>
       <Err msg={error ?? err} />
       {made && <Secret label="The new setup key." value={made} onDone={() => setMade(null)} />}
       {canEdit && (

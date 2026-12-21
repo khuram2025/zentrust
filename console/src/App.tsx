@@ -49,14 +49,14 @@ const PAGES: { id: PageId; path: string; label: string; admin: boolean }[] = [
   { id: "networks", path: "/networks", label: "Networks", admin: true },
   { id: "devices", path: "/devices", label: "Devices", admin: true },
   { id: "users", path: "/users", label: "Users and groups", admin: true },
-  { id: "rules", path: "/firewall-rules", label: "Access rules", admin: true },
-  { id: "posture", path: "/health-checks", label: "Health policies", admin: true },
+  { id: "rules", path: "/firewall-rules", label: "Firewall rules", admin: true },
+  { id: "posture", path: "/health-checks", label: "Health checks", admin: true },
   { id: "requests", path: "/access-requests", label: "Access requests", admin: true },
   { id: "changes", path: "/pending-changes", label: "Pending changes", admin: true },
   { id: "keys", path: "/setup-keys", label: "Setup keys", admin: true },
   { id: "lock", path: "/network-lock", label: "Network lock", admin: true },
   { id: "tokens", path: "/api-tokens", label: "API tokens", admin: true },
-  { id: "audit", path: "/activity", label: "Activity logs", admin: true },
+  { id: "audit", path: "/activity", label: "Activity", admin: true },
   { id: "settings", path: "/settings", label: "Settings", admin: true },
   { id: "appliance", path: "/system", label: "Appliance", admin: true },
   { id: "mine", path: "/my-devices", label: "My devices", admin: false },
@@ -90,7 +90,7 @@ const MOVED: Partial<Record<string, (q: URLSearchParams) => string>> = {
   "/audit-trail": (q) => withQuery("/activity", q),
 };
 
-// where a thin line splits the rail: policy, then the appliance, then one's own things
+// where a thin line splits the rail: rules, then the appliance, then one's own things
 const SPLIT: PageId[] = ["rules", "keys", "mine"];
 const WIDE = "zt-nav-wide";
 

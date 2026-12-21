@@ -7,7 +7,7 @@ export type Fabric={pool:string;addresses:Record<string,string>;auto_join:boolea
 
 export function NetworkTabs({tab,select}:{tab:string;select:(s:string)=>void}){
  return <nav className="net-tabs" aria-label="Network sections">
-  {[["overview","Overview"],["members","Members"],["ip","IP management"],["dns","DNS"],["routing","Routing"],["access","Access rules"],["enrollment","Enrollment"]].map(([value,label])=>
+  {[["overview","Overview"],["members","Members"],["ip","IP management"],["dns","DNS"],["routing","Routing"],["access","Firewall rules"],["enrollment","Enrollment"]].map(([value,label])=>
     <button key={value} className="ghost" aria-current={tab===value?"page":undefined} onClick={()=>select(value)}>{label}</button>)}
  </nav>
 }
@@ -38,14 +38,14 @@ export function NetworkSettings({id,tab,config,devices,canConfigure,canInvite,re
  {tab==="ip"?<>
   <section className="sec-box net-config">
    <div className="sec-line"><h2>IPv4 address pool</h2><span className="sec-state gray">{config.pool?"Dedicated adapter":"Shared mesh"}</span></div>
-   <p className="muted">An approved member receives a stable address on a separate virtual adapter. Network access rules still apply. Requires agent 0.0.30 or later.</p>
+   <p className="muted">An approved member receives a stable address on a separate virtual adapter. Firewall rules still apply. Requires client 0.0.30 or later.</p>
    <div className="row wrap"><label>Private IPv4 subnet<input aria-label="Private IPv4 subnet" disabled={!canConfigure} placeholder="10.54.0.0/24" value={pool} onChange={e=>setPool(e.target.value)}/></label>
     {canConfigure&&<button className="ghost" disabled={!pool} onClick={()=>setPool("")}>Use shared mesh</button>}{submit}</div>
    <small className="muted">Choose /16 through /29. Avoid local LANs, existing network pools and routed subnets.</small>
    {total>0&&<><progress value={members.length} max={total}/><span>{members.length} allocated · {total-members.length} available</span></>}
   </section>
   <section className="sec-box"><h2>Address assignments</h2>
-    {members.length?<div className="sec-scroll"><table><thead><tr><th>Device</th><th>Network IP</th><th>Mesh IP</th><th>Agent</th><th>State</th></tr></thead>
+    {members.length?<div className="sec-scroll"><table><thead><tr><th>Device</th><th>Pool address</th><th>Network IP</th><th>Client</th><th>State</th></tr></thead>
      <tbody>{members.map(([device,ip])=>{const d=devices.find(x=>x.id===device);return <tr key={device}>
       <td><a href={"/devices?device="+device}>{d?.name||device}</a></td><td>{ip}</td><td>{d?.ip}</td><td>{d?.client_version||"—"}</td><td>{d?.state!=="approved"?"Approval required":d.quarantine?"Quarantined":d.online?"Online":"Offline"}</td>
      </tr>})}</tbody></table></div>:<p className="empty">No dedicated addresses assigned.</p>}
@@ -54,11 +54,11 @@ export function NetworkSettings({id,tab,config,devices,canConfigure,canInvite,re
   <section className="sec-box net-config">
    <div className="sec-line"><h2>Join a network</h2><span className={"sec-state "+(config.discoverable?"green":"gray")}>{config.discoverable?"Discovery enabled":"Enrolled devices only"}</span></div>
    <div className="net-id"><code>{id}</code><button className="ghost" onClick={()=>action(async()=>{await navigator.clipboard.writeText(id);copy(true)})}>{copied?"Copied":"Copy ID"}</button></div>
-   <p>Install the <a href="/devices">Windows agent</a>, open ZenTrust, paste the ID or invitation and select Request access. New devices must be verified in Devices.</p>
+   <p>Install <a href="/devices">Windows Connect</a>, open ZenTrust, paste the ID or invitation and select Request access. New devices must be verified in Devices.</p>
    <label className="check"><input type="checkbox" checked={discover} disabled={!canConfigure} onChange={e=>setDiscover(e.target.checked)}/>Allow new devices to find this network by ID</label>
-   <p className="muted">The agent contacts only trusted controllers configured by your organization. An ID alone never approves a device.</p>
+   <p className="muted">The client contacts only trusted controllers configured by your organization. An ID alone never approves a device.</p>
    <label className="check"><input type="checkbox" checked={auto} disabled={!canConfigure} onChange={e=>setAuto(e.target.checked)}/>Automatically accept approved devices owned by active users</label>
-   <p className="muted">Only enable this for networks open to every active user. Access policies and health requirements still apply.</p>
+   <p className="muted">Only enable this for networks open to every active user. Firewall rules and health checks still apply.</p>
    <div>{submit}</div>
   </section>
   <section className="sec-box net-config">
@@ -80,20 +80,20 @@ export function Routing({config,devices,rules,id,canRule}:{config:Fabric;devices
  return <>
   <section className="sec-box net-config">
    <div className="sec-line"><h2>Routing and gateways</h2><a href={"/settings?tab=routing&network="+id}>Manage network routes →</a><a href="/topology">Live topology →</a></div>
-   <p className="muted">This network inherits appliance-wide routes. Routes assigned to another network are excluded. Only approved advertisements with an active access rule carry traffic. An exit route also needs explicit client selection.</p>
+   <p className="muted">This network inherits appliance-wide routes. Routes assigned to another network are excluded. Only approved advertisements with an active firewall rule carry traffic. An exit route also needs explicit client selection.</p>
    <div className="sec-scroll"><table><thead><tr><th>Destination</th><th>Gateway</th><th>Advertisement</th><th>Approval</th><th>Network rules</th><th/></tr></thead>
    <tbody>
     {config.pool&&<tr><td>{config.pool}</td><td>Direct adapter</td><td>Connected</td><td>Membership</td><td>{rules.filter(r=>r.enabled&&r.dst.includes("network:"+id)).length}</td><td><a href={"/firewall-rules?tab=reach&src=network:"+id+"&dst=network:"+id}>Inspect</a></td></tr>}
     {routes.map(({d,net})=><tr key={d.id+net}><td>{net}{net==="0.0.0.0/0"&&" · Exit"}{d.appliance_routes&&<small className="muted">{d.appliance_routes[net]?" · This network":" · Inherited"}</small>}</td>
       <td><a href={"/devices?device="+d.id+"&tab=settings"}>{d.name}</a></td><td>{!d.advertised_routes.includes(net)?"Withdrawn":d.online?"Online":"Offline"}</td>
       <td>{d.approved_routes.includes(net)?"Approved":"Pending"}</td><td>{rules.filter(r=>r.enabled&&r.src.includes("network:"+id)&&r.dst.includes("net:"+net)).length} exact matches</td>
-      <td>{canRule&&<a href={"/firewall-rules?network="+id+"&route="+encodeURIComponent(net)}>Create policy</a>}</td>
+      <td>{canRule&&<a href={"/firewall-rules?network="+id+"&route="+encodeURIComponent(net)}>Create rule</a>}</td>
     </tr>)}
    </tbody></table></div>
    {!routes.length&&<p className="empty">No advertised routes. Configure a dedicated appliance interface or an external subnet gateway first.</p>}
   </section>
   <section className="sec-box net-config"><h2>Relay candidates</h2>
-   <p className="muted">Agents probe trusted relays and prefer a responsive, low-latency path when direct communication is unavailable.</p>
+   <p className="muted">Clients probe trusted relays and prefer a responsive, low-latency path when direct communication is unavailable.</p>
    <div className="row wrap">{config.relays.map(addr=><code className="net-id" key={addr}>{addr}</code>)}</div>
   </section>
  </>

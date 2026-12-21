@@ -18,7 +18,7 @@ export default function ApiTokens({ canEdit }: { canEdit: boolean }) {
         Scripts, CI jobs and infrastructure-as-code tools use a token to call the{" "}
         <a href="/api/openapi.yaml">admin API</a> with <code>Authorization: Bearer</code>. A token has
         its own role, always expires, and stops working if the owner who made it leaves or stops being an owner.
-        Changes made with it are in the audit trail under its name.
+        Changes made with it are in Activity under its name.
       </p>
       <Err msg={error ?? err} />
       {made && <Secret label="The new API token." value={made} onDone={() => setMade(null)} />}

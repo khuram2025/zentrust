@@ -3,9 +3,9 @@ import { api, ChangeRequest, Me, when } from "../api";
 import { act, Badge, Err, Page, useLoad } from "../ui";
 
 const OPS: Record<string, string> = {
-  rule_create: "New access rule",
-  rule_update: "Change access rule",
-  rule_delete: "Delete access rule",
+  rule_create: "New firewall rule",
+  rule_update: "Change firewall rule",
+  rule_delete: "Delete firewall rule",
   check_create: "New health check",
   check_update: "Change health check",
   check_delete: "Delete health check",
@@ -48,7 +48,7 @@ export default function Changes({ me, canDecide }: { me: Me; canDecide: boolean 
   return (
     <Page title="Pending changes">
       <p className="muted">
-        With two-person approval on (Settings), changes to access rules and health checks wait here until a second owner or policy admin
+        With two-person approval on (Settings), changes to firewall rules and health checks wait here until a second owner or policy admin
         approves them. Nobody approves their own change. A change to something that has changed since it was asked for cannot be
         approved, so what you approve is what you see.
       </p>

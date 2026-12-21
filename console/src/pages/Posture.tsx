@@ -240,7 +240,7 @@ export default function Posture({ canEdit }: { canEdit: boolean }) {
   const filtered=data?.filter(c=>(!network||network===c.network_id)&&(!["Required","Reporting"].includes(params.get("mode")||"")||c.required===(params.get("mode")==="Required"))&&
    [c.name,c.description,scope(c),describe(c.spec)].join(" ").toLowerCase().includes((params.get("q")||"").toLowerCase()));
   return (
-    <Page title="Health policies" actions={canEdit && !draft && <button onClick={() => {setEditing(null);setInventoryFor("");setDraft({...empty,network_id:network||undefined});}}>New check</button>}>
+    <Page title="Health checks" actions={canEdit && !draft && <button onClick={() => {setEditing(null);setInventoryFor("");setDraft({...empty,network_id:network||undefined});}}>New check</button>}>
       <Err msg={error||err||fleet.error||networks.error}/>
       {!draft&&<div className="sec">
        <div className="sec-line">
@@ -251,7 +251,7 @@ export default function Posture({ canEdit }: { canEdit: boolean }) {
           {networks.data?.map(n=><option key={n.id} value={n.id}>{n.name}</option>)}</select>
         </div>
        </div>
-       <p className="muted">Agent checks run {fleet.data?"every "+fleet.data.interval/60+" minutes":"periodically"} and on policy changes. Required failures quarantine a device across the mesh. Reporting checks can also be used as access conditions.</p>
+       <p className="muted">Client checks run {fleet.data?"every "+fleet.data.interval/60+" minutes":"periodically"} and on rule changes. Required failures quarantine a device across the mesh. Reporting checks can also be used as access conditions.</p>
       </div>}
       <PendingNote show={pending} />
       {draft && (
@@ -352,8 +352,8 @@ export default function Posture({ canEdit }: { canEdit: boolean }) {
           )}
           {draft.kind === "mdm" && (
             <p className="muted small">
-              Windows reads the device's MDM enrolments; the provider is matched against their provider ID (Intune is MS DM Server). macOS asks{" "}
-              <code>profiles status</code>. Linux has no common enrolment to read: use a check reported by your MDM through the API instead.
+              Windows reads the device's MDM enrollments; the provider is matched against their provider ID (Intune is MS DM Server). macOS asks{" "}
+              <code>profiles status</code>. Linux has no common enrollment to read: use a check reported by your MDM through the API instead.
             </p>
           )}
           {draft.kind === "source_network" && (
@@ -391,7 +391,7 @@ export default function Posture({ canEdit }: { canEdit: boolean }) {
            <strong>Eligible now · {eligible.length}</strong>
            <div>{eligible.map(n=>n.name).join(", ")||"No matching approved devices"}</div>
            {draft.network_id&&<small>Membership changes update this scope automatically.</small>}
-           {draft.required&&<p className="sec-caution">A missing or failed result can remove all normal mesh access immediately. Only remediation rules remain available until the device passes.</p>}
+           {draft.required&&<p className="sec-caution">A missing or failed result can remove all normal mesh access immediately. Only rules kept open for quarantined devices remain available until the device passes.</p>}
           </div>
           <label className="check">
             <input type="checkbox" checked={draft.required} onChange={(e) => setDraft({ ...draft, required: e.target.checked })} /> Required:

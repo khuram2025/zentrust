@@ -88,11 +88,11 @@ function General({ canEdit }: { canEdit:boolean }) {
           <legend>Devices</legend>
           <label className="check">
             <input type="checkbox" disabled={off} checked={s.require_device_approval} onChange={(e) => set({ require_device_approval: e.target.checked })} />
-            Devices that users enrol wait for an administrator to approve them
+            Devices that users enroll wait for an administrator to approve them
           </label>
           <label className="check">
             <input type="checkbox" disabled={off} checked={s.require_mfa_for_enrolment} onChange={(e) => set({ require_mfa_for_enrolment: e.target.checked })} />
-            Users need an authenticator before they can enrol devices
+            Users need an authenticator before they can enroll devices
           </label>
           <label>
             Network map lifetime (hours). Devices that lose the controller keep working this long, then cut all access.
@@ -232,7 +232,7 @@ function General({ canEdit }: { canEdit:boolean }) {
           <legend>SIEM forwarding</legend>
           <label className="check">
             <input type="checkbox" disabled={off} checked={!!siem} onChange={(e) => set({ siem: e.target.checked ? newSiem : null })} />
-            Send the audit trail to a syslog collector (RFC 5424), in order and without gaps
+            Send the activity log to a syslog collector (RFC 5424), in order and without gaps
           </label>
           {siem && (
             <>
@@ -272,10 +272,10 @@ function General({ canEdit }: { canEdit:boolean }) {
         </fieldset>
 
         <fieldset>
-          <legend>Policy changes</legend>
+          <legend>Change approval</legend>
           <label className="check">
             <input type="checkbox" disabled={off} checked={s.two_person_approval} onChange={(e) => set({ two_person_approval: e.target.checked })} />
-            Two-person approval: changes to access rules and health checks wait until a second owner or policy admin approves them
+            Two-person approval: changes to firewall rules and health checks wait until a second owner or policy admin approves them
           </label>
           <p className="muted small">
             Needs at least two owners or policy admins. Turning it off also needs a second administrator's approval.

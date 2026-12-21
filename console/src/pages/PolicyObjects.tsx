@@ -410,7 +410,7 @@ export function RoutingTable({ canEdit }: { canEdit: boolean }) {
           {peers.length} mesh peers · {result.length} gateway routes
         </span>
         <span>
-          Reachability depends on policy. <a href="/firewall-rules?tab=reach">Check effective access</a>
+          Reachability depends on the firewall rules. <a href="/firewall-rules?tab=reach">Check effective access</a>
         </span>
       </div>
       {ip.trim() && !validNet(target) && <div className="error">Enter a valid IPv4 address or aligned subnet.</div>}
@@ -442,9 +442,9 @@ export function RoutingTable({ canEdit }: { canEdit: boolean }) {
                   </span>
                 </td>
                 <td>
-                  Direct or relay<small>Agent selects the path</small>
+                  Direct or relay<small>Client selects the path</small>
                 </td>
-                <td>{canEdit && <a href={"/firewall-rules?to=device:" + d.id}>Create policy</a>}</td>
+                <td>{canEdit && <a href={"/firewall-rules?to=device:" + d.id}>Create rule</a>}</td>
               </tr>
             ))}
             {result.map(({ d, cidr, state }) => (
@@ -475,12 +475,12 @@ export function RoutingTable({ canEdit }: { canEdit: boolean }) {
                         (r) => r.enabled && r.dst.some((v) => v.startsWith("net:") && coversRoute(v.slice(4), cidr)),
                       ).length
                     }{" "}
-                    enabled policies
+                    enabled rules
                   </small>
                 </td>
                 <td>
                   {canEdit && (
-                    <a href={"/firewall-rules?route=" + encodeURIComponent(cidr)}>Create policy</a>
+                    <a href={"/firewall-rules?route=" + encodeURIComponent(cidr)}>Create rule</a>
                   )}
                 </td>
               </tr>
@@ -505,7 +505,7 @@ export function RoutingTable({ canEdit }: { canEdit: boolean }) {
         <div>
           <strong>Routing through a gateway</strong>
           <small>
-            Advertise a subnet on a Linux gateway, approve it in <a href="/devices">Devices</a>, then create a policy
+            Advertise a subnet on a Linux gateway, approve it in <a href="/devices">Devices</a>, then create a rule
             for that subnet. For an internet exit, approve 0.0.0.0/0 and select the gateway on the client.
           </small>
         </div>
