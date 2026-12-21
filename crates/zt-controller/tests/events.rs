@@ -161,7 +161,7 @@ async fn events_need_a_session_and_arrive_as_things_change() {
     assert!(hello["generation"].as_u64().is_some());
     assert_eq!(
         hello["pending"],
-        json!({"devices": 0, "members": 0, "requests": 0})
+        json!({"devices": 0, "members": 0, "requests": 0, "routes": 0})
     );
     assert_eq!(ctl.app.hub.events.streams(), 1);
 
@@ -220,8 +220,76 @@ async fn events_need_a_session_and_arrive_as_things_change() {
         .await;
     assert_eq!(
         v,
-        json!({"type":"approval_pending","devices":1,"members":0,"requests":0})
+        json!({"type":"approval_pending","devices":1,"members":0,"requests":0,"routes":0})
     );
+
+    // a gateway offers a route: it waits for approval too
+    sqlx::query("UPDATE devices SET advertised_routes = $2 WHERE id = $1")
+        .bind(b)
+        .bind(vec!["198.51.100.0/24".to_string()])
+        .execute(&ctl.app.db)
+        .await
+        .unwrap();
+    let v = s
+        .until("route approval pending", |n, v| {
+            n == "approval_pending" && v["routes"] == json!(1)
+        })
+        .await;
+    assert_eq!(v["devices"], json!(1));
+    // rejected, it no longer waits
+    let (st, e) = testing::admin_call(
+        &ctl,
+        "POST",
+        "/api/route-approvals/reject",
+        Some(&cookie),
+        Some(json!({"gateway": b, "prefix": "198.51.100.0/24"})),
+    )
+    .await;
+    assert_eq!(st, 204, "{e}");
+    s.until("route approval gone", |n, v| {
+        n == "approval_pending" && v["routes"] == json!(0)
+    })
+    .await;
+
+    // networks: created, updated and deleted
+    let (st, n) = testing::admin_call(
+        &ctl,
+        "POST",
+        "/api/networks",
+        Some(&cookie),
+        Some(json!({"name": "lab"})),
+    )
+    .await;
+    assert_eq!(st, 200, "{n}");
+    let net = n["id"].as_str().unwrap().to_string();
+    let changed = |what: &'static str| {
+        let net = net.clone();
+        move |n: &str, v: &Value| {
+            n == "network_changed"
+                && v == &json!({"type":"network_changed","network":net,"change":what})
+        }
+    };
+    s.until("network created", changed("created")).await;
+    let (st, e) = testing::admin_call(
+        &ctl,
+        "PUT",
+        &format!("/api/networks/{net}"),
+        Some(&cookie),
+        Some(json!({"name": "lab two"})),
+    )
+    .await;
+    assert_eq!(st, 204, "{e}");
+    s.until("network updated", changed("updated")).await;
+    let (st, e) = testing::admin_call(
+        &ctl,
+        "DELETE",
+        &format!("/api/networks/{net}"),
+        Some(&cookie),
+        None,
+    )
+    .await;
+    assert_eq!(st, 204, "{e}");
+    s.until("network deleted", changed("deleted")).await;
 
     // the device leaves
     ctl.app.hub.unregister(a, conn).await;

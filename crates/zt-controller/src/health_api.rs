@@ -507,7 +507,65 @@ async fn read_network(
             .await?;
     let mut v = json!(b);
     v["profile"] = json!(profile);
+    // the members' statuses, from one snapshot for the whole network
+    let snap = db::snapshot(&app.db).await?;
+    let settings = db::settings(&app.db).await?;
+    let t = now();
+    v["at"] = json!(t);
+    v["members"] = json!(network_members(
+        &snap,
+        &id,
+        settings.posture_interval_secs,
+        t
+    ));
     Ok(Json(v))
+}
+
+/// Each approved member's health in `network`, by device name: its status,
+/// what applies to it, the checks that fail or have no result, and when the
+/// status may change by itself.
+pub(crate) fn network_members(
+    snap: &db::Snapshot,
+    network: &str,
+    posture_interval: u64,
+    now: i64,
+) -> Vec<Value> {
+    let mut out: Vec<(String, Uuid, Value)> = snap
+        .networks
+        .iter()
+        .filter(|(_, nets)| nets.contains_key(network))
+        .filter_map(|(id, _)| {
+            let d = snap.devices.get(id)?;
+            let h = crate::health::evaluate(snap, d, posture_interval, now)
+                .into_iter()
+                .find(|h| h.network_id == network)?;
+            let failing: Vec<&crate::health::CheckState> = h
+                .checks
+                .iter()
+                .filter(|c| {
+                    matches!(
+                        c.outcome,
+                        crate::health::Outcome::Fail | crate::health::Outcome::Unknown
+                    )
+                })
+                .collect();
+            Some((
+                d.name.clone(),
+                d.id,
+                json!({
+                    "device": d.id,
+                    "name": d.name,
+                    "state": d.state,
+                    "status": h.status,
+                    "consequence": h.consequence,
+                    "failing": failing,
+                    "next_change": h.next_change,
+                }),
+            ))
+        })
+        .collect();
+    out.sort_by(|a, b| (&a.0, a.1).cmp(&(&b.0, b.1)));
+    out.into_iter().map(|(_, _, v)| v).collect()
 }
 
 async fn set_network(

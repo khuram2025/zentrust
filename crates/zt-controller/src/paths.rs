@@ -16,7 +16,7 @@ use axum::{
     Json, Router,
     extract::{Path, State},
     http::StatusCode,
-    routing::{get, put},
+    routing::get,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -32,7 +32,32 @@ pub fn routes() -> Router<Arc<App>> {
     Router::new()
         .route("/paths", get(mesh))
         .route("/paths/devices/{id}", get(device))
-        .route("/networks/{id}/path-policy", put(set_policy))
+        .route(
+            "/networks/{id}/path-policy",
+            get(read_policy).put(set_policy),
+        )
+}
+
+/// One network's path policy, read the way [`policies`] reads it.
+async fn read_policy(
+    State(app): State<Arc<App>>,
+    s: Session,
+    Path(id): Path<String>,
+) -> ApiResult<Json<Value>> {
+    s.require(Perm::View)?;
+    let row: Option<(Option<Value>,)> = sqlx::query_as(
+        "SELECT s.value FROM mesh_networks n LEFT JOIN settings s ON s.key='network_path:'||n.id WHERE n.id=$1",
+    )
+    .bind(&id)
+    .fetch_optional(&app.db)
+    .await?;
+    let (stored,) = row.ok_or_else(ApiError::not_found)?;
+    let policy = stored.map_or(PathPolicy::Automatic, |v| {
+        v["policy"].as_str().map_or(PathPolicy::RelayOnly, |s| {
+            PathPolicy::parse(s).unwrap_or(PathPolicy::RelayOnly)
+        })
+    });
+    Ok(Json(json!({ "network": id, "policy": policy })))
 }
 
 #[derive(Deserialize)]

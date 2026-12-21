@@ -44,6 +44,10 @@ pub enum Effect {
     Isolates,
     /// The rule names both ends but a condition is not met.
     NotApplied,
+    /// Not a rule: the source is quarantined, so only remediation rules
+    /// apply to it. Listed first whenever the source is quarantined, whether
+    /// or not any rule names the connection; its `rule` is the nil id.
+    Quarantined,
 }
 
 /// One rule whose selectors, section and ports match the connection.
@@ -156,6 +160,21 @@ pub fn explain(
             steps,
         };
     };
+    if src.quarantined {
+        // shown even when no rule names the connection, so the answer
+        // never hides that the source is quarantined
+        steps.push(Step {
+            rule: Uuid::nil(),
+            name: "Quarantine".into(),
+            action: Action::Deny,
+            network: None,
+            effect: Effect::Quarantined,
+            side: Some("source"),
+            reason: Some(Unmet::Quarantined.to_string()),
+            unmet: Some(Unmet::Quarantined),
+            log: false,
+        });
+    }
     for rule in rules.iter().filter(|r| r.enabled) {
         let step = |effect: Effect, side: Option<&'static str>, unmet: Option<Unmet>| Step {
             rule: rule.id,
@@ -257,9 +276,11 @@ pub fn explain(
     } else if let Some(rule) = first(Effect::Allows) {
         Decision::NoGateway { rule }
     } else if src.quarantined
-        && steps
-            .iter()
-            .any(|s| s.unmet == Some(Unmet::Quarantined) && s.side == Some("source"))
+        && steps.iter().any(|s| {
+            s.effect == Effect::NotApplied
+                && s.unmet == Some(Unmet::Quarantined)
+                && s.side == Some("source")
+        })
     {
         Decision::Quarantine
     } else if let Some(rule) = steps

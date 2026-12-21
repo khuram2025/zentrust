@@ -236,9 +236,19 @@ async fn create(
     if input.pool.is_some() {
         s.require(Perm::Rules)?;
     }
-    Ok(Json(
-        create_network(&app.db, &s.actor(), input, Some(app.cfg.overlay_net)).await?,
-    ))
+    let net = create_network(&app.db, &s.actor(), input, Some(app.cfg.overlay_net)).await?;
+    network_changed(&app, &net.id, "created");
+    Ok(Json(net))
+}
+
+/// Tells live update streams that the list of networks changed.
+fn network_changed(app: &App, id: &str, change: &'static str) {
+    app.hub
+        .events
+        .publish(crate::events::Event::NetworkChanged {
+            network: id.to_string(),
+            change,
+        });
 }
 
 async fn create_network(
@@ -302,6 +312,7 @@ async fn update(
     .await?;
     tx.commit().await?;
     app.hub.mark_dirty();
+    network_changed(&app, &id, "updated");
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -352,6 +363,7 @@ async fn remove(
     audit::append(&mut tx, &s.actor(), "network.delete", &id, json!({})).await?;
     tx.commit().await?;
     app.hub.mark_dirty();
+    network_changed(&app, &id, "deleted");
     Ok(StatusCode::NO_CONTENT)
 }
 
