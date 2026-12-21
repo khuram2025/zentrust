@@ -175,7 +175,7 @@ export default function Devices({ canEdit, canTag, canRule, canUpdate }: { canUp
           {sending==="selected" ? "Sendingâ€¦" : "Update selected" + (chosen.length ? " (" + chosen.length + ")" : "")}</button>
         <span className="muted small">Select online Windows clients to update them from Zentryc together.</span>
       </div>}
-      <div className="sec-scroll"><table>
+      {(!data || shown.length > 0) && <div className="sec-scroll"><table>
         <thead>
           <tr>{canUpdate && <th aria-label="Select for update" />}<th>Name</th><th>Version</th><th>Status</th><th>Owner or tags</th><th>Address</th><th>State</th><th>Last seen</th><th style={{textAlign:"right"}}>Actions</th></tr>
         </thead>
@@ -224,7 +224,7 @@ export default function Devices({ canEdit, canTag, canRule, canUpdate }: { canUp
             </tr>
           );})}
         </tbody>
-      </table></div>
+      </table></div>}
       {data && shown.length === 0 && (
         (data.length ? <p className="empty">No devices match these filters.</p> : <Empty title="No devices yet" action={<a className="button" href="/devices?tab=keys">Create a setup key</a>}>Devices appear here once they enroll: install Windows Connect and sign in, or enroll a server with a setup key. New devices wait here for approval.</Empty>)
       )}

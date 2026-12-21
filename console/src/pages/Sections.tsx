@@ -49,9 +49,19 @@ export function DevicesSection(props: DeviceRights) {
     ]} />;
 }
 
-/** Whether nothing waits for a second administrator and two-person approval is off; it fails open. */
+const QUIET = "zt-changes-quiet";
+
+/**
+ * Whether nothing waits for a second administrator and two-person approval is off: null until known.
+ * A failed check counts as not quiet, so the tab shows rather than hides.
+ */
 function useQuiet(me: Me) {
-  const [quiet, setQuiet] = useState(false);
+  // start from what this browser saw last, so the tab neither flashes in nor out; unknown on a first visit
+  const [quiet, setKnown] = useState<boolean | null>(() => {
+    const seen = localStorage.getItem(QUIET);
+    return seen === null ? null : seen === "1";
+  });
+  const setQuiet = (q: boolean) => { localStorage.setItem(QUIET, q ? "1" : "0"); setKnown(q); };
   const { pathname } = useLocation();
   useEffect(() => {
     if (!me.role) return;
@@ -86,7 +96,7 @@ export function Policy({ me }: { me: Me }) {
       { id: "health", label: "Health checks", render: () => <Posture canEdit={rule} /> },
       { id: "requests", label: "Access requests", render: () => <Requests me={me} canDecide={rule} /> },
       // only while two-person approval is on or something waits; its address always works
-      { id: "changes", label: "Pending changes", show: !quiet || asked === "changes", render: () => <Changes me={me} canDecide={rule} /> },
+      { id: "changes", label: "Pending changes", show: quiet === false || asked === "changes", render: () => <Changes me={me} canDecide={rule} /> },
     ]} />;
 }
 

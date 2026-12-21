@@ -167,8 +167,8 @@ function Detail({id, canEdit, canRule, canKeys}: Permissions & {id: string}) {
           </div>
           <p className="muted">{fabric.data?.discoverable ? "New devices can request access with this ID using your organization’s client." : "Enroll devices first or enable discovery in Enrollment."} Existing firewall rules still apply.</p>
         </section>
-        {canEdit && <button className="danger" onClick={() => confirmAction({ title: "Delete " + data.network.name + "?", body: "The network and all its memberships are deleted.", action: "Delete network", danger: true })
-          .then(async (ok) => ok && act(setErr, () => navigate("/networks"))(() => api.del(path)))}>Delete network</button>}
+        {canEdit && <div><button className="danger" onClick={() => confirmAction({ title: "Delete " + data.network.name + "?", body: "The network and all its memberships are deleted.", action: "Delete network", danger: true })
+          .then(async (ok) => ok && act(setErr, () => navigate("/networks"))(() => api.del(path)))}>Delete network</button></div>}
       </>}
       {tab === "members" && <section className="sec-box">
         <h2>Members · {approved.length} approved</h2>
