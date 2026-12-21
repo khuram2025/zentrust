@@ -93,6 +93,7 @@ const MOVED: Partial<Record<string, (q: URLSearchParams) => string>> = {
 // where a thin line splits the rail: rules, then the appliance, then one's own things
 const SPLIT: PageId[] = ["rules", "keys", "mine"];
 const WIDE = "zt-nav-wide";
+const QUIET = "zt-changes-quiet";
 
 /** Two letters for the corner picture: "Sara Khan" is SK, "admin" is A. */
 function initials(name: string): string {
@@ -168,13 +169,19 @@ function Console({ me, logout }: { me: Me; logout: () => void }) {
   const page = moved ? null : active.id;
 
   // Pending changes leaves the rail while two-person approval is off and nothing waits; its address still works.
-  const [quiet, setQuiet] = useState(false);
+  // It starts from what this browser last saw (hidden on a first visit), so the item does not flash in and out while the answer loads.
+  const [quiet, setQuiet] = useState(() => localStorage.getItem(QUIET) !== "0");
   useEffect(() => {
     if (!me.role) return;
     let live = true;
+    const settle = (q: boolean) => {
+      if (!live) return;
+      localStorage.setItem(QUIET, q ? "1" : "0");
+      setQuiet(q);
+    };
     const check = () =>
       Promise.all([api.get<{ two_person_approval: boolean }>("/settings"), api.get<{ state: string }[]>("/changes")])
-        .then(([s, c]) => live && setQuiet(!s.two_person_approval && !c.some((x) => x.state === "pending")))
+        .then(([s, c]) => settle(!s.two_person_approval && !c.some((x) => x.state === "pending")))
         .catch(() => live && setQuiet(false));
     check();
     const timer = window.setInterval(check, 30000);

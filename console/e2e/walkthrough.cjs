@@ -452,8 +452,12 @@ let failing; // the page to capture when a step fails
   const t = await post(q, '/me/totp/begin', {});
   const ok = await post(q, '/me/totp/confirm', { code: totp(t.body.secret) });
   if (ok.status !== 200) throw new Error('bob TOTP: ' + JSON.stringify(ok));
+  // decide only after the console has asked whether anything waits
+  const asked = q.waitForResponse(r => new URL(r.url()).pathname === '/api/changes' && r.status() === 200);
   await q.reload();
+  await asked;
   await q.waitForSelector('a.nav:has-text("Firewall rules")');
+  await q.waitForTimeout(300);
   if (await q.locator('a.nav:has-text("Pending changes")').count()) throw new Error('pending changes shown with nothing to approve');
 
   await nav('Settings');
