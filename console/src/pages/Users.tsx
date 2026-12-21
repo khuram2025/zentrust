@@ -85,6 +85,12 @@ export default function Users({ me }: { me: Me }) {
   );
 }
 
+/** Whether two group lists hold the same names, ignoring order, spacing and repeats. */
+function sameGroups(a: string[], b: string[]) {
+  const set = (l: string[]) => [...new Set(l.map((g) => g.trim()).filter(Boolean))].sort().join("\n");
+  return set(a) === set(b);
+}
+
 function UserRow({ u, me, onChange, setErr, setSecret }: {
   u: User; me: Me; onChange: () => void; setErr: (e: string | null) => void; setSecret: (s: { who: string; pw: string }) => void;
 }) {
@@ -125,7 +131,7 @@ function UserRow({ u, me, onChange, setErr, setSecret }: {
             run(async () => { await api.patch(`/users/${u.id}`, { groups: next }); setGroups(next.join(", ")); });
           }}>
             <input aria-label={`Groups of ${u.username}`} value={groups} onChange={(e) => setGroups(e.target.value)} />
-            {groups !== u.groups.join(", ") && <>
+            {!sameGroups(splitList(groups), u.groups) && <>
               <button>Save</button>
               <button type="button" className="ghost" onClick={() => setGroups(u.groups.join(", "))}>Cancel</button>
             </>}
