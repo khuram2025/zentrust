@@ -4,6 +4,7 @@ import { act, Badge, Err, isPending, PendingNote, Search, splitList, useLoad } f
 import { Icon } from "../icons";
 import { navigate as go, useLocation } from "../nav";
 import { DraftPreview } from "./DraftPreview";
+import { useSecurity } from "./security";
 import "./device.css";
 
 interface Grant {
@@ -134,6 +135,70 @@ function Connections({ d, data, canTag, onChange }: DeviceProps & { data: Access
       )}
     </div>
   );
+}
+
+/** What to do about a failed check, in one sentence. */
+function advice(c?: PostureCheck) {
+  const s = c?.spec;
+  switch (s?.kind) {
+    case "software": return "Install or update " + s.name + (s.min ? " to " + s.min + " or later" : "") + " using the approved installer.";
+    case "defender": return "Verify the Defender service, antivirus and real-time protection are running.";
+    case "os_version": return "Apply OS updates to meet " + [s.min_windows_build && ("Windows build " + s.min_windows_build), s.min_linux_kernel && ("kernel " + s.min_linux_kernel), s.min_macos && ("macOS " + s.min_macos)].filter(Boolean).join(" / ") + ".";
+    case "client_version": return "Upgrade the client to " + s.min + " or later.";
+    case "firewall": return "Restore the host firewall using the approved configuration.";
+    case "external": return "Request a fresh signal from the device management system.";
+    case "source_network": return "Reconnect from an approved network.";
+    default: return "Review the check requirement and correct the device configuration.";
+  }
+}
+
+/** The device's check results with what to do next, and an on-demand recheck by the client. */
+function HealthChecks({ d, checks, networks, canEdit, canRule, reload, tools }: {
+  d: Device; checks: Health[]; networks: Record<string, string>; canEdit: boolean; canRule: boolean; reload: () => void; tools: ReactNode;
+}) {
+  const security = useSecurity(4000);
+  const specs = useLoad(() => api.get<PostureCheck[]>("/posture-checks"));
+  const n = security.devices.find((x) => x.id === d.id);
+  const time = security.data?.at ?? 0;
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const [request, setRequest] = useState("");
+  const o = n?.observation;
+  const pending = !!o?.pending && time - o.pending[1] < 90;
+  const completed = o?.completed;
+  const available = !!n?.online && !!o?.at && n.health.some((c) => c.source === "Agent");
+  const cooldown = !!completed && time - completed[1] < 10;
+  async function recheck() {
+    setBusy(true); setError(null);
+    try {
+      const r = await api.post<{ request: string }>("/security/recheck/" + d.id);
+      setRequest(r.request); security.reload(); reload();
+    } catch (e) { setError((e as Error).message); }
+    finally { setBusy(false); }
+  }
+  return <>
+    <div className="dd-title"><h2>Health checks · {checks.filter((c) => c.ok).length} of {checks.length} passed</h2>
+      <div className="row wrap">
+        {canEdit && <button onClick={recheck} disabled={!available || busy || pending || cooldown}>{busy || pending ? "Checking…" : "Recheck now"}</button>}
+        <a href="/health-checks">Manage checks</a></div></div>
+    <Err msg={error || security.error || specs.error} />
+    <p className="muted" role="status">{pending ? "Waiting for the client to report." : request && completed?.[0] === request ? "Recheck complete · " + when(completed[1])
+      : request ? "No matching response yet. Refresh the result or retry after 90 seconds." : completed ? "Last recheck · " + when(completed[1]) : "Last client report · " + stamp(d.posture_at)}</p>
+    {n && !available && <p className="muted small">An immediate recheck needs an online client, version 0.0.29 or later, with checks that apply to it.</p>}
+    {tools}
+    {!checks.length ? <p>No applicable checks reported.</p> : <div className="dd-scroll"><table>
+      <thead><tr><th>Check</th><th>Result</th><th>Evidence</th><th>Next action</th>{canRule && <th />}</tr></thead>
+      <tbody>{checks.map((c) => <tr key={c.name}>
+        <td><a href={"/health-checks?q=" + encodeURIComponent(c.name)}>{c.name}</a>
+          <div className="muted small">{c.required ? "Required" : "Reporting"} · {c.source} · {c.scoped ? "This device" : c.network_id ? (networks[c.network_id] || "Network") : "Shared"}</div></td>
+        <td><Badge kind={c.ok == null ? "pending" : c.ok ? "approved" : "revoked"}>{c.ok == null ? "Awaiting report" : c.ok ? "Passed" : "Failed"}</Badge></td>
+        <td>{c.detail || "No fresh evidence"}</td>
+        <td>{c.ok ? "None" : advice(specs.data?.find((s) => s.name === c.name))}</td>
+        {canRule && <td><a href={"/firewall-rules?" + (c.network_id ? "network=" + c.network_id : "device=" + d.id) + "&check=" + encodeURIComponent(c.name)}>Create access rule</a></td>}
+      </tr>)}</tbody></table></div>}
+    <p className="muted small">Clients 0.0.29 and later retry failed checks within about a minute. A fresh pass restores eligible access once every requirement is met; a quarantine set by an administrator stays until it is released.
+      {" "}<a href={"/activity?q=" + d.id}>Review activity</a> · <a href={"/topology?device=" + d.id}>Check mesh paths</a></p>
+  </>;
 }
 
 function Signals({d}: {d: Device}) {
@@ -436,17 +501,9 @@ export default function DeviceDetail(props: DeviceProps & {canRule: boolean; err
           {Date.now()/1000 - inv.collected_at > 7200 && <strong className="dd-bad"> · Report overdue</strong>}
         </div>}
         {tab === "health" && <div className="dd-box">
-          <div className="dd-title"><h2>Health checks</h2><div className="row wrap"><a href={"/recovery?device="+d.id}>Remediation</a><a href="/health-checks">Manage checks</a></div></div>
-          <p className="muted">Last agent report · {stamp(d.posture_at)}</p>
-          {editable && <div className="row wrap">{osCheck}{agentCheck}
-            {win && <button className="link" onClick={() => navigate("software")}>Check installed software</button>}</div>}
-          {!checks.length && <p>No applicable checks reported.</p>}
-          {checks.map(c => <div className="dd-health" key={c.name}>
-            <div><strong>{c.name}</strong><div className="muted">{c.source} · {c.scoped ? "This device" : c.network_id ? (access.data?.networks?.[c.network_id] || "Network") : "Shared"}{c.required && " · Required"}</div></div>
-            <div><Badge kind={c.ok == null ? "pending" : c.ok ? "approved" : "revoked"}>{c.ok == null ? "Awaiting report" : c.ok ? "Passed" : "Failed"}</Badge>
-              <div>{c.detail}</div></div>
-            {editable && <a href={"/firewall-rules?" + (c.network_id ? "network="+c.network_id : "device="+d.id) + "&check=" + encodeURIComponent(c.name)}>Create access rule</a>}
-          </div>)}
+          <HealthChecks d={d} checks={checks} networks={access.data?.networks ?? {}} canEdit={props.canEdit} canRule={editable}
+            reload={refresh} tools={editable && <div className="row wrap">{osCheck}{agentCheck}
+              {win && <button className="link" onClick={() => navigate("software")}>Check installed software</button>}</div>} />
           <Signals d={d}/>
         </div>}
         {tab === "access" && access.data && <div className="dd-box dd-scroll"><Connections {...props} data={access.data}/></div>}

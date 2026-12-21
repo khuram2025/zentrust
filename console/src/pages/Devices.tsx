@@ -16,7 +16,10 @@ const STATE: [string, string, (d: Device) => boolean][] = [
   ["revoked", "Revoked", (d) => d.state === "revoked"],
 ];
 const failing = (d: Device) => [...(d.posture ?? []), ...d.server_posture].some((r) => !r.ok);
+// quarantined, failing a check or waiting for approval
+const attention = (d: Device) => !!d.quarantine || failing(d) || d.state === "pending";
 const HEALTH: [string, string, (d: Device) => boolean][] = [
+  ["attention", "Needs attention", attention],
   ["quarantined", "In quarantine", (d) => !!d.quarantine],
   ["failing", "Failing a check", failing],
   ["routes", "Routes waiting", (d) => d.advertised_routes.some((r) => !d.approved_routes.includes(r))],
@@ -75,8 +78,12 @@ export default function Devices({ canEdit, canTag, canRule, canUpdate }: { canUp
   const { data, error, reload } = useLoad(() => api.get<Device[]>("/devices"));
   const [err, setErr] = useState<string | null>(null);
   const [filter, setFilter] = useState("");
-  const open = useLocation().params.get("device");
-  const [picked, setPicked] = useState<Record<string, string[]>>({});
+  const { params } = useLocation();
+  const open = params.get("device");
+  // ?attention=1 opens the list filtered to the devices that need attention
+  const wanted = params.get("attention") === "1";
+  const [picked, setPicked] = useState<Record<string, string[]>>(() => (wanted ? { Health: ["attention"] } : {}) as Record<string, string[]>);
+  useEffect(() => { if (wanted) setPicked((p) => ({ ...p, Health: ["attention"] })); }, [wanted]);
   const feed = useLoad(() => api.get<{clients:Client[]}>("/updates"));
   const [sending,send] = useState("");
   const [requests,setRequests] = useState<Record<string,{version:string;at:number}>>({});
