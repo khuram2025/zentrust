@@ -48,6 +48,11 @@ struct Conn {
 /// Connected devices.
 pub struct Hub {
     conns: Mutex<HashMap<Uuid, Conn>>,
+    /// Held for a whole recompute. Each round records what its own snapshot
+    /// showed (access changes, health transitions, gateway hold-downs), so
+    /// two rounds must not overlap or an older snapshot could be recorded
+    /// after a newer one.
+    round: Mutex<()>,
     dirty: Notify,
     next_conn: AtomicU64,
     serial: AtomicU64,
@@ -212,6 +217,7 @@ impl Hub {
             .unwrap_or(1);
         Self {
             conns: Mutex::new(HashMap::new()),
+            round: Mutex::new(()),
             dirty: Notify::new(),
             next_conn: AtomicU64::new(1),
             serial: AtomicU64::new(micros),
@@ -363,6 +369,7 @@ pub async fn run(app: Arc<App>) {
 /// Recompiles policy and pushes maps where needed. Returns the next time
 /// policy changes by itself.
 pub async fn recompute(app: &App) -> anyhow::Result<Option<i64>> {
+    let _round = app.hub.round.lock().await;
     // Connections registered after this point may belong to devices the
     // snapshot below does not show yet; they are left for the next round,
     // which their registration has already requested.
