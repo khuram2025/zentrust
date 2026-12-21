@@ -1136,12 +1136,24 @@ async fn reject(
 struct SettingsReq {
     gateway: Uuid,
     prefix: String,
-    /// 0 to 1000, lower preferred; null for the default.
-    #[serde(default)]
-    priority: Option<i32>,
-    /// Limit a device's route to one network; null for global.
-    #[serde(default)]
-    network: Option<String>,
+    /// 0 to 1000, lower preferred; null for the default; absent to keep
+    /// the stored value.
+    #[serde(default, deserialize_with = "present")]
+    priority: Option<Option<i32>>,
+    /// Limit a device's route to one network; null for global; absent to
+    /// keep the stored value.
+    #[serde(default, deserialize_with = "present")]
+    network: Option<Option<String>>,
+}
+
+/// Tells a field given as null (`Some(None)`) from one left out (`None`,
+/// with `#[serde(default)]`).
+fn present<'de, D, T>(d: D) -> Result<Option<Option<T>>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: Deserialize<'de>,
+{
+    Option::<T>::deserialize(d).map(Some)
 }
 
 async fn save_settings(
@@ -1155,8 +1167,14 @@ async fn save_settings(
     if net.to_string() != r.prefix {
         return Err(ApiError::bad(format!("use the network address {net}")));
     }
-    if r.priority.is_some_and(|p| !(0..=1000).contains(&p)) {
+    if r.priority
+        .flatten()
+        .is_some_and(|p| !(0..=1000).contains(&p))
+    {
         return Err(ApiError::bad("priority is 0 to 1000; lower is preferred"));
+    }
+    if r.priority.is_none() && r.network.is_none() {
+        return Err(ApiError::bad("give priority, network or both"));
     }
     let mut tx = app.db.begin().await?;
     let exists: bool = sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM devices WHERE id = $1)")
@@ -1166,7 +1184,7 @@ async fn save_settings(
     if !exists {
         return Err(ApiError::not_found());
     }
-    if let Some(n) = &r.network {
+    if let Some(Some(n)) = &r.network {
         let known: bool =
             sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM mesh_networks WHERE id = $1)")
                 .bind(n)
@@ -1187,23 +1205,37 @@ async fn save_settings(
             ));
         }
     }
+    // a field left out keeps what is stored; a new row starts from the
+    // defaults (null) for it
     sqlx::query(
         "INSERT INTO route_settings (gateway_id, prefix, priority, network_id, updated_at) VALUES ($1, $2, $3, $4, $5)
-         ON CONFLICT (gateway_id, prefix) DO UPDATE SET priority = $3, network_id = $4, updated_at = $5",
+         ON CONFLICT (gateway_id, prefix) DO UPDATE SET
+           priority = CASE WHEN $6 THEN $3 ELSE route_settings.priority END,
+           network_id = CASE WHEN $7 THEN $4 ELSE route_settings.network_id END,
+           updated_at = $5",
     )
     .bind(r.gateway)
     .bind(&r.prefix)
-    .bind(r.priority)
-    .bind(&r.network)
+    .bind(r.priority.flatten())
+    .bind(r.network.clone().flatten())
     .bind(now())
+    .bind(r.priority.is_some())
+    .bind(r.network.is_some())
     .execute(&mut *tx)
     .await?;
+    let mut detail = json!({"prefix": r.prefix});
+    if let Some(p) = r.priority {
+        detail["priority"] = json!(p);
+    }
+    if let Some(n) = &r.network {
+        detail["network"] = json!(n);
+    }
     audit::append(
         &mut tx,
         &s.actor(),
         "route.settings",
         &r.gateway.to_string(),
-        json!({"prefix":r.prefix,"priority":r.priority,"network":r.network}),
+        detail,
     )
     .await?;
     tx.commit().await?;

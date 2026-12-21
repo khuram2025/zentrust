@@ -11,8 +11,10 @@
 //! the ring, never an unbounded queue. A comment line goes out every
 //! [`HEARTBEAT`] so proxies keep the connection open and clients notice a dead
 //! one. Each stream ends after [`LIFETIME`]; browsers reconnect on their own,
-//! and the reconnection checks the session again. At most [`MAX_STREAMS`]
-//! streams run at once.
+//! and the reconnection checks the session again. A stream the server ends on
+//! purpose sends a last `bye` event with the reason (`lifetime` or
+//! `shutdown`), so a client can tell a planned end from a failure. At most
+//! [`MAX_STREAMS`] streams run at once.
 
 use crate::{
     App,
@@ -80,6 +82,16 @@ pub enum Event {
         devices: i64,
         members: i64,
         requests: i64,
+        /// Routes gateways offer that wait for approval (those listed by
+        /// `GET /api/route-approvals`).
+        routes: i64,
+    },
+    /// A network was created, updated (name or description) or deleted;
+    /// lists of networks should refresh.
+    NetworkChanged {
+        network: String,
+        /// `created`, `updated` or `deleted`.
+        change: &'static str,
     },
     /// The compiled security snapshot is out of date; read models built on
     /// it will be recomputed on the next read.
@@ -97,6 +109,7 @@ impl Event {
             Event::PolicyChanged { .. } => "policy_changed",
             Event::HealthChanged { .. } => "health_changed",
             Event::ApprovalPending { .. } => "approval_pending",
+            Event::NetworkChanged { .. } => "network_changed",
             Event::SnapshotInvalidated { .. } => "snapshot_invalidated",
         }
     }
@@ -111,7 +124,8 @@ pub struct Bus {
     pending: std::sync::Mutex<Option<Pending>>,
 }
 
-type Pending = (i64, i64, i64);
+/// Devices, members, access requests and routes waiting for approval.
+type Pending = (i64, i64, i64, i64);
 
 impl Default for Bus {
     fn default() -> Self {
@@ -174,7 +188,14 @@ async fn pending(app: &App) -> sqlx::Result<Pending> {
     sqlx::query_as(
         "SELECT (SELECT count(*) FROM devices WHERE state = 'pending'),
                 (SELECT count(*) FROM mesh_members WHERE NOT approved),
-                (SELECT count(*) FROM access_requests WHERE state = 'pending')",
+                (SELECT count(*) FROM access_requests WHERE state = 'pending'),
+                -- offered, not approved and not rejected: what the route
+                -- approvals list shows
+                (SELECT count(DISTINCT (d.id, p.prefix)) FROM devices d, unnest(d.advertised_routes) AS p(prefix)
+                  WHERE NOT (p.prefix = ANY(d.approved_routes))
+                    AND NOT EXISTS (SELECT 1 FROM route_settings r
+                                     WHERE r.gateway_id = d.id AND r.prefix = p.prefix
+                                       AND r.rejected_at IS NOT NULL))",
     )
     .fetch_one(&app.db)
     .await
@@ -207,35 +228,72 @@ async fn events(
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .get_or_insert(counts);
-    let (devices, members, requests) = counts;
+    let (devices, members, requests, routes) = counts;
     let hello = SseEvent::default()
         .event("hello")
         .retry(Duration::from_secs(3))
         .data(
             json!({
                 "generation": app.hub.generation(),
-                "pending": { "devices": devices, "members": members, "requests": requests },
+                "pending": {
+                    "devices": devices,
+                    "members": members,
+                    "requests": requests,
+                    "routes": routes,
+                },
                 "heartbeat_secs": HEARTBEAT.as_secs(),
                 "lifetime_secs": LIFETIME.as_secs(),
             })
             .to_string(),
         );
     let deadline = tokio::time::Instant::now() + LIFETIME;
-    let live = stream::unfold((rx, slot), move |(mut rx, slot)| async move {
-        let item = tokio::select! {
-            _ = tokio::time::sleep_until(deadline) => return None,
-            r = rx.recv() => match r {
-                Ok(e) => encode(&e),
-                Err(broadcast::error::RecvError::Lagged(n)) => SseEvent::default()
-                    .event("resync")
-                    .data(json!({ "missed": n }).to_string()),
-                Err(broadcast::error::RecvError::Closed) => return None,
-            },
-        };
-        Some((Ok(item), (rx, slot)))
+    let rest = live(rx, slot, tokio::time::sleep_until(deadline)).map(|o| {
+        Ok(match o {
+            Out::Event(e) => encode(&e),
+            Out::Resync(n) => SseEvent::default()
+                .event("resync")
+                .data(json!({ "missed": n }).to_string()),
+            Out::Bye(reason) => SseEvent::default()
+                .event("bye")
+                .data(json!({ "reason": reason }).to_string()),
+        })
     });
-    let all = stream::once(async move { Ok(hello) }).chain(live);
+    let all = stream::once(async move { Ok(hello) }).chain(rest);
     Ok(Sse::new(all).keep_alive(KeepAlive::new().interval(HEARTBEAT).text("")))
+}
+
+/// What a stream sends after its hello.
+#[derive(Debug, PartialEq, Eq)]
+enum Out {
+    Event(Event),
+    /// The stream fell behind by this many events.
+    Resync(u64),
+    /// The last item of a stream the server ends on purpose: `lifetime`
+    /// when its [`LIFETIME`] is up, `shutdown` when the controller stops.
+    /// A stream that ends without it ended by failure.
+    Bye(&'static str),
+}
+
+/// The events of one stream until `end` completes, then `bye`. `guard` is
+/// held as long as the stream runs.
+fn live<G: Send + 'static>(
+    rx: broadcast::Receiver<Event>,
+    guard: G,
+    end: impl Future<Output = ()> + Send + 'static,
+) -> impl Stream<Item = Out> + Send {
+    stream::unfold(Some((rx, guard, Box::pin(end))), |state| async move {
+        let (mut rx, guard, mut end) = state?;
+        tokio::select! {
+            _ = &mut end => Some((Out::Bye("lifetime"), None)),
+            r = rx.recv() => match r {
+                Ok(e) => Some((Out::Event(e), Some((rx, guard, end)))),
+                Err(broadcast::error::RecvError::Lagged(n)) => {
+                    Some((Out::Resync(n), Some((rx, guard, end))))
+                }
+                Err(broadcast::error::RecvError::Closed) => Some((Out::Bye("shutdown"), None)),
+            },
+        }
+    })
 }
 
 /// Publishes what is found by comparison rather than at the place of change:
@@ -271,6 +329,7 @@ pub async fn run(app: Arc<App>) {
                 devices: counts.0,
                 members: counts.1,
                 requests: counts.2,
+                routes: counts.3,
             });
         }
     }
@@ -300,6 +359,11 @@ mod tests {
                 devices: 1,
                 members: 0,
                 requests: 2,
+                routes: 3,
+            },
+            Event::NetworkChanged {
+                network: "0123456789abcdef".into(),
+                change: "deleted",
             },
             Event::SnapshotInvalidated { generation: 7 },
         ];
@@ -308,6 +372,39 @@ mod tests {
             assert_eq!(v["type"], e.name());
             assert!(v.to_string().len() < 160, "{v}");
         }
+    }
+
+    /// A planned end sends `bye` last and lets go of the stream's place; the
+    /// end is a future the test completes, so no clock is involved.
+    #[tokio::test]
+    async fn a_planned_end_says_bye() {
+        let bus = Bus::default();
+        let guard = Arc::new(());
+        let (end_tx, end_rx) = tokio::sync::oneshot::channel::<()>();
+        let s = live(bus.subscribe(), guard.clone(), async move {
+            let _ = end_rx.await;
+        });
+        let mut s = Box::pin(s);
+        bus.publish(Event::SnapshotInvalidated { generation: 1 });
+        assert_eq!(
+            s.next().await,
+            Some(Out::Event(Event::SnapshotInvalidated { generation: 1 }))
+        );
+        assert_eq!(Arc::strong_count(&guard), 2, "the stream holds its place");
+        end_tx.send(()).unwrap();
+        assert_eq!(s.next().await, Some(Out::Bye("lifetime")));
+        assert_eq!(Arc::strong_count(&guard), 1, "released with the bye");
+        assert_eq!(s.next().await, None);
+
+        // the controller stops: the bus goes away
+        let bus = Bus::default();
+        let (_keep, end_rx) = tokio::sync::oneshot::channel::<()>();
+        let mut s = Box::pin(live(bus.subscribe(), (), async move {
+            let _ = end_rx.await;
+        }));
+        drop(bus);
+        assert_eq!(s.next().await, Some(Out::Bye("shutdown")));
+        assert_eq!(s.next().await, None);
     }
 
     #[tokio::test]

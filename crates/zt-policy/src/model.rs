@@ -1890,6 +1890,60 @@ mod tests {
                 .is_some_and(|r| r.contains("needs health healthy") && r.contains("at_risk")),
             "{e:?}"
         );
+
+        // a quarantined source: the quarantine is the first step whether or
+        // not a rule would allow the connection
+        use crate::explain::Effect;
+        let ask = |proto, port| {
+            explain(
+                &rules,
+                &devices,
+                &Query {
+                    src: q.id,
+                    dst_ip: b.ip,
+                    dst_device: Some(b.id),
+                    proto,
+                    port,
+                },
+                false,
+                None,
+            )
+        };
+        let quarantine_first = |e: &crate::explain::Explanation| {
+            let s = &e.steps[0];
+            assert_eq!(s.effect, Effect::Quarantined, "{e:?}");
+            assert_eq!(s.rule, Uuid::nil());
+            assert_eq!(s.side, Some("source"));
+            assert_eq!(s.unmet, Some(Unmet::Quarantined));
+            assert_eq!(s.reason.as_deref(), Some("the device is quarantined"));
+        };
+        // a rule would allow it
+        let e = ask(Proto::Tcp, Some(22));
+        assert_eq!(e.decision, Decision::Quarantine);
+        quarantine_first(&e);
+        assert_eq!(e.steps[1].effect, Effect::NotApplied);
+        assert_eq!(e.steps[1].rule, rules[0].id);
+        // no rule would: the decision stays the default deny
+        let e = ask(Proto::Udp, Some(53));
+        assert_eq!(e.decision, Decision::DefaultDeny);
+        quarantine_first(&e);
+        assert_eq!(e.steps.len(), 1, "{e:?}");
+        // a source that is not quarantined gets no such step
+        let e = explain(
+            &rules,
+            &devices,
+            &Query {
+                src: a.id,
+                dst_ip: b.ip,
+                dst_device: Some(b.id),
+                proto: Proto::Udp,
+                port: Some(53),
+            },
+            false,
+            None,
+        );
+        assert_eq!(e.decision, Decision::DefaultDeny);
+        assert!(e.steps.is_empty(), "{e:?}");
     }
 
     #[test]

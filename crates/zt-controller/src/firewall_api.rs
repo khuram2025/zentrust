@@ -438,7 +438,16 @@ async fn explain(
         _ => return Err(ApiError::bad("give dst (a device) or dst_ip")),
     };
     let c = Compiled::new(&snap, &inputs.rules, &inputs.devices, &views);
-    let ex = c.explain(b.src, dst_ip, proto, b.port, None, None);
+    let mut ex = c.explain(b.src, dst_ip, proto, b.port, None, None);
+    // the quarantine step says why, as the device page does
+    let why = inputs.quarantine.get(&b.src).filter(|w| !w.is_empty());
+    for st in &mut ex.steps {
+        if st.effect == zt_policy::explain::Effect::Quarantined
+            && let Some(w) = why
+        {
+            st.reason = Some(format!("the device is quarantined: {w}"));
+        }
+    }
     let dst_device = c.by_ip.get(&dst_ip).copied();
     let gateway = dst_device
         .is_none()
