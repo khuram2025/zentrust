@@ -913,6 +913,10 @@ async fn session(app: Arc<App>, id: Uuid, remote: std::net::IpAddr, socket: WebS
                 }
             }
             incoming = stream.next() => {
+                // the heartbeat that keeps a gateway eligible for its routes
+                if matches!(incoming, Some(Ok(_))) {
+                    app.hub.heard(id, conn).await;
+                }
                 match incoming {
                     Some(Ok(Message::Text(t))) => match serde_json::from_str::<DeviceMsg>(&t) {
                         Ok(DeviceMsg::Candidates { candidates }) => {

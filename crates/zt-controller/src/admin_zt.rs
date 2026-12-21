@@ -689,7 +689,8 @@ async fn device_access(
     Path(id): Path<Uuid>,
 ) -> ApiResult<Json<serde_json::Value>> {
     s.require(Perm::View)?;
-    let snap = db::snapshot(&app.db).await?;
+    let mut snap = db::snapshot(&app.db).await?;
+    crate::routing::overlay(&app, &mut snap);
     let settings = db::settings(&app.db).await?;
     let online: BTreeSet<Uuid> = app.hub.connected().await.into_iter().collect();
     let inputs = policy::build(&snap, settings.posture_interval_secs, &online, now());

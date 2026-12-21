@@ -33,6 +33,7 @@ pub mod oidc;
 mod operations;
 pub mod policy;
 pub mod ratelimit;
+pub mod routing;
 pub mod saml;
 pub mod schedule;
 pub mod scim;
@@ -108,6 +109,8 @@ pub struct App {
     pub relay: Option<Arc<zt_edge::Relay>>,
     pub metrics: metrics::Metrics,
     pub ldap: ldap::SyncState,
+    /// Which gateways may carry routes now (heartbeat and hold-down).
+    pub route_health: routing::Health,
 }
 
 /// A running controller.
@@ -231,6 +234,7 @@ async fn start_inner(cfg: Config, bound_edge: Option<UdpSocket>) -> Result<Runni
         relay: edge.as_ref().map(|_| zt_edge::Relay::new(map_pub)),
         metrics: metrics::Metrics::default(),
         ldap: ldap::SyncState::default(),
+        route_health: routing::Health::default(),
     });
     let mut tasks = vec![
         tokio::spawn(hub::run(app.clone())),

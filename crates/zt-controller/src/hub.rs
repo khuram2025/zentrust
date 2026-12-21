@@ -41,6 +41,8 @@ struct Conn {
     content: Option<[u8; 32]>,
     expires_at: u64,
     told_pending: bool,
+    /// When the control channel last delivered anything (Unix seconds).
+    heard: i64,
 }
 
 /// Connected devices.
@@ -261,11 +263,25 @@ impl Hub {
                 expires_at: 0,
                 observation: Observation::default(),
                 told_pending: false,
+                heard: crate::util::now(),
             },
         );
         drop(conns);
         self.mark_dirty();
         conn_id
+    }
+
+    /// The device's control channel delivered a message (a pong counts).
+    pub(crate) async fn heard(&self, id: Uuid, conn: u64) {
+        if let Some(c) = self
+            .conns
+            .lock()
+            .await
+            .get_mut(&id)
+            .filter(|c| c.conn_id == conn)
+        {
+            c.heard = crate::util::now();
+        }
     }
 
     /// Removes a connection if it is still the current one for the device.
@@ -351,10 +367,20 @@ pub async fn recompute(app: &App) -> anyhow::Result<Option<i64>> {
     // snapshot below does not show yet; they are left for the next round,
     // which their registration has already requested.
     let first_unseen = app.hub.next_conn.load(Ordering::Relaxed);
-    let snap = crate::db::snapshot(&app.db).await?;
+    let mut snap = crate::db::snapshot(&app.db).await?;
     let settings = crate::db::settings(&app.db).await?;
     let now = unix_now();
-    let online: BTreeSet<Uuid> = app.hub.conns.lock().await.keys().copied().collect();
+    let heard: BTreeMap<Uuid, i64> = app
+        .hub
+        .conns
+        .lock()
+        .await
+        .iter()
+        .map(|(id, c)| (*id, c.heard))
+        .collect();
+    let online: BTreeSet<Uuid> = heard.keys().copied().collect();
+    // gateway health decides which gateway carries each route
+    let health_change = crate::routing::track(app, &mut snap, &heard, now as i64);
     let inputs = policy::build(&snap, settings.posture_interval_secs, &online, now as i64);
     let views = crate::fabric::views(&snap, &inputs);
     let by_admin = inputs
@@ -567,5 +593,8 @@ pub async fn recompute(app: &App) -> anyhow::Result<Option<i64>> {
     if let Err(e) = crate::security::record(&app.db, &snap, &views, &inputs.quarantine).await {
         warn!(error=%e,"could not record access changes");
     }
-    Ok(inputs.next_change)
+    Ok(match (inputs.next_change, health_change) {
+        (Some(a), Some(b)) => Some(a.min(b)),
+        (a, b) => a.or(b),
+    })
 }
