@@ -28,7 +28,41 @@ let failing; // the page to capture when a step fails
   const cdp = await ctx.newCDPSession(p);
   await cdp.send('WebAuthn.enable');
   await cdp.send('WebAuthn.addVirtualAuthenticator', { options: { protocol: 'ctap2', transport: 'internal', hasResidentKey: true, hasUserVerification: true, isUserVerified: true, automaticPresenceSimulation: true } });
-  const nav = (t) => p.click(`a.nav:has-text("${t}")`);
+  // the main menu holds exactly eight pages; one's own pages are in the account menu at its foot
+  const MENU = ['Overview', 'Networks', 'Devices', 'Users', 'Policy', 'Routing', 'Monitor', 'System'];
+  const PERSONAL = ['My devices', 'Request access', 'Sign-in and passkeys'];
+  const nav = (t, page = p) => page.click(`nav.rail > a.nav:has(span:text-is("${t}"))`);
+  const tab = (label, page = p) => page.click(`[role=tablist] [role=tab]:has-text("${label}")`);
+  const section = async (menu, label, page = p) => { await nav(menu, page); if (label) await tab(label, page); };
+  const account = async (page = p) => {
+    if ((await page.getAttribute('button.account-button', 'aria-expanded')) !== 'true') await page.click('button.account-button');
+    await page.waitForSelector('.account-menu');
+  };
+  const own = async (label, page = p) => { await account(page); await page.click(`.account-menu a.nav:has(span:text-is("${label}"))`); };
+  const signOut = async (page = p) => { await account(page); await page.click('.account-menu button:text-is("Sign out")'); };
+  const menuLabels = (page = p) => page.$$eval('nav.rail > a.nav', (as) => as.map((a) => a.textContent.trim()));
+  const tabLabels = (name, page = p) => page.$$eval(`[role=tablist][aria-label="${name}"] > *`, (xs) => xs.map((x) => (x.getAttribute('role') === 'tab' && x.tagName === 'BUTTON' ? '' : 'NOT A TAB ') + x.textContent.trim()));
+  const selected = (name, label, page = p) => page.waitForSelector(`[role=tablist][aria-label="${name}"] [role=tab][aria-selected=true]:has-text("${label}")`);
+  // Opens Policy and says whether it offers a Pending changes tab, only once the console has the two answers that
+  // decide it (settings and the change list) and has drawn them: never on the state before those answers.
+  const policyShowsChanges = async (page = p) => {
+    const answer = (path) => page.waitForResponse((r) => new URL(r.url()).pathname === path && r.request().method() === 'GET', { timeout: 15000 });
+    const both = Promise.all([answer('/api/settings'), answer('/api/changes')]);
+    await nav('Policy', page);
+    await both;
+    await page.evaluate(() => new Promise((done) => requestAnimationFrame(() => requestAnimationFrame(() => setTimeout(done, 50)))));
+    return page.evaluate(() => [...document.querySelectorAll('[role=tab]')].some((t) => t.textContent.trim() === 'Pending changes'));
+  };
+  // no page scrolls sideways: wide tables scroll inside their own box
+  const noSideScroll = async (what) => {
+    const wide = await p.evaluate(() => {
+      const out = [];
+      if (document.documentElement.scrollWidth > innerWidth + 1) out.push('document ' + document.documentElement.scrollWidth);
+      document.querySelectorAll('.page').forEach((x) => { if (x.scrollWidth > x.clientWidth + 1) out.push('page ' + x.scrollWidth + '>' + x.clientWidth); });
+      return out;
+    });
+    if (wide.length) throw new Error('horizontal scroll on ' + what + ': ' + wide.join(', '));
+  };
 
   await p.goto(CONSOLE);
   await p.waitForSelector('text=Sign in to the controller');
@@ -41,7 +75,7 @@ let failing; // the page to capture when a step fails
   const secret = (await p.textContent('code.copy')).trim();
   await p.fill('input[autocomplete=one-time-code]', totp(secret));
   await p.click('button:has-text("Confirm")');
-  await p.waitForSelector('a.nav:has-text("Health checks")');
+  await p.waitForSelector('nav.rail > a.nav:has-text("Policy")');
 
   // Check the URL, selection and history against the controller's SPA fallback.
   const expectRoute = async path => {
@@ -50,66 +84,147 @@ let failing; // the page to capture when a step fails
   };
   await expectRoute('/overview');
 
-  // retired pages are gone from the rail; pending changes waits until two-person approval or a change needs it
-  // the pending changes check is loaded after sign-in; the item stays until it says nothing waits
-  await p.waitForFunction(() => ![...document.querySelectorAll('a.nav')].some((a) => a.textContent.trim() === 'Pending changes'), null, { timeout: 10000 })
-    .catch(() => { throw new Error('rail still shows Pending changes'); });
-  const labels = await p.$$eval('a.nav', (as) => as.map((a) => a.textContent.trim()));
-  for (const gone of ['Security assistant', 'Firewall matrix', 'Policy simulator', 'Remediation', 'Client updates', 'Access rules', 'Health policies', 'Activity logs', 'Pending changes'])
-    if (labels.includes(gone)) throw new Error('rail still shows ' + gone);
-  for (const kept of ['Firewall rules', 'Health checks', 'Activity', 'Devices', 'Settings', 'Appliance'])
-    if (!labels.includes(kept)) throw new Error('rail lacks ' + kept);
+  // exactly the eight pages, in order; the personal pages and sign-out sit in the account menu
+  const menu = await menuLabels();
+  if (menu.join() !== MENU.join()) throw new Error('main menu: ' + menu.join(', '));
+  await account();
+  const mine = await p.$$eval('.account-menu a.nav', (as) => as.map((a) => a.textContent.trim()));
+  if (mine.join() !== PERSONAL.join()) throw new Error('account menu: ' + mine.join(', '));
+  await p.waitForSelector('.account-menu [aria-label="Row density"] button[aria-pressed="true"]:text-is("Compact")');
+  await p.waitForSelector('.account-menu button:text-is("Sign out")');
+  await p.keyboard.press('Escape');
+  await p.waitForSelector('.account-menu', { state: 'detached' });
+  console.log('main menu and account menu ok');
 
-  // every old address lands on its new home with its query string, also on a full page load
-  const moved = async (from, to, check) => {
-    await p.goto(new URL(from, CONSOLE).href);
-    await p.waitForURL((url) => url.pathname + url.search === to, { timeout: 10000 })
-      .catch(() => { throw new Error(from + ' went to ' + new URL(p.url()).pathname + new URL(p.url()).search + ', not ' + to); });
-    if (check) await p.waitForSelector(check);
-  };
-  await moved('/access-rules?network=0123456789abcdef&keep=1', '/firewall-rules?network=0123456789abcdef&keep=1');
-  await moved('/device-health?network=0123456789abcdef', '/health-checks?network=0123456789abcdef');
-  await moved('/audit-trail?q=lab-laptop', '/activity?q=lab-laptop', 'input[aria-label="Search activity"]');
-  if (await p.inputValue('input[aria-label="Search activity"]') !== 'lab-laptop') throw new Error('activity search lost its query');
-  await moved('/firewall?mode=devices&src=device:a&dst=device:b', '/firewall-rules?tab=reach&mode=devices&src=device%3Aa&dst=device%3Ab',
-    'nav[aria-label="Rule views"] button[aria-current="page"]:text-is("Reach")');
-  await p.waitForSelector('.sec-segment button[aria-pressed="true"]:text-is("Devices")');
-  await moved('/simulator?device=x', '/firewall-rules?device=x', 'nav[aria-label="Rule views"] button[aria-current="page"]:text-is("Rules")');
-  await moved('/security-assistant?device=x', '/overview?device=x');
-  await moved('/recovery', '/devices?attention=1', 'label.check:has-text("Needs attention") input:checked');
-  await moved('/client-updates?keep=1', '/devices?keep=1', 'h2:text-is("Client updates")');
-  await p.goto(CONSOLE);
-  await expectRoute('/overview');
-  console.log('old addresses redirect ok');
+  // the pending changes tab waits until two-person approval or a change needs it; its address still works
+  await nav('Overview');
+  if (await policyShowsChanges()) throw new Error('Policy shows Pending changes with nothing to approve');
+  const policyTabs = await tabLabels('Policy');
+  if (policyTabs.join() !== 'Firewall rules,Reach,Health checks,Access requests') throw new Error('policy tabs: ' + policyTabs.join(', '));
 
-  // in-page tab bars hold only tabs: no links that leave the page
-  await nav('Firewall rules');
-  const ruleTabs = await p.$$eval('nav[aria-label="Rule views"] > *', (xs) => xs.map((x) => x.tagName + ':' + x.textContent.trim()));
-  if (ruleTabs.join() !== 'BUTTON:Rules,BUTTON:Reach') throw new Error('rule tab bar: ' + ruleTabs.join());
-  await p.click('nav[aria-label="Rule views"] button:text-is("Reach")');
-  await p.waitForURL((url) => url.searchParams.get('tab') === 'reach');
-  await p.waitForSelector('table.zone-grid');
-  await p.click('.sec-segment button:text-is("Devices")');
-  await p.waitForURL((url) => url.searchParams.get('mode') === 'devices');
-  await p.click('nav[aria-label="Rule views"] button:text-is("Rules")');
-  await p.waitForURL((url) => !url.searchParams.has('tab') && !url.searchParams.has('mode'));
+  // every earlier address lands on its new home with its query string, on a full page load and on a link in the console
   const net = await p.evaluate(async () => {
     const r = await fetch('/api/networks', { method: 'POST', headers: { 'content-type': 'application/json', 'x-zentrust': '1' }, body: JSON.stringify({ name: 'Lab', description: '' }) });
     return { status: r.status, body: await r.json().catch(() => ({})) };
   });
   if (net.status !== 200) throw new Error('create network: ' + JSON.stringify(net));
-  await nav('Networks');
-  await p.click('main a:text-is("Lab")');
-  await p.waitForSelector('nav[aria-label="Network sections"]');
-  const netTabs = await p.$$eval('nav[aria-label="Network sections"] > *', (xs) => xs.map((x) => x.tagName));
-  if (netTabs.some((t) => t !== 'BUTTON')) throw new Error('network tab bar has links: ' + netTabs.join());
-  await p.waitForSelector(`a[href="/health-checks?network=${net.body.id}"]:text-is("Health checks")`);
-  await p.waitForSelector(`a[href="/activity?q=${net.body.id}"]:text-is("Activity")`);
+  const N = net.body.id;
+  const MOVED = [
+    // before Phase 2
+    ['/access-rules?network=0123456789abcdef&keep=1', '/policy?network=0123456789abcdef&keep=1'],
+    ['/device-health?network=0123456789abcdef', '/policy?tab=health&network=0123456789abcdef'],
+    ['/audit-trail?q=lab-laptop', '/monitor?tab=activity&q=lab-laptop', 'input[aria-label="Search activity"]'],
+    ['/firewall?mode=devices&src=device:a&dst=device:b', '/policy?tab=reach&mode=devices&src=device%3Aa&dst=device%3Ab', '.sec-segment button[aria-pressed="true"]:text-is("Devices")'],
+    ['/simulator?device=x', '/policy?device=x'],
+    ['/security-assistant?device=x', '/overview?device=x'],
+    ['/recovery', '/devices?attention=1', 'label.check:has-text("Needs attention") input:checked'],
+    ['/client-updates?keep=1', '/devices?keep=1', 'h2:text-is("Client updates")'],
+    // Phase 2 addresses
+    ['/firewall-rules?network=' + N, '/policy?network=' + N, 'form.pf-form'],
+    ['/firewall-rules?tab=reach&mode=devices', '/policy?tab=reach&mode=devices'],
+    ['/health-checks?q=edr', '/policy?tab=health&q=edr'],
+    ['/access-requests?keep=1', '/policy?tab=requests&keep=1'],
+    ['/pending-changes', '/policy?tab=changes'],
+    ['/activity?q=lab-laptop&days=7', '/monitor?tab=activity&q=lab-laptop&days=7'],
+    ['/topology?scope=all', '/monitor?tab=topology&scope=all'],
+    ['/setup-keys', '/devices?tab=keys'],
+    ['/api-tokens', '/system?tab=tokens'],
+    ['/network-lock', '/system?tab=lock'],
+    ['/settings', '/system?tab=general'],
+    ['/settings?tab=cloud', '/system?tab=cloud'],
+    ['/settings?tab=interfaces&port=eth1', '/system?tab=interfaces&port=eth1'],
+    ['/settings?tab=routing&network=' + N, '/routing?network=' + N],
+    // network tabs from before
+    ['/networks?id=' + N + '&tab=ip', '/networks?id=' + N + '&tab=addressing'],
+    ['/networks?id=' + N + '&tab=dns', '/networks?id=' + N + '&tab=addressing'],
+    ['/networks?id=' + N + '&tab=access', '/networks?id=' + N + '&tab=firewall'],
+  ];
+  const landed = async (from, to, check) => {
+    await p.waitForURL((url) => url.pathname + url.search === to, { timeout: 10000 })
+      .catch(() => { throw new Error(from + ' went to ' + new URL(p.url()).pathname + new URL(p.url()).search + ', not ' + to); });
+    if (check) await p.waitForSelector(check);
+  };
+  const moved = async (from, to, check) => {
+    await p.goto(new URL(from, CONSOLE).href);
+    await landed(from, to, check);
+  };
+  for (const [from, to, check] of MOVED) await moved(from, to, check);
+  if (await p.inputValue('input[aria-label="Search activity"]').catch(() => '') === '') {
+    await moved('/audit-trail?q=lab-laptop', '/monitor?tab=activity&q=lab-laptop', 'input[aria-label="Search activity"]');
+    if (await p.inputValue('input[aria-label="Search activity"]') !== 'lab-laptop') throw new Error('activity search lost its query');
+  }
+  // the same addresses as links inside the console: no page load, the same destination
+  await p.goto(CONSOLE);
+  await expectRoute('/overview');
+  await p.evaluate(() => { window.__ztSameDocument = true; });
+  for (const [from, to, check] of MOVED) {
+    await p.evaluate((href) => {
+      const a = document.createElement('a');
+      a.href = href; a.textContent = 'old link'; a.id = 'zt-old-link';
+      document.querySelector('main').prepend(a);
+    }, from);
+    await p.click('#zt-old-link');
+    await landed(from, to, check);
+    if (!(await p.evaluate(() => window.__ztSameDocument === true))) throw new Error('full page load following ' + from);
+  }
+  console.log('old addresses redirect ok:', MOVED.length, 'addresses, by page load and by link');
+
+  // the network page: eight tabs, each by address, kept on reload, in place when chosen
+  const NET_TABS = ['Overview', 'Members', 'Addressing and DNS', 'Routing', 'Firewall', 'Health', 'Enrollment', 'Activity'];
+  const NET_IDS = ['overview', 'members', 'addressing', 'routing', 'firewall', 'health', 'enrollment', 'activity'];
+  await p.setViewportSize({ width: 1440, height: 900 });
+  for (let i = 0; i < NET_IDS.length; i++) {
+    const url = '/networks?id=' + N + (i ? '&tab=' + NET_IDS[i] : '');
+    await p.goto(new URL(url, CONSOLE).href);
+    await selected('Network sections', NET_TABS[i]);
+    await p.reload();
+    await selected('Network sections', NET_TABS[i]);
+    if (new URL(p.url()).search !== new URL(url, CONSOLE).search) throw new Error('network tab address changed on reload: ' + p.url());
+    await p.waitForLoadState('networkidle').catch(() => {});
+    await p.screenshot({ path: S('net-' + (i + 1) + '-' + NET_IDS[i]), fullPage: true });
+  }
+  const netTabs = await tabLabels('Network sections');
+  if (netTabs.join() !== NET_TABS.join()) throw new Error('network tabs: ' + netTabs.join(', '));
+  // the overview is a summary: no member table, no rule list
+  await tab('Overview');
+  await selected('Network sections', 'Overview');
+  if (await p.locator('main table').count()) throw new Error('network overview repeats a table');
+  await p.waitForSelector('h2:text-is("Needs attention")');
+  // Back and Forward move between tabs
+  await tab('Members');
+  await selected('Network sections', 'Members');
+  await p.goBack();
+  await selected('Network sections', 'Overview');
+  await p.goForward();
+  await selected('Network sections', 'Members');
+  // a rule is created from the Firewall tab and the page comes back to it
+  await tab('Firewall');
+  await p.click('main button:has-text("+ Create rule")');
+  await p.waitForSelector('form.pf-form');
+  if (new URL(p.url()).pathname !== '/networks') throw new Error('rule editor left the network page');
+  await p.click('form.pf-form button:has-text("Cancel"), button:has-text("All rules")');
+  await selected('Network sections', 'Firewall');
+  console.log('network tabs ok');
+
+  // in-page tab bars hold only tabs
+  await nav('Policy');
+  await tab('Reach');
+  await p.waitForURL((url) => url.searchParams.get('tab') === 'reach');
+  await p.waitForSelector('table.zone-grid');
+  await p.click('.sec-segment button:text-is("Devices")');
+  await p.waitForURL((url) => url.searchParams.get('mode') === 'devices');
+  await tab('Firewall rules');
+  await p.waitForURL((url) => !url.searchParams.has('tab') && !url.searchParams.has('mode'));
+  for (const name of ['Policy', 'Network sections']) {
+    if (name === 'Network sections') await p.goto(new URL('/networks?id=' + N, CONSOLE).href);
+    const bad = (await tabLabels(name)).filter((t) => t.startsWith('NOT A TAB'));
+    if (bad.length) throw new Error(name + ' tab bar holds ' + bad.join(', '));
+  }
   console.log('tab bars ok');
 
   await nav('Devices');
   await expectRoute('/devices');
-  await nav('Users and groups');
+  await nav('Users');
   await expectRoute('/users');
   await p.goBack();
   await expectRoute('/devices');
@@ -119,36 +234,82 @@ let failing; // the page to capture when a step fails
   await expectRoute('/users');
   console.log('navigation and refresh ok');
 
-  // Every rail page, and the first console link on each, opens without loading the document again.
-  // A full load would drop this marker from the window.
+  // Every main page, every tab on it, and the first console link on each, open without loading the document
+  // again (a full load would drop the marker), and none scrolls sideways at 1280 px. Screenshots at 1440 px.
   await p.evaluate(() => { window.__ztSameDocument = true; });
   const sameDocument = async (what) => {
     if (!(await p.evaluate(() => window.__ztSameDocument === true))) throw new Error('full page reload after ' + what);
   };
-  const rail = await p.$$eval('a.nav', (as) => as.map((a) => [a.getAttribute('href'), a.textContent.trim()]));
-  if (rail.length < 10) throw new Error('rail has only ' + rail.length + ' pages');
-  let followed = 0;
+  const rail = await p.$$eval('nav.rail > a.nav', (as) => as.map((a) => [a.getAttribute('href'), a.textContent.trim()]));
+  let followed = 0, tabs = 0;
   for (const [path, label] of rail) {
-    await p.click(`a.nav[href="${path}"]`);
+    await p.setViewportSize({ width: 1440, height: 900 });
+    await p.click(`nav.rail > a.nav[href="${path}"]`);
     await expectRoute(path);
     await sameDocument('rail link ' + label);
     await p.waitForLoadState('networkidle').catch(() => {});
+    await p.screenshot({ path: S('page-' + (MENU.indexOf(label) + 1) + '-' + label.toLowerCase()), fullPage: true });
+    await p.setViewportSize({ width: 1280, height: 900 });
+    await noSideScroll(label);
+    for (const t of await p.$$eval('main [role=tablist]:not([aria-label="Device sections"]) [role=tab]', (xs) => xs.map((x) => x.textContent.trim()))) {
+      await tab(t);
+      await p.waitForSelector(`main [role=tab][aria-selected=true]:has-text("${t}")`);
+      await sameDocument(label + ' tab ' + t);
+      await p.waitForLoadState('networkidle').catch(() => {});
+      await noSideScroll(label + ' · ' + t);
+      tabs++;
+    }
+    await p.click(`nav.rail > a.nav[href="${path}"]`);
+    await expectRoute(path);
     const link = await p.$$eval('main a[href^="/"]:not([download]):not([target])',
       (as) => as.map((a) => a.getAttribute('href'))
         .find((h) => !h.startsWith('/api/') && !h.includes('#') && h !== location.pathname + location.search));
     if (!link) continue;
     await p.locator(`main a[href="${link}"]`).first().click();
-    await p.waitForURL((url) => url.href === new URL(link, url).href);
+    await p.waitForURL((url) => url.href === new URL(link, url).href || url.pathname !== path);
     await sameDocument('link ' + link + ' on ' + label);
     await p.goBack();
     await expectRoute(path);
     await sameDocument('Back from ' + link);
     followed++;
   }
-  console.log('in-place navigation ok:', rail.length, 'rail pages,', followed, 'page links');
+  await p.setViewportSize({ width: 1360, height: 900 });
+  console.log('in-place navigation ok:', rail.length, 'main pages,', tabs, 'tabs,', followed, 'page links, no sideways scroll at 1280 px');
+
+  // row density: compact by default, comfortable on request, kept across a reload
+  const rowHeight = () => p.evaluate(() => getComputedStyle(document.documentElement).getPropertyValue('--row').trim());
+  if (await rowHeight() !== '34px') throw new Error('rows are not compact by default: ' + await rowHeight());
+  await account();
+  await p.click('.account-menu [aria-label="Row density"] button:text-is("Comfortable")');
+  await p.reload();
+  await p.waitForSelector('nav.rail > a.nav:has-text("Policy")');
+  if (await p.evaluate(() => document.documentElement.dataset.density) !== 'comfortable' || await rowHeight() !== '42px') throw new Error('density not kept across reload');
+  await account();
+  await p.waitForSelector('.account-menu [aria-label="Row density"] button[aria-pressed="true"]:text-is("Comfortable")');
+  await p.click('.account-menu [aria-label="Row density"] button:text-is("Compact")');
+  await p.keyboard.press('Escape');
+  if (await rowHeight() !== '34px') throw new Error('density did not return to compact');
+  console.log('density switch ok');
+
+  // a phone: the rail folds behind a menu button and the page does not scroll sideways
+  await p.setViewportSize({ width: 390, height: 800 });
+  const railRight = () => p.evaluate(() => document.querySelector('nav.rail').getBoundingClientRect().right);
+  await p.waitForFunction(() => document.querySelector('nav.rail').getBoundingClientRect().right <= 0, null, { timeout: 5000 })
+    .catch(async () => { throw new Error('rail on screen on a phone before opening the menu: ' + await railRight()); });
+  await p.click('button.menu-toggle');
+  await p.waitForFunction(() => document.querySelector('nav.rail').getBoundingClientRect().left >= 0);
+  await p.click('nav.rail > a.nav:has(span:text-is("Networks"))');
+  await expectRoute('/networks');
+  // choosing a page closes the menu
+  await p.waitForFunction(() => document.querySelector('nav.rail').getBoundingClientRect().right <= 0, null, { timeout: 5000 })
+    .catch(() => { throw new Error('menu stays open after choosing a page'); });
+  if (await p.evaluate(() => document.documentElement.scrollWidth > innerWidth + 1)) throw new Error('phone layout scrolls sideways');
+  await p.screenshot({ path: S('phone-networks') });
+  await p.setViewportSize({ width: 1360, height: 900 });
+  console.log('phone layout ok');
 
   // health checks
-  await nav('Health checks');
+  await section('Policy', 'Health checks');
   await p.click('button:has-text("New check")');
   await p.fill('input[placeholder="edr-running"]','firewall-on');
   await p.fill('label:has-text("Description") input','Host firewall must be on');
@@ -222,7 +383,7 @@ let failing; // the page to capture when a step fails
     await p.click('form.pf-form button:has-text("Create rule")');
     await p.waitForSelector(`td strong:text-is("${name}")`);
   };
-  await nav('Firewall rules');
+  await nav('Policy');
   await newPolicy('Office-hours SSH', '*', 'tag:servers', 'tcp:22');
   await p.click('summary:has-text("Schedule")');
   await p.check('label:has-text("Only during set hours") input');
@@ -262,7 +423,7 @@ let failing; // the page to capture when a step fails
   console.log('confirmation dialog ok');
 
   // users: group membership waits for Save, a role change asks first
-  await nav('Users and groups');
+  await nav('Users');
   for (const g of ['eng', 'ops']) {
     await p.fill('input[placeholder="group name"]', g);
     await p.click('button:has-text("Add group")');
@@ -286,7 +447,7 @@ let failing; // the page to capture when a step fails
   console.log('users save and role confirmation ok');
 
   // recent MFA: open after sign-in, and a fresh code renews it
-  await nav('Request access');
+  await own('Request access');
   await p.waitForSelector('h2:has-text("Access that needs recent MFA")');
   await p.waitForSelector('tr:has-text("Admin consoles with recent MFA") .badge:has-text("open")');
   await p.fill('input[aria-label="authenticator code"]', totp(secret, 1));
@@ -300,12 +461,22 @@ let failing; // the page to capture when a step fails
   await p.click('button:has-text("Send request")');
   await p.waitForSelector('text=Request sent');
   await p.screenshot({path:S('05-request-access'), fullPage: true});
-  await nav('Access requests');
+  await section('Policy', 'Access requests');
   await p.waitForSelector('td:has-text("INC-1234")');
   await p.screenshot({path:S('06-requests')});
 
-  // settings
-  await nav('Settings');
+  // settings: System, General and System, Sign-in; one "Settings" heading
+  await section('System', 'General');
+  await selected('System', 'General');
+  if (await p.locator('main h1').count() !== 1 || await p.textContent('main h1') !== 'System') throw new Error('System page headings: ' + await p.locator('main h1').allTextContents());
+  await p.check('label:has-text("Send the activity log") input');
+  await p.fill('label:has-text("Collector host") input','127.0.0.1');
+  await p.uncheck('label:has-text("Use TLS") input');
+  await p.fill('label:has-text("Port") input','601');
+  await p.click('button:has-text("Save settings")');
+  await p.waitForSelector('.ok, .error');
+  console.log('general settings result:', await p.textContent('.ok, .error'));
+  await tab('Sign-in');
   await p.waitForSelector('legend:text-is("Single sign-on (OpenID Connect)")');
   if (await p.locator('legend:has-text("SAML")').count() || await p.locator('legend:has-text("LDAP")').count())
     throw new Error('SAML or LDAP shown on a controller without them');
@@ -313,15 +484,10 @@ let failing; // the page to capture when a step fails
   await p.fill('label:has-text("Issuer URL") input','https://login.example.com/realms/corp');
   await p.fill('label:has-text("Client ID") input','zentrust-console');
   await p.fill('label:has-text("Client secret") input','s3cret-value');
-
-  await p.check('label:has-text("Send the activity log") input');
-  await p.fill('label:has-text("Collector host") input','127.0.0.1');
-  await p.uncheck('label:has-text("Use TLS") input');
-  await p.fill('label:has-text("Port") input','601');
   await p.click('button:has-text("Save settings")');
   await p.waitForSelector('.ok, .error');
   await p.screenshot({path:S('07-settings'), fullPage: true});
-  console.log('settings result:', await p.textContent('.ok, .error'));
+  console.log('sign-in settings result:', await p.textContent('.ok, .error'));
   // a SAML set-up made elsewhere is never hidden: configure it through the API, then it shows
   const samlSaved = await p.evaluate(async (cert) => {
     const s = await (await fetch('/api/settings')).json();
@@ -338,17 +504,17 @@ let failing; // the page to capture when a step fails
   console.log('SAML and LDAP hidden until configured ok');
 
   // passkey
-  await nav('Sign-in and passkeys');
+  await own('Sign-in and passkeys');
   await p.fill('input[aria-label="passkey name"]','Test laptop');
   await p.click('button:has-text("Add a passkey")');
   await p.waitForSelector('td:has-text("Test laptop")', { timeout: 15000 }).catch(async e => { await p.screenshot({path:S('08-passkey-fail')}); throw e; });
   await p.screenshot({path:S('08-passkeys')});
-  await p.click('button:has-text("Sign out")');
+  await signOut();
   await p.waitForSelector('text=Sign in with a passkey');
   await p.waitForSelector('text=Sign in with SAML');
   await p.screenshot({path:S('09-login-sso')});
   await p.click('button:has-text("Sign in with a passkey")');
-  await p.waitForSelector('a.nav:has-text("Health checks")');
+  await p.waitForSelector('nav.rail > a.nav:has-text("Policy")');
   console.log('passkey sign-in ok');
 
   // device enrollment by code
@@ -357,7 +523,7 @@ let failing; // the page to capture when a step fails
   node.stdout.on('data', d => out += d); node.stderr.on('data', d => out += d);
   for (let i=0;i<50 && !/[A-Z0-9]{4}-[A-Z0-9]{4}/.test(out);i++) await new Promise(r=>setTimeout(r,200));
   const code = out.match(/[A-Z0-9]{4}-[A-Z0-9]{4}/)[0];
-  await nav('My devices');
+  await own('My devices');
   await p.fill('input[aria-label="code from the device"]', code);
   await p.click('button:has-text("Look up")');
   await p.waitForSelector('text=Yes, add it');
@@ -376,7 +542,7 @@ let failing; // the page to capture when a step fails
   if (report.updated !== 1) throw new Error('signal report: ' + JSON.stringify(report));
   await nav('Devices');
   await p.click('main td a:text-is("lab-laptop")');
-  await p.click('a[aria-current]:has-text("Overview") >> xpath=.. >> a:has-text("Health")');
+  await tab('Health');
   await p.waitForSelector('h2:has-text("Health checks")');
   await p.waitForSelector('tr:has(a:text-is("edr-report"))');
   if (await p.locator('.dd-box table:has(th:text-is("Next action"))').count() !== 1) throw new Error('health tab should show one check table');
@@ -385,7 +551,7 @@ let failing; // the page to capture when a step fails
   await p.waitForSelector('text=An immediate recheck needs an online client');
   await p.waitForSelector('h3:has-text("Reported by other systems")');
   await p.waitForSelector('tr:has(td:text-is("edr_healthy")) td:text-is("edr-server")');
-  await p.click('a:has-text("Overview") >> xpath=.. >> a:has-text("Settings")');
+  await tab('Settings');
   await p.waitForSelector('h2:has-text("Device settings")');
   await p.fill('input[placeholder^="reason"]','suspected malware');
   await p.click('button:has-text("Quarantine")');
@@ -395,7 +561,7 @@ let failing; // the page to capture when a step fails
   const deviceId = new URL(p.url()).searchParams.get('device');
   await moved('/devices?attention=1', '/devices?attention=1', 'main td a:text-is("lab-laptop")');
   await moved('/recovery?device=' + deviceId + '&from=old', '/devices?device=' + deviceId + '&tab=health&from=old', 'button:text-is("Recheck now")');
-  await p.click('a:has-text("Overview") >> xpath=.. >> a:has-text("Settings")');
+  await tab('Settings');
   await p.click('button:has-text("Release")');
   await p.waitForSelector('button:has-text("Quarantine")');
   await p.screenshot({path:S('13-device-released'), fullPage: true});
@@ -420,11 +586,11 @@ let failing; // the page to capture when a step fails
   await p.waitForSelector('button:has-text("Update selected")[disabled]');
   await p.screenshot({path:S('14-updates'), fullPage: true});
   console.log('client updates on devices ok');
-  await nav('Network lock');
+  await section('System', 'Network lock');
   await p.waitForSelector('text=never set up');
   await p.waitForSelector('text=Download lock file');
   await p.screenshot({path:S('15-network-lock'), fullPage: true});
-  await nav('API tokens');
+  await section('System', 'API tokens');
   await p.fill('input[placeholder^="name, e.g. terraform"]','terraform');
   await p.selectOption('label:has-text("role") select','policy_admin');
   await p.click('button:has-text("Create token")');
@@ -445,7 +611,7 @@ let failing; // the page to capture when a step fails
   const q = await ctx2.newPage();
   await q.goto(CONSOLE);
   await q.waitForSelector('text=Sign in to the controller');
-  const bobPw = 'second admin phrase 4471';
+  const bobPw = crypto.randomBytes(18).toString('base64url');
   await post(q, '/login', { username: 'bob', password: made.body.temporary_password });
   await post(q, '/me/password', { current: made.body.temporary_password, new: bobPw });
   await post(q, '/login', { username: 'bob', password: bobPw });
@@ -453,30 +619,60 @@ let failing; // the page to capture when a step fails
   const ok = await post(q, '/me/totp/confirm', { code: totp(t.body.secret) });
   if (ok.status !== 200) throw new Error('bob TOTP: ' + JSON.stringify(ok));
   await q.reload();
-  await q.waitForSelector('a.nav:has-text("Firewall rules")');
-  if (await q.locator('a.nav:has-text("Pending changes")').count()) throw new Error('pending changes shown with nothing to approve');
+  await q.waitForSelector('nav.rail > a.nav:has-text("Policy")');
+  if ((await menuLabels(q)).join() !== MENU.join()) throw new Error('policy admin menu: ' + (await menuLabels(q)).join(', '));
+  if (await policyShowsChanges(q)) throw new Error('pending changes shown with nothing to approve');
 
-  await nav('Settings');
+  await section('System', 'General');
   await p.check('label:has-text("Two-person approval") input');
   await p.click('button:has-text("Save settings")');
   await p.waitForSelector('text=Saved.');
-  await nav('Firewall rules');
+  await nav('Policy');
   await newPolicy('Printers for everyone', '*', 'tag:printer', 'tcp:631');
   await p.click('form.pf-form button:has-text("Create rule")');
   await p.waitForSelector('text=Sent to a second administrator for approval');
   if (await p.$('td:has-text("Printers for everyone")')) throw new Error('rule applied without approval');
-  await nav('Pending changes');
+  await section('Policy', 'Pending changes');
   await p.waitForSelector('tr:has-text("New firewall rule") button:has-text("Withdraw")');
-  await q.reload();
-  await q.click('a.nav:has-text("Pending changes")');
+  await nav('Overview', q);
+  if (!(await policyShowsChanges(q))) throw new Error('pending changes hidden while a change waits');
+  await tab('Pending changes', q);
   await q.click('button.link:has-text("New firewall rule")');
   await q.waitForSelector('text=(nothing: this is new)');
   await q.screenshot({path:S('17-pending-change'), fullPage: true});
   await q.click('tr:has-text("New firewall rule") button:has-text("Approve")');
   await q.waitForSelector('tr:has-text("New firewall rule") .badge:has-text("approved")');
-  await nav('Firewall rules');
+  await nav('Policy');
   await p.waitForSelector('td:has-text("Printers for everyone")');
   await ctx2.close();
+
+  // a user without an administrative role sees what they saw before: their own three pages, nothing else
+  const plain = await post(p, '/users', { username: 'carol', role: null });
+  if (plain.status !== 200) throw new Error('create carol: ' + JSON.stringify(plain));
+  const ctx3 = await b.newContext({ ignoreHTTPSErrors: true, viewport:{width:1360,height:900}, deviceScaleFactor: 1 });
+  const u = await ctx3.newPage();
+  await u.goto(CONSOLE);
+  await u.waitForSelector('text=Sign in to the controller');
+  const carolPw = crypto.randomBytes(18).toString('base64url');
+  await post(u, '/login', { username: 'carol', password: plain.body.temporary_password });
+  await post(u, '/me/password', { current: plain.body.temporary_password, new: carolPw });
+  await post(u, '/login', { username: 'carol', password: carolPw });
+  const ut = await post(u, '/me/totp/begin', {});
+  const uok = await post(u, '/me/totp/confirm', { code: totp(ut.body.secret) });
+  if (uok.status !== 200) throw new Error('carol TOTP: ' + JSON.stringify(uok.status));
+  await u.goto(new URL('/policy', CONSOLE).href);
+  await u.waitForURL((url) => url.pathname === '/my-devices');
+  const plainMenu = await menuLabels(u);
+  if (plainMenu.join() !== PERSONAL.join()) throw new Error('user without a role sees: ' + plainMenu.join(', '));
+  for (const path of ['/overview', '/networks', '/devices', '/users', '/policy', '/routing', '/monitor', '/system', '/settings']) {
+    await u.goto(new URL(path, CONSOLE).href);
+    await u.waitForURL((url) => url.pathname === '/my-devices');
+  }
+  await account(u);
+  if (await u.locator('.account-menu a.nav').count()) throw new Error('personal pages shown twice for a user without a role');
+  await u.waitForSelector('.account-menu button:text-is("Sign out")');
+  await ctx3.close();
+  console.log('role visibility ok');
 
   // directory sync, when a test LDAP server runs (lab/ldap/test-server.sh)
   if (process.env.ZT_TEST_LDAP_URL) {
@@ -488,7 +684,7 @@ let failing; // the page to capture when a step fails
         user_filter: '(objectClass=inetOrgPerson)', username_attr: 'uid', id_attr: 'entryUUID', group_filter: '(objectClass=groupOfNames)' };
       await fetch('/api/settings', { method: 'PUT', headers: { 'content-type': 'application/json', 'x-zentrust': '1' }, body: JSON.stringify(s) });
     });
-    await nav('Settings');
+    await section('System', 'Sign-in');
     await p.waitForSelector('legend:has-text("LDAP")');
     await p.fill('label:has-text("Server URL") input', process.env.ZT_TEST_LDAP_URL);
     await p.fill('label:has-text("Bind DN") input', 'cn=zentrust-sync,ou=service,dc=corp,dc=example');
@@ -503,7 +699,7 @@ let failing; // the page to capture when a step fails
     await p.screenshot({path:S('18-ldap-preview'), fullPage: true});
     await p.click('button:has-text("Sync now")');
     await p.waitForSelector('text=Applied at');
-    await nav('Users and groups');
+    await nav('Users');
     await p.waitForSelector('.badge:has-text("LDAP")');
     await p.screenshot({path:S('19-ldap-users'), fullPage: true});
   } else console.log('skipped: LDAP directory sync, it needs a test LDAP server (set ZT_TEST_LDAP_URL)');
@@ -516,7 +712,7 @@ let failing; // the page to capture when a step fails
   if (await p.locator('text=Sign in to the controller').count()) throw new Error('sign-in shown for an unreachable controller');
   await p.unroute('**/api/me');
   await p.click('button:has-text("Retry now")');
-  await p.waitForSelector('a.nav:has-text("Health checks")');
+  await p.waitForSelector('nav.rail > a.nav:has-text("Policy")');
   errs.splice(before);  // the aborted requests are logged as console errors
   console.log('unreachable controller notice ok');
 
