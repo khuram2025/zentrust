@@ -8,14 +8,25 @@
 //! client enforces it packet by packet with [`filter::PacketFilter`]. Both
 //! ends of a connection enforce, so a tampered client cannot open access that
 //! its peer's map does not also allow.
+//!
+//! Rules belong to a global section or to one network's rule set. Allow
+//! rules of every section together grant access; deny and isolate rules
+//! then take it away again, so they always win and rule order never
+//! matters. A deny is applied by the compiler, which removes what it denies
+//! from the allow lists: clients only ever see what is allowed, and a client
+//! that knows nothing of deny rules enforces them all the same.
+//! [`explain`] says which rule, default or condition decides a connection.
 
+pub mod explain;
 pub mod filter;
 mod model;
 mod net;
 mod port;
 
 pub use model::{
-    Action, Device, Grant, PeerAccess, Rule, Selector, View, compile, compile_scoped, route_owners,
+    Action, DEFAULT_ROUTE_PRIORITY, Device, Grant, HealthStatus, NetworkLimit, OwnerRank,
+    PeerAccess, Rule, Selector, Unmet, View, compile, compile_ranked, compile_scoped, rank_owners,
+    route_owners,
 };
 pub use net::Ipv4Net;
 pub use port::{Port, Proto};

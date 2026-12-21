@@ -4,7 +4,8 @@ import { useEffect, useState } from "react";
 import { api, LdapConfig, OidcConfig, SamlConfig, Settings as S, SiemConfig } from "../api";
 import { LdapFields, LdapSync, newLdap } from "./Ldap";
 import { RoutingTable } from "./PolicyObjects";
-import { act, Err, isPending, Page, PendingNote, splitList, useLoad } from "../ui";
+import { RouteList } from "./Routes";
+import { act, Err, InFrame, isPending, Page, PendingNote, splitList, useLoad } from "../ui";
 
 const newSiem: SiemConfig = { host: "", port: 6514, tls: true, ca_pem: null };
 
@@ -45,8 +46,9 @@ export function ApplianceTab({ tab, title }: { tab: string; title: string }) {
 }
 
 /** The one home for routes: appliance and network routes, gateways and exit nodes, and the route lookup. */
-export function RoutingPage({ canRule }: { canRule: boolean }) {
+export function RoutingPage({ canRule, canKeys }: { canRule: boolean; canKeys: boolean }) {
   return <Page title="Routing" description="Routes to subnets and the internet: which gateway carries them, their approval, and the rules that use them.">
+    <InFrame frame={{ embedded: true, tab: "Routing" }}><RouteList canEdit={canKeys} /></InFrame>
     <Gateway routes />
     <div className="pf"><RoutingTable canEdit={canRule} /></div>
   </Page>;

@@ -295,6 +295,11 @@ pub fn router(app: Arc<App>) -> Router {
         .merge(crate::tokens::routes())
         .merge(crate::changes::routes())
         .merge(crate::ldap::routes())
+        .merge(crate::routing::routes())
+        .merge(crate::health_api::routes())
+        .merge(crate::paths::routes())
+        .merge(crate::events::routes())
+        .merge(crate::firewall_api::routes())
         .layer(middleware::from_fn(guard))
         .with_state(app);
     Router::new().nest("/api", api)
@@ -1798,6 +1803,10 @@ async fn put_settings(
         l.validate().map_err(ApiError::bad)?;
     }
     if new.two_person_approval && !old.two_person_approval {
+        // Turning it on changes only what comes next: networks created from
+        // now on start with "members can reach each other" off, and existing
+        // networks keep their setting (no silent change to who can reach
+        // whom).
         if crate::changes::approvers(&app).await? < 2 {
             return Err(ApiError::bad(
                 "two-person approval needs at least two enabled owners or policy admins",

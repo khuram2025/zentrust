@@ -23,7 +23,7 @@ use std::{
     sync::Arc,
 };
 use uuid::Uuid;
-use zt_policy::{Ipv4Net, View};
+use zt_policy::{Ipv4Net, OwnerRank, View};
 
 type Tx<'a> = Transaction<'a, Postgres>;
 pub type Adapters = BTreeMap<Uuid, BTreeMap<String, (Ipv4Addr, Ipv4Net)>>;
@@ -374,23 +374,70 @@ pub(crate) async fn request(
     Ok(result)
 }
 
+/// The network a route of `gateway` is limited to ("" for global), or
+/// `None` for a dedicated appliance gateway that does not forward `prefix`
+/// now. Appliance routes take their scope from the appliance; routes that
+/// devices advertise from `route_settings`.
+pub(crate) fn scope_of<'a>(snap: &'a db::Snapshot, gateway: Uuid, prefix: &str) -> Option<&'a str> {
+    match snap.appliance_routes.get(&gateway) {
+        Some(routes) => routes.get(prefix).map(String::as_str),
+        None => Some(snap.routing.network(gateway, prefix).unwrap_or("")),
+    }
+}
+
+/// A gateway's rank for a route regardless of the source (scope 0).
+pub(crate) fn gateway_rank(snap: &db::Snapshot, gw: &zt_policy::Device, prefix: &str) -> OwnerRank {
+    OwnerRank {
+        ineligible: if !gw.online {
+            2
+        } else if snap.routing.held.contains_key(&gw.id) {
+            1
+        } else {
+            0
+        },
+        scope: 0,
+        priority: snap.routing.priority(gw.id, prefix),
+        offline: !gw.online,
+        id: gw.id,
+    }
+}
+
+/// How `gw` ranks as the gateway of `prefix` for `source`; `None` when the
+/// route is not visible to the source. Only approved memberships in this
+/// snapshot count: a wildcard rule or a manually assigned tag cannot expand
+/// a scoped route.
+pub(crate) fn owner_rank(
+    snap: &db::Snapshot,
+    source: Uuid,
+    gw: &zt_policy::Device,
+    prefix: Ipv4Net,
+) -> Option<OwnerRank> {
+    let key = prefix.to_string();
+    let scope = scope_of(snap, gw.id, &key)?;
+    let scope = if scope.is_empty() {
+        1
+    } else if snap
+        .networks
+        .get(&source)
+        .is_some_and(|nets| nets.contains_key(scope))
+    {
+        0
+    } else {
+        return None;
+    };
+    Some(OwnerRank {
+        scope,
+        ..gateway_rank(snap, gw, &key)
+    })
+}
+
 // The transport overlay remains available to old clients. A new virtual address
 // is usable only for explicit grants within that exact network. Retain isolation,
 // time, posture, JIT and identity restrictions in the normal compiler.
-pub(crate) fn views(snap: &db::Snapshot, inputs: &policy::Inputs) -> BTreeMap<Uuid, View> {
+pub fn views(snap: &db::Snapshot, inputs: &policy::Inputs) -> BTreeMap<Uuid, View> {
     let mut base =
-        zt_policy::compile_scoped(&inputs.rules, &inputs.devices, |source, gateway, prefix| {
-            // Only approved memberships in this transaction count. A wildcard
-            // rule or a manually assigned tag cannot expand a scoped route.
-            snap.appliance_routes.get(&gateway).is_none_or(|routes| {
-                routes.get(&prefix.to_string()).is_some_and(|scope| {
-                    scope.is_empty()
-                        || snap
-                            .networks
-                            .get(&source)
-                            .is_some_and(|nets| nets.contains_key(scope))
-                })
-            })
+        zt_policy::compile_ranked(&inputs.rules, &inputs.devices, |source, gw, prefix| {
+            owner_rank(snap, source, gw, prefix)
         });
     let ids: BTreeSet<&String> = snap.adapters.values().flat_map(|v| v.keys()).collect();
     for id in ids {
@@ -401,10 +448,17 @@ pub(crate) fn views(snap: &db::Snapshot, inputs: &policy::Inputs) -> BTreeMap<Uu
             .filter(|r| r.src.contains(&selector) && r.dst.contains(&selector))
             .map(|r| r.id)
             .collect();
+        // network addresses carry the network's own rule set (and its
+        // default), global rules that name the network on both sides, and
+        // every isolation and deny rule, which only ever take away
         let rules: Vec<_> = inputs
             .rules
             .iter()
-            .filter(|r| permits.contains(&r.id) || r.action == zt_policy::Action::Isolate)
+            .filter(|r| {
+                permits.contains(&r.id)
+                    || r.network.as_deref() == Some(id.as_str())
+                    || r.action != zt_policy::Action::Allow
+            })
             .cloned()
             .collect();
         let members: Vec<_> = inputs

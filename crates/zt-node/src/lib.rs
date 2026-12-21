@@ -18,6 +18,7 @@
 pub mod bypass;
 pub mod control;
 pub mod dns;
+pub mod flows;
 pub mod ipc;
 pub mod keys;
 pub mod lockdown;

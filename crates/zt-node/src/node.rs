@@ -196,6 +196,11 @@ pub struct Status {
     /// Protections in force: `"lan"` (LAN lockdown) and `"kill-switch"`.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub lockdown: Vec<String>,
+    /// Health per network from the current signed map, with grace warnings:
+    /// a check with `grace_until` fails now and will count against the
+    /// device from then on.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub health: Vec<zt_wire::control::NetworkHealth>,
 }
 
 /// A running node.
@@ -209,7 +214,9 @@ pub struct NodeHandle {
     /// This node's candidate addresses, for the control client to publish.
     pub candidates: watch::Receiver<Vec<SocketAddr>>,
     /// Latest authenticated path observations for the control stream.
-    pub links: watch::Receiver<Vec<zt_wire::control::LinkSample>>,
+    pub links: watch::Receiver<zt_wire::control::LinkReport>,
+    /// Connections seen since the last report, for controllers that ask.
+    pub flows: crate::flows::Shared,
     /// Updates from the controller.
     pub control: mpsc::Sender<Update>,
     /// Networks outside the overlay that peers route for this device. The
@@ -329,7 +336,13 @@ struct Runtime {
     /// public address may have changed).
     stun_soon: bool,
     register_soon: bool,
-    links_tx: watch::Sender<Vec<zt_wire::control::LinkSample>>,
+    links_tx: watch::Sender<zt_wire::control::LinkReport>,
+    /// Recent STUN answers by relay address: when, and the public address
+    /// the relay saw. Every relay's answer counts here, for the NAT type.
+    stun_answers: HashMap<SocketAddr, (Instant, SocketAddr)>,
+    /// The router port mapping task runs, and whether it has answered.
+    portmap_on: bool,
+    portmap_answered: bool,
     cand_tx: watch::Sender<Vec<SocketAddr>>,
     status_tx: watch::Sender<Status>,
     routes_tx: watch::Sender<Vec<Ipv4Net>>,
@@ -349,6 +362,8 @@ struct Runtime {
     local_cands: Vec<SocketAddr>,
     /// Last `bypass` generation applied to the socket.
     bypass_seen: u64,
+    /// Connections for the controller's flow log, while its map asks.
+    flows: crate::flows::Shared,
 }
 
 /// Starts a node and returns its handle.
@@ -384,7 +399,7 @@ pub async fn spawn_gateway(cfg: NodeConfig, routed: crate::routed::Routes) -> Re
     let local_addr = sock.local_addr()?;
 
     let first_local = local_candidates(&cfg, local_addr);
-    let (links_tx, links) = watch::channel(Vec::new());
+    let (links_tx, links) = watch::channel(zt_wire::control::LinkReport::default());
     let (cand_tx, cand_rx) = watch::channel(first_local.clone());
     let (map_tx, map_rx) = watch::channel(None);
     let portmap = if cfg.relay_only {
@@ -408,7 +423,9 @@ pub async fn spawn_gateway(cfg: NodeConfig, routed: crate::routed::Routes) -> Re
     let (in_force_tx, in_force_rx) = watch::channel(cfg.lockdown.clone());
     let (want_stream_tx, want_stream_rx) = watch::channel(false);
     let (stream_ev_tx, stream_ev_rx) = mpsc::channel(1024);
+    let flows = crate::flows::Shared::default();
 
+    let portmap_on = portmap.is_some();
     let rt = Runtime {
         rate_limiter: Arc::new(RateLimiter::new(&PublicKey::from(wg_public.0), 100)),
         index_table: IndexTable::from_os_rng(),
@@ -438,6 +455,9 @@ pub async fn spawn_gateway(cfg: NodeConfig, routed: crate::routed::Routes) -> Re
         stun_soon: false,
         register_soon: false,
         links_tx,
+        stun_answers: HashMap::new(),
+        portmap_on,
+        portmap_answered: false,
         cand_tx,
         status_tx,
         routes_tx,
@@ -451,6 +471,7 @@ pub async fn spawn_gateway(cfg: NodeConfig, routed: crate::routed::Routes) -> Re
         udp_heard: Instant::now(),
         local_cands: first_local,
         bypass_seen: 0,
+        flows: flows.clone(),
     };
     let task = tokio::spawn(rt.run(from_os_rx, ctl_rx, stream_ev_rx));
     info!(%local_addr, key = %wg_public.short(), "node started");
@@ -459,6 +480,7 @@ pub async fn spawn_gateway(cfg: NodeConfig, routed: crate::routed::Routes) -> Re
         to_os: to_os_rx,
         status: status_rx,
         links,
+        flows,
         candidates: cand_rx,
         control: ctl_tx,
         routes: routes_rx,
@@ -560,6 +582,7 @@ impl Runtime {
             tokio::select! {
                 m = mapping_changed(&mut mapped_rx) => match m {
                     Some(m) => {
+                        self.portmap_answered = true;
                         if self.mapped != m {
                             self.mapped = m;
                             self.refresh_candidates();
@@ -776,6 +799,7 @@ impl Runtime {
                     }
                     self.replies
                         .insert(from, (now, now.saturating_duration_since(sent)));
+                    self.stun_answers.insert(from, (now, mapped));
                     self.udp_heard = now;
                     if self.edge() != Some(from) {
                         return;
@@ -846,7 +870,14 @@ impl Runtime {
             return;
         };
         let path_probe = matches!(msg, DiscoMsg::Ping { .. } | DiscoMsg::Pong { .. });
-        if path_probe && (self.cfg.relay_only || relayed.is_some()) {
+        // Under a relay-only policy the peer's probes get no answer and
+        // teach no address, so the peer cannot pull traffic onto a direct
+        // path, whatever its own client does.
+        let relay_only_peer = self
+            .peers
+            .get(&key)
+            .is_some_and(|p| p.path.policy() == zt_wire::control::PathPolicy::RelayOnly);
+        if path_probe && (self.cfg.relay_only || relayed.is_some() || relay_only_peer) {
             return;
         }
         match msg {
@@ -1075,7 +1106,10 @@ impl Runtime {
             return;
         }
         let Some(key) = self.route(dst) else {
-            return; // no peer for this destination: drop
+            // no peer for this destination: drop. A mesh address that is no
+            // peer is policy at work (a deny or no allow), so report it.
+            self.count_unrouted(&pkt);
+            return;
         };
         let now = Instant::now();
         if let Err(why) = self.filter.outbound(&key, &pkt, now) {
@@ -1091,6 +1125,60 @@ impl Runtime {
             .handle_outgoing_packet(Packet::from_bytes(BytesMut::from(&pkt[..])), || OVERLAY_MTU);
         if let Some(msg) = out {
             self.send_wg(&key, msg, now).await;
+        }
+    }
+
+    /// Counts a packet towards a mesh address (the overlay or a network
+    /// pool) that no peer serves, while the controller wants reports.
+    fn count_unrouted(&mut self, pkt: &[u8]) {
+        let Some(map) = self.map.as_ref().filter(|m| m.flows.is_some()) else {
+            return;
+        };
+        let Some((proto, src, dst, port)) = zt_policy::filter::describe(pkt) else {
+            return;
+        };
+        let mesh = map.overlay_net.contains(dst)
+            || map.adapters.values().any(|(_, pool)| pool.contains(dst));
+        if !mesh {
+            return;
+        }
+        let seen = crate::flows::Seen {
+            outbound: true,
+            peer: None,
+            src,
+            dst,
+            proto: crate::flows::proto_number(proto),
+            port,
+            allowed: false,
+        };
+        self.flows
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .add(seen, unix_now());
+    }
+
+    /// Moves the filter's flow events into the report tally.
+    fn collect_flows(&mut self) {
+        let (events, lost) = self.filter.take_events();
+        if events.is_empty() && lost == 0 {
+            return;
+        }
+        let now = unix_now();
+        let mut t = self.flows.lock().unwrap_or_else(|e| e.into_inner());
+        t.add_lost(lost);
+        for e in events {
+            t.add(
+                crate::flows::Seen {
+                    outbound: e.outbound,
+                    peer: self.peers.get(&e.peer).map(|p| p.info.id),
+                    src: e.src,
+                    dst: e.dst,
+                    proto: crate::flows::proto_number(e.proto),
+                    port: e.port,
+                    allowed: e.allowed,
+                },
+                now,
+            );
         }
     }
 
@@ -1205,6 +1293,8 @@ impl Runtime {
     }
 
     fn apply_map(&mut self, map: NetworkMap) {
+        // events under the old peers keep their peer ids
+        self.collect_flows();
         self.update_lock(&map);
         let edge_changed = self.map.as_ref().map(|m| &m.edges) != Some(&map.edges);
         let mut keep: HashMap<Key32, Peer> = std::mem::take(&mut self.peers);
@@ -1240,7 +1330,7 @@ impl Runtime {
                 warn!(peer = %info.name, "peer not signed by a network lock key; ignored");
                 continue;
             }
-            let peer = match keep.remove(&info.wg_key) {
+            let mut peer = match keep.remove(&info.wg_key) {
                 Some(mut p) => {
                     p.info = info.clone();
                     p
@@ -1266,6 +1356,14 @@ impl Runtime {
                     }
                 }
             };
+            if peer.path.set_policy(info.path_policy) {
+                info!(peer = %info.name, policy = info.path_policy.as_str(), "path policy");
+            }
+            if info.path_policy == zt_wire::control::PathPolicy::RelayOnly {
+                // forget every direct address of this peer: WireGuard from
+                // them is no longer accepted, and nothing is sent to them
+                self.by_addr.retain(|_, k| *k != info.wg_key);
+            }
             for net in &info.allowed_ips {
                 if net.prefix_len() == 0 {
                     // an exit gateway: used only when chosen by name
@@ -1299,6 +1397,7 @@ impl Runtime {
         self.routes
             .sort_by_key(|(net, _)| std::cmp::Reverse(net.prefix_len()));
         self.filter.set_acls(acls);
+        self.filter.record_flows(map.flows.is_some());
         self.next_grant_end = next_end;
         extra_routes.sort();
         extra_routes.dedup();
@@ -1329,6 +1428,7 @@ impl Runtime {
         if edge_changed {
             self.probes.clear();
             self.replies.clear();
+            self.stun_answers.clear();
             self.stun_soon = true;
             self.register_soon = true;
         }
@@ -1422,7 +1522,59 @@ impl Runtime {
         self.cand_tx.send_replace(c);
     }
 
+    /// This node's network situation, from recent STUN answers of every
+    /// relay and the port mapping task. No addresses leave in it.
+    fn net_report(&self, now: Instant) -> zt_wire::control::NetReport {
+        use zt_wire::control::{IpFamily, PortMapState};
+        let fresh = self.probe_interval() * 2 + Duration::from_secs(2);
+        let answers: Vec<(SocketAddr, SocketAddr)> = self
+            .stun_answers
+            .iter()
+            .filter(|(_, (at, _))| now.saturating_duration_since(*at) < fresh)
+            .map(|(relay, (_, mapped))| (*relay, *mapped))
+            .collect();
+        let mut local = self.local_cands.clone();
+        if let Ok(l) = self.sock.local_addr()
+            && !l.ip().is_unspecified()
+            && !local.contains(&l)
+        {
+            local.push(l);
+        }
+        let (nat, nat_evidence) = crate::path::classify_nat(&local, &answers);
+        let port_mapping = match (&self.mapped, self.portmap_on, self.portmap_answered) {
+            (Some(m), _, _) => match m.protocol {
+                "pcp" => PortMapState::Pcp,
+                "nat-pmp" => PortMapState::NatPmp,
+                "upnp" => PortMapState::Upnp,
+                _ => PortMapState::Unknown,
+            },
+            (None, false, _) => PortMapState::None,
+            (None, true, false) => PortMapState::Pending,
+            (None, true, true) => PortMapState::Failed,
+        };
+        zt_wire::control::NetReport {
+            nat,
+            nat_evidence,
+            port_mapping,
+            public_family: self.reflexive.map(|r| {
+                if r.is_ipv4() {
+                    IpFamily::Ipv4
+                } else {
+                    IpFamily::Ipv6
+                }
+            }),
+        }
+    }
+
     fn publish_status(&mut self, now: Instant) {
+        self.collect_flows();
+        let net = self.net_report(now);
+        let ctx = crate::path::ReasonContext {
+            local_relay_only: self.cfg.relay_only,
+            udp_blocked: self.stream_tx.is_some() || *self.want_stream.borrow(),
+            nat: net.nat,
+        };
+        let local_relay_only = self.cfg.relay_only;
         let mut links = Vec::with_capacity(self.peers.len().min(1024));
         let mut peers: Vec<PeerStatus> = self
             .peers
@@ -1431,6 +1583,11 @@ impl Runtime {
                 let (hs, tx, rx, _, _) = p.tunn.stats();
                 let path = p.path.path(now);
                 if links.len() < 1024 {
+                    let policy = if local_relay_only {
+                        zt_wire::control::PathPolicy::RelayOnly
+                    } else {
+                        p.path.policy()
+                    };
                     links.push(zt_wire::control::LinkSample {
                         peer: p.info.id,
                         direct: matches!(path, Path::Direct(_)),
@@ -1438,6 +1595,8 @@ impl Runtime {
                         handshake_secs: hs.map(|d| d.as_secs()),
                         tx: tx as u64,
                         rx: rx as u64,
+                        relay_reason: p.path.relay_reason(now, ctx),
+                        policy: Some(policy),
                     });
                 }
                 PeerStatus {
@@ -1451,7 +1610,10 @@ impl Runtime {
                 }
             })
             .collect();
-        self.links_tx.send_replace(links);
+        self.links_tx.send_replace(zt_wire::control::LinkReport {
+            samples: links,
+            net: Some(net),
+        });
         peers.sort_by(|a, b| a.name.cmp(&b.name));
         let status = Status {
             name: self.cfg.name.clone(),
@@ -1508,6 +1670,11 @@ impl Runtime {
                 .to_string()
             }),
             lockdown: self.lockdown_status(),
+            health: self
+                .map
+                .as_ref()
+                .map(|m| m.health.clone())
+                .unwrap_or_default(),
         };
         if let Some(path) = &self.cfg.status_file {
             write_status_file(path, &status);

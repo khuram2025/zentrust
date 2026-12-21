@@ -318,6 +318,11 @@ pub struct MapPeer {
     /// Network lock signature on the peer's keys, if one was given.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub lock_sig: Option<crate::lock::DeviceSignature>,
+    /// The path policy for this pair, resolved by the controller across the
+    /// networks both devices are in. Left out when automatic, so maps
+    /// without a policy keep their old shape.
+    #[serde(default, skip_serializing_if = "PathPolicy::is_automatic")]
+    pub path_policy: PathPolicy,
 }
 
 /// Everything a device needs to take part in the mesh.
@@ -371,6 +376,92 @@ pub struct NetworkMap {
     /// nothing is required, so maps of other devices do not change.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub lockdown: Option<Lockdown>,
+    /// The device's health in each of its networks that requires a health
+    /// profile. Absent when none does. Informational: what the device may
+    /// reach is already in `peers`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub health: Vec<NetworkHealth>,
+    /// Present when the controller accepts connection reports
+    /// ([`DeviceMsg::Flows`]). Older controllers leave it out, so a client
+    /// never sends them a message they do not know.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub flows: Option<FlowReporting>,
+}
+
+/// How the client reports the connections its filter sees.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FlowReporting {
+    /// Seconds between reports.
+    pub interval_secs: u64,
+    /// Most records in one report; the rest are counted as lost.
+    pub max_records: u32,
+}
+
+/// Connections with the same ends, protocol, port and verdict that the
+/// client's filter saw during one report interval. Only the first packet of
+/// a connection counts (later packets ride on the open flow); a refused
+/// packet counts each time.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FlowRecord {
+    /// This device opened the connection (otherwise the peer did).
+    pub outbound: bool,
+    /// The peer device, when the filter knows it (a refused packet towards
+    /// an address that is no peer has none).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub peer: Option<Uuid>,
+    /// Source address of the first packet.
+    pub src: Ipv4Addr,
+    /// Destination address of the first packet.
+    pub dst: Ipv4Addr,
+    /// IP protocol number.
+    pub proto: u8,
+    /// Destination port (TCP and UDP).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub port: Option<u16>,
+    /// The filter let it through.
+    pub allowed: bool,
+    /// How many times.
+    pub count: u32,
+    /// First and last time in the interval (Unix seconds).
+    pub first: u64,
+    /// Last time.
+    pub last: u64,
+}
+
+/// The device's health in one network, as the controller judges it.
+/// Values are strings so that older clients can show values they do not
+/// know yet.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NetworkHealth {
+    /// Network ID.
+    pub network_id: String,
+    /// `healthy`, `at_risk`, `unknown` or `unhealthy`.
+    pub status: String,
+    /// What applies now: `warn`, `remediation`, `block_network` or
+    /// `quarantine`.
+    pub consequence: String,
+    /// Checks that fail or have no fresh result, including failures still
+    /// within their grace period.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub checks: Vec<HealthCheck>,
+}
+
+/// A check behind a network health status.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HealthCheck {
+    /// Check name.
+    pub name: String,
+    /// `critical` or `warning`.
+    pub severity: String,
+    /// `fail` or `unknown`.
+    pub outcome: String,
+    /// When the controller first saw the check fail (Unix seconds).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub failing_since: Option<u64>,
+    /// Set while the failure is within its grace period: when it starts to
+    /// count against the device (Unix seconds). Warn the user before then.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub grace_until: Option<u64>,
 }
 
 /// Lockdown the appliance requires of a device. The client applies the
@@ -633,6 +724,182 @@ pub struct LinkSample {
     pub tx: u64,
     /// Tunnel receive byte counter.
     pub rx: u64,
+    /// Why the peer is on the relay. Absent while direct, and from older
+    /// clients.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub relay_reason: Option<RelayReason>,
+    /// The path policy the client enforces for this peer. Absent from older
+    /// clients, which do not enforce one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub policy: Option<PathPolicy>,
+}
+
+/// What the administrator allows for the path between two devices. A pair
+/// that shares several networks gets the most restrictive policy of those
+/// networks ([`PathPolicy::strictest`]); a pair that shares none gets
+/// [`PathPolicy::Automatic`].
+#[derive(
+    Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize,
+)]
+#[serde(rename_all = "snake_case")]
+pub enum PathPolicy {
+    /// Probe more persistently before settling on the relay: learned
+    /// peer-reflexive addresses are kept longer and other candidates are
+    /// probed more often while a direct path is in use.
+    DirectPreferred,
+    /// Start on the relay and move to a direct path once an authenticated
+    /// pong proves it works. The default.
+    #[default]
+    Automatic,
+    /// Never send to this peer on a direct path and never probe one.
+    /// A policy this client does not know is read as this one, so a newer
+    /// controller's stricter setting is never relaxed by an older client.
+    #[serde(other)]
+    RelayOnly,
+}
+
+impl PathPolicy {
+    /// The most restrictive of `policies`: relay only, then automatic, then
+    /// direct preferred. [`PathPolicy::Automatic`] when there are none.
+    pub fn strictest(policies: impl IntoIterator<Item = PathPolicy>) -> PathPolicy {
+        policies.into_iter().max().unwrap_or_default()
+    }
+
+    /// True for the default, which maps leave out.
+    pub fn is_automatic(&self) -> bool {
+        *self == PathPolicy::Automatic
+    }
+
+    /// The wire name, such as `relay_only`.
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            PathPolicy::DirectPreferred => "direct_preferred",
+            PathPolicy::Automatic => "automatic",
+            PathPolicy::RelayOnly => "relay_only",
+        }
+    }
+
+    /// Parses exactly a wire name. Unlike deserialisation, an unknown name
+    /// is an error, for administrator input.
+    pub fn parse(s: &str) -> Option<PathPolicy> {
+        [
+            PathPolicy::DirectPreferred,
+            PathPolicy::Automatic,
+            PathPolicy::RelayOnly,
+        ]
+        .into_iter()
+        .find(|p| p.as_str() == s)
+    }
+}
+
+/// Why traffic to a peer goes through the relay.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RelayReason {
+    /// The administrator's path policy for this pair is relay only.
+    PolicyRelayOnly,
+    /// The client itself was started relay only.
+    LocalRelayOnly,
+    /// UDP to the relay is blocked, so relayed traffic goes over TLS and
+    /// no direct UDP path can work either.
+    UdpBlocked,
+    /// The peer advertises no address this client can try.
+    NoCandidates,
+    /// Probing started recently; no authenticated answer yet.
+    Probing,
+    /// A direct path worked recently but stopped answering.
+    DirectLost,
+    /// Probes have gone unanswered for a while.
+    NoResponse,
+    /// Probes go unanswered and this side's NAT maps each destination to a
+    /// different public port (seen with two or more relays).
+    SymmetricNatSuspected,
+    /// Controller view: the peer is not connected to the controller.
+    PeerOffline,
+    /// Controller view: probes go unanswered and both sides report a NAT
+    /// that maps each destination to a different public port.
+    SymmetricNatBoth,
+    /// A reason this build does not know.
+    #[serde(other)]
+    Unknown,
+}
+
+/// How the device's NAT maps its UDP socket, as far as its STUN answers
+/// show. Only answers from relays at different addresses can tell mapping
+/// behaviours apart; with fewer the type is [`NatType::Unknown`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum NatType {
+    /// STUN saw the socket's own address: no translation.
+    NoNat,
+    /// The same public address and port towards every relay.
+    EndpointIndependent,
+    /// A different public address or port towards different relays.
+    EndpointDependent,
+    /// Not enough evidence (or a type this build does not know).
+    #[default]
+    #[serde(other)]
+    Unknown,
+}
+
+/// What came of asking the local router for a port mapping.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PortMapState {
+    /// Port mapping is turned off on this client (or it is relay only).
+    #[default]
+    None,
+    /// Asked, no answer yet.
+    Pending,
+    /// The router refused, or there is no router that speaks a protocol.
+    Failed,
+    /// Mapped with PCP.
+    Pcp,
+    /// Mapped with NAT-PMP.
+    NatPmp,
+    /// Mapped with UPnP IGD.
+    Upnp,
+    /// A state this build does not know.
+    #[serde(other)]
+    Unknown,
+}
+
+/// Address family of the public endpoint STUN reported.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum IpFamily {
+    /// IPv4.
+    Ipv4,
+    /// IPv6.
+    Ipv6,
+}
+
+/// The device's own network situation. No addresses are reported.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NetReport {
+    /// NAT mapping behaviour.
+    #[serde(default)]
+    pub nat: NatType,
+    /// How many relays at distinct addresses answered STUN recently; the
+    /// evidence behind `nat`.
+    #[serde(default)]
+    pub nat_evidence: u8,
+    /// Router port mapping.
+    #[serde(default)]
+    pub port_mapping: PortMapState,
+    /// Family of the public endpoint, when STUN answered.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub public_family: Option<IpFamily>,
+}
+
+/// What a client reports about its paths: per-peer samples and its own
+/// network situation.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct LinkReport {
+    /// One sample per peer.
+    pub samples: Vec<LinkSample>,
+    /// Absent until the client has looked.
+    pub net: Option<NetReport>,
 }
 
 /// Device to controller on the WebSocket.
@@ -642,7 +909,12 @@ pub enum DeviceMsg {
     /// Result of a controller-requested check of the built-in Connect feed.
     PortalResult { request: Uuid, status: PortalStatus },
     /// Latest observed peer paths, only on controllers that request them.
-    Links { samples: Vec<LinkSample> },
+    Links {
+        samples: Vec<LinkSample>,
+        /// The client's own network situation. Absent from older clients.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        net: Option<NetReport>,
+    },
     /// Attributed response to an immediate health request.
     Rechecked {
         request: Uuid,
@@ -680,6 +952,15 @@ pub enum DeviceMsg {
     Candidates {
         /// The full new list.
         candidates: Vec<SocketAddr>,
+    },
+    /// Connections seen since the last report. Sent only to controllers
+    /// whose map asks for them ([`NetworkMap::flows`]).
+    Flows {
+        /// Aggregated connections.
+        records: Vec<FlowRecord>,
+        /// Records dropped because the report was full.
+        #[serde(default)]
+        lost: u64,
     },
 }
 
@@ -795,6 +1076,7 @@ mod tests {
                 }],
                 inbound: vec![],
                 lock_sig: None,
+                path_policy: Default::default(),
             }],
             edges: vec!["192.0.2.1:3478".parse().unwrap()],
             relay_token: RelayToken::issue(signer, &Key32([1; 32]), expires_at),
@@ -812,7 +1094,106 @@ mod tests {
             update: None,
             lock: vec![],
             lockdown: None,
+            health: vec![],
+            flows: None,
         }
+    }
+
+    #[test]
+    fn flow_reports_are_additive() {
+        let k = key(1);
+        let mut m = map(1, 1000, Uuid::from_u128(1), &k);
+        let json = serde_json::to_value(&m).unwrap();
+        assert!(json.get("flows").is_none(), "old map shape without them");
+        m.flows = Some(FlowReporting {
+            interval_secs: 60,
+            max_records: 512,
+        });
+        let json = serde_json::to_value(&m).unwrap();
+        let back: NetworkMap = serde_json::from_value(json).unwrap();
+        assert_eq!(back.flows, m.flows);
+        let msg = DeviceMsg::Flows {
+            records: vec![FlowRecord {
+                outbound: true,
+                peer: None,
+                src: "100.64.0.1".parse().unwrap(),
+                dst: "100.64.0.9".parse().unwrap(),
+                proto: 6,
+                port: Some(22),
+                allowed: false,
+                count: 3,
+                first: 10,
+                last: 12,
+            }],
+            lost: 0,
+        };
+        let text = serde_json::to_string(&msg).unwrap();
+        assert!(text.starts_with(r#"{"type":"flows""#), "{text}");
+        assert_eq!(serde_json::from_str::<DeviceMsg>(&text).unwrap(), msg);
+    }
+
+    #[test]
+    fn health_is_additive_in_maps() {
+        let k = key(1);
+        let mut m = map(1, 1000, Uuid::from_u128(1), &k);
+        let json = serde_json::to_value(&m).unwrap();
+        assert!(
+            json.get("health").is_none(),
+            "maps without health keep their old shape"
+        );
+        m.health = vec![NetworkHealth {
+            network_id: "0123456789abcdef".into(),
+            status: "at_risk".into(),
+            consequence: "warn".into(),
+            checks: vec![HealthCheck {
+                name: "patch".into(),
+                severity: "warning".into(),
+                outcome: "fail".into(),
+                failing_since: Some(100),
+                grace_until: Some(700),
+            }],
+        }];
+        let json = serde_json::to_value(&m).unwrap();
+        assert_eq!(json["health"][0]["checks"][0]["grace_until"], 700);
+        let back: NetworkMap = serde_json::from_value(json.clone()).unwrap();
+        assert_eq!(back.health, m.health);
+        // a map from an older controller has no health
+        let mut old = json;
+        old.as_object_mut().unwrap().remove("health");
+        let back: NetworkMap = serde_json::from_value(old).unwrap();
+        assert!(back.health.is_empty());
+        // a signed map with health verifies
+        let signed = SignedMap::sign(&m, &k);
+        assert_eq!(
+            signed.verify(&public_key(&k), m.device_id, None, 500),
+            Ok(m)
+        );
+    }
+
+    #[test]
+    fn peer_path_policy_is_signed_and_omitted_when_automatic() {
+        let k = key(7);
+        let dev = Uuid::from_u128(1);
+        let mut m = map(1, 1000, dev, &k);
+        let plain = serde_json::to_value(&m.peers[0]).unwrap();
+        assert!(plain.get("path_policy").is_none(), "old shape kept");
+        let back: MapPeer = serde_json::from_value(plain).unwrap();
+        assert_eq!(back.path_policy, PathPolicy::Automatic);
+        m.peers[0].path_policy = PathPolicy::RelayOnly;
+        let v = serde_json::to_value(&m.peers[0]).unwrap();
+        assert_eq!(v["path_policy"], "relay_only");
+        // a signed map carries the policy: changing it breaks the signature
+        let signed = SignedMap::sign(&m, &k);
+        let body = STANDARD.decode(&signed.body).unwrap();
+        let mut tampered: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        tampered["peers"][0]["path_policy"] = "direct_preferred".into();
+        let forged = SignedMap {
+            body: STANDARD.encode(serde_json::to_vec(&tampered).unwrap()),
+            sig: signed.sig.clone(),
+        };
+        assert!(forged.verify(&public_key(&k), dev, None, 500).is_err());
+        let got = signed.verify(&public_key(&k), dev, None, 500).unwrap();
+        assert_eq!(got.peers[0].path_policy, PathPolicy::RelayOnly);
     }
 
     #[test]
@@ -992,6 +1373,90 @@ mod tests {
             );
             assert_eq!(serde_json::from_value::<CheckKind>(spec).unwrap(), k);
         }
+    }
+
+    #[test]
+    fn link_reports_round_trip_and_stay_compatible() {
+        let sample = LinkSample {
+            peer: Uuid::from_u128(2),
+            direct: false,
+            rtt_us: None,
+            handshake_secs: Some(3),
+            tx: 10,
+            rx: 20,
+            relay_reason: Some(RelayReason::NoResponse),
+            policy: Some(PathPolicy::Automatic),
+        };
+        let msg = DeviceMsg::Links {
+            samples: vec![sample.clone()],
+            net: Some(NetReport {
+                nat: NatType::EndpointDependent,
+                nat_evidence: 2,
+                port_mapping: PortMapState::NatPmp,
+                public_family: Some(IpFamily::Ipv6),
+            }),
+        };
+        let text = serde_json::to_string(&msg).unwrap();
+        assert!(text.contains(r#""relay_reason":"no_response""#), "{text}");
+        assert!(text.contains(r#""nat":"endpoint_dependent""#), "{text}");
+        assert!(text.contains(r#""port_mapping":"nat_pmp""#), "{text}");
+        assert!(text.contains(r#""public_family":"ipv6""#), "{text}");
+        assert_eq!(serde_json::from_str::<DeviceMsg>(&text).unwrap(), msg);
+        // an older client sends neither the reason nor the net report
+        let old = r#"{"type":"links","samples":[{"peer":"00000000-0000-0000-0000-000000000002","direct":true,"rtt_us":900,"handshake_secs":1,"tx":1,"rx":2}]}"#;
+        match serde_json::from_str::<DeviceMsg>(old).unwrap() {
+            DeviceMsg::Links { samples, net } => {
+                assert!(net.is_none());
+                assert_eq!(samples[0].relay_reason, None);
+                assert_eq!(samples[0].policy, None);
+            }
+            other => panic!("{other:?}"),
+        }
+        // a direct sample without a reason keeps the old shape
+        let direct = LinkSample {
+            direct: true,
+            relay_reason: None,
+            policy: None,
+            ..sample
+        };
+        let v = serde_json::to_value(&direct).unwrap();
+        assert!(v.get("relay_reason").is_none() && v.get("policy").is_none());
+        // values from a newer build
+        let r: RelayReason = serde_json::from_str(r#""cosmic_rays""#).unwrap();
+        assert_eq!(r, RelayReason::Unknown);
+        let n: NetReport =
+            serde_json::from_str(r#"{"nat":"weird","port_mapping":"carrier_pigeon"}"#).unwrap();
+        assert_eq!(n.nat, NatType::Unknown);
+        assert_eq!(n.port_mapping, PortMapState::Unknown);
+    }
+
+    #[test]
+    fn path_policy_order_and_unknown_values_fail_closed() {
+        use PathPolicy::*;
+        assert_eq!(PathPolicy::strictest([]), Automatic);
+        assert_eq!(PathPolicy::strictest([DirectPreferred]), DirectPreferred);
+        assert_eq!(
+            PathPolicy::strictest([DirectPreferred, Automatic]),
+            Automatic
+        );
+        assert_eq!(
+            PathPolicy::strictest([DirectPreferred, RelayOnly, Automatic]),
+            RelayOnly
+        );
+        for p in [DirectPreferred, Automatic, RelayOnly] {
+            let s = serde_json::to_string(&p).unwrap();
+            assert_eq!(s, format!("\"{}\"", p.as_str()));
+            assert_eq!(PathPolicy::parse(p.as_str()), Some(p));
+            assert_eq!(serde_json::from_str::<PathPolicy>(&s).unwrap(), p);
+        }
+        // a stricter policy from a newer controller is never relaxed
+        assert_eq!(
+            serde_json::from_str::<PathPolicy>(r#""relay_only_v2""#).unwrap(),
+            RelayOnly
+        );
+        // administrator input is parsed strictly
+        assert_eq!(PathPolicy::parse("relay_only_v2"), None);
+        assert_eq!(PathPolicy::parse("Relay_Only"), None);
     }
 
     #[test]

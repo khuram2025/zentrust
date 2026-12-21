@@ -26,6 +26,7 @@ use zt_wire::control::{
 struct Observation {
     at: i64,
     samples: Vec<zt_wire::control::LinkSample>,
+    net: Option<zt_wire::control::NetReport>,
     pending: Option<(Uuid, i64)>,
     completed: Option<(Uuid, i64)>,
 }
@@ -41,14 +42,28 @@ struct Conn {
     content: Option<[u8; 32]>,
     expires_at: u64,
     told_pending: bool,
+    /// When the control channel last delivered anything (Unix seconds).
+    heard: i64,
 }
 
 /// Connected devices.
 pub struct Hub {
     conns: Mutex<HashMap<Uuid, Conn>>,
+    /// Held for a whole recompute. Each round records what its own snapshot
+    /// showed (access changes, health transitions, gateway hold-downs), so
+    /// two rounds must not overlap or an older snapshot could be recorded
+    /// after a newer one.
+    round: Mutex<()>,
     dirty: Notify,
     next_conn: AtomicU64,
     serial: AtomicU64,
+    /// Increases with every change that can affect policy or what the
+    /// console shows about it; cached read models compare it.
+    generation: AtomicU64,
+    /// The compiled security snapshot that console viewers share.
+    pub(crate) security: crate::security::Cache,
+    /// Live updates for console viewers.
+    pub events: crate::events::Bus,
 }
 
 impl Default for Hub {
@@ -142,6 +157,7 @@ impl Hub {
         id: Uuid,
         conn: u64,
         mut samples: Vec<zt_wire::control::LinkSample>,
+        net: Option<zt_wire::control::NetReport>,
     ) {
         let mut all = self.conns.lock().await;
         if let Some(c) = all
@@ -155,7 +171,23 @@ impl Hub {
             let mut seen = BTreeSet::new();
             samples.truncate(1024);
             samples.retain(|s| c.peers.contains(&s.peer) && seen.insert(s.peer));
+            let before: HashMap<Uuid, bool> = c
+                .observation
+                .samples
+                .iter()
+                .map(|s| (s.peer, s.direct))
+                .collect();
+            for s in &samples {
+                if before.get(&s.peer).is_some_and(|d| *d != s.direct) {
+                    self.events.publish(crate::events::Event::PathChanged {
+                        device: id,
+                        peer: s.peer,
+                        direct: s.direct,
+                    });
+                }
+            }
             c.observation.samples = samples;
+            c.observation.net = net;
             c.observation.at = now;
         }
     }
@@ -165,8 +197,33 @@ impl Hub {
         all.iter().map(|(id,c)|{
             let o=&c.observation;
             let links=o.samples.iter().filter(|s|c.peers.contains(&s.peer)).collect::<Vec<_>>();
-            (*id,serde_json::json!({"at":o.at,"links":links,"pending":o.pending,"completed":o.completed}))
+            (*id,serde_json::json!({"at":o.at,"links":links,"net":o.net,"pending":o.pending,"completed":o.completed}))
         }).collect()
+    }
+
+    /// What each connected device last reported about its paths: when,
+    /// its samples for peers its current map holds, and its own network.
+    pub(crate) async fn link_reports(&self) -> BTreeMap<Uuid, crate::paths::Reported> {
+        let all = self.conns.lock().await;
+        all.iter()
+            .filter(|(_, c)| c.observation.at > 0)
+            .map(|(id, c)| {
+                let o = &c.observation;
+                (
+                    *id,
+                    crate::paths::Reported {
+                        at: o.at,
+                        samples: o
+                            .samples
+                            .iter()
+                            .filter(|s| c.peers.contains(&s.peer))
+                            .map(|s| (s.peer, s.clone()))
+                            .collect(),
+                        net: o.net,
+                    },
+                )
+            })
+            .collect()
     }
 
     pub(crate) async fn request_check(&self, id: Uuid) -> Option<Uuid> {
@@ -210,15 +267,35 @@ impl Hub {
             .unwrap_or(1);
         Self {
             conns: Mutex::new(HashMap::new()),
+            round: Mutex::new(()),
             dirty: Notify::new(),
             next_conn: AtomicU64::new(1),
             serial: AtomicU64::new(micros),
+            generation: AtomicU64::new(1),
+            security: crate::security::Cache::default(),
+            events: crate::events::Bus::default(),
         }
     }
 
     /// Something that can change maps happened.
     pub fn mark_dirty(&self) {
+        self.invalidate();
         self.dirty.notify_one();
+    }
+
+    /// Cached read models are stale; maps are not affected.
+    pub fn invalidate(&self) {
+        self.generation.fetch_add(1, Ordering::SeqCst);
+    }
+
+    /// The current generation of policy inputs (see [Hub::invalidate]).
+    pub fn generation(&self) -> u64 {
+        self.generation.load(Ordering::SeqCst)
+    }
+
+    /// How many times the security snapshot was compiled for the console.
+    pub fn security_builds(&self) -> u64 {
+        self.security.builds()
     }
 
     /// Number of connected devices.
@@ -261,11 +338,27 @@ impl Hub {
                 expires_at: 0,
                 observation: Observation::default(),
                 told_pending: false,
+                heard: crate::util::now(),
             },
         );
         drop(conns);
+        self.events
+            .publish(crate::events::Event::DeviceOnline { device: id });
         self.mark_dirty();
         conn_id
+    }
+
+    /// The device's control channel delivered a message (a pong counts).
+    pub(crate) async fn heard(&self, id: Uuid, conn: u64) {
+        if let Some(c) = self
+            .conns
+            .lock()
+            .await
+            .get_mut(&id)
+            .filter(|c| c.conn_id == conn)
+        {
+            c.heard = crate::util::now();
+        }
     }
 
     /// Removes a connection if it is still the current one for the device.
@@ -277,6 +370,8 @@ impl Hub {
             // peers themselves. Recompute so that routes served by this
             // device move to a connected gateway, if there is one.
             drop(conns);
+            self.events
+                .publish(crate::events::Event::DeviceOffline { device: id });
             self.mark_dirty();
         }
     }
@@ -347,16 +442,35 @@ pub async fn run(app: Arc<App>) {
 /// Recompiles policy and pushes maps where needed. Returns the next time
 /// policy changes by itself.
 pub async fn recompute(app: &App) -> anyhow::Result<Option<i64>> {
+    let _round = app.hub.round.lock().await;
     // Connections registered after this point may belong to devices the
     // snapshot below does not show yet; they are left for the next round,
     // which their registration has already requested.
     let first_unseen = app.hub.next_conn.load(Ordering::Relaxed);
-    let snap = crate::db::snapshot(&app.db).await?;
+    let mut snap = crate::db::snapshot(&app.db).await?;
     let settings = crate::db::settings(&app.db).await?;
     let now = unix_now();
-    let online: BTreeSet<Uuid> = app.hub.conns.lock().await.keys().copied().collect();
+    let heard: BTreeMap<Uuid, i64> = app
+        .hub
+        .conns
+        .lock()
+        .await
+        .iter()
+        .map(|(id, c)| (*id, c.heard))
+        .collect();
+    let online: BTreeSet<Uuid> = heard.keys().copied().collect();
+    // gateway health decides which gateway carries each route
+    let health_change = crate::routing::track(app, &mut snap, &heard, now as i64);
     let inputs = policy::build(&snap, settings.posture_interval_secs, &online, now as i64);
     let views = crate::fabric::views(&snap, &inputs);
+    // flow reports are attributed to the policy clients enforce now
+    app.firewall.remember(crate::firewall::Compiled::new(
+        &snap,
+        &inputs.rules,
+        &inputs.devices,
+        &views,
+    ));
+    let flows = crate::firewall::settings(&app.db).await?.reporting();
     let by_admin = inputs
         .quarantine
         .keys()
@@ -370,6 +484,7 @@ pub async fn recompute(app: &App) -> anyhow::Result<Option<i64>> {
     let ttl = settings.map_ttl_secs.max(60);
     let offers = crate::updates::offered(&app.db).await?;
     let lock_chain = crate::lock::chain(&app.db).await?;
+    let path_policies = crate::paths::policies(&app.db).await?;
 
     let lockdowns: HashMap<Uuid, zt_wire::control::Lockdown> = inputs
         .devices
@@ -457,6 +572,7 @@ pub async fn recompute(app: &App) -> anyhow::Result<Option<i64>> {
                     .lock_sig
                     .clone()
                     .and_then(|v| serde_json::from_value(v).ok()),
+                path_policy: crate::paths::pair_policy(&path_policies, &snap.networks, *id, p.id),
             });
         }
         let split_dns = if conn.connect_updates && !inputs.quarantine.contains_key(id) {
@@ -470,6 +586,11 @@ pub async fn recompute(app: &App) -> anyhow::Result<Option<i64>> {
             Default::default()
         };
         let posture = policy::checks_for(&snap, dev);
+        let health = inputs
+            .health
+            .get(id)
+            .map(|h| crate::health::wire(h))
+            .unwrap_or_default();
         let update = crate::updates::pick(&offers, &dev.platform, &dev.client_version);
         let dns = settings.dns_enabled.then(|| DnsConfig {
             domain: settings.dns_domain.clone(),
@@ -499,6 +620,8 @@ pub async fn recompute(app: &App) -> anyhow::Result<Option<i64>> {
                     &update,
                     lock_chain.len(),
                     lockdowns.get(id),
+                    &health,
+                    &flows,
                 ))
                 .unwrap_or_default(),
             );
@@ -529,6 +652,8 @@ pub async fn recompute(app: &App) -> anyhow::Result<Option<i64>> {
             update,
             lock: lock_chain.clone(),
             lockdown: lockdowns.get(id).cloned(),
+            health,
+            flows: flows.clone(),
         };
         let peer_ids: BTreeSet<Uuid> = map.peers.iter().map(|p| p.id).collect();
         let endpoints = ControllerMsg::Endpoints {
@@ -559,13 +684,107 @@ pub async fn recompute(app: &App) -> anyhow::Result<Option<i64>> {
         conn.peers = peer_ids;
         conn.told_pending = false;
     }
+    if !gone.is_empty() {
+        // these devices are offline now
+        app.hub.invalidate();
+    }
     for id in gone {
-        conns.remove(&id);
+        if conns.remove(&id).is_some() {
+            app.hub
+                .events
+                .publish(crate::events::Event::DeviceOffline { device: id });
+        }
     }
     drop(conns);
     // Logging must never hold the connection lock or delay map delivery.
-    if let Err(e) = crate::security::record(&app.db, &snap, &views, &inputs.quarantine).await {
-        warn!(error=%e,"could not record access changes");
+    match crate::security::record(&app.db, &snap, &views, &inputs.quarantine).await {
+        Ok(changes) => {
+            for (device, action) in changes {
+                app.hub.events.publish(match action {
+                    "access.quarantined" => crate::events::Event::HealthChanged {
+                        device,
+                        quarantined: true,
+                    },
+                    "access.released" => crate::events::Event::HealthChanged {
+                        device,
+                        quarantined: false,
+                    },
+                    _ => crate::events::Event::PolicyChanged { device },
+                });
+            }
+        }
+        Err(e) => warn!(error=%e,"could not record access changes"),
     }
-    Ok(inputs.next_change)
+    if let Err(e) = crate::health::record(&app.db, &snap, &inputs.health, now as i64).await {
+        warn!(error=%e,"could not record health changes");
+    }
+    Ok(match (inputs.next_change, health_change) {
+        (Some(a), Some(b)) => Some(a.min(b)),
+        (a, b) => a.or(b),
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::events::Event;
+    use zt_wire::control::LinkSample;
+
+    fn sample(peer: Uuid, direct: bool) -> LinkSample {
+        LinkSample {
+            peer,
+            direct,
+            rtt_us: None,
+            handshake_secs: None,
+            tx: 0,
+            rx: 0,
+            relay_reason: None,
+            policy: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn connections_and_path_changes_become_events() {
+        let hub = Hub::new();
+        let mut rx = hub.events.subscribe();
+        let (a, p) = (Uuid::from_u128(1), Uuid::from_u128(2));
+        let (tx, _keep) = mpsc::channel(4);
+        let g = hub.generation();
+        let conn = hub.register(a, tx, vec![]).await;
+        assert_eq!(rx.try_recv().unwrap(), Event::DeviceOnline { device: a });
+        assert!(
+            hub.generation() > g,
+            "a connection invalidates the snapshot"
+        );
+        {
+            let mut all = hub.conns.lock().await;
+            let c = all.get_mut(&a).unwrap();
+            c.content = Some([0; 32]);
+            c.peers.insert(p);
+        }
+        // reports are taken at most every two seconds
+        async fn age(hub: &Hub, a: Uuid) {
+            hub.conns.lock().await.get_mut(&a).unwrap().observation.at -= 3;
+        }
+        hub.observe(a, conn, vec![sample(p, false)], None).await;
+        assert!(rx.try_recv().is_err(), "a first report is no change");
+        age(&hub, a).await;
+        hub.observe(a, conn, vec![sample(p, false)], None).await;
+        assert!(rx.try_recv().is_err(), "the same path is no change");
+        age(&hub, a).await;
+        hub.observe(a, conn, vec![sample(p, true)], None).await;
+        assert_eq!(
+            rx.try_recv().unwrap(),
+            Event::PathChanged {
+                device: a,
+                peer: p,
+                direct: true
+            }
+        );
+        // a stale connection going away is not the device going offline
+        hub.unregister(a, conn + 1).await;
+        assert!(rx.try_recv().is_err());
+        hub.unregister(a, conn).await;
+        assert_eq!(rx.try_recv().unwrap(), Event::DeviceOffline { device: a });
+    }
 }

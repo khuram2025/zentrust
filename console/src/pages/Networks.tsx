@@ -1,15 +1,29 @@
 import NetworkDns from "./NetworkDns";
-import { Fabric, NetworkSettings, Routing } from "./NetworkSettings";
+import { Fabric, NetworkSettings } from "./NetworkSettings";
+import { NetworkRoutes } from "./Routes";
+import { NetworkHealthPanel } from "./Health";
+import { MemberPath, PathPolicyForm, usePaths } from "./Paths";
+import { useLive } from "../live";
 import Rules from "./Rules";
 import Posture from "./Posture";
 import Audit from "./Audit";
 import {useParams} from "./security";
 import { navigate, useLocation } from "../nav";
-import { ReactNode, useEffect, useState } from "react";
+import { ReactNode, useEffect, useRef, useState } from "react";
 import { api, Device, PostureCheck, Rule, when } from "../api";
 import { act, Badge, confirmAction, Empty, Err, InFrame, Page, Table, Tabs, useLoad } from "../ui";
+import { MEMBERS_REACH } from "../words";
 
-type Network = { id: string; name: string; description: string; pool: string; created_at: number };
+/** `members_can_reach`: the network's default rule ("Members can reach each other"). */
+type Network = { id: string; name: string; description: string; pool: string; created_at: number; members_can_reach?: boolean };
+
+/** Open or rules only between members, compact; the switch itself is on the Firewall tab. */
+function Reach({ on }: { on: boolean | undefined }) {
+  if (on === undefined) return null;
+  return <Badge kind={on ? "approved" : ""}>
+    <span title={on ? MEMBERS_REACH.onHelp : MEMBERS_REACH.offHelp}>{on ? MEMBERS_REACH.on : MEMBERS_REACH.off}</span>
+  </Badge>;
+}
 type Member = { device_id: string; requested_at: number; approved: boolean };
 type Permissions = { canKeys:boolean; canEdit: boolean; canRule: boolean };
 
@@ -36,7 +50,10 @@ function Editor({ network, cancel, saved, canPool }: {
   const [description, setDescription] = useState(network?.description ?? "");
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
-  return <form className="card rule-editor" onSubmit={async e => {
+  // what a new network starts with depends on two-person approval: the controller decides, this says it first
+  const settings = useLoad(() => network ? Promise.resolve(null) : api.get<{ two_person_approval: boolean }>("/settings"));
+  const twoPerson = settings.data?.two_person_approval;
+  return <form className="card rule-editor" aria-label={network ? "Edit network" : "New network"} onSubmit={async e => {
     e.preventDefault();
     setBusy(true);
     try {
@@ -63,6 +80,9 @@ function Editor({ network, cancel, saved, canPool }: {
       </div>
     </div>}
     {!network && !canPool && <p className="muted">An administrator who may edit firewall rules can assign a dedicated subnet in IP management.</p>}
+    {!network && twoPerson !== undefined && <p className="muted start-note">{twoPerson
+      ? "Members reach each other only where a rule allows it, because two-person approval is on."
+      : "Members will be able to reach each other on every port. You can turn this off on the network's Firewall tab."}</p>}
     <Err msg={error} />
     <div className="row">
       <button disabled={!name.trim() || (withPool && !pool.trim()) || busy}>{network ? "Save changes" : "Create network"}</button>
@@ -72,18 +92,20 @@ function Editor({ network, cancel, saved, canPool }: {
 }
 
 function List({canEdit,canRule}: Permissions) {
-  const {data, error} = useLoad(() => api.get<Network[]>("/networks"));
+  const {data, error, reload} = useLoad(() => api.get<Network[]>("/networks"));
+  // a network created, renamed or deleted anywhere shows without a reload
+  useLive(["network_changed"], reload);
   const [create, setCreate] = useState(false);
   return <Page title="Networks" description="Group devices on the encrypted mesh. Approve join requests and choose which connections each network can make." actions={canEdit && !create && <button onClick={() => setCreate(true)}>New network</button>}>
     {create && <Editor canPool={canRule} cancel={() => setCreate(false)} saved={() => setCreate(false)} />}
     <Err msg={error} />
     {data && (data.length ? <Table>
-      <thead><tr><th>Network</th><th>Network ID</th><th>Device subnet</th><th>Description</th><th>Created</th></tr></thead>
+      <thead><tr><th>Network</th><th>Network ID</th><th>Device subnet</th><th>{MEMBERS_REACH.title}</th><th>Description</th><th>Created</th></tr></thead>
       <tbody>{data.map(n => <tr key={n.id}>
         <td><a href={"/networks?id=" + n.id}>{n.name}</a></td>
-        <td><code>{n.id}</code></td><td><code>{n.pool || "Shared"}</code></td><td>{n.description}</td><td>{when(n.created_at)}</td>
+        <td><code>{n.id}</code></td><td><code>{n.pool || "Shared"}</code></td><td><Reach on={n.members_can_reach} /></td><td>{n.description}</td><td>{when(n.created_at)}</td>
       </tr>)}</tbody>
-    </Table> : !create && <Empty title="No networks yet" action={canEdit && <button onClick={() => setCreate(true)}>New network</button>}>A network groups devices, gives them addresses and is what firewall rules, health checks and routes are set for. Creating one leaves existing device access unchanged.</Empty>)}
+    </Table> : !create && <Empty title="No networks yet" action={canEdit && <button onClick={() => setCreate(true)}>New network</button>}>A network groups devices, gives them addresses and is what firewall rules, health checks and routes are set for. Creating one changes no access until devices join it; its members can then reach each other unless two-person approval is on.</Empty>)}
   </Page>;
 }
 
@@ -104,9 +126,15 @@ function Detail({id, canEdit, canRule, canKeys}: Permissions & {id: string}) {
   useEffect(() => { if (tab !== asked && OLD_TABS[asked]) change({tab}, true); }, [tab, asked]);
   const fabric = useLoad(() => api.get<Fabric>(path + "/fabric"), [id]);
   const {data, error, reload} = useLoad(() => api.get<{network: Network; dns: Record<string, string>; members: Member[]}>(path), [id]);
+  // back on the overview after the Firewall tab: its default may have changed there
+  const lastTab = useRef(tab);
+  useEffect(() => { if (tab === "overview" && lastTab.current !== tab) reload(); lastTab.current = tab; }, [tab]);
   const devices = useLoad(() => api.get<Device[]>("/devices"));
   const rules = useLoad(() => api.get<Rule[]>("/rules"));
   const checks = useLoad(() => api.get<PostureCheck[]>("/posture-checks"));
+  const paths = usePaths();
+  // members coming online, asking to join or changing health show without a refresh
+  useLive(["device_online", "device_offline", "approval_pending", "health_changed", "network_changed"], () => { reload(); devices.reload(); });
   const [editing, edit] = useState(false);
   const [err, setErr] = useState<string | null>(null);
   const [copied, setCopied] = useState(false);
@@ -120,7 +148,7 @@ function Detail({id, canEdit, canRule, canKeys}: Permissions & {id: string}) {
   const memberDevices = approved.map(m => devices.data?.find(d => d.id === m.device_id)).filter((d): d is Device => !!d);
   const quarantined = memberDevices.filter(d => d.quarantine);
   const failing = memberDevices.filter(d => !d.quarantine && d.posture?.some(p => !p.ok));
-  const related = rules.data?.filter(r => r.src.includes(selector) || r.dst.includes(selector));
+  const related = rules.data?.filter(r => r.network === id || r.src.includes(selector) || r.dst.includes(selector));
   const ownChecks = checks.data?.filter(c => c.network_id === id || (!c.network_id && !c.device_id));
   // a tab's content is part of this page: create and edit stay here and come back to the tab
   const embedded = (label: string, body: ReactNode) => <InFrame frame={{embedded: true, tab: label}}>{body}</InFrame>;
@@ -145,6 +173,9 @@ function Detail({id, canEdit, canRule, canKeys}: Permissions & {id: string}) {
           <button className="ghost stat" onClick={() => change({tab: "health"})}><strong>{ownChecks?.length ?? 0}</strong>Health checks</button>
           <button className="ghost stat" onClick={() => change({tab: "addressing"})}><strong>{fabric.data?.pool || "Shared"}</strong>Address pool</button>
         </div>
+        <p className="facts-line members-reach">{MEMBERS_REACH.title}: <Reach on={data.network.members_can_reach} />
+          <span>{data.network.members_can_reach ? MEMBERS_REACH.onHelp : MEMBERS_REACH.offHelp}</span>
+          <a href={"/networks?id=" + id + "&tab=firewall"}>Change on the Firewall tab</a></p>
         <section className="sec-box">
           <h2>Needs attention</h2>
           {waiting.length || quarantined.length || failing.length ? <ul className="attention">
@@ -170,6 +201,7 @@ function Detail({id, canEdit, canRule, canKeys}: Permissions & {id: string}) {
         {canEdit && <div><button className="danger" onClick={() => confirmAction({ title: "Delete " + data.network.name + "?", body: "The network and all its memberships are deleted.", action: "Delete network", danger: true })
           .then(async (ok) => ok && act(setErr, () => navigate("/networks"))(() => api.del(path)))}>Delete network</button></div>}
       </>}
+      {tab === "members" && <PathPolicyForm id={id} canEdit={canEdit && canRule} saved={paths.reload} />}
       {tab === "members" && <section className="sec-box">
         <h2>Members · {approved.length} approved</h2>
         {canEdit && !!available?.length && <div className="row wrap">
@@ -179,7 +211,7 @@ function Detail({id, canEdit, canRule, canKeys}: Permissions & {id: string}) {
           </select>
           <button disabled={!choice} onClick={() => approve(choice)}>Add device</button>
         </div>}
-        {data.members.length ? <Table><thead><tr><th>Device</th><th>Pool address</th><th>Network IP</th><th>Membership</th><th>Health checks</th><th>Requested</th><th /></tr></thead>
+        {data.members.length ? <Table><thead><tr><th>Device</th><th>Pool address</th><th>Network IP</th><th>Membership</th><th>Health checks</th><th>Paths</th><th>Requested</th><th /></tr></thead>
           <tbody>{data.members.map(m => {
             const d = devices.data?.find(d => d.id === m.device_id);
             return <tr key={m.device_id}>
@@ -190,6 +222,7 @@ function Detail({id, canEdit, canRule, canKeys}: Permissions & {id: string}) {
                 d?.posture?.length ? <span title={d.posture.map(p => p.name + " · " + p.detail).join("\n")}>
                   {d.posture.filter(p => p.ok).length} of {d.posture.length} passed
                 </span> : "Awaiting report"}</td>
+              <td>{m.approved && <MemberPath paths={paths.data} network={id} device={m.device_id} />}</td>
               <td>{when(m.requested_at)}</td>
               <td className="row-actions">{canEdit && <>
                 {d?.state === "pending" ? <a href={"/devices?device=" + d.id}>Review device</a> : !m.approved && <button onClick={() => approve(m.device_id)}>Approve</button>}
@@ -207,9 +240,12 @@ function Detail({id, canEdit, canRule, canKeys}: Permissions & {id: string}) {
         {fabric.data && <NetworkSettings key={"ip" + JSON.stringify(fabric.data)} tab="ip" id={id} config={fabric.data} devices={devices.data || []} canConfigure={canRule && canEdit} canInvite={canEdit && canKeys} reload={fabric.reload} />}
         <NetworkDns key={id + JSON.stringify(data.dns)} path={path} rules={data.dns ?? {}} canEdit={canEdit && canRule} reload={reload} />
       </>}
-      {tab === "routing" && fabric.data && <Routing config={fabric.data} devices={devices.data || []} id={id} rules={related || []} canRule={canRule} />}
+      {tab === "routing" && embedded(label, <NetworkRoutes id={id} />)}
       {tab === "firewall" && embedded(label, <Rules canEdit={canRule} network={id} />)}
-      {tab === "health" && embedded(label, <Posture canEdit={canRule} fixedNetwork={id} />)}
+      {tab === "health" && embedded(label, <>
+        <NetworkHealthPanel id={id} canEdit={canRule} />
+        <Posture canEdit={canRule} fixedNetwork={id} />
+      </>)}
       {tab === "enrollment" && fabric.data && <NetworkSettings key={"enrollment" + JSON.stringify(fabric.data)} tab="enrollment" id={id} config={fabric.data} devices={devices.data || []} canConfigure={canRule && canEdit} canInvite={canEdit && canKeys} reload={fabric.reload} />}
       {tab === "activity" && embedded(label, <Audit scope={id} />)}
       </div>

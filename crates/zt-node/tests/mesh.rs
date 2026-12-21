@@ -122,11 +122,12 @@ async fn join_opts(
         h.want_stream.clone(),
         h.stream.clone(),
     ));
-    tokio::spawn(control::run(
+    tokio::spawn(control::run_with_flows(
         enr.clone(),
         keys.identity_secret,
         h.candidates.clone(),
         h.links.clone(),
+        h.flows.clone(),
         h.control.clone(),
         None,
         routes,
@@ -265,6 +266,71 @@ async fn policy_decides_who_talks_and_on_what() {
     a.h.from_os.send(ping(a.ip(), c.ip(), b"x")).await.unwrap();
     not_delivered(&mut c).await;
     assert!(a.h.status.borrow().filtered_packets >= 1);
+    ctl.abort();
+}
+
+/// Clients report what their filter decided; the controller counts it per
+/// rule and logs what a logging rule decided.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn filter_decisions_reach_counters_and_the_flow_log() {
+    logs();
+    let Some(db) = testing::fresh_database().await else {
+        return;
+    };
+    let ctl = testing::controller(db).await;
+    let pool = ctl.app.db.clone();
+    // report every 10 seconds (the shortest interval)
+    sqlx::query("INSERT INTO settings (key, value) VALUES ('firewall', $1)")
+        .bind(serde_json::json!({ "report_interval_secs": 10 }))
+        .execute(&pool)
+        .await
+        .unwrap();
+    let client_key = testing::setup_key(&ctl.app, &["client"], false).await;
+    let db_key = testing::setup_key(&ctl.app, &["db"], false).await;
+    let rule = testing::add_rule(&ctl.app, &["tag:client"], &["tag:db"], &["tcp:5432"]).await;
+    sqlx::query("UPDATE rules SET log = true WHERE id = $1")
+        .bind(rule)
+        .execute(&pool)
+        .await
+        .unwrap();
+    let a = join(&ctl, "a", &client_key, false).await;
+    let mut b = join(&ctl, "b", &db_key, false).await;
+    wait_path(&a, "b", "direct").await;
+    wait_path(&b, "a", "direct").await;
+    let ok = syn(a.ip(), b.ip(), 5432);
+    a.h.from_os.send(ok.clone()).await.unwrap();
+    delivered(&mut b, &ok).await;
+    a.h.from_os.send(syn(a.ip(), b.ip(), 22)).await.unwrap();
+    not_delivered(&mut b).await;
+
+    let hits = async |id: uuid::Uuid| -> i64 {
+        sqlx::query_scalar("SELECT coalesce(max(hits), 0) FROM rule_hits WHERE rule_id = $1")
+            .bind(id)
+            .fetch_one(&pool)
+            .await
+            .unwrap()
+    };
+    let deadline = std::time::Instant::now() + Duration::from_secs(60);
+    while hits(rule).await < 1 || hits(uuid::Uuid::nil()).await < 1 {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "no report arrived: rule {} default deny {}",
+            hits(rule).await,
+            hits(uuid::Uuid::nil()).await
+        );
+        sleep(Duration::from_millis(500)).await;
+    }
+    // both ends saw the connection; the destination's report counts only
+    // until the controller knows the source reports too, so in the first
+    // interval it may count twice, never more
+    assert!((1..=2).contains(&hits(rule).await));
+    let logged: (String, i32, String) =
+        sqlx::query_as("SELECT action, port, decided_by FROM flow_log WHERE rule_id = $1")
+            .bind(rule)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(logged, ("allow".to_string(), 5432, "rule".to_string()));
     ctl.abort();
 }
 
@@ -531,6 +597,7 @@ async fn expired_map_fails_closed() {
         outbound: vec![],
         inbound: vec![],
         lock_sig: None,
+        path_policy: Default::default(),
     };
     let map = zt_wire::control::NetworkMap {
         serial: 1,
@@ -555,10 +622,24 @@ async fn expired_map_fails_closed() {
         update: None,
         lock: vec![],
         lockdown: None,
+        health: vec![zt_wire::control::NetworkHealth {
+            network_id: "0123456789abcdef".into(),
+            status: "at_risk".into(),
+            consequence: "warn".into(),
+            checks: vec![zt_wire::control::HealthCheck {
+                name: "patch".into(),
+                severity: "warning".into(),
+                outcome: "fail".into(),
+                failing_since: Some(now),
+                grace_until: Some(now + 600),
+            }],
+        }],
+        flows: None,
     };
+    let health = map.health.clone();
     h.control.send(Update::Map(Box::new(map))).await.unwrap();
     wait_status(&h, "map applied", |s| {
-        s.state == MeshState::Up && s.peers.len() == 1
+        s.state == MeshState::Up && s.peers.len() == 1 && s.health == health
     })
     .await;
     wait_status(&h, "map expired", |s| {
@@ -618,6 +699,8 @@ async fn required_lockdown_is_reported_only_once_in_force() {
         update: None,
         lock: vec![],
         lockdown: Some(required.clone()),
+        health: vec![],
+        flows: None,
     };
     h.control
         .send(Update::Map(Box::new(map.clone())))
@@ -1295,7 +1378,7 @@ async fn portal_update_roundtrip() {
     let id = enr.device_id;
     let profile = testing::temp_dir("portal");
     let (_c, candidates) = tokio::sync::watch::channel(vec![]);
-    let (_l, links) = tokio::sync::watch::channel(vec![]);
+    let (_l, links) = tokio::sync::watch::channel(Default::default());
     let (tx, mut rx) = tokio::sync::mpsc::channel(16);
     let task = tokio::spawn(control::run(
         enr,

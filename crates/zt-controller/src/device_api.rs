@@ -913,12 +913,16 @@ async fn session(app: Arc<App>, id: Uuid, remote: std::net::IpAddr, socket: WebS
                 }
             }
             incoming = stream.next() => {
+                // the heartbeat that keeps a gateway eligible for its routes
+                if matches!(incoming, Some(Ok(_))) {
+                    app.hub.heard(id, conn).await;
+                }
                 match incoming {
                     Some(Ok(Message::Text(t))) => match serde_json::from_str::<DeviceMsg>(&t) {
                         Ok(DeviceMsg::Candidates { candidates }) => {
                             app.hub.update_candidates(id, clean(candidates)).await;
                         }
-                        Ok(DeviceMsg::Links{samples})=>app.hub.observe(id,conn,samples).await,
+                        Ok(DeviceMsg::Links{samples,net})=>app.hub.observe(id,conn,samples,net).await,
                         Ok(DeviceMsg::PortalResult{request,status})=>{
                             if app.hub.portal_result(id,conn,request,status).await {
                                 let _=crate::audit::record(&app.db,&Actor::Device(id),"update.portal.result",&id.to_string(),serde_json::json!({"request":request,"status":status})).await;
@@ -938,6 +942,12 @@ async fn session(app: Arc<App>, id: Uuid, remote: std::net::IpAddr, socket: WebS
                         Ok(DeviceMsg::Posture { results }) => {
                             if let Err(e) = record_posture(&app, id, results).await {
                                 warn!(device = %id, error = %e, "could not record posture");
+                            }
+                        }
+                        Ok(DeviceMsg::Flows { records, lost }) => {
+                            let now = crate::util::now();
+                            if let Err(e) = crate::firewall::ingest(&app, id, records, lost, now).await {
+                                warn!(device = %id, error = %e.message, "could not record flows");
                             }
                         }
                         Ok(DeviceMsg::Hello { .. }) | Err(_) => {

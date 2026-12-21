@@ -79,6 +79,127 @@ impl Port {
         let all = ports.clone();
         ports.retain(|p| !all.iter().any(|q| q != p && q.covers(p)));
     }
+
+    /// What `have` allows that `deny` does not, as ports that every client
+    /// can parse. `any` minus anything loses IP protocols other than ICMP,
+    /// TCP and UDP, which a port list cannot name: the result is narrower,
+    /// never wider, than the exact difference.
+    pub fn subtract(have: &[Port], deny: &[Port]) -> Vec<Port> {
+        let mut set = PortSet::of(have);
+        set.remove(&PortSet::of(deny));
+        set.ports()
+    }
+
+    /// Whether the two share any traffic.
+    pub fn intersects(&self, other: &Port) -> bool {
+        let mut a = PortSet::of(std::slice::from_ref(self));
+        let before = a.clone();
+        a.remove(&PortSet::of(std::slice::from_ref(other)));
+        a != before
+    }
+}
+
+/// Ports as sets of ranges, for subtraction.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+struct PortSet {
+    /// IP protocols other than ICMP, TCP and UDP (only `any` has them).
+    other: bool,
+    icmp: bool,
+    tcp: Vec<(u32, u32)>,
+    udp: Vec<(u32, u32)>,
+}
+
+const ALL_PORTS: (u32, u32) = (0, u16::MAX as u32);
+
+fn minus_ranges(have: &[(u32, u32)], cut: &[(u32, u32)]) -> Vec<(u32, u32)> {
+    let mut cur: Vec<(u32, u32)> = have.to_vec();
+    for &(c, d) in cut {
+        let mut next = Vec::new();
+        for (a, b) in cur {
+            if d < a || c > b {
+                next.push((a, b));
+                continue;
+            }
+            if a < c {
+                next.push((a, c - 1));
+            }
+            if d < b {
+                next.push((d + 1, b));
+            }
+        }
+        cur = next;
+    }
+    cur.sort();
+    // merge touching ranges
+    let mut out: Vec<(u32, u32)> = Vec::new();
+    for (a, b) in cur {
+        match out.last_mut() {
+            Some((_, e)) if a <= *e + 1 => *e = (*e).max(b),
+            _ => out.push((a, b)),
+        }
+    }
+    out
+}
+
+impl PortSet {
+    fn of(ports: &[Port]) -> Self {
+        let mut s = PortSet::default();
+        for p in ports {
+            match *p {
+                Port::Any => {
+                    s.other = true;
+                    s.icmp = true;
+                    s.tcp.push(ALL_PORTS);
+                    s.udp.push(ALL_PORTS);
+                }
+                Port::Icmp => s.icmp = true,
+                Port::Tcp(lo, hi) => s.tcp.push((u32::from(lo), u32::from(hi))),
+                Port::Udp(lo, hi) => s.udp.push((u32::from(lo), u32::from(hi))),
+            }
+        }
+        s.tcp = minus_ranges(&s.tcp, &[]);
+        s.udp = minus_ranges(&s.udp, &[]);
+        s
+    }
+
+    fn remove(&mut self, cut: &PortSet) {
+        self.other &= !cut.other;
+        self.icmp &= !cut.icmp;
+        self.tcp = minus_ranges(&self.tcp, &cut.tcp);
+        self.udp = minus_ranges(&self.udp, &cut.udp);
+    }
+
+    fn ports(&self) -> Vec<Port> {
+        if self.other && self.icmp && self.tcp == [ALL_PORTS] && self.udp == [ALL_PORTS] {
+            return vec![Port::Any];
+        }
+        let mut out = Vec::new();
+        if self.icmp {
+            out.push(Port::Icmp);
+        }
+        // Port 0 is not a destination port, and "tcp:0-N" does not parse:
+        // ranges start at 1 unless they cover every port ("tcp:*").
+        let range = |&(a, b): &(u32, u32)| -> Option<(u16, u16)> {
+            if (a, b) == ALL_PORTS {
+                return Some((0, u16::MAX));
+            }
+            let a = a.max(1);
+            (a <= b).then_some((a as u16, b as u16))
+        };
+        out.extend(
+            self.tcp
+                .iter()
+                .filter_map(range)
+                .map(|(a, b)| Port::Tcp(a, b)),
+        );
+        out.extend(
+            self.udp
+                .iter()
+                .filter_map(range)
+                .map(|(a, b)| Port::Udp(a, b)),
+        );
+        out
+    }
 }
 
 impl fmt::Display for Port {
@@ -183,5 +304,54 @@ mod tests {
         let mut v = vec![Port::Icmp, Port::Any];
         Port::normalise(&mut v);
         assert_eq!(v, vec![Port::Any]);
+    }
+
+    fn ps(s: &str) -> Vec<Port> {
+        if s.is_empty() {
+            return Vec::new();
+        }
+        s.split(',').map(|p| p.parse().unwrap()).collect()
+    }
+
+    fn show(v: &[Port]) -> String {
+        v.iter()
+            .map(|p| p.to_string())
+            .collect::<Vec<_>>()
+            .join(",")
+    }
+
+    #[test]
+    fn subtraction() {
+        let sub = |a: &str, b: &str| show(&Port::subtract(&ps(a), &ps(b)));
+        assert_eq!(sub("tcp:1-100", "tcp:22"), "tcp:1-21,tcp:23-100");
+        assert_eq!(sub("tcp:22", "tcp:22"), "");
+        assert_eq!(sub("tcp:22", "udp:22"), "tcp:22");
+        assert_eq!(sub("tcp:*", "tcp:1-65535"), "", "port 0 is not kept");
+        assert_eq!(sub("tcp:*", "tcp:22"), "tcp:1-21,tcp:23-65535");
+        assert_eq!(sub("any", "tcp:22"), "icmp,tcp:1-21,tcp:23-65535,udp:*");
+        assert_eq!(
+            sub("any", "icmp"),
+            "tcp:*,udp:*",
+            "other protocols are lost"
+        );
+        assert_eq!(sub("any", "any"), "");
+        assert_eq!(sub("any", ""), "any");
+        assert_eq!(sub("icmp,udp:53", "any"), "");
+        assert_eq!(sub("tcp:80,tcp:81-90", "tcp:85"), "tcp:80-84,tcp:86-90");
+        // every result is a port any client parses back to the same value
+        for (a, b) in [
+            ("any", "tcp:1"),
+            ("any", "tcp:65535"),
+            ("tcp:*,udp:*", "udp:1-5"),
+            ("udp:*", "udp:2-65535"),
+        ] {
+            for p in Port::subtract(&ps(a), &ps(b)) {
+                assert_eq!(p.to_string().parse::<Port>(), Ok(p), "{a} - {b}");
+            }
+        }
+        assert!(Port::Any.intersects(&Port::Icmp));
+        assert!(Port::Tcp(1, 100).intersects(&Port::Tcp(100, 200)));
+        assert!(!Port::Tcp(1, 100).intersects(&Port::Udp(1, 100)));
+        assert!(!Port::Icmp.intersects(&Port::Tcp(1, 2)));
     }
 }

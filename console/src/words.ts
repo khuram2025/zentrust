@@ -1,0 +1,110 @@
+// One name for each concept the console shows, so every page says the same thing.
+import type { Consequence, HealthStatus, PairState, PathPolicy, RouteView, Severity } from "./api";
+
+export const HEALTH: Record<HealthStatus, [badge: string, text: string]> = {
+  healthy: ["approved", "Healthy"],
+  at_risk: ["pending", "At risk"],
+  unknown: ["pending", "Not reported"],
+  unhealthy: ["revoked", "Unhealthy"],
+};
+
+export const SEVERITY: Record<Severity, string> = { warning: "Warning", critical: "Critical" };
+
+/** What happens to a member that falls short of its network's health profile, mildest first. */
+export const CONSEQUENCE: Record<Consequence, string> = {
+  warn: "Warn only",
+  remediation: "Remediation rules only",
+  block_network: "Block this network",
+  quarantine: "Quarantine the device",
+};
+
+export const PATH_STATE: Record<PairState, [badge: string, text: string]> = {
+  direct: ["approved", "Direct"],
+  relay: ["pending", "Relayed"],
+  mixed: ["pending", "Mixed"],
+  unknown: ["", "No report"],
+};
+
+export const PATH_POLICY: Record<PathPolicy, [text: string, help: string]> = {
+  automatic: ["Automatic", "Start on the relay and go direct once the peer answers."],
+  direct_preferred: ["Prefer direct", "As automatic, and keep trying direct paths harder."],
+  relay_only: ["Relay only", "Never connect directly; all traffic goes through the relay."],
+};
+
+export const RELAY_REASON: Record<string, string> = {
+  policy_relay_only: "network allows the relay only",
+  local_relay_only: "set to relay only on the device",
+  udp_blocked: "UDP blocked",
+  no_candidates: "no address to try",
+  probing: "still probing",
+  direct_lost: "direct path lost",
+  no_response: "peer did not answer",
+  symmetric_nat_suspected: "strict NAT suspected",
+  peer_offline: "peer offline",
+  symmetric_nat_both: "strict NAT on both sides",
+  unknown: "reason not reported",
+};
+
+export const ROUTE_LIVE: Record<RouteView["live"], [badge: string, text: string]> = {
+  active: ["approved", "Primary"],
+  standby: ["sel", "Standby"],
+  held: ["pending", "Held down"],
+  offline: ["revoked", "Offline"],
+  withdrawn: ["", "Withdrawn"],
+  paused: ["pending", "Paused"],
+  not_approved: ["pending", "Not approved"],
+  gateway_unavailable: ["revoked", "Gateway unavailable"],
+  draft: ["", "Draft"],
+};
+
+export const ROUTE_APPROVAL: Record<RouteView["approval"], string> = {
+  approved: "Approved",
+  pending: "Waiting for approval",
+  rejected: "Declined",
+  draft: "Draft",
+};
+
+/** What decided a connection, in the flow log and in explanations. */
+/**
+ * A network's default ("Members can reach each other"), as a short state: open between members on every
+ * port, or only where a rule allows it.
+ */
+export const MEMBERS_REACH = {
+  title: "Between members",
+  on: "Open",
+  off: "Rules only",
+  onHelp: "Members can reach each other on every port.",
+  offHelp: "Members reach each other only where a rule allows it.",
+};
+
+/** How a gateway forwards a route's traffic; null (unknown) shows as a dash. */
+export const ROUTE_MODE: Record<"nat" | "routed", [text: string, help: string]> = {
+  nat: ["NAT", "The gateway sends traffic from its own address on the destination network."],
+  routed: ["Routed", "Traffic keeps its overlay address; the destination network needs a route back."],
+};
+
+export const DECIDED_BY: Record<string, string> = {
+  rule: "Rule",
+  network_default: "Members can reach each other",
+  isolate: "Isolation rule",
+  quarantine: "Quarantine",
+  condition: "Unmet rule condition",
+  no_gateway: "No gateway",
+  default_deny: "No rule allows it",
+  unattributed: "Not attributed",
+};
+
+export function rtt(us: number | null | undefined): string {
+  if (us == null) return "";
+  return us < 1000 ? "<1 ms" : Math.round(us / 1000) + " ms";
+}
+
+/** "2 min ago" for recent times, else the date and time. */
+export function ago(t: number | null | undefined, now = Date.now() / 1000): string {
+  if (!t) return "never";
+  const s = Math.max(0, Math.round(now - t));
+  if (s < 60) return s + " s ago";
+  if (s < 3600) return Math.round(s / 60) + " min ago";
+  if (s < 86400) return Math.round(s / 3600) + " h ago";
+  return new Date(t * 1000).toLocaleString();
+}

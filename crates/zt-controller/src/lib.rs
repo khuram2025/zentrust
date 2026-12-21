@@ -20,7 +20,12 @@ pub mod changes;
 pub mod db;
 pub mod device_api;
 pub mod error;
+pub mod events;
 pub mod fabric;
+pub mod firewall;
+pub mod firewall_api;
+pub mod health;
+pub mod health_api;
 pub mod httpc;
 pub mod hub;
 mod installer;
@@ -31,8 +36,10 @@ pub mod metrics;
 pub mod networks;
 pub mod oidc;
 mod operations;
+mod paths;
 pub mod policy;
 pub mod ratelimit;
+pub mod routing;
 pub mod saml;
 pub mod schedule;
 pub mod scim;
@@ -108,6 +115,10 @@ pub struct App {
     pub relay: Option<Arc<zt_edge::Relay>>,
     pub metrics: metrics::Metrics,
     pub ldap: ldap::SyncState,
+    /// Which gateways may carry routes now (heartbeat and hold-down).
+    pub route_health: routing::Health,
+    /// Flow reports: the policy they are attributed to, rate limits.
+    pub firewall: firewall::State,
 }
 
 /// A running controller.
@@ -231,11 +242,15 @@ async fn start_inner(cfg: Config, bound_edge: Option<UdpSocket>) -> Result<Runni
         relay: edge.as_ref().map(|_| zt_edge::Relay::new(map_pub)),
         metrics: metrics::Metrics::default(),
         ldap: ldap::SyncState::default(),
+        route_health: routing::Health::default(),
+        firewall: firewall::State::default(),
     });
     let mut tasks = vec![
         tokio::spawn(hub::run(app.clone())),
+        tokio::spawn(events::run(app.clone())),
         tokio::spawn(siem::run(app.clone())),
         tokio::spawn(ldap::run_loop(app.clone())),
+        tokio::spawn(firewall::run(app.clone())),
         tokio::spawn(server::serve(
             device_l,
             device_tls,

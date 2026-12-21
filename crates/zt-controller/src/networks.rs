@@ -47,6 +47,8 @@ struct Network {
     description: String,
     created_at: i64,
     pool: String,
+    /// The "members can reach each other" default (see `firewall_api`).
+    members_can_reach: bool,
 }
 #[derive(Deserialize)]
 struct Input {
@@ -74,7 +76,7 @@ async fn list(State(app): State<Arc<App>>, s: Session) -> ApiResult<Json<Vec<Net
     s.require(Perm::View)?;
     Ok(Json(
         sqlx::query_as(
-            "SELECT id,name,description,created_at,pool FROM mesh_networks ORDER BY lower(name),id",
+            "SELECT id,name,description,created_at,pool,members_reach AS members_can_reach FROM mesh_networks ORDER BY lower(name),id",
         )
         .fetch_all(&app.db)
         .await?,
@@ -88,7 +90,7 @@ async fn detail(
 ) -> ApiResult<Json<Value>> {
     s.require(Perm::View)?;
     let net: Network =
-        sqlx::query_as("SELECT id,name,description,created_at,pool FROM mesh_networks WHERE id=$1")
+        sqlx::query_as("SELECT id,name,description,created_at,pool,members_reach AS members_can_reach FROM mesh_networks WHERE id=$1")
             .bind(&id)
             .fetch_optional(&app.db)
             .await?
@@ -236,9 +238,19 @@ async fn create(
     if input.pool.is_some() {
         s.require(Perm::Rules)?;
     }
-    Ok(Json(
-        create_network(&app.db, &s.actor(), input, Some(app.cfg.overlay_net)).await?,
-    ))
+    let net = create_network(&app.db, &s.actor(), input, Some(app.cfg.overlay_net)).await?;
+    network_changed(&app, &net.id, "created");
+    Ok(Json(net))
+}
+
+/// Tells live update streams that the list of networks changed.
+fn network_changed(app: &App, id: &str, change: &'static str) {
+    app.hub
+        .events
+        .publish(crate::events::Event::NetworkChanged {
+            network: id.to_string(),
+            change,
+        });
 }
 
 async fn create_network(
@@ -258,14 +270,28 @@ async fn create_network(
         let overlay = overlay.ok_or_else(|| ApiError::bad("Missing transport range"))?;
         crate::fabric::check_pool(&mut tx, "", pool, overlay).await?;
     }
-    let net = sqlx::query_as("INSERT INTO mesh_networks(id,name,description,created_at,pool) VALUES($1,$2,$3,$4,$5) RETURNING id,name,description,created_at,pool")
-        .bind(&id).bind(input.name.trim()).bind(input.description.trim()).bind(now()).bind(pool).fetch_one(&mut *tx).await?;
+    // A network made here starts with "members can reach each other" on, as in
+    // ZeroTier, unless two-person approval is on: approving members is a
+    // one-person action, so with the default on one account could open access
+    // between devices alone. Turning it on later is a change a second
+    // administrator approves. The setting is read under a share lock so a
+    // concurrent save waits for this network. Networks that existed before
+    // migration 0019 keep it off.
+    let two_person: bool = sqlx::query_scalar(
+        "SELECT coalesce((SELECT (value->>'two_person_approval')::boolean FROM settings
+                           WHERE key = 'general' FOR SHARE), false)",
+    )
+    .fetch_one(&mut *tx)
+    .await?;
+    let reach = !two_person;
+    let net: Network = sqlx::query_as("INSERT INTO mesh_networks(id,name,description,created_at,pool,members_reach) VALUES($1,$2,$3,$4,$5,$6) RETURNING id,name,description,created_at,pool,members_reach AS members_can_reach")
+        .bind(&id).bind(input.name.trim()).bind(input.description.trim()).bind(now()).bind(pool).bind(reach).fetch_one(&mut *tx).await?;
     audit::append(
         &mut tx,
         actor,
         "network.create",
         &id,
-        json!({"name":input.name,"pool":pool}),
+        json!({"name":input.name,"pool":pool,"members_can_reach":net.members_can_reach}),
     )
     .await?;
     tx.commit().await?;
@@ -302,6 +328,7 @@ async fn update(
     .await?;
     tx.commit().await?;
     app.hub.mark_dirty();
+    network_changed(&app, &id, "updated");
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -344,13 +371,15 @@ async fn remove(
     {
         return Err(ApiError::not_found());
     }
-    sqlx::query("DELETE FROM settings WHERE key=$1")
+    sqlx::query("DELETE FROM settings WHERE key=$1 OR key=$2")
         .bind(format!("network_dns:{id}"))
+        .bind(format!("network_path:{id}"))
         .execute(&mut *tx)
         .await?;
     audit::append(&mut tx, &s.actor(), "network.delete", &id, json!({})).await?;
     tx.commit().await?;
     app.hub.mark_dirty();
+    network_changed(&app, &id, "deleted");
     Ok(StatusCode::NO_CONTENT)
 }
 

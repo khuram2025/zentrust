@@ -60,6 +60,25 @@ pub enum Change {
     CheckDelete {
         name: String,
     },
+    /// Creates or replaces a health profile (`health_api.rs`).
+    HealthProfilePut {
+        id: Uuid,
+        profile: crate::health_api::ProfileBody,
+    },
+    HealthProfileDelete {
+        id: Uuid,
+    },
+    /// Sets (or with no binding, removes) a network's health requirement.
+    NetworkHealthPut {
+        network_id: String,
+        binding: Option<crate::health_api::BindingBody>,
+    },
+    /// Turns a network's "members can reach each other" default on or off
+    /// (`firewall_api.rs`).
+    NetworkDefaultPut {
+        network_id: String,
+        members_can_reach: bool,
+    },
     /// Turns two-person approval off.
     ApprovalOff,
 }
@@ -73,6 +92,11 @@ impl Change {
             | Change::RuleDelete { id } => id.to_string(),
             Change::CheckCreate { check } | Change::CheckUpdate { check } => check.name.clone(),
             Change::CheckDelete { name } => name.clone(),
+            Change::HealthProfilePut { id, .. } | Change::HealthProfileDelete { id } => {
+                id.to_string()
+            }
+            Change::NetworkHealthPut { network_id, .. }
+            | Change::NetworkDefaultPut { network_id, .. } => network_id.clone(),
             Change::ApprovalOff => "two_person_approval".into(),
         }
     }
@@ -97,6 +121,10 @@ async fn current(app: &App, c: &Change) -> ApiResult<Option<Value>> {
         Change::CheckDelete { name } => admin_zt::check_row(&app.db, name)
             .await?
             .map(|r| serde_json::to_value(r).unwrap_or_default()),
+        Change::HealthProfilePut { .. }
+        | Change::HealthProfileDelete { .. }
+        | Change::NetworkHealthPut { .. } => crate::health_api::current(&app.db, c).await?,
+        Change::NetworkDefaultPut { .. } => crate::firewall_api::current(&app.db, c).await?,
         Change::RuleCreate { .. } | Change::CheckCreate { .. } | Change::ApprovalOff => None,
     })
 }
