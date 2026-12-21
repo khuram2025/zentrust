@@ -102,14 +102,34 @@ function UserRow({ u, me, onChange, setErr, setSecret }: {
       </td>
       <td>
         {can(me, "admins") ? (
-          <select value={u.role ?? ""} onChange={(e) => run(() => api.patch(`/users/${u.id}`, { role: e.target.value }))}>
+          <select aria-label={`Role of ${u.username}`} value={u.role ?? ""} onChange={(e) => {
+            // the select stays on the saved role until the change is confirmed and saved
+            const role = e.target.value;
+            confirmAction({
+              title: `Change ${u.username}'s role?`,
+              body: `${u.username} changes from ${u.role ? u.role.replace("_", " ") : "no admin role"} to ${role ? role.replace("_", " ") : "no admin role"}` +
+                (u.id === me.id ? ". This is your own account; you may lose access to this page." : "."),
+              action: "Change role",
+              danger: true,
+            }).then(async (ok) => ok && run(() => api.patch(`/users/${u.id}`, { role })));
+          }}>
             {ROLES.map((r) => <option key={r} value={r}>{r ? r.replace("_", " ") : "—"}</option>)}
           </select>
         ) : (u.role?.replace("_", " ") ?? "—")}
       </td>
       <td>
         {can(me, "groups") ? (
-          <input value={groups} onChange={(e) => setGroups(e.target.value)} onBlur={() => groups !== u.groups.join(", ") && run(() => api.patch(`/users/${u.id}`, { groups: splitList(groups) }))} />
+          <form className="row" onSubmit={(e) => {
+            e.preventDefault();
+            const next = splitList(groups);
+            run(async () => { await api.patch(`/users/${u.id}`, { groups: next }); setGroups(next.join(", ")); });
+          }}>
+            <input aria-label={`Groups of ${u.username}`} value={groups} onChange={(e) => setGroups(e.target.value)} />
+            {groups !== u.groups.join(", ") && <>
+              <button>Save</button>
+              <button type="button" className="ghost" onClick={() => setGroups(u.groups.join(", "))}>Cancel</button>
+            </>}
+          </form>
         ) : u.groups.join(", ")}
       </td>
       <td>{u.totp_enabled ? "password + authenticator" : "authenticator not set up"}</td>
