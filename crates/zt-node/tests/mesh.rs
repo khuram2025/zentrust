@@ -1295,7 +1295,7 @@ async fn portal_update_roundtrip() {
     let id = enr.device_id;
     let profile = testing::temp_dir("portal");
     let (_c, candidates) = tokio::sync::watch::channel(vec![]);
-    let (_l, links) = tokio::sync::watch::channel(vec![]);
+    let (_l, links) = tokio::sync::watch::channel(Default::default());
     let (tx, mut rx) = tokio::sync::mpsc::channel(16);
     let task = tokio::spawn(control::run(
         enr,

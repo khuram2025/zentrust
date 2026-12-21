@@ -918,7 +918,7 @@ async fn session(app: Arc<App>, id: Uuid, remote: std::net::IpAddr, socket: WebS
                         Ok(DeviceMsg::Candidates { candidates }) => {
                             app.hub.update_candidates(id, clean(candidates)).await;
                         }
-                        Ok(DeviceMsg::Links{samples})=>app.hub.observe(id,conn,samples).await,
+                        Ok(DeviceMsg::Links{samples,net})=>app.hub.observe(id,conn,samples,net).await,
                         Ok(DeviceMsg::PortalResult{request,status})=>{
                             if app.hub.portal_result(id,conn,request,status).await {
                                 let _=crate::audit::record(&app.db,&Actor::Device(id),"update.portal.result",&id.to_string(),serde_json::json!({"request":request,"status":status})).await;

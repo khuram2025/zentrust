@@ -26,6 +26,7 @@ use zt_wire::control::{
 struct Observation {
     at: i64,
     samples: Vec<zt_wire::control::LinkSample>,
+    net: Option<zt_wire::control::NetReport>,
     pending: Option<(Uuid, i64)>,
     completed: Option<(Uuid, i64)>,
 }
@@ -142,6 +143,7 @@ impl Hub {
         id: Uuid,
         conn: u64,
         mut samples: Vec<zt_wire::control::LinkSample>,
+        net: Option<zt_wire::control::NetReport>,
     ) {
         let mut all = self.conns.lock().await;
         if let Some(c) = all
@@ -156,6 +158,7 @@ impl Hub {
             samples.truncate(1024);
             samples.retain(|s| c.peers.contains(&s.peer) && seen.insert(s.peer));
             c.observation.samples = samples;
+            c.observation.net = net;
             c.observation.at = now;
         }
     }
@@ -165,7 +168,7 @@ impl Hub {
         all.iter().map(|(id,c)|{
             let o=&c.observation;
             let links=o.samples.iter().filter(|s|c.peers.contains(&s.peer)).collect::<Vec<_>>();
-            (*id,serde_json::json!({"at":o.at,"links":links,"pending":o.pending,"completed":o.completed}))
+            (*id,serde_json::json!({"at":o.at,"links":links,"net":o.net,"pending":o.pending,"completed":o.completed}))
         }).collect()
     }
 
