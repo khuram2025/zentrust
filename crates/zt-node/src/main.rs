@@ -552,8 +552,11 @@ async fn run_up(args: &Args, o: UpOpts, stop: impl std::future::Future<Output = 
             });
             if want != current {
                 let (t, old, new) = (tun_os.clone(), current.clone(), want.clone());
-                let _ = tokio::task::spawn_blocking(move || os::sync_routes(&t, &old, &new)).await;
-                current = want;
+                if let Ok(applied) =
+                    tokio::task::spawn_blocking(move || os::sync_routes(&t, &old, &new)).await
+                {
+                    current = applied;
+                }
             }
             let d = if no_dns {
                 None
@@ -570,6 +573,7 @@ async fn run_up(args: &Args, o: UpOpts, stop: impl std::future::Future<Output = 
                 r = dns_rx.changed() => if r.is_err() { break },
                 r = lockdown_rx.changed() => if r.is_err() { break },
                 _ = tokio::time::sleep(LOCKDOWN_RETRY), if retry => {}
+                _ = tokio::time::sleep(std::time::Duration::from_secs(2)), if current != want => {}
                 _ = os_stop_rx.changed() => break,
             }
         }

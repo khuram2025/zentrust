@@ -2,6 +2,7 @@ using System;
 using Microsoft.Win32;
 using System.Text;
 using System.Net;
+using System.Net.NetworkInformation;
 using System.Security.Cryptography;
 using System.Diagnostics;
 using System.IO;
@@ -23,8 +24,48 @@ class ConnectService : ServiceBase {
         var start=new ProcessStartInfo(Path.Combine(bin,name),args) {
             UseShellExecute=false,CreateNoWindow=true,WorkingDirectory=bin
         };
-        if(name=="zt-node.exe")start.EnvironmentVariables["ZT_CONNECT_UPDATES"]="1";
+        if(name=="zt-node.exe"){
+            start.EnvironmentVariables["ZT_CONNECT_UPDATES"]="1";
+            start.EnvironmentVariables["ZT_CONNECT_SYNC"]="1";
+            start.RedirectStandardInput=true;
+        }
         return Process.Start(start);
+    }
+    // Only physical uplink changes should interrupt a control session.
+    // In particular, creating a Wintun adapter must not cause a reconnect loop.
+    static string Uplink(){
+        var paths=new List<string>();
+        foreach(var nic in NetworkInterface.GetAllNetworkInterfaces()){
+            if(nic.OperationalStatus!=OperationalStatus.Up ||
+               nic.NetworkInterfaceType==NetworkInterfaceType.Loopback ||
+               nic.NetworkInterfaceType==NetworkInterfaceType.Tunnel ||
+               (int)nic.NetworkInterfaceType==53)continue; // IF_TYPE_PROP_VIRTUAL
+            var props=nic.GetIPProperties();
+            foreach(var ip in props.UnicastAddresses){
+                var addr=ip.Address;
+                if(IPAddress.IsLoopback(addr)||addr.IsIPv6LinkLocal||addr.ToString().StartsWith("169.254."))continue;
+                paths.Add(nic.Id+"/"+addr);
+            }
+            foreach(var gw in props.GatewayAddresses)paths.Add(nic.Id+">"+gw.Address);
+        }
+        paths.Sort(StringComparer.Ordinal);
+        return String.Join(";",paths);
+    }
+    string uplink,session="";
+    int resumed;
+    protected override bool OnPowerEvent(PowerBroadcastStatus change){
+        if(change==PowerBroadcastStatus.ResumeAutomatic || change==PowerBroadcastStatus.ResumeSuspend)
+            Interlocked.Exchange(ref resumed,1);
+        return true;
+    }
+    void CheckUplink(Process node){
+        string next;
+        try{next=Uplink();}catch(NetworkInformationException){return;}
+        if(Interlocked.Exchange(ref resumed,0)==0 && next==uplink)return;
+        uplink=next;
+        session=next==""?"":Guid.NewGuid().ToString("D");
+        node.StandardInput.WriteLine(session==""?"offline":session);
+        node.StandardInput.Flush();
     }
     static void Close(Process p) {
         if(p==null)return;
@@ -145,31 +186,53 @@ try {
 } catch {
  Get-DnsClientNrptRule | Where-Object Comment -eq $tag | Remove-DnsClientNrptRule -Force
  throw
+}
+# Read back the active Windows settings before acknowledging this session.
+$actual=@(Get-DnsClientNrptRule | Where-Object Comment -eq $tag)
+$entries=@($plan.PSObject.Properties | ForEach-Object {$_})
+if($actual.Count -ne $entries.Count){throw 'DNS count mismatch'}
+foreach($r in $entries){
+ if(!($actual | Where-Object { $_.Namespace -contains $r.Name -and $_.Namespace -contains ('.'+$r.Name) -and ($_.NameServers -join ',') -eq $r.Value })){throw 'DNS readback failed'}
+}
+if($env:ZT_CONNECT_ROUTES){
+ $expected=@(ConvertFrom-Json -InputObject $env:ZT_CONNECT_ROUTES | ForEach-Object {$_})
+ $installed=@(Get-NetRoute -InterfaceAlias ztp4 -AddressFamily IPv4 | Where-Object Protocol -eq 'NetMgmt' | ForEach-Object {$_.DestinationPrefix})
+ foreach($prefix in $expected){if($installed -notcontains $prefix){exit 2}}
+ foreach($prefix in $installed){if($expected -notcontains $prefix){exit 2}}
 }";
     string lastDns=null,failedDns=null;
     DateTime retryDns=DateTime.MinValue;
-    void SyncDns(string plan) {
-        if(plan==lastDns || (plan==failedDns && DateTime.UtcNow<retryDns))return;
+    string appliedSession="",appliedRoutes="";
+    internal static bool Ready(string current,string received,bool applied){
+        return current!="" && current==received && applied;
+    }
+    void SyncDns(string plan,string target="",string routes="") {
+        if(plan==lastDns && appliedSession==target && appliedRoutes==routes)return;
+        if(plan==failedDns && DateTime.UtcNow<retryDns)return;
+        bool waitingForRoutes=false;
         try{
             var start=new ProcessStartInfo(Path.Combine(Environment.SystemDirectory,@"WindowsPowerShell\v1.0\powershell.exe"),
                 "-NoProfile -NonInteractive -Command \""+DnsCommand+"\""){
                 WorkingDirectory=bin,UseShellExecute=false,CreateNoWindow=true};
             start.EnvironmentVariables["ZT_DNS_PLAN"]=plan;
+            start.EnvironmentVariables["ZT_CONNECT_ROUTES"]=routes;
             using(var ps=Process.Start(start)){
                 if(!ps.WaitForExit(8000)){ps.Kill();throw new System.TimeoutException();}
+                waitingForRoutes=ps.ExitCode==2;
                 if(ps.ExitCode!=0)throw new InvalidOperationException();
             }
-            lastDns=plan;
+            lastDns=plan;appliedSession=target;appliedRoutes=routes;failedDns=null;
             retryDns=DateTime.MinValue;
             Put("DnsStatus",plan=="{}"?"System DNS":"Split DNS active");
         }catch(Exception){
             lastDns=null;failedDns=plan;
-            retryDns=DateTime.UtcNow.AddMinutes(1);
+            retryDns=DateTime.UtcNow.AddSeconds(waitingForRoutes?1:5);
+            if(waitingForRoutes){Put("DnsStatus","Waiting for Windows routes");return;}
             Put("DnsStatus","Could not apply split DNS. Check Windows DNS policy.");
         }
     }
-    static string Publish(bool running){
-        string plan="{}";
+    static void Publish(bool running,ConnectService service=null){
+        string plan="{}",target="",routes="";
         var path=Profile(active);
         string network=Enrolled(path)?Network(path):"";
         string result=network==""?"Ready to join":"Connecting";
@@ -184,7 +247,8 @@ try {
                 view["device"]=Field(enrol,"device_id");
                 view["host"]=new Uri(Field(link,"url")).Host;
                 view["address"]=Field(enrol,"overlay_ip");
-                var route=File.ReadAllText(Path.Combine(path,"Gateway","connection.txt")).Trim().Split(' ');
+                string routeFile=Path.Combine(path,"Gateway","connection.txt");
+                var route=(File.Exists(routeFile)?File.ReadAllText(routeFile):"").Trim().Split(' ');
                 view["route"]=route[route.Length-1]=="direct"?"Direct TLS":"Encrypted NAT tunnel";
                 view["last"]=route[0];
                 var file=Path.Combine(path,"status.json");
@@ -200,20 +264,41 @@ try {
                 if(peers!=null)view["peers"]=peers.Count.ToString();
                 if(running && File.GetLastWriteTimeUtc(file)>DateTime.UtcNow.AddSeconds(-12)){
                     if(Field(state,"state")=="up" && nets!=null && nets.ContainsKey(network)){
-                        result=Convert.ToInt64(state["map_expires_at"])>DateTimeOffset.UtcNow.ToUnixTimeSeconds()?"Connected":"Reconnecting";
-                        if(result=="Connected" && phase==""){
-                            try {plan=DnsPlan(state,network);}
-                            catch(InvalidDataException){view["notice"]="Invalid DNS policy.";}
+                        bool valid=Convert.ToInt64(state["map_expires_at"])>DateTimeOffset.UtcNow.ToUnixTimeSeconds();
+                        result="Syncing";
+                        if(valid && phase=="" && service!=null){
+                            try {
+                                plan=DnsPlan(state,network);
+                                string received=Field(state,"connect_session");
+                                object desired;
+                                if(service.session!="" && service.session==received &&
+                                    state.TryGetValue("connect_routes",out desired) && desired is System.Collections.IList){
+                                    target=received;
+                                    routes=new JavaScriptSerializer().Serialize(desired);
+                                    if(Ready(service.session,received,service.appliedSession==received &&
+                                        service.appliedRoutes==routes && service.lastDns==plan))result="Connected";
+                                }
+                            }catch(InvalidDataException){view["notice"]="Invalid DNS policy.";}
                         }
-                    } else result="Awaiting approval";
+                    }else if(Field(state,"state")=="pending_approval" || Field(state,"state")=="up"){
+                        result="Awaiting approval";
+                    }else result="Syncing";
                 }
             }catch(Exception){
-                if(running && !File.Exists(Path.Combine(path,"status.json")))result="Awaiting approval";
+                if(running)result="Syncing";
             }
         }
+        if(running && service!=null){
+            if(service.session=="")result="Reconnecting";
+            else if(result=="Connecting")result="Syncing";
+        }
+        if(result=="Syncing")view["notice"]="Checking the latest network settings and applying DNS and routes…";
         view["status"]=phase!=""?phase:result;
         Put("View",new JavaScriptSerializer().Serialize(view));
-        return plan;
+        // Publish Syncing before any blocking Windows operation. The next
+        // pass reads status again in case a newer map arrived during apply.
+        if(service!=null && (target!="" || plan!=service.lastDns))
+            service.SyncDns(plan,target,routes);
     }
     static void Progress(string label,string text){
         phase=label;notice=text;Publish(false);
@@ -406,19 +491,21 @@ try {
                 if(Enrolled(path)){
                     link=Launch("ZenTrust.AgentLink.exe",Arguments(active));
                     if(stop.WaitOne(850)||link.HasExited)continue;
+                    uplink=null;session="";
                     node=Launch("zt-node.exe","--state-dir \""+path+"\" --control-socket \\\\.\\pipe\\zt-connect up --tun-name ztp4 --port 41746 --port-mapping off --no-dns --no-auto-update");
                 }
                 while(!stop.WaitOne(0)){
                     bool running=node!=null&&!node.HasExited&&!link.HasExited;
-                    SyncDns(Publish(running));
+                    if(running)CheckUplink(node);
+                    Publish(running,this);
                     var request=Get("NetworkRequest");
                     if(request!=""&&!updating){
                         Put("NetworkRequest","");
                         if(SelectNetwork(request))break;
-                        Publish(running);
+                        Publish(running,this);
                     }
                     if(node!=null&&!running)break;
-                    if(stop.WaitOne(1100))break;
+                    if(stop.WaitOne(running?350:1100))break;
                 }
             }catch(Exception e){
                 EventLog.WriteEntry("Profile unavailable: "+e.GetType().Name,EventLogEntryType.Warning);
@@ -436,7 +523,7 @@ try {
     protected override void OnShutdown(){OnStop();}
     public static int Main(string[] args) {
         if(args.Length==1&&args[0]=="--install")return ConnectUpdates.Install();
-        ServiceBase.Run(new ConnectService {ServiceName="ZenTrustConnect",CanShutdown=true});
+        ServiceBase.Run(new ConnectService {ServiceName="ZenTrustConnect",CanShutdown=true,CanHandlePowerEvent=true});
         return 0;
     }
 }

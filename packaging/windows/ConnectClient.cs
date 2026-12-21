@@ -29,7 +29,7 @@ sealed class ConnectClient : Form {
     static readonly string[] sources={"auto","controller","internet"};
     bool prompted;
     readonly Button join=new Button(),check=new Button();
-    readonly System.Windows.Forms.Timer timer=new System.Windows.Forms.Timer{Interval=1300};
+    readonly System.Windows.Forms.Timer timer=new System.Windows.Forms.Timer{Interval=500};
     Dictionary<string,string> view=new Dictionary<string,string>();
     string saved="",last="",localNote="";
     DateTime until=DateTime.MinValue;
@@ -218,7 +218,7 @@ sealed class ConnectClient : Form {
             string status=live?Value("status","Connecting"):"Service offline";
             bool connected=status=="Connected",enrolled=Value("network")!="";
             bool busy=status=="Discovering network"||status=="Switching network"||status=="Verifying controller";
-            lamp.ForeColor=connected?green:busy?blue:Color.FromArgb(195,124,15);
+            lamp.ForeColor=connected?green:(busy||status=="Syncing")?blue:Color.FromArgb(195,124,15);
             state.Text=status;
             active.Text=enrolled?Value("name","Network")+"   ·   "+Value("network"):"Connect using the ID from your network administrator.";
             ip.Text=connected?Value("address","—"):"—";path.Text=connected?Value("route","Connecting"):"—";

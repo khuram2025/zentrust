@@ -157,6 +157,13 @@ pub struct Status {
     /// Best responding signed relay, or the first candidate during startup.
     #[serde(default)]
     pub relay_selected: Option<SocketAddr>,
+    /// Windows Connect session for which a live, verified map was received.
+    /// A cached map never acknowledges a network change.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub connect_session: Option<Uuid>,
+    /// Expected gateway routes, after filtering grants and network locks.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub connect_routes: Option<Vec<String>>,
     /// Serial of the map in use.
     pub map_serial: Option<u64>,
     /// When the map in use expires (Unix seconds).
@@ -251,6 +258,10 @@ pub enum StreamEvent {
 pub enum Update {
     /// A verified network map.
     Map(Box<NetworkMap>),
+    /// A freshly verified map from the current Windows Connect session.
+    ConnectMap(Uuid, Box<NetworkMap>),
+    /// The controller channel dropped. Keep valid policy, clear readiness.
+    ConnectLost,
     /// Peer candidate addresses.
     Endpoints(Vec<PeerEndpoints>),
     /// The device awaits approval.
@@ -301,6 +312,7 @@ struct Runtime {
     filter: PacketFilter<Key32>,
     filtered: u64,
     map: Option<NetworkMap>,
+    connect_session: Option<Uuid>,
     state: MeshState,
     to_os: mpsc::Sender<Vec<u8>>,
     reflexive: Option<SocketAddr>,
@@ -405,6 +417,7 @@ pub async fn spawn(cfg: NodeConfig) -> Result<NodeHandle> {
         filter: PacketFilter::new(),
         filtered: 0,
         map: None,
+        connect_session: None,
         state: MeshState::WaitingForMap,
         to_os: to_os_tx,
         reflexive: None,
@@ -1068,6 +1081,7 @@ impl Runtime {
     }
 
     fn clear_peers(&mut self) {
+        self.connect_session = None;
         self.peers.clear();
         self.by_id.clear();
         self.routes.clear();
@@ -1098,7 +1112,19 @@ impl Runtime {
 
     fn on_update(&mut self, u: Update) {
         match u {
-            Update::Map(map) => self.apply_map(*map),
+            Update::Map(map) => {
+                self.connect_session = None;
+                self.apply_map(*map);
+            }
+            Update::ConnectMap(id, map) => {
+                self.apply_map(*map);
+                self.connect_session = Some(id);
+                self.publish_status(Instant::now());
+            }
+            Update::ConnectLost => {
+                self.connect_session = None;
+                self.publish_status(Instant::now());
+            }
             Update::Endpoints(eps) => {
                 if self.cfg.relay_only {
                     return;
@@ -1114,6 +1140,7 @@ impl Runtime {
                 }
             }
             Update::Pending => {
+                self.connect_session = None;
                 info!("waiting for an administrator to approve this device");
                 self.state = MeshState::PendingApproval;
             }
@@ -1422,6 +1449,14 @@ impl Runtime {
                 .as_ref()
                 .map(|m| m.split_dns.clone())
                 .unwrap_or_default(),
+            connect_session: self.connect_session,
+            connect_routes: self.connect_session.map(|_| {
+                self.routes_tx
+                    .borrow()
+                    .iter()
+                    .map(ToString::to_string)
+                    .collect()
+            }),
             map_serial: self.map.as_ref().map(|m| m.serial),
             map_expires_at: self.map.as_ref().map(|m| m.expires_at),
             filtered_packets: self.filtered,

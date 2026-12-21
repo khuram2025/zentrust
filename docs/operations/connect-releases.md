@@ -1,6 +1,6 @@
 # ZenTrust Connect Windows releases
 
-Connect 0.0.47 supports the cloud directory and earlier HA station gateway. The Windows x64 Connect MSI has its own product identity and service. Keep the independent ZenTrust node installer and its update channel separate.
+Connect 0.0.48 supports the cloud directory and earlier HA station gateway. The Windows x64 Connect MSI has its own product identity and service. Keep the independent ZenTrust node installer and its update channel separate.
 
 ## Ask a device to check Zentryc
 
@@ -9,6 +9,16 @@ On controller 0.0.46-1 or later, open **Client updates** as an administrator. Ch
 The authenticated connection carries a request ID. The Windows service contacts its fixed Zentryc endpoint using the active profile. It checks the signed stable offer, version, package hash and publisher. The device must be eligible for the rollout. Controller-only policy blocks internet checks. If automatic updates are off, approve the installation locally. A pending restart needs a local decision. Allow a minute before requesting another check.
 
 The device may disconnect during installation. Verify the version and connection after it returns. The trigger expires and is never queued for offline devices. The separate upload feature uses the controller's local release keys. A controller without those keys can still request a portal check.
+
+## Reconnecting on Windows in 0.0.48
+
+When a Windows uplink returns or changes, Connect requests a new controller session immediately. A change interrupts an in-progress control connection or retry delay. The tunnel process stays running. The timing still depends on address assignment, controller reachability and Windows applying the settings.
+
+* **Reconnecting** means the service cannot see an active uplink.
+* **Syncing** means the service is waiting for the controller's signed configuration or for Windows to apply it. A valid cached map alone cannot complete a new session.
+* **Connected** means Connect has accepted a fresh map for this connection and checked its managed DNS rules and gateway routes in Windows. Applications may still cache previous DNS answers.
+
+For a reconnect test, disconnect the physical or virtual uplink, publish a scoped route, DNS access and split DNS rule on the controller, then reconnect. Check the tray, the route on the Connect adapter, the Windows DNS policy and a normal lookup. Repeat with all three settings removed while offline. Confirm that unrelated names and routes are unchanged. A controller Online indicator only establishes that a control session exists.
 
 ## Devices and restart controls in 0.0.47
 

@@ -64,12 +64,15 @@ fn run_with_input(program: &str, args: &[&str], input: &str) -> bool {
 
 /// Points routes for networks behind gateways at the tunnel: adds the new
 /// ones and removes the ones that went away.
-pub fn sync_routes(tun: &str, old: &[Ipv4Net], new: &[Ipv4Net]) {
+pub fn sync_routes(tun: &str, old: &[Ipv4Net], new: &[Ipv4Net]) -> Vec<Ipv4Net> {
+    // Keep failed Windows changes pending so a transient adapter error
+    // cannot permanently hide a missing route from the next reconciliation.
+    let mut applied = new.to_vec();
     for n in old.iter().filter(|n| !new.contains(n)) {
         info!(net = %n, "removing route through the mesh");
         let net = n.to_string();
         if cfg!(windows) {
-            run(
+            if !run(
                 "netsh",
                 &[
                     "interface",
@@ -79,7 +82,9 @@ pub fn sync_routes(tun: &str, old: &[Ipv4Net], new: &[Ipv4Net]) {
                     &format!("prefix={net}"),
                     &format!("interface={tun}"),
                 ],
-            );
+            ) {
+                applied.push(*n);
+            }
         } else if cfg!(target_os = "macos") {
             run("route", &["-n", "delete", "-net", &net, "-interface", tun]);
         } else {
@@ -90,7 +95,7 @@ pub fn sync_routes(tun: &str, old: &[Ipv4Net], new: &[Ipv4Net]) {
         info!(net = %n, "adding route through the mesh");
         let net = n.to_string();
         if cfg!(windows) {
-            run(
+            if !run(
                 "netsh",
                 &[
                     "interface",
@@ -101,13 +106,16 @@ pub fn sync_routes(tun: &str, old: &[Ipv4Net], new: &[Ipv4Net]) {
                     &format!("interface={tun}"),
                     "store=active",
                 ],
-            );
+            ) {
+                applied.retain(|r| r != n);
+            }
         } else if cfg!(target_os = "macos") {
             run("route", &["-n", "add", "-net", &net, "-interface", tun]);
         } else {
             run("ip", &["route", "replace", &net, "dev", tun]);
         }
     }
+    applied
 }
 
 const NRPT_COMMENT: &str = "ZenTrust";

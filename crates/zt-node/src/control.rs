@@ -371,6 +371,32 @@ pub enum Stopped {
     RuntimeGone,
 }
 
+// Only Connect supplies this private, inherited pipe. No local TCP listener
+// or writable command file. A path change cancels even a blocked handshake
+// or a long retry sleep, without restarting the packet engine.
+fn connect_input() -> Option<watch::Receiver<Option<Uuid>>> {
+    if !cfg!(windows) || std::env::var("ZT_CONNECT_SYNC").as_deref() != Ok("1") {
+        return None;
+    }
+    let (tx, rx) = watch::channel(None);
+    std::thread::spawn(move || {
+        for line in std::io::stdin().lines().map_while(Result::ok) {
+            let path = Uuid::parse_str(line.trim()).ok();
+            if tx.send(path).is_err() {
+                break;
+            }
+        }
+    });
+    Some(rx)
+}
+
+async fn path_changed(input: &mut Option<watch::Receiver<Option<Uuid>>>) -> bool {
+    match input {
+        Some(rx) => rx.changed().await.is_ok(),
+        None => std::future::pending().await,
+    }
+}
+
 /// Keeps the control channel up, forwarding verified updates to the
 /// runtime, until the device is revoked or the runtime stops. A cached map in
 /// `cache` is applied first if it is still valid.
@@ -407,33 +433,52 @@ pub async fn run(
             Err(e) => debug!(error = %e, "cached map not usable"),
         }
     }
+    let mut input = connect_input();
     let mut backoff = Duration::from_secs(1);
     loop {
-        // report posture soon after every reconnect
-        posture.due = tokio::time::Instant::now() + Duration::from_secs(1);
-        match session(
-            &enr,
-            &identity,
-            &mut candidates,
-            &links,
-            &out,
-            &cache,
-            &mut last_serial,
-            &routes,
-            &mut posture,
-            &updater,
-        )
-        .await
-        {
-            Ok(stop) => return stop,
-            Err(e) => warn!(error = %e, "control channel down; retrying in {}s", backoff.as_secs()),
+        let path = input.as_mut().and_then(|rx| *rx.borrow_and_update());
+        if input.is_some() && path.is_none() {
+            if !path_changed(&mut input).await {
+                return Stopped::RuntimeGone;
+            }
+            continue;
         }
-        if out.is_closed() {
+        posture.due = tokio::time::Instant::now() + Duration::from_secs(1);
+        let before = last_serial;
+        let result = tokio::select! {
+            biased;
+            result = session(
+                &enr, &identity, &mut candidates, &links, &out, &cache,
+                &mut last_serial, &routes, &mut posture, &updater, path,
+            ) => Some(result),
+            _ = path_changed(&mut input) => None,
+        };
+        if let Some(Ok(stop)) = result {
+            return stop;
+        }
+        if out.is_closed() || (input.is_some() && out.send(Update::ConnectLost).await.is_err()) {
             return Stopped::RuntimeGone;
         }
+        if last_serial != before || result.is_none() {
+            backoff = Duration::from_secs(1);
+        }
+        let Some(Err(e)) = result else {
+            if input.as_ref().is_some_and(|rx| rx.has_changed().is_err()) {
+                return Stopped::RuntimeGone;
+            }
+            continue;
+        };
+        warn!(error = %e, "control channel down; retrying in {}s", backoff.as_secs());
         let jitter = Duration::from_millis(u64::from(rand::random::<u16>()) % 500);
-        tokio::time::sleep(backoff + jitter).await;
-        backoff = (backoff * 2).min(Duration::from_secs(30));
+        tokio::select! {
+            _ = tokio::time::sleep(backoff + jitter) => {
+                backoff = (backoff * 2).min(Duration::from_secs(30));
+            }
+            open = path_changed(&mut input) => {
+                if !open {return Stopped::RuntimeGone;}
+                backoff = Duration::from_secs(1);
+            }
+        }
     }
 }
 
@@ -509,6 +554,7 @@ async fn session(
         Arc<crate::updater::UpdaterConfig>,
         Arc<tokio::sync::Mutex<()>>,
     )>,
+    path: Option<Uuid>,
 ) -> Result<Stopped> {
     let (host, port) = parse_url(&enr.controller)?;
     let tls = tls_connect(&enr.controller, &enr.pin, identity).await?;
@@ -588,7 +634,10 @@ async fn session(
                                 {
                                     warn!(error = %e, "could not cache the network map");
                                 }
-                                Update::Map(Box::new(m))
+                                match path {
+                                    Some(id) => Update::ConnectMap(id, Box::new(m)),
+                                    None => Update::Map(Box::new(m)),
+                                }
                             }
                             Err(e) => {
                                 warn!(error = %e, "network map rejected");
@@ -766,6 +815,23 @@ pub async fn relay_stream(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn path_changes_wake_retries_even_when_offline_events_coalesce() {
+        let (tx, rx) = watch::channel(Some(Uuid::from_u128(1)));
+        let mut input = Some(rx);
+        let next = Uuid::from_u128(2);
+        tx.send(None).unwrap();
+        tx.send(Some(next)).unwrap();
+        assert!(
+            tokio::time::timeout(Duration::from_secs(1), path_changed(&mut input))
+                .await
+                .unwrap()
+        );
+        assert_eq!(*input.as_mut().unwrap().borrow_and_update(), Some(next));
+        drop(tx);
+        assert!(!path_changed(&mut input).await);
+    }
 
     #[test]
     fn urls() {

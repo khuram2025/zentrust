@@ -595,10 +595,14 @@ async fn required_lockdown_is_reported_only_once_in_force() {
         lock: vec![],
         lockdown: Some(required.clone()),
     };
-    h.control.send(Update::Map(Box::new(map))).await.unwrap();
+    h.control
+        .send(Update::Map(Box::new(map.clone())))
+        .await
+        .unwrap();
     wait_status(&h, "map applied", |s| s.state == MeshState::Up).await;
     // the requirement reaches the binary at once...
     assert_eq!(*h.map_lockdown.borrow(), Some(required));
+    assert!(h.status.borrow().connect_session.is_none());
     // ...but the status claims nothing until the binary has it in place
     // (the status is published every second)
     sleep(Duration::from_millis(2500)).await;
@@ -615,6 +619,17 @@ async fn required_lockdown_is_reported_only_once_in_force() {
         s.lockdown == ["lan", "kill-switch"]
     })
     .await;
+    let id = uuid::Uuid::from_u128(42);
+    h.control
+        .send(Update::ConnectMap(id, Box::new(map)))
+        .await
+        .unwrap();
+    wait_status(&h, "live map", |s| s.connect_session == Some(id)).await;
+    assert_eq!(h.status.borrow().connect_routes, Some(vec![]));
+    h.control.send(Update::ConnectLost).await.unwrap();
+    wait_status(&h, "cached only", |s| s.connect_session.is_none()).await;
+    assert!(h.status.borrow().connect_routes.is_none());
+    assert_eq!(h.status.borrow().map_serial, Some(1));
 }
 
 // ---- zero trust controls ----------------------------------------------------

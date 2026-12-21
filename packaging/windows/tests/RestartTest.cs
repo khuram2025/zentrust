@@ -16,6 +16,16 @@ sealed partial class ConnectClient {
                 using(var click=new Timer{Interval=150}){
                     ui.prompted=true;
                     if(ui.check.Text!="Plan restart")return 3;
+                    foreach(string status in new[]{"Reconnecting","Syncing","Connected"}){
+                        parent.SetValue("View",new System.Web.Script.Serialization.JavaScriptSerializer().Serialize(
+                            new {status=status,network="0123456789abcdef",address="192.0.2.1",
+                                time=DateTimeOffset.UtcNow.ToUnixTimeSeconds().ToString()}));
+                        ui.RefreshState();
+                        if(ui.state.Text!=status || !ui.tray.Text.EndsWith(status))return 40;
+                        if((ui.ip.Text=="192.0.2.1")!=(status=="Connected"))return 41;
+                        if(status=="Syncing" && ui.lamp.ForeColor!=blue)return 42;
+                    }
+                    Console.WriteLine("Passed reconnect, syncing and connected labels, tray and address visibility");
                     string action="Later";
                     int tries=0;
                     click.Tick+=delegate{

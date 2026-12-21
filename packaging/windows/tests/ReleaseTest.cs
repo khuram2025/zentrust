@@ -31,6 +31,13 @@ class ReleaseTest {
         Reject(()=>Call("Publisher",Path.Combine(dir,"bin","wintun.dll")));
         foreach(int code in new[]{0,1603,1618,1641,3010})
             if((bool)Call("NeedsRestart",code)!=(code==1641||code==3010))throw new Exception("Restart policy failed");
+        var ready=type.Assembly.GetType("ConnectService").GetMethod("Ready",BindingFlags.NonPublic|BindingFlags.Static);
+        Func<string,string,bool,bool> connected=(current,received,applied)=>
+            (bool)ready.Invoke(null,new object[]{current,received,applied});
+        if(connected("","",true)||connected("next","old",true)||connected("next","",true)||
+            connected("next","next",false)||!connected("next","next",true))
+            throw new Exception("Stale or unapplied settings must never report Connected");
+        Console.WriteLine("Verified offline, cached, stale, applying and live session readiness");
         var dns=type.Assembly.GetType("ConnectService").GetMethod("DnsPlan",BindingFlags.NonPublic|BindingFlags.Static);
         const string network="0123456789abcdef";
         var rows=new Dictionary<string,object>{{"corp.example","10.0.0.53"}};
