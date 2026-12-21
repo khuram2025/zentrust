@@ -46,7 +46,7 @@ export default function Topology(){
       </div>)}
       {!targets.length&&<p className="empty">{source.quarantine||"No peers permitted by current policy."}</p>}</div>
     </div>
-    <div className="sec-line small muted"><span>Direct latency uses authenticated discovery probes. A relay selection alone does not confirm delivery.</span><a href={"/security-assistant?device="+source.id+"&peer="+(selected?.id||"")}>Explain connection</a></div>
+    <div className="sec-line small muted"><span>Direct latency uses authenticated discovery probes. A relay selection alone does not confirm delivery.</span></div>
    </section>
    {selected&&<section className="sec-box">
     <div className="sec-line"><h2>{source.name} ↔ {selected.name}</h2><a href={"/firewall?mode=devices&src=device:"+source.id+"&dst=device:"+selected.id}>Inspect permissions</a></div>
