@@ -371,6 +371,47 @@ pub struct NetworkMap {
     /// nothing is required, so maps of other devices do not change.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub lockdown: Option<Lockdown>,
+    /// The device's health in each of its networks that requires a health
+    /// profile. Absent when none does. Informational: what the device may
+    /// reach is already in `peers`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub health: Vec<NetworkHealth>,
+}
+
+/// The device's health in one network, as the controller judges it.
+/// Values are strings so that older clients can show values they do not
+/// know yet.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NetworkHealth {
+    /// Network ID.
+    pub network_id: String,
+    /// `healthy`, `at_risk`, `unknown` or `unhealthy`.
+    pub status: String,
+    /// What applies now: `warn`, `remediation`, `block_network` or
+    /// `quarantine`.
+    pub consequence: String,
+    /// Checks that fail or have no fresh result, including failures still
+    /// within their grace period.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub checks: Vec<HealthCheck>,
+}
+
+/// A check behind a network health status.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HealthCheck {
+    /// Check name.
+    pub name: String,
+    /// `critical` or `warning`.
+    pub severity: String,
+    /// `fail` or `unknown`.
+    pub outcome: String,
+    /// When the controller first saw the check fail (Unix seconds).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub failing_since: Option<u64>,
+    /// Set while the failure is within its grace period: when it starts to
+    /// count against the device (Unix seconds). Warn the user before then.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub grace_until: Option<u64>,
 }
 
 /// Lockdown the appliance requires of a device. The client applies the
@@ -812,7 +853,46 @@ mod tests {
             update: None,
             lock: vec![],
             lockdown: None,
+            health: vec![],
         }
+    }
+
+    #[test]
+    fn health_is_additive_in_maps() {
+        let k = key(1);
+        let mut m = map(1, 1000, Uuid::from_u128(1), &k);
+        let json = serde_json::to_value(&m).unwrap();
+        assert!(
+            json.get("health").is_none(),
+            "maps without health keep their old shape"
+        );
+        m.health = vec![NetworkHealth {
+            network_id: "0123456789abcdef".into(),
+            status: "at_risk".into(),
+            consequence: "warn".into(),
+            checks: vec![HealthCheck {
+                name: "patch".into(),
+                severity: "warning".into(),
+                outcome: "fail".into(),
+                failing_since: Some(100),
+                grace_until: Some(700),
+            }],
+        }];
+        let json = serde_json::to_value(&m).unwrap();
+        assert_eq!(json["health"][0]["checks"][0]["grace_until"], 700);
+        let back: NetworkMap = serde_json::from_value(json.clone()).unwrap();
+        assert_eq!(back.health, m.health);
+        // a map from an older controller has no health
+        let mut old = json;
+        old.as_object_mut().unwrap().remove("health");
+        let back: NetworkMap = serde_json::from_value(old).unwrap();
+        assert!(back.health.is_empty());
+        // a signed map with health verifies
+        let signed = SignedMap::sign(&m, &k);
+        assert_eq!(
+            signed.verify(&public_key(&k), m.device_id, None, 500),
+            Ok(m)
+        );
     }
 
     #[test]

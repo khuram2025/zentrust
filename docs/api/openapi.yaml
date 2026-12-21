@@ -67,6 +67,7 @@ tags:
   - name: Users and groups
   - name: Access rules
   - name: Posture
+  - name: Health
   - name: Access requests
   - name: Setup keys
   - name: Updates
@@ -1128,11 +1129,117 @@ paths:
     delete:
       tags: [Posture]
       summary: Delete a device health check
+      description: Refused while rules or health profiles use the check.
       x-zentrust-permission: rules
       parameters: [{ $ref: "#/components/parameters/Name" }]
       responses:
         "204": { description: Deleted }
         "202": { $ref: "#/components/responses/Pending" }
+  /api/health-profiles:
+    get:
+      tags: [Health]
+      summary: All health profiles, with their checks and the networks that require them
+      x-zentrust-permission: view
+      responses:
+        "200": { description: Profiles, content: { application/json: { schema: { type: array, items: { $ref: "#/components/schemas/HealthProfileView" } } } } }
+    post:
+      tags: [Health]
+      summary: Create a health profile, a named set of checks each critical or warning
+      description: >-
+        Profiles use checks that apply to all devices (no device or network
+        scope); the network that requires a profile decides where it applies.
+      x-zentrust-permission: rules
+      requestBody:
+        required: true
+        content: { application/json: { schema: { $ref: "#/components/schemas/HealthProfile" } } }
+      responses:
+        "201": { description: Created, content: { application/json: { schema: { type: object, properties: { id: { type: string, format: uuid } } } } } }
+        "202": { $ref: "#/components/responses/Pending" }
+  /api/health-profiles/{id}:
+    get:
+      tags: [Health]
+      summary: One health profile
+      x-zentrust-permission: view
+      parameters: [{ $ref: "#/components/parameters/Id" }]
+      responses:
+        "200": { description: Profile, content: { application/json: { schema: { $ref: "#/components/schemas/HealthProfileView" } } } }
+    put:
+      tags: [Health]
+      summary: Replace a health profile
+      x-zentrust-permission: rules
+      parameters: [{ $ref: "#/components/parameters/Id" }]
+      requestBody:
+        required: true
+        content: { application/json: { schema: { $ref: "#/components/schemas/HealthProfile" } } }
+      responses:
+        "204": { description: Replaced }
+        "202": { $ref: "#/components/responses/Pending" }
+    delete:
+      tags: [Health]
+      summary: Delete a health profile no network requires
+      x-zentrust-permission: rules
+      parameters: [{ $ref: "#/components/parameters/Id" }]
+      responses:
+        "204": { description: Deleted }
+        "202": { $ref: "#/components/responses/Pending" }
+  /api/networks/{id}/health:
+    parameters:
+      - { in: path, name: id, required: true, schema: { type: string } }
+    get:
+      tags: [Health]
+      summary: The network's health requirement, or null
+      x-zentrust-permission: view
+      responses:
+        "200": { description: Requirement, content: { application/json: { schema: { $ref: "#/components/schemas/NetworkHealth" } } } }
+    put:
+      tags: [Health]
+      summary: Require a health profile of the network's members
+      description: >-
+        on_unhealthy (default block_network) applies to unhealthy members and
+        to members with no fresh result for a critical check; on_at_risk
+        (default warn) to at-risk members and to members with no fresh result
+        for a warning check. The strictest that applies wins. on_unhealthy
+        must be at least as strict as on_at_risk. Posture checks marked
+        required keep quarantining failing devices everywhere regardless.
+      x-zentrust-permission: rules
+      requestBody:
+        required: true
+        content: { application/json: { schema: { $ref: "#/components/schemas/NetworkHealth" } } }
+      responses:
+        "204": { description: Set }
+        "202": { $ref: "#/components/responses/Pending" }
+    delete:
+      tags: [Health]
+      summary: Remove the network's health requirement
+      x-zentrust-permission: rules
+      responses:
+        "204": { description: Removed }
+        "202": { $ref: "#/components/responses/Pending" }
+  /api/devices/{id}/health:
+    get:
+      tags: [Health]
+      summary: The device's health in each of its networks that has a profile, with the reason
+      description: >-
+        For every network: status (healthy, at_risk, unknown, unhealthy), the
+        consequence that applies now, and every check of the profile with its
+        severity, outcome, when it started failing, its grace period end and
+        whether it counts yet.
+      x-zentrust-permission: view
+      parameters: [{ $ref: "#/components/parameters/Id" }]
+      responses:
+        "200": { description: Health, content: { application/json: { schema: { type: object } } } }
+  /api/devices/{id}/health/timeline:
+    get:
+      tags: [Health]
+      summary: The device's health status transitions, newest first
+      description: Kept for 90 days and at most 500 entries per device.
+      x-zentrust-permission: view
+      parameters:
+        - { $ref: "#/components/parameters/Id" }
+        - { name: network, in: query, schema: { type: string } }
+        - { name: limit, in: query, schema: { type: integer, minimum: 1, maximum: 500 } }
+      responses:
+        "200": { description: Transitions, content: { application/json: { schema: { type: array, items: { type: object } } } } }
   /api/requests:
     get:
       tags: [Access requests]
@@ -1636,6 +1743,42 @@ components:
           properties:
             id: { type: string, format: uuid }
             status: { type: string, enum: [active, off_schedule, not_started, ended, disabled, requestable] }
+    HealthProfile:
+      type: object
+      required: [name, checks]
+      additionalProperties: false
+      properties:
+        name: { type: string, description: 1 to 64 characters, unique }
+        description: { type: string, maxLength: 200 }
+        checks:
+          type: array
+          minItems: 1
+          maxItems: 64
+          items:
+            type: object
+            required: [check, severity]
+            additionalProperties: false
+            properties:
+              check: { type: string, description: Name of a posture check without device or network scope }
+              severity: { type: string, enum: [critical, warning], description: "critical: failing makes the device unhealthy; warning: at risk" }
+              grace_minutes: { type: integer, minimum: 0, maximum: 43200, description: How long the check may fail before it counts. Default 0 }
+    HealthProfileView:
+      allOf:
+        - { $ref: "#/components/schemas/HealthProfile" }
+        - type: object
+          properties:
+            id: { type: string, format: uuid }
+            networks: { type: array, items: { type: string }, description: IDs of networks that require the profile }
+            created_at: { type: integer }
+            updated_at: { type: integer }
+    NetworkHealth:
+      type: object
+      required: [profile_id]
+      properties:
+        profile_id: { type: string, format: uuid }
+        profile: { type: string, readOnly: true, description: The profile's name }
+        on_unhealthy: { type: string, enum: [warn, remediation, block_network, quarantine], default: block_network }
+        on_at_risk: { type: string, enum: [warn, remediation, block_network, quarantine], default: warn }
     PostureCheck:
       type: object
       required: [name, spec]

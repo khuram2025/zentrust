@@ -573,6 +573,9 @@ pub(crate) async fn recheck(app: &App, c: &mut Change) -> ApiResult<()> {
             validate_posture(&app.db, check).await
         }
         Change::CheckDelete { name } => check_unused(app, name).await,
+        Change::HealthProfilePut { .. }
+        | Change::HealthProfileDelete { .. }
+        | Change::NetworkHealthPut { .. } => crate::health_api::recheck(&app.db, c).await,
         Change::RuleDelete { .. } | Change::ApprovalOff => Ok(()),
     }
 }
@@ -674,6 +677,9 @@ pub(crate) async fn persist_policy(db: &sqlx::PgPool, actor: &Actor, c: &Change)
             }
             audit::record(db, actor, "posture.delete", name, json!({})).await?;
         }
+        Change::HealthProfilePut { .. }
+        | Change::HealthProfileDelete { .. }
+        | Change::NetworkHealthPut { .. } => crate::health_api::persist(db, actor, c).await?,
         Change::ApprovalOff => return Err(ApiError::bad("not a policy change")),
     }
 
@@ -1104,6 +1110,19 @@ async fn check_unused(app: &App, name: &str) -> ApiResult<()> {
         return Err(ApiError::conflict(format!(
             "rules still need this check: {}",
             used.join(", ")
+        )));
+    }
+    let profiles: Vec<String> = sqlx::query_scalar(
+        "SELECT p.name FROM health_profile_checks c JOIN health_profiles p ON p.id = c.profile_id
+         WHERE c.check_name = $1 ORDER BY p.name",
+    )
+    .bind(name)
+    .fetch_all(&app.db)
+    .await?;
+    if !profiles.is_empty() {
+        return Err(ApiError::conflict(format!(
+            "health profiles still use this check: {}",
+            profiles.join(", ")
         )));
     }
     Ok(())
