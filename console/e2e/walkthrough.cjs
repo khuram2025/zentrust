@@ -41,7 +41,7 @@ let failing; // the page to capture when a step fails
   const secret = (await p.textContent('code.copy')).trim();
   await p.fill('input[autocomplete=one-time-code]', totp(secret));
   await p.click('button:has-text("Confirm")');
-  await p.waitForSelector('a.nav:has-text("Health policies")');
+  await p.waitForSelector('a.nav:has-text("Health checks")');
 
   // Check the URL, selection and history against the controller's SPA fallback.
   const expectRoute = async path => {
@@ -49,6 +49,64 @@ let failing; // the page to capture when a step fails
     await p.waitForSelector(`a.nav[aria-current="page"][href="${path}"]`);
   };
   await expectRoute('/overview');
+
+  // retired pages are gone from the rail; pending changes waits until two-person approval or a change needs it
+  // the pending changes check is loaded after sign-in; the item stays until it says nothing waits
+  await p.waitForFunction(() => ![...document.querySelectorAll('a.nav')].some((a) => a.textContent.trim() === 'Pending changes'), null, { timeout: 10000 })
+    .catch(() => { throw new Error('rail still shows Pending changes'); });
+  const labels = await p.$$eval('a.nav', (as) => as.map((a) => a.textContent.trim()));
+  for (const gone of ['Security assistant', 'Firewall matrix', 'Policy simulator', 'Remediation', 'Client updates', 'Access rules', 'Health policies', 'Activity logs', 'Pending changes'])
+    if (labels.includes(gone)) throw new Error('rail still shows ' + gone);
+  for (const kept of ['Firewall rules', 'Health checks', 'Activity', 'Devices', 'Settings', 'Appliance'])
+    if (!labels.includes(kept)) throw new Error('rail lacks ' + kept);
+
+  // every old address lands on its new home with its query string, also on a full page load
+  const moved = async (from, to, check) => {
+    await p.goto(new URL(from, CONSOLE).href);
+    await p.waitForURL((url) => url.pathname + url.search === to, { timeout: 10000 })
+      .catch(() => { throw new Error(from + ' went to ' + new URL(p.url()).pathname + new URL(p.url()).search + ', not ' + to); });
+    if (check) await p.waitForSelector(check);
+  };
+  await moved('/access-rules?network=0123456789abcdef&keep=1', '/firewall-rules?network=0123456789abcdef&keep=1');
+  await moved('/device-health?network=0123456789abcdef', '/health-checks?network=0123456789abcdef');
+  await moved('/audit-trail?q=lab-laptop', '/activity?q=lab-laptop', 'input[aria-label="Search activity"]');
+  if (await p.inputValue('input[aria-label="Search activity"]') !== 'lab-laptop') throw new Error('activity search lost its query');
+  await moved('/firewall?mode=devices&src=device:a&dst=device:b', '/firewall-rules?tab=reach&mode=devices&src=device%3Aa&dst=device%3Ab',
+    'nav[aria-label="Rule views"] button[aria-current="page"]:text-is("Reach")');
+  await p.waitForSelector('.sec-segment button[aria-pressed="true"]:text-is("Devices")');
+  await moved('/simulator?device=x', '/firewall-rules?device=x', 'nav[aria-label="Rule views"] button[aria-current="page"]:text-is("Rules")');
+  await moved('/security-assistant?device=x', '/overview?device=x');
+  await moved('/recovery', '/devices?attention=1', 'label.check:has-text("Needs attention") input:checked');
+  await moved('/client-updates?keep=1', '/devices?keep=1', 'h2:text-is("Client updates")');
+  await p.goto(CONSOLE);
+  await expectRoute('/overview');
+  console.log('old addresses redirect ok');
+
+  // in-page tab bars hold only tabs: no links that leave the page
+  await nav('Firewall rules');
+  const ruleTabs = await p.$$eval('nav[aria-label="Rule views"] > *', (xs) => xs.map((x) => x.tagName + ':' + x.textContent.trim()));
+  if (ruleTabs.join() !== 'BUTTON:Rules,BUTTON:Reach') throw new Error('rule tab bar: ' + ruleTabs.join());
+  await p.click('nav[aria-label="Rule views"] button:text-is("Reach")');
+  await p.waitForURL((url) => url.searchParams.get('tab') === 'reach');
+  await p.waitForSelector('table.zone-grid');
+  await p.click('.sec-segment button:text-is("Devices")');
+  await p.waitForURL((url) => url.searchParams.get('mode') === 'devices');
+  await p.click('nav[aria-label="Rule views"] button:text-is("Rules")');
+  await p.waitForURL((url) => !url.searchParams.has('tab') && !url.searchParams.has('mode'));
+  const net = await p.evaluate(async () => {
+    const r = await fetch('/api/networks', { method: 'POST', headers: { 'content-type': 'application/json', 'x-zentrust': '1' }, body: JSON.stringify({ name: 'Lab', description: '' }) });
+    return { status: r.status, body: await r.json().catch(() => ({})) };
+  });
+  if (net.status !== 200) throw new Error('create network: ' + JSON.stringify(net));
+  await nav('Networks');
+  await p.click('main a:text-is("Lab")');
+  await p.waitForSelector('nav[aria-label="Network sections"]');
+  const netTabs = await p.$$eval('nav[aria-label="Network sections"] > *', (xs) => xs.map((x) => x.tagName));
+  if (netTabs.some((t) => t !== 'BUTTON')) throw new Error('network tab bar has links: ' + netTabs.join());
+  await p.waitForSelector(`a[href="/health-checks?network=${net.body.id}"]:text-is("Health checks")`);
+  await p.waitForSelector(`a[href="/activity?q=${net.body.id}"]:text-is("Activity")`);
+  console.log('tab bars ok');
+
   await nav('Devices');
   await expectRoute('/devices');
   await nav('Users and groups');
@@ -90,7 +148,7 @@ let failing; // the page to capture when a step fails
   console.log('in-place navigation ok:', rail.length, 'rail pages,', followed, 'page links');
 
   // health checks
-  await nav('Health policies');
+  await nav('Health checks');
   await p.click('button:has-text("New check")');
   await p.fill('input[placeholder="edr-running"]','firewall-on');
   await p.fill('label:has-text("Description") input','Host firewall must be on');
@@ -154,23 +212,25 @@ let failing; // the page to capture when a step fails
     await p.press('input[aria-label="Port or range"]', 'Enter');
   };
   const newPolicy = async (name, src, dst, port) => {
-    await p.click('button:has-text("+ Create policy")');
+    await p.click('button:has-text("+ Create rule")');
     await p.fill('#pf-name', name);
     await pick('source', src);
     await pick('destination', dst);
     if (port) await service(port);
   };
   const savePolicy = async (name) => {
-    await p.click('form.pf-form button:has-text("Create policy")');
+    await p.click('form.pf-form button:has-text("Create rule")');
     await p.waitForSelector(`td strong:text-is("${name}")`);
   };
-  await nav('Access rules');
+  await nav('Firewall rules');
   await newPolicy('Office-hours SSH', '*', 'tag:servers', 'tcp:22');
   await p.click('summary:has-text("Schedule")');
   await p.check('label:has-text("Only during set hours") input');
   await p.fill('label:has-text("Time zone") input','Asia/Riyadh');
   await p.click('summary:has-text("Security conditions")');
   await p.check('label.check:has-text("firewall-on") input');
+  await p.click('button:has-text("Preview impact")');
+  await p.waitForSelector('.ops-impact');
   await p.screenshot({path:S('03-rule-editor'), fullPage: true});
   await savePolicy('Office-hours SSH');
   await newPolicy('Database on request', '*', 'tag:db', 'tcp:5432');
@@ -185,7 +245,7 @@ let failing; // the page to capture when a step fails
   await savePolicy('Admin consoles with recent MFA');
   await p.waitForSelector('td:has-text("MFA within 2 h")');
   await newPolicy('Keep guests apart', 'tag:guest', 'tag:guest');
-  await p.click('[aria-label="Policy action"] button:has-text("Isolate")');
+  await p.click('[aria-label="Rule action"] button:has-text("Isolate")');
   await savePolicy('Keep guests apart');
   // no "Order N" label on the list any more (display order is not evaluated)
   if (await p.locator('.pf-policies small', { hasText: /Order \d/ }).count()) throw new Error('rule list still shows display order');
@@ -193,7 +253,7 @@ let failing; // the page to capture when a step fails
 
   // the shared confirmation: it opens on a delete with focus on Cancel, Escape cancels, nothing is deleted
   await p.click('tr:has(td strong:text-is("Keep guests apart")) button:has-text("Delete")');
-  await p.waitForSelector('dialog.confirm[open] >> text=Delete policy');
+  await p.waitForSelector('dialog.confirm[open] >> text=Delete rule');
   if ((await p.evaluate(() => document.activeElement?.textContent)) !== 'Cancel') throw new Error('confirmation does not start on Cancel');
   await p.keyboard.press('Escape');
   await p.waitForSelector('dialog.confirm', { state: 'detached' });
@@ -246,15 +306,15 @@ let failing; // the page to capture when a step fails
 
   // settings
   await nav('Settings');
+  await p.waitForSelector('legend:text-is("Single sign-on (OpenID Connect)")');
+  if (await p.locator('legend:has-text("SAML")').count() || await p.locator('legend:has-text("LDAP")').count())
+    throw new Error('SAML or LDAP shown on a controller without them');
   await p.check('label:has-text("through your identity provider") input');
   await p.fill('label:has-text("Issuer URL") input','https://login.example.com/realms/corp');
   await p.fill('label:has-text("Client ID") input','zentrust-console');
   await p.fill('label:has-text("Client secret") input','s3cret-value');
-  await p.check('label:has-text("through a SAML identity provider") input');
-  await p.fill('label:has-text("Provider entity ID") input','https://sts.example.com/adfs/services/trust');
-  await p.fill('label:has-text("Provider single sign-on URL") input','https://sts.example.com/adfs/ls/');
-  await p.fill('label:has-text("Provider signing certificate") textarea', require('fs').readFileSync(require('path').join(__dirname, '../../crates/zt-controller/src/testdata/saml/idp-rsa.crt'), 'utf8'));
-  await p.check('label:has-text("Send the audit trail") input');
+
+  await p.check('label:has-text("Send the activity log") input');
   await p.fill('label:has-text("Collector host") input','127.0.0.1');
   await p.uncheck('label:has-text("Use TLS") input');
   await p.fill('label:has-text("Port") input','601');
@@ -262,6 +322,20 @@ let failing; // the page to capture when a step fails
   await p.waitForSelector('.ok, .error');
   await p.screenshot({path:S('07-settings'), fullPage: true});
   console.log('settings result:', await p.textContent('.ok, .error'));
+  // a SAML set-up made elsewhere is never hidden: configure it through the API, then it shows
+  const samlSaved = await p.evaluate(async (cert) => {
+    const s = await (await fetch('/api/settings')).json();
+    s.saml = { idp_entity_id: 'https://sts.example.com/adfs/services/trust', idp_sso_url: 'https://sts.example.com/adfs/ls/', idp_certificate: cert,
+      sp_entity_id: location.origin + '/api/saml/metadata', acs_url: location.origin + '/api/saml/acs', username_attribute: null,
+      display_name_attribute: null, groups_attribute: null, auto_create: false, trust_idp_mfa: false, label: 'Sign in with SAML' };
+    const r = await fetch('/api/settings', { method: 'PUT', headers: { 'content-type': 'application/json', 'x-zentrust': '1' }, body: JSON.stringify(s) });
+    return r.status;
+  }, require('fs').readFileSync(require('path').join(__dirname, '../../crates/zt-controller/src/testdata/saml/idp-rsa.crt'), 'utf8'));
+  if (samlSaved < 200 || samlSaved > 299) throw new Error('saving SAML settings: ' + samlSaved);
+  await p.reload();
+  await p.waitForSelector('legend:text-is("Single sign-on (SAML 2.0)")');
+  if (await p.locator('legend:has-text("LDAP")').count()) throw new Error('LDAP shown without a configuration');
+  console.log('SAML and LDAP hidden until configured ok');
 
   // passkey
   await nav('Sign-in and passkeys');
@@ -274,10 +348,10 @@ let failing; // the page to capture when a step fails
   await p.waitForSelector('text=Sign in with SAML');
   await p.screenshot({path:S('09-login-sso')});
   await p.click('button:has-text("Sign in with a passkey")');
-  await p.waitForSelector('a.nav:has-text("Health policies")');
+  await p.waitForSelector('a.nav:has-text("Health checks")');
   console.log('passkey sign-in ok');
 
-  // device enrolment by code
+  // device enrollment by code
   const node = spawn(NODE_BIN, ['--state-dir',NODE_STATE,'enrol','--controller',DEVICE_API,'--pin',PIN,'--name','lab-laptop']);
   let out = '';
   node.stdout.on('data', d => out += d); node.stderr.on('data', d => out += d);
@@ -304,7 +378,11 @@ let failing; // the page to capture when a step fails
   await p.click('main td a:text-is("lab-laptop")');
   await p.click('a[aria-current]:has-text("Overview") >> xpath=.. >> a:has-text("Health")');
   await p.waitForSelector('h2:has-text("Health checks")');
-  await p.waitForSelector('.dd-health:has-text("edr-report")');
+  await p.waitForSelector('tr:has(a:text-is("edr-report"))');
+  if (await p.locator('.dd-box table:has(th:text-is("Next action"))').count() !== 1) throw new Error('health tab should show one check table');
+  // the client exits after enrolling, so the recheck is offered but waits for an online client
+  await p.waitForSelector('button:text-is("Recheck now")[disabled]');
+  await p.waitForSelector('text=An immediate recheck needs an online client');
   await p.waitForSelector('h3:has-text("Reported by other systems")');
   await p.waitForSelector('tr:has(td:text-is("edr_healthy")) td:text-is("edr-server")');
   await p.click('a:has-text("Overview") >> xpath=.. >> a:has-text("Settings")');
@@ -313,6 +391,11 @@ let failing; // the page to capture when a step fails
   await p.click('button:has-text("Quarantine")');
   await p.waitForSelector('button:has-text("Release")');
   await p.screenshot({path:S('12-device-quarantined'), fullPage: true});
+  // a quarantined device needs attention; the old remediation link for it opens its Health tab
+  const deviceId = new URL(p.url()).searchParams.get('device');
+  await moved('/devices?attention=1', '/devices?attention=1', 'main td a:text-is("lab-laptop")');
+  await moved('/recovery?device=' + deviceId + '&from=old', '/devices?device=' + deviceId + '&tab=health&from=old', 'button:text-is("Recheck now")');
+  await p.click('a:has-text("Overview") >> xpath=.. >> a:has-text("Settings")');
   await p.click('button:has-text("Release")');
   await p.waitForSelector('button:has-text("Quarantine")');
   await p.screenshot({path:S('13-device-released'), fullPage: true});
@@ -331,10 +414,12 @@ let failing; // the page to capture when a step fails
   await p.click('dialog.confirm button:has-text("Remove")');
   await row.waitFor({ state: 'detached' });
   console.log('device row menu ok');
-  await nav('Client updates');
-  await p.waitForSelector('main :text-is("Windows Connect")');
-  await p.waitForSelector('text=No approved Windows clients.');
-  await p.screenshot({path:S('14-updates')});
+  // client updates live on the devices page
+  await p.waitForSelector('h2:text-is("Client updates")');
+  await p.waitForSelector('h3:text-is("What devices run")');
+  await p.waitForSelector('button:has-text("Update selected")[disabled]');
+  await p.screenshot({path:S('14-updates'), fullPage: true});
+  console.log('client updates on devices ok');
   await nav('Network lock');
   await p.waitForSelector('text=never set up');
   await p.waitForSelector('text=Download lock file');
@@ -368,35 +453,43 @@ let failing; // the page to capture when a step fails
   const ok = await post(q, '/me/totp/confirm', { code: totp(t.body.secret) });
   if (ok.status !== 200) throw new Error('bob TOTP: ' + JSON.stringify(ok));
   await q.reload();
-  await q.waitForSelector('a.nav:has-text("Pending changes")');
+  await q.waitForSelector('a.nav:has-text("Firewall rules")');
+  if (await q.locator('a.nav:has-text("Pending changes")').count()) throw new Error('pending changes shown with nothing to approve');
 
   await nav('Settings');
   await p.check('label:has-text("Two-person approval") input');
   await p.click('button:has-text("Save settings")');
   await p.waitForSelector('text=Saved.');
-  await nav('Access rules');
+  await nav('Firewall rules');
   await newPolicy('Printers for everyone', '*', 'tag:printer', 'tcp:631');
-  await p.click('form.pf-form button:has-text("Create policy")');
+  await p.click('form.pf-form button:has-text("Create rule")');
   await p.waitForSelector('text=Sent to a second administrator for approval');
   if (await p.$('td:has-text("Printers for everyone")')) throw new Error('rule applied without approval');
   await nav('Pending changes');
-  await p.waitForSelector('tr:has-text("New access rule") button:has-text("Withdraw")');
+  await p.waitForSelector('tr:has-text("New firewall rule") button:has-text("Withdraw")');
+  await q.reload();
   await q.click('a.nav:has-text("Pending changes")');
-  await q.click('button.link:has-text("New access rule")');
+  await q.click('button.link:has-text("New firewall rule")');
   await q.waitForSelector('text=(nothing: this is new)');
   await q.screenshot({path:S('17-pending-change'), fullPage: true});
-  await q.click('tr:has-text("New access rule") button:has-text("Approve")');
-  await q.waitForSelector('tr:has-text("New access rule") .badge:has-text("approved")');
-  await nav('Access rules');
+  await q.click('tr:has-text("New firewall rule") button:has-text("Approve")');
+  await q.waitForSelector('tr:has-text("New firewall rule") .badge:has-text("approved")');
+  await nav('Firewall rules');
   await p.waitForSelector('td:has-text("Printers for everyone")');
   await ctx2.close();
 
   // directory sync, when a test LDAP server runs (lab/ldap/test-server.sh)
   if (process.env.ZT_TEST_LDAP_URL) {
     // two-person approval is on now; settings other than it save at once
+    await p.evaluate(async () => {
+      const s = await (await fetch('/api/settings')).json();
+      s.ldap = { enabled: false, url: '', starttls: false, bind_dn: '', bind_password: '', ca_pem: null, user_base: '', group_base: '',
+        display_name_attr: 'displayName', group_name_attr: 'cn', member_attr: 'member', interval_minutes: 15,
+        user_filter: '(objectClass=inetOrgPerson)', username_attr: 'uid', id_attr: 'entryUUID', group_filter: '(objectClass=groupOfNames)' };
+      await fetch('/api/settings', { method: 'PUT', headers: { 'content-type': 'application/json', 'x-zentrust': '1' }, body: JSON.stringify(s) });
+    });
     await nav('Settings');
-    await p.check('label:has-text("Take users and groups from LDAP") input');
-    await p.click('button.link:has-text("OpenLDAP")');
+    await p.waitForSelector('legend:has-text("LDAP")');
     await p.fill('label:has-text("Server URL") input', process.env.ZT_TEST_LDAP_URL);
     await p.fill('label:has-text("Bind DN") input', 'cn=zentrust-sync,ou=service,dc=corp,dc=example');
     await p.fill('label:has-text("Bind password") input', 'sync-secret');
@@ -423,7 +516,7 @@ let failing; // the page to capture when a step fails
   if (await p.locator('text=Sign in to the controller').count()) throw new Error('sign-in shown for an unreachable controller');
   await p.unroute('**/api/me');
   await p.click('button:has-text("Retry now")');
-  await p.waitForSelector('a.nav:has-text("Health policies")');
+  await p.waitForSelector('a.nav:has-text("Health checks")');
   errs.splice(before);  // the aborted requests are logged as console errors
   console.log('unreachable controller notice ok');
 
