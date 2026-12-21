@@ -24,7 +24,7 @@ export default function Routing({net,primary}:{net:NetworkReport; primary:boolea
   return <div className="zt-routing">
     <div className="zt-tools">
       <h2>Interfaces &amp; routing</h2>
-      {net.configured && <span className={primary === net.active && (!primary || ready) ? "zt-pass" : "zt-review"}>
+      {net.configured && <span className={primary === net.active && (!primary || ready) ? "badge approved" : "badge pending"}>
         {primary ? (ready ? "Routing active" : "Check routing") : net.active ? "Unexpected forwarding" : "Standby fenced"}
       </span>}
     </div>
@@ -38,9 +38,9 @@ export default function Routing({net,primary}:{net:NetworkReport; primary:boolea
       <table><thead><tr>{cols[view].map(col=><th key={col}>{col}</th>)}</tr></thead><tbody>
         {view === 0 && net.interfaces.map(n=><tr key={n.name}><td data-label="Interface"><b>{n.name}</b></td><td data-label="Role">{n.role}</td>
           <td data-label="IPv4 address">{n.addresses.join(", ") || "Unassigned"}</td><td data-label="MTU">{n.mtu}</td>
-          <td data-label="Link"><span className={n.up ? "zt-pass" : undefined}>{n.up ? "Up" : "Down"}</span></td></tr>)}
+          <td data-label="Link"><span className={n.up ? "badge approved" : undefined}>{n.up ? "Up" : "Down"}</span></td></tr>)}
         {view === 1 && net.peers.map(p=><tr key={p.interface}><td data-label="Protocol"><b>{p.protocol}</b></td><td data-label="Peer address">{p.address}</td>
-          <td data-label="Interface">{p.interface}</td><td data-label="Authentication">{p.protocol==="BGP"?"TCP MD5":"HMAC-SHA-256"}</td><td data-label="Session"><span className={["Full","Established"].includes(p.state) ? "zt-pass" : "zt-review"}>{p.state}</span></td></tr>)}
+          <td data-label="Interface">{p.interface}</td><td data-label="Authentication">{p.protocol==="BGP"?"TCP MD5":"HMAC-SHA-256"}</td><td data-label="Session"><span className={["Full","Established"].includes(p.state) ? "badge approved" : "badge pending"}>{p.state}</span></td></tr>)}
         {view === 2 && net.routes.map(r=><tr key={r.interface+r.prefix}><td data-label="Destination"><b>{r.prefix}</b></td>
           <td data-label="Next hop">{r.gateway || "On link"}</td><td data-label="Interface">{r.interface}</td><td data-label="Source">{r.protocol}</td></tr>)}
       </tbody></table>

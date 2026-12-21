@@ -46,8 +46,8 @@ export function status(n:Node){
  return n.health.length?"Compliant":"No checks";
 }
 export function State({value}:{value:string}){
- const tone=["Quarantined","Failing","Failed","Blocked"].includes(value)?"red": ["Passed","Compliant","Online","Allowed"].includes(value)?"green":"gray";
- return <span className={"sec-state "+tone}>{value}</span>;
+ const tone=["Quarantined","Failing","Failed","Blocked"].includes(value)?"revoked": ["Passed","Compliant","Online","Allowed"].includes(value)?"approved":"";
+ return <span className={"badge "+tone}>{value}</span>;
 }
 export function Refresh({time,reload}:{time?:number;reload:()=>void}){
  return <div className="row"><span className="small muted sec-time">{time && "Updated "+new Date(time*1000).toLocaleTimeString()}</span>

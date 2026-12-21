@@ -60,15 +60,15 @@ export default function Reach({canEdit,networks}:{canEdit:boolean;networks:{id:s
    </section>
    {src&&dst&&pair&&<section className="sec-box">
      <div className="sec-line"><h2>{src.name} → {dst.name}</h2>
-      {canEdit&&src.key!=="ungrouped"&&dst.key!=="ungrouped"&&<a className="button" href={"/firewall-rules?"+new URLSearchParams({from:src.key,to:dst.key})}>Create rule</a>}
+      {canEdit&&src.key!=="ungrouped"&&dst.key!=="ungrouped"&&<a className="button" href={"/policy?"+new URLSearchParams({from:src.key,to:dst.key})}>Create rule</a>}
      </div>
      <div className="sec-scroll"><table><thead><tr><th>Source</th><th>Destination</th><th>Effective access</th><th>Health checks</th></tr></thead>
       <tbody>{pair.pairs.map(({from,to,grants})=><tr key={from.id+to.id}><td><DeviceName node={from}/></td><td><DeviceName node={to}/></td>
        <td>{grants.length?grants.map((g,i)=><div key={i}>{g.ports.join(", ")} · {g.net}{g.until?" until "+new Date(g.until*1000).toLocaleString():""}</div>):
-        <span className="sec-state red">Blocked</span>}</td>
+        <span className="badge revoked">Blocked</span>}</td>
        <td>{[from,to].filter(n=>n.quarantine).map(n=><div key={n.id}>{n.name} · {n.quarantine}</div>)}
        {!from.quarantine&&!to.quarantine&&(from.health.filter(h=>!h.ok).map(h=>h.name).join(", ")||(grants.length?"No failing source checks":"No applicable grant"))}
-       <div><a href={"/activity?category=access&q="+from.id}>Access history</a></div></td>
+       <div><a href={"/monitor?tab=activity&category=access&q="+from.id}>Access history</a></div></td>
       </tr>)}</tbody></table></div>
    </section>}
  </div>;

@@ -1,8 +1,7 @@
 import { DraftPreview } from "./DraftPreview";
-import Reach from "./Reach";
 import { useState } from "react";
 import { api, Day, DAYS, minutesText, PostureCheck, Rule, RuleBody, Window, when } from "../api";
-import { Search, Badge, confirmAction, Err, isPending, Page, PendingNote, splitList, useLoad } from "../ui";
+import { Search, Badge, confirmAction, Empty, Err, isPending, Page, PendingNote, splitList, Toolbar, useLoad } from "../ui";
 
 import { Icon } from "../icons";
 import { useParams } from "./security";
@@ -158,7 +157,8 @@ function policyPath(dst: string[]) {
   return nets.includes(exitNet) ? "Internet exit" : "Subnet";
 }
 
-export default function Rules({ canEdit }: { canEdit: boolean }) {
+/** Firewall rules; `network` shows only the rules that name that network, and new rules start from it. */
+export default function Rules({ canEdit, network }: { canEdit: boolean; network?: string }) {
   const rules = useLoad(() => api.get<Rule[]>("/rules"));
   const objects = useObjects();
   const checks = useLoad(() => api.get<PostureCheck[]>("/posture-checks"));
@@ -170,7 +170,8 @@ export default function Rules({ canEdit }: { canEdit: boolean }) {
   const [q, query] = useState("");
   const [status, filter] = useState("");
   const [path, via] = useState("");
-  const [scope, limit] = useState("");
+  const [chosen, limit] = useState("");
+  const scope = network || chosen;
   const editing = canEdit ? params.get("edit") : null;
   const copying = canEdit ? params.get("copy") : null;
   const selected = rules.data?.find((r) => r.id === (editing || copying));
@@ -182,9 +183,6 @@ export default function Rules({ canEdit }: { canEdit: boolean }) {
     : canEdit && !editing && !copying
       ? fromLink(params)
       : null;
-  // the Reach tab keeps its selection in the address: who to whom, by network or by device
-  const reach = params.get("tab") === "reach";
-  const reachReset = { src: "", dst: "", mode: "", offset: "", col: "" };
   const reset = { edit: "", copy: "", new: "", from: "", to: "", device: "", check: "", network: "", route: "" };
   function navigate(fields: Record<string, string>, replace = false) {
     setErr(null);
@@ -275,36 +273,26 @@ export default function Rules({ canEdit }: { canEdit: boolean }) {
         ) : (
           <>
             <Err msg={err} />
-            <nav className="net-tabs" aria-label="Rule views">
-              <button
-                className="ghost"
-                aria-current={!reach ? "page" : undefined}
-                onClick={() => navigate({ tab: "", ...reachReset })}
+            {rules.data && !rules.data.length ? (
+              <Empty
+                title={network ? "No rules for this network yet" : "No firewall rules yet"}
+                action={canEdit && <button onClick={() => navigate(scope ? { network: scope } : { new: "1" })}>Create rule</button>}
               >
-                Rules
-              </button>
-              <button
-                className="ghost"
-                aria-current={reach ? "page" : undefined}
-                onClick={() => navigate({ tab: "reach" })}
-              >
-                Reach
-              </button>
-            </nav>
-            {reach ? (
-              <Reach canEdit={canEdit} networks={objects.networks} />
+                Everything is denied until a rule allows it. A rule says which devices, users or networks may reach which others, on
+                which services, and under which conditions.
+              </Empty>
             ) : (
               <>
-                <div className="pf-tools">
+                <Toolbar>
                   <Search value={q} onChange={query} label="Search rules, devices or services" />
-                  <select aria-label="Filter network" value={scope} onChange={(e) => limit(e.target.value)}>
+                  {!network && <select aria-label="Filter network" value={scope} onChange={(e) => limit(e.target.value)}>
                     <option value="">All networks</option>
                     {objects.networks.map((n) => (
                       <option key={n.id} value={n.id}>
                         {n.name}
                       </option>
                     ))}
-                  </select>
+                  </select>}
                   <select aria-label="Filter path" value={path} onChange={(e) => via(e.target.value)}>
                     <option value="">All paths</option>
                     {["Mesh", "Subnet", "Internet exit", "Mixed"].map((p) => (
@@ -335,7 +323,7 @@ export default function Rules({ canEdit }: { canEdit: boolean }) {
                   >
                     Refresh
                   </button>
-                </div>
+                </Toolbar>
                 <div className="pf-info">
                   <span>
                     {visible.length} of {rules.data?.length ?? 0} rules
@@ -394,7 +382,7 @@ export default function Rules({ canEdit }: { canEdit: boolean }) {
                             )}
                           </td>
                           <td>
-                            <span className={"pf-state " + (r.action === "allow" ? "good" : "block")}>
+                            <span className={"badge " + (r.action === "allow" ? "approved" : "revoked")}>
                               {r.action === "allow" ? "Allow" : "Isolate"}
                             </span>
                           </td>
@@ -664,7 +652,7 @@ function RuleForm(props: {
                     <a href={"/devices?device=" + r.d.id + "&tab=settings"} target="_blank" rel="noreferrer">
                       {r.d.name}
                     </a>{" "}
-                    {r.cidr} <span className={"pf-state " + (r.state === "Ready" ? "good" : "")}>{r.state}</span>
+                    {r.cidr} <span className={"badge " + (r.state === "Ready" ? "approved" : "")}>{r.state}</span>
                   </div>
                 ))}
                 {!matched.length && (
@@ -863,7 +851,7 @@ function RuleForm(props: {
         <section className="pf-section">
           <header>
             <h2>Rule summary</h2>
-            <span className={"pf-state " + (!d.enabled ? "" : isolate ? "block" : "good")}>
+            <span className={"badge " + (!d.enabled ? "" : isolate ? "revoked" : "approved")}>
               {!d.enabled ? "Disabled" : isolate ? "Isolate" : "Allow"}
             </span>
           </header>

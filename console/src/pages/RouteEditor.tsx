@@ -94,7 +94,7 @@ function Editor(){
   }
   return <>
     <div className="rt-toolbar">
-      <span className={online?"zt-pass":"zt-review"}>{online?"HA monitor online":"HA monitor unavailable"}</span>
+      <span className={online?"badge approved":"badge pending"}>{online?"HA monitor online":"HA monitor unavailable"}</span>
       {current?.pending?<span role="status">Applying to both nodes…</span>:current?.result==="applied"?<span>Configuration synchronized</span>:null}
       <button onClick={open} disabled={!online||waiting||current?.pending||status?.state==="queued"||status?.state==="busy"}>Configure routing</button>
     </div>

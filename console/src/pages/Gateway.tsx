@@ -18,8 +18,8 @@ export type Snapshot = {
 export type Maintenance = {state:string; message?:string; gateway?:Snapshot; managed?:{trial?:{until:number};static?:{dns:string}};directory?:{address:string}};
 export type Network = {id:string;name:string;pool?:string};
 const endpoint="/v1/appliance/maintenance";
-const routeUrl="/settings?tab=routing";
-const nicUrl="/settings?tab=interfaces";
+const routeUrl="/routing";
+const nicUrl="/system?tab=interfaces";
 const deviceUrl="/devices?device=";
 export default function Gateway({routes}:{routes:boolean}){
   const [data,set]=useState<Maintenance>();
@@ -131,7 +131,7 @@ export default function Gateway({routes}:{routes:boolean}){
     !candidates.length?"No eligible gateway port. Enable a spare Ethernet interface, connect it and assign a private IPv4 address. The primary management port is protected.":"";
   function choose(id:string){
     edit(undefined);request(null);notify("");
-    navigate(routeUrl+(id?"&network="+encodeURIComponent(id):""),true);
+    navigate(routeUrl+(id?"?network="+encodeURIComponent(id):""),true);
   }
   function open(mode:Edit["mode"],original?:Route,nic=candidates[0],draftIndex?:number){
     if(!g)return;
@@ -203,17 +203,17 @@ export default function Gateway({routes}:{routes:boolean}){
           <div><strong>{r.prefix}</strong><p>{r.mode==="routed"?"Routed":"NAT"} · {r.interface} · {r.via?"Via "+r.via:"Directly connected"}</p></div>
           <span className={"gw-badge"+(r.network?" private":"")}>{r.network?(owner?.name||"Missing network")+" only":inherited?"Inherited · Appliance":"All networks"}</span>
           <div><b>{paused?"Paused · port disabled":!live?"Waiting for gateway":approved?"Approved":"Pending approval"}</b>
-          <p>{grants.map(q=><a key={q.id} href={"/firewall-rules?edit="+q.id}>{q.name} · {q.status} </a>)}{!grants.length&&"No exact grants"}</p></div>
+          <p>{grants.map(q=><a key={q.id} href={"/policy?edit="+q.id}>{q.name} · {q.status} </a>)}{!grants.length&&"No exact grants"}</p></div>
           <footer>
             {inherited?<a href={routeUrl}>Manage globally →</a>:<>
               <button className="ghost" disabled={locked||(!approved&&(!live||!!r.network&&!owner))} onClick={()=>approve(r.prefix,!approved)}>{approved?"Withdraw":"Approve route"}</button>
               <button className="ghost" disabled={locked} onClick={()=>open("edit",r)}>Edit</button>
               <button className="ghost gw-delete" disabled={locked} onClick={()=>open("delete",r)}>Delete</button>
             </>}
-            {approved&&live&&(!r.network||owner)&&!scopeMissing&&<a href={"/firewall-rules?route="+encodeURIComponent(r.prefix)+(target?"&network="+target:"")}>Create firewall rule →</a>}
+            {approved&&live&&(!r.network||owner)&&!scopeMissing&&<a href={"/policy?route="+encodeURIComponent(r.prefix)+(target?"&network="+target:"")}>Create firewall rule →</a>}
           </footer></article>
       })}
-      {!!visible.length&&<p>Approve the route, then review <a href="/firewall-rules">firewall rules</a>. Broader grants can also apply within the route scope. Withdraw approval before editing or deleting an active route. Firewall rules are managed separately. <a href="/firewall-rules?tab=reach">Check effective access →</a></p>}
+      {!!visible.length&&<p>Approve the route, then review <a href="/policy">firewall rules</a>. Broader grants can also apply within the route scope. Withdraw approval before editing or deleting an active route. Firewall rules are managed separately. <a href="/policy?tab=reach">Check effective access →</a></p>}
       {gateway&&<a href={deviceUrl+gateway.id+"&tab=settings"}>Gateway device settings →</a>}
     </div>
     <h3>Appliance IPv4 table</h3>

@@ -39,14 +39,14 @@ export default function Overview() {
   const selected=categories.find(c=>c.title===params.get("show"))??categories[0];
   const visible=selected.rows.filter(n=>[n.name,n.ip,n.os,...n.tags].join(" ").toLowerCase().includes((params.get("q")||"").toLowerCase()));
   useEffect(()=>{document.title="Security dashboard · ZenTrust"},[]);
-  return <Page title="Security dashboard" actions={<Refresh time={security.data?.at} reload={security.reload}/>}>
+  return <Page title="Overview" description="Devices across all networks: who is compliant, who is online, and what needs attention." actions={<Refresh time={security.data?.at} reload={security.reload}/>}>
     <Err msg={error || security.error}/>
     {security.data && <div className="sec">
       <div className="sec-cards">{categories.map(c=><button key={c.title} className="ghost" aria-pressed={c===selected}
         onClick={()=>change({show:c.title,q:""})}><div><Icon name={c.icon} size={18}/>{c.title}</div>
         <b>{c.count??c.rows.length}</b><span>{c.info}</span></button>)}</div>
       <section className="sec-box">
-        <div className="sec-line"><h2>Network health</h2><a href="/firewall-rules?tab=reach">Reach →</a></div>
+        <div className="sec-line"><h2>Network health</h2><a href="/policy?tab=reach">Reach →</a></div>
         {[...networks,""].map(id=>{
           const nodes=approved.filter(n=>id?n.networks?.[id]:!Object.keys(n.networks||{}).length);
           if(!nodes.length)return null;
@@ -69,7 +69,7 @@ export default function Overview() {
         <tbody>{visible.map(n=><tr key={n.id}>
           <td><DeviceName node={n}/></td><td><State value={n.online?"Online":"Offline"}/></td>
           <td><State value={status(n)}/></td><td>{n.health.length?n.health.filter(h=>h.ok).length+" / "+n.health.length:"—"}</td>
-          <td><Issues node={n}/></td><td><a href={"/activity?q="+n.id}>Activity</a></td>
+          <td><Issues node={n}/></td><td><a href={"/monitor?tab=activity&q="+n.id}>Activity</a></td>
         </tr>)}</tbody>
       </table></div>
       {!visible.length&&<p className="empty">No matching devices.</p>}

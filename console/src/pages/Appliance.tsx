@@ -33,7 +33,7 @@ export default function Appliance() {
   const r = data?.report;
   const stale = r && Math.abs(Date.now() / 1000 - r.time) > 180;
   const checks = Object.entries(r?.checks ?? {}).sort((a,b) => Number(a[1]) - Number(b[1]));
-  return <Page title="Appliance" actions={<button onClick={reload}>Refresh</button>}>
+  return <Page title="Status" actions={<button onClick={reload}>Refresh</button>}>
     <Err msg={error} />
     {data && !data.available && <p>System monitoring is unavailable. Check the ZenTrust health timer on this controller.</p>}
     {r && <div className="zt-system">
@@ -48,7 +48,7 @@ export default function Appliance() {
       </section>
       {r.ha && <div className="zt-ha">
         <strong>{r.ha.role}</strong>
-        {r.ha.state && <span className={r.ha.state === "streaming" ? "zt-pass" : "zt-review"}>
+        {r.ha.state && <span className={r.ha.state === "streaming" ? "badge approved" : "badge pending"}>
           Replication {r.ha.state}
         </span>}
         {r.ha.lag != null && <span>Replay lag {r.ha.lag.toLocaleString()} bytes</span>}
@@ -56,12 +56,12 @@ export default function Appliance() {
       </div>}
       {r.network && <Routing net={r.network} primary={r.ha?.role === "Primary"} />}
       <div className="zt-tools"><h2>Software updates</h2>
-        <a href="/settings?tab=updates">Check, back up and install in Settings · Updates</a>
+        <a href="/system?tab=updates">Check, back up and install in System · Updates</a>
       </div>
       <h2>Security and availability <small>{checks.filter(([,ok]) => ok).length} of {checks.length} passed</small></h2>
       <table><thead><tr><th>Control</th><th>Last observation</th></tr></thead>
         <tbody>{checks.map(([name,ok]) => <tr key={name}><td>{name}</td>
-          <td><span className={ok ? "zt-pass" : "zt-review"}>{ok ? "Passed" : "Needs attention"}</span></td></tr>)}</tbody>
+          <td><span className={ok ? "badge approved" : "badge pending"}>{ok ? "Passed" : "Needs attention"}</span></td></tr>)}</tbody>
       </table>
       <p>Ubuntu package counts include updates outside the approved Zentryc release channel.</p>
     </div>}
