@@ -8,7 +8,6 @@ import Overview from "./pages/Overview";
 import Networks from "./pages/Networks";
 import Topology from "./pages/Topology";
 import Recovery from "./pages/Recovery";
-import Matrix from "./pages/Matrix";
 import Devices from "./pages/Devices";
 import Users from "./pages/Users";
 import Rules from "./pages/Rules";
@@ -27,7 +26,7 @@ import NetworkLock from "./pages/NetworkLock";
 import Changes from "./pages/Changes";
 
 type PageId =
-  | "matrix" | "topology" | "recovery"
+  | "topology" | "recovery"
   | "overview"
   | "networks"
   | "devices"
@@ -50,7 +49,6 @@ type PageId =
 const PAGES: { id: PageId; path: string; label: string; admin: boolean }[] = [
   { id: "overview", path: "/overview", label: "Security dashboard", admin: true },
   { id: "topology",path:"/topology",label:"Live topology",admin:true },
-  { id: "matrix", path: "/firewall", label: "Firewall matrix", admin: true },
   { id: "networks", path: "/networks", label: "Networks", admin: true },
   { id: "devices", path: "/devices", label: "Devices", admin: true },
   { id: "users", path: "/users", label: "Users and groups", admin: true },
@@ -83,6 +81,7 @@ function withQuery(path: string, query: URLSearchParams) {
 const MOVED: Partial<Record<string, (q: URLSearchParams) => string>> = {
   "/security-assistant": (q) => withQuery("/overview", q),
   "/simulator": (q) => withQuery("/firewall-rules", q),
+  "/firewall": (q) => withQuery("/firewall-rules?tab=reach", q),
   "/access-rules": (q) => withQuery("/firewall-rules", q),
   "/device-health": (q) => withQuery("/health-checks", q),
   "/audit-trail": (q) => withQuery("/activity", q),
@@ -220,7 +219,6 @@ function Console({ me, logout }: { me: Me; logout: () => void }) {
         {page === "overview" && <Overview />}
         {page === "topology" && <Topology/>}
         {page === "recovery" && <Recovery canEdit={can(me,"devices")}/>}
-        {page === "matrix" && <Matrix canEdit={can(me,"rules")} />}
         {page === "networks" && <Networks canKeys={can(me,"keys")} canEdit={can(me, "groups")} canRule={can(me, "rules")} />}
         {page === "devices" && <Devices canUpdate={can(me, "admins")} canRule={can(me, "rules")} canEdit={can(me, "devices")} canTag={can(me, "keys")} />}
         {page === "users" && <Users me={me} />}
@@ -230,7 +228,7 @@ function Console({ me, logout }: { me: Me; logout: () => void }) {
         {page === "lock" && <NetworkLock canEdit={can(me, "admins")} />}
         {page === "tokens" && <ApiTokens canEdit={can(me, "admins")} />}
         {page === "audit" && <Audit />}
-        {page === "settings" && <Settings canEdit={can(me, "admins")} />}
+        {page === "settings" && <Settings canEdit={can(me, "admins")} canRule={can(me, "rules")} />}
         {page === "appliance" && <Appliance />}
         {page === "posture" && <Posture canEdit={can(me, "rules")} />}
         {page === "requests" && <Requests me={me} canDecide={can(me, "rules")} />}

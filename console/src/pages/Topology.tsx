@@ -49,7 +49,7 @@ export default function Topology(){
     <div className="sec-line small muted"><span>Direct latency uses authenticated discovery probes. A relay selection alone does not confirm delivery.</span></div>
    </section>
    {selected&&<section className="sec-box">
-    <div className="sec-line"><h2>{source.name} ↔ {selected.name}</h2><a href={"/firewall?mode=devices&src=device:"+source.id+"&dst=device:"+selected.id}>Inspect permissions</a></div>
+    <div className="sec-line"><h2>{source.name} ↔ {selected.name}</h2><a href={"/firewall-rules?tab=reach&mode=devices&src=device:"+source.id+"&dst=device:"+selected.id}>Inspect permissions</a></div>
     <div className="sec-scroll"><table><thead><tr><th>Reporting endpoint</th><th>Path</th><th>Round trip</th><th>Last handshake</th><th>Sent</th><th>Received</th></tr></thead>
     <tbody>{[source,selected].map(a=>{
      const {sample,state,rtt}=link(a,a===source?selected:source,t);

@@ -3,6 +3,7 @@ import Gateway from "./Gateway";
 import { useEffect, useState } from "react";
 import { api, LdapConfig, OidcConfig, SamlConfig, Settings as S, SiemConfig } from "../api";
 import { LdapFields, LdapSync, newLdap } from "./Ldap";
+import { RoutingTable } from "./PolicyObjects";
 import { act, Err, isPending, Page, PendingNote, splitList, useLoad } from "../ui";
 import { useLocation } from "../nav";
 
@@ -39,14 +40,14 @@ function newOidc(): OidcConfig {
   };
 }
 
-export default function Settings({ canEdit }: { canEdit: boolean }) {
+export default function Settings({ canEdit, canRule }: { canEdit: boolean; canRule: boolean }) {
   const tab=useLocation().params.get("tab")||"general";
   const tabs={general:"General",controller:"Controller setup",interfaces:"Interfaces",routing:"Routing table",cloud:"Cloud connectivity",updates:"Updates",license:"License"};
   return <>
     <nav className="settings-tabs" aria-label="Settings">
       {Object.entries(tabs).map(([id,label])=><a href={"/settings?tab="+id} key={id} aria-current={tab===id?"page":undefined}>{label}</a>)}
     </nav>
-    {tab==="general"||!Object.keys(tabs).includes(tab)?<General canEdit={canEdit}/>:<Page title="Settings">{tab==="interfaces"||tab==="routing"?<Gateway key={tab} routes={tab==="routing"}/>:<CloudSettings tab={tab}/>}</Page>}
+    {tab==="general"||!Object.keys(tabs).includes(tab)?<General canEdit={canEdit}/>:<Page title="Settings">{tab==="interfaces"||tab==="routing"?<><Gateway key={tab} routes={tab==="routing"}/>{tab==="routing"&&<div className="pf"><RoutingTable canEdit={canRule}/></div>}</>:<CloudSettings tab={tab}/>}</Page>}
   </>;
 }
 function General({ canEdit }: { canEdit:boolean }) {

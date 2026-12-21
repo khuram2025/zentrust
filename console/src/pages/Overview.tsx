@@ -46,7 +46,7 @@ export default function Overview() {
         onClick={()=>change({show:c.title,q:""})}><div><Icon name={c.icon} size={18}/>{c.title}</div>
         <b>{c.count??c.rows.length}</b><span>{c.info}</span></button>)}</div>
       <section className="sec-box">
-        <div className="sec-line"><h2>Network health</h2><a href="/firewall">Firewall matrix →</a></div>
+        <div className="sec-line"><h2>Network health</h2><a href="/firewall-rules?tab=reach">Firewall matrix →</a></div>
         {[...networks,""].map(id=>{
           const nodes=approved.filter(n=>id?n.networks?.[id]:!Object.keys(n.networks||{}).length);
           if(!nodes.length)return null;

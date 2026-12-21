@@ -213,7 +213,7 @@ export default function Gateway({routes}:{routes:boolean}){
             {approved&&live&&(!r.network||owner)&&!scopeMissing&&<a href={"/firewall-rules?route="+encodeURIComponent(r.prefix)+(target?"&network="+target:"")}>Create access rule →</a>}
           </footer></article>
       })}
-      {!!visible.length&&<p>Approve the route, then review <a href="/firewall-rules">access rules</a>. Broader grants can also apply within the route scope. Withdraw approval before editing or deleting an active route. Access rules are managed separately. <a href="/firewall">Check effective access →</a></p>}
+      {!!visible.length&&<p>Approve the route, then review <a href="/firewall-rules">access rules</a>. Broader grants can also apply within the route scope. Withdraw approval before editing or deleting an active route. Access rules are managed separately. <a href="/firewall-rules?tab=reach">Check effective access →</a></p>}
       {gateway&&<a href={deviceUrl+gateway.id+"&tab=settings"}>Gateway device settings →</a>}
     </div>
     <h3>Appliance IPv4 table</h3>

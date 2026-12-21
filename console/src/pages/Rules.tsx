@@ -1,4 +1,5 @@
 import { DraftPreview } from "./DraftPreview";
+import Reach from "./Reach";
 import { useState } from "react";
 import { api, Day, DAYS, minutesText, PostureCheck, Rule, RuleBody, Window, when } from "../api";
 import { Search, Badge, confirmAction, Err, isPending, Page, PendingNote, splitList, useLoad } from "../ui";
@@ -10,7 +11,6 @@ import {
   ObjectField,
   Objects,
   Services,
-  RoutingTable,
   coversRoute,
   exitNet,
   serviceName,
@@ -182,7 +182,9 @@ export default function Rules({ canEdit }: { canEdit: boolean }) {
     : canEdit && !editing && !copying
       ? fromLink(params)
       : null;
-  const routing = params.get("tab") === "routing";
+  // the Reach tab keeps its selection in the address: who to whom, by network or by device
+  const reach = params.get("tab") === "reach";
+  const reachReset = { src: "", dst: "", mode: "", offset: "", col: "" };
   const reset = { edit: "", copy: "", new: "", from: "", to: "", device: "", check: "", network: "", route: "" };
   function navigate(fields: Record<string, string>, replace = false) {
     setErr(null);
@@ -227,7 +229,7 @@ export default function Rules({ canEdit }: { canEdit: boolean }) {
       actions={
         initial ? (
           <button type="button" className="ghost" disabled={saving} onClick={back}>
-            {routing ? "Routing table" : "All policies"}
+            All policies
           </button>
         ) : (
           canEdit && (
@@ -276,22 +278,21 @@ export default function Rules({ canEdit }: { canEdit: boolean }) {
             <nav className="net-tabs" aria-label="Policy views">
               <button
                 className="ghost"
-                aria-current={!routing ? "page" : undefined}
-                onClick={() => navigate({ tab: "" })}
+                aria-current={!reach ? "page" : undefined}
+                onClick={() => navigate({ tab: "", ...reachReset })}
               >
-                Firewall policies
+                Rules
               </button>
               <button
                 className="ghost"
-                aria-current={routing ? "page" : undefined}
-                onClick={() => navigate({ tab: "routing" })}
+                aria-current={reach ? "page" : undefined}
+                onClick={() => navigate({ tab: "reach" })}
               >
-                Routing table
+                Reach
               </button>
-              <a href="/firewall">Firewall matrix ↗</a>
             </nav>
-            {routing ? (
-              <RoutingTable objects={objects} rules={rules.data ?? []} canEdit={canEdit} />
+            {reach ? (
+              <Reach canEdit={canEdit} networks={objects.networks} />
             ) : (
               <>
                 <div className="pf-tools">

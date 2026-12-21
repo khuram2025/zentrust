@@ -177,7 +177,7 @@ function Detail({id, canEdit, canRule,canKeys}: Permissions & {id: string}) {
       </section>}
       {(tab==="overview"||tab==="access")&&<section className="sec-box">
       <div className="network-heading"><h2>Network access</h2>
-        <a href={"/firewall?src=network:"+id+"&dst=network:"+id}>View firewall matrix</a>{" · "}
+        <a href={"/firewall-rules?tab=reach&src=network:"+id+"&dst=network:"+id}>View firewall matrix</a>{" · "}
         {canRule && <><a href={"/health-checks?network="+id}>Network health policies</a>{" · "}<a href={"/firewall-rules?network=" + id}>Create policy</a></>}
       </div>
       <p>Choose mesh peers, a routed subnet or an internet exit in the policy editor. Review gateway availability in the <a href={"/settings?tab=routing&network="+id}>network routing table</a>.</p>
