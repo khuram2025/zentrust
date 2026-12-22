@@ -1,10 +1,11 @@
 // Subnet and exit routes in one place: which gateway carries each (primary) and which stand by, their
-// priority and scope, hold-down, approvals, and the appliance's own routes; a network's routes; and the routes
-// one device receives.
+// priority and scope, hold-down, approvals, and the appliance's own routes; the same for one network, with what it
+// inherits; the gateways themselves; and the routes one device receives.
 import { useEffect, useState } from "react";
 import { api, Device, EffectiveRoute, NetworkRoute, RouteApproval, RouteView } from "../api";
 import { Badge, confirmAction, Empty, Err, isPending, Page, PendingNote, RowMenu, Table, Toolbar, useLoad } from "../ui";
 import { useLive } from "../live";
+import { DataTable } from "../table";
 import { useParams } from "./security";
 import { lookupMatch, validNet } from "./PolicyObjects";
 import { GatewayState, Route, routePorts, useGateway } from "./Gateway";
@@ -113,17 +114,29 @@ function KernelTable({ gw, publish, edit }: { gw: GatewayState; publish: (port: 
   </>;
 }
 
-/** Routing: every route with its gateways ranked, one row per gateway, whatever manages it. */
-export function RoutesPage({ canEdit, owner }: { canEdit: boolean; owner: boolean }) {
-  const routes = useLoad(() => api.get<{ routes: RouteView[]; default_priority: number }>("/routes"));
+const RELATION: Record<NetworkRoute["relation"], [string, string]> = {
+  own: ["This network", "Set for this network only."],
+  inherited: ["All networks", "Set for all networks; a change here reaches every one of them."],
+  overridden: ["Replaced here", "A route of this network's own to the same destination is used instead."],
+};
+
+/**
+ * Every route with its gateways ranked, one row per gateway, whatever manages it. `fixed` is the one network it is
+ * for: its own routes and those it takes over from all networks. `exits` is the internet routes alone.
+ */
+export function RoutesPage({ canEdit, owner, fixed, exits = false }: { canEdit: boolean; owner: boolean; fixed?: string; exits?: boolean }) {
+  const routes = useLoad(() => api.get<{ routes: (RouteView & Partial<NetworkRoute>)[]; default_priority?: number }>(fixed ? "/networks/" + fixed + "/routes" : "/routes"), [fixed]);
   const approvals = useLoad(() => api.get<{ items: RouteApproval[] }>("/route-approvals"));
   const nets = useLoad(() => api.get<Net[]>("/networks"));
   const devices = useLoad(() => api.get<Device[]>("/devices"));
   const gw = useGateway(owner);
   const { g } = gw;
   const { params, change } = useParams();
-  const network = params.get("network") ?? "", technical = params.get("view") === "technical";
-  const [q, query] = useState(params.get("q") ?? "");
+  const network = fixed ?? params.get("network") ?? "", technical = !fixed && !exits && params.get("view") === "technical";
+  const linked = params.get("q") ?? "";
+  const [q, query] = useState(linked);
+  // a search result opened while this page is already shown
+  useEffect(() => query(linked), [linked]);
   const [err, setErr] = useState<string | null>(null);
   const [notice, say] = useState("");
   const [pending, setPending] = useState(false);
@@ -150,7 +163,7 @@ export function RoutesPage({ canEdit, owner }: { canEdit: boolean; owner: boolea
       run(() => api.post("/route-approvals/reject", { gateway: r.gateway, prefix: r.destination }), "Route declined.");
   };
   const withdraw = async (gateway: string, prefix: string) => {
-    if (await confirmAction({ title: "Withdraw " + prefix + "?", body: "Devices lose this route through the gateway at once. Firewall rules are kept.", action: "Withdraw route", danger: true }))
+    if (await confirmAction({ title: "Withdraw " + prefix + "?", body: "Devices lose this route through the gateway at once" + (all.some((r) => r.gateway === gateway && r.destination === prefix && r.scope === "global") ? ", in every network" : "") + ". Firewall rules are kept.", action: "Withdraw route", danger: true }))
       run(() => api.put("/devices/" + gateway + "/routes", { approved: all.filter((r) => r.gateway === gateway && r.approval === "approved" && r.destination !== prefix).map((r) => r.destination) }), "Route approval withdrawn.");
   };
 
@@ -176,15 +189,17 @@ export function RoutesPage({ canEdit, owner }: { canEdit: boolean; owner: boolea
   const lookup = /^[\d.]+(\/\d+)?$/.test(text) && validNet(target);
   const peer = lookup && devices.data?.find((d) => d.state === "approved" && d.ip + "/32" === target);
   const size = (r: RouteView) => Number(r.destination.split("/")[1]);
-  const found = ranked(all.filter((r) => (!network || r.network === network || r.scope === "global") && (lookup ? lookupMatch(target, r.destination)
+  // an address may leave through an exit, so looking one up covers both kinds
+  const kind = (r: RouteView) => fixed || lookup || (r.kind === "exit") === exits;
+  const found = ranked(all.filter((r) => kind(r) && (!network || fixed || r.network === network || r.scope === "global") && (lookup ? lookupMatch(target, r.destination)
     : [r.destination, r.kind === "exit" ? "internet exit" : "", r.gateway_name, r.network_name ?? ""].join(" ").toLowerCase().includes(text.toLowerCase()))));
   // what waits for a decision comes first; a lookup lists the most specific route first
   const shown = lookup ? found.sort((a, b) => size(b) - size(a)) : [...found.filter(waiting), ...found.filter((r) => !waiting(r))];
   const blockedBy = (r: RouteView) => approvals.data?.items.find((a) => a.gateway === r.gateway && a.destination === r.destination)?.blocked;
 
   return (
-    <Page title="Routing" description="Routes to subnets and the internet: the gateway that carries each, the ones standing by, and approvals."
-      actions={g?.standalone && !technical && <button disabled={gw.locked || !!why || !!editor} title={why || undefined} onClick={() => open("create")}>Add route</button>}>
+    <Page title={exits ? "Exit nodes" : "Routes"} description={exits ? "Gateways that carry internet traffic for devices that choose one." : "Subnets reached through a gateway: which one carries each, the ones standing by, and approvals."}
+      actions={g?.standalone && !technical && !exits && <button disabled={gw.locked || !!why || !!editor} title={why || undefined} onClick={() => open("create")}>Add route</button>}>
       <Err msg={routes.error || approvals.error || err || (owner && gw.error) || null} />
       <PendingNote show={pending} />
       {(gw.busy || notice || gw.note) && <div className="ok" role="status">{gw.busy ? "Applying changes on the appliance…" : notice || gw.note}</div>}
@@ -205,16 +220,16 @@ export function RoutesPage({ canEdit, owner }: { canEdit: boolean; owner: boolea
       </> : <>
         <Toolbar>
           <input type="search" aria-label="Search routes" placeholder="Search routes or gateways, or look up an address" value={q} onChange={(e) => query(e.target.value)} />
-          <select aria-label="Filter network" value={network} onChange={(e) => change({ network: e.target.value }, true)}>
+          {!fixed && <select aria-label="Filter network" value={network} onChange={(e) => change({ network: e.target.value }, true)}>
             <option value="">All networks</option>
             {nets.data?.map((n) => <option key={n.id} value={n.id}>{n.name}</option>)}
-          </select>
+          </select>}
         </Toolbar>
         {lookup && <p className="caveat" role="status">{peer ? <>{text} is the device <a href={"/devices?device=" + peer.id}>{peer.name}</a>, reached directly over the mesh.</>
           : shown.length ? "Routes that carry " + text + ", most specific first." : "No route carries " + text + "."}</p>}
         {routes.data && (shown.length ? (
           <Table>
-            <thead><tr><th>Destination</th><th>Gateway</th><th>State</th><th>Priority and scope</th><th>Mode</th><th /></tr></thead>
+            <thead><tr><th>Destination</th><th>Gateway</th><th>State</th>{fixed && <th>Applies from</th>}<th>Priority and scope</th><th>Mode</th><th /></tr></thead>
             <tbody>{shown.map((r, i) => {
               const own = !!g?.standalone && r.managed_in === "appliance" && r.gateway === g.device, draft = r.approval === "draft";
               const same = (x: Route) => x.prefix === r.destination && (x.network ?? null) === r.network;
@@ -230,6 +245,7 @@ export function RoutesPage({ canEdit, owner }: { canEdit: boolean; owner: boolea
                     {blocked && <div className="error small">{blocked}</div>}</td>
                   <td><a href={"/devices?device=" + r.gateway + "&tab=access"}>{r.gateway_name}</a>{!r.gateway_online && <span className="muted small"> · offline</span>}</td>
                   <td><State r={r} /></td>
+                  {fixed && <td>{r.relation && <span title={RELATION[r.relation][1]}>{RELATION[r.relation][0]}</span>}</td>}
                   <td><RouteSettings key={r.id + r.priority + r.network} r={r} nets={nets.data ?? []} canEdit={canEdit} saved={done} setErr={setErr} />
                     {r.managed_in === "appliance" && <div className="muted small">{r.network_name ? r.network_name + " only" : "All networks"} · set on the appliance</div>}</td>
                   <td>{r.mode ? <span title={ROUTE_MODE[r.mode]?.[1]}>{ROUTE_MODE[r.mode]?.[0] ?? r.mode}</span> : <span className="muted">-</span>}</td>
@@ -249,41 +265,49 @@ export function RoutesPage({ canEdit, owner }: { canEdit: boolean; owner: boolea
             })}</tbody>
           </Table>
         ) : !lookup && (
-          <Empty title={text || network ? "No route matches" : "No routes yet"}>
-            A route appears when a gateway offers a subnet or the internet. Approve it, then a firewall rule decides who may use it.
+          <Empty title={text || (network && !fixed) ? "No route matches" : fixed ? "No routes for this network" : exits ? "No exit nodes yet" : "No routes yet"}>
+            {exits ? "A device becomes an exit node when it offers the route 0.0.0.0/0. Approve it here, then a firewall rule to the internet exit decides who may use it."
+              : fixed ? "Members reach each other directly. A route appears when a gateway offers a subnet; approve it, then a firewall rule decides who may use it."
+              : "A route appears when a gateway offers a subnet. Approve it, then a firewall rule decides who may use it."}
           </Empty>
         ))}
         <p className="caveat">Among gateways that are connected and not held down, a network's own route wins over a global one, then the lowest priority number. Default priority {routes.data?.default_priority ?? 100}.
-          {g && <> <a href="/routing?view=technical">Technical view: the appliance's IPv4 table</a></>}</p>
+          {fixed && <> A route for all networks can be limited to one of them under Priority and scope.</>}
+          {g && !fixed && !exits && <> <a href="/routing?view=technical">Technical view: the appliance's IPv4 table</a></>}</p>
       </>}
     </Page>
   );
 }
 
-const RELATION: Record<NetworkRoute["relation"], string> = { own: "This network", inherited: "All networks", overridden: "Replaced by this network's route" };
-
-/** Network, Routing: the routes this network's members see. */
-export function NetworkRoutes({ id }: { id: string }) {
-  const routes = useLoad(() => api.get<{ routes: NetworkRoute[] }>("/networks/" + id + "/routes"), [id]);
-  useLive(["policy_changed", "device_online", "device_offline"], routes.reload);
-  const list = ranked(routes.data?.routes ?? []);
+/** Routing, Gateways: each device or appliance that offers routes, and how many it carries. */
+export function Gateways() {
+  const routes = useLoad(() => api.get<{ routes: RouteView[] }>("/routes"));
+  useLive(["policy_changed", "device_online", "device_offline", "approval_pending"], routes.reload);
+  const gateways = new Map<string, { id: string; name: string; online: boolean; appliance: boolean; list: RouteView[] }>();
+  for (const r of routes.data?.routes ?? []) {
+    const g = gateways.get(r.gateway) ?? { id: r.gateway, name: r.gateway_name, online: r.gateway_online, appliance: false, list: [] };
+    g.appliance ||= r.managed_in === "appliance";
+    g.list.push(r);
+    gateways.set(r.gateway, g);
+  }
+  const rows = [...gateways.values()].sort((a, b) => a.name.localeCompare(b.name));
+  type Gateway = (typeof rows)[number];
+  const live = (g: Gateway, ...states: RouteView["live"][]) => g.list.filter((r) => states.includes(r.live)).length;
+  const destination = (r: RouteView) => (r.kind === "exit" ? "internet exit" : r.destination);
   return (
-    <Page title="Routes" description="Routes members of this network see: its own, and those for all networks." actions={<a href={"/routing?network=" + id}>Manage routes</a>}>
+    <Page title="Gateways" description="The devices that carry routes for others.">
       <Err msg={routes.error} />
-      {routes.data && (list.length ? (
-        <Table>
-          <thead><tr><th>Destination</th><th>Gateway</th><th>State</th><th>Applies from</th><th className="num">Priority</th></tr></thead>
-          <tbody>{list.map((r) => (
-            <tr key={r.id}>
-              <td><strong>{r.destination}</strong>{r.kind === "exit" && <span className="muted small"> internet exit</span>}</td>
-              <td><a href={"/devices?device=" + r.gateway + "&tab=access"}>{r.gateway_name}</a></td>
-              <td><State r={r} /></td>
-              <td>{RELATION[r.relation]}</td>
-              <td className="num">{r.priority}</td>
-            </tr>
-          ))}</tbody>
-        </Table>
-      ) : <Empty title="No routes for this network">Members reach each other directly. A route appears when a gateway offers a subnet.</Empty>)}
+      {routes.data && <DataTable id="gateways" label="Gateways" rows={rows} rowKey={(g) => g.id}
+        columns={[
+          { id: "name", label: "Gateway", fixed: true, sort: (g) => g.name, cell: (g) => <><a href={"/devices?device=" + g.id + "&tab=access"}>{g.name}</a>{g.appliance && <span className="muted small"> · this appliance</span>}</> },
+          { id: "status", label: "Status", sort: (g) => g.online, cell: (g) => <><span className={g.online ? "dot on" : "dot"} />{g.online ? "Online" : "Offline"}</> },
+          { id: "routes", label: "Routes", cell: (g) => <>{g.list.slice(0, 4).map((r, i) => <span key={r.id}>{i > 0 && ", "}<a href={r.kind === "exit" ? "/routing?tab=exit" : "/routing?q=" + encodeURIComponent(r.destination)}>{destination(r)}</a></span>)}{g.list.length > 4 && " and " + (g.list.length - 4) + " more"}</> },
+          { id: "carries", label: "Carries now", num: true, sort: (g) => live(g, "active"), cell: (g) => live(g, "active") },
+          { id: "standby", label: "Stands by", num: true, sort: (g) => live(g, "standby"), cell: (g) => live(g, "standby") },
+          { id: "waiting", label: "Waiting for approval", num: true, sort: (g) => g.list.filter(waiting).length, cell: (g) => { const n = g.list.filter(waiting).length; return n ? <a href="/devices?tab=approvals">{n}</a> : 0; } },
+        ]}
+        search={rows.length > 5 ? { label: "Search gateways", text: (g) => g.name + " " + g.list.map(destination).join(" ") } : undefined}
+        empty={<Empty title="No gateways yet">A device becomes a gateway when it offers a subnet or the internet to others. The appliance is one once a route is added to it under Routes.</Empty>} />}
     </Page>
   );
 }

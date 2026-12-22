@@ -209,6 +209,9 @@ client certificate, never from the body.
 - Setup keys look like `ztsk_<id>_<secret>`; the controller stores
   SHA-256(secret), compares in constant time, and honours expiry, single use
   and revocation. Devices enrolled with one carry its tags and are approved.
+  A key may name one network, which the device then joins as an approved
+  member, or waits to join if the network cannot admit it, for example when
+  its address pool is full. Deleting the network revokes the key.
 - Users authenticate with an Argon2id password and a TOTP code (RFC 6238,
   SHA-1, 6 digits, 30 s, one step of drift, each code usable once). By
   default users must have TOTP to enrol. Five failures lock the account for

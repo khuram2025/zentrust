@@ -638,6 +638,8 @@ export interface SetupKey {
   expires_at: number;
   revoked: boolean;
   created_at: number;
+  /** The network a device joins when it enrolls with the key. */
+  network_id: string | null;
 }
 
 export interface ApiToken {

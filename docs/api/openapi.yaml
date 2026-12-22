@@ -772,6 +772,10 @@ paths:
     get:
       tags: [Networks]
       summary: List networks
+      description: >-
+        Each network with what its members come to now: members (approved members that are
+        approved devices), online, waiting (devices asking to join) and attention (members in
+        quarantine or limited by a failing health check).
       x-zentrust-permission: view
       responses:
         "200": { description: Success }
@@ -1557,6 +1561,7 @@ paths:
                 tags: { type: array, items: { type: string } }
                 reusable: { type: boolean, default: false }
                 expires_in_hours: { type: integer, minimum: 1, maximum: 2160 }
+                network_id: { type: string, description: "Devices enrolled with the key join this network as approved members. Also requires groups permission." }
       responses:
         "200": { description: Created, content: { application/json: { schema: { type: object, properties: { id: { type: string, format: uuid }, key: { type: string } } } } } }
   /api/setup-keys/{id}:
@@ -1770,6 +1775,17 @@ paths:
         later, for health evidence that ages out). Live path observations are merged per request.
       responses:
         "200": { description: Snapshot of devices, applicable checks, memberships and compiled peer grants }
+  /api/pending:
+    get:
+      tags: [Devices]
+      summary: How many things wait for an administrator
+      description: >-
+        {devices, members, requests, routes, changes}: new devices, devices asking to join a
+        network, just-in-time access requests, offered routes, and changes waiting for a second
+        administrator (null while two-person approval is off and none waits).
+      x-zentrust-permission: view
+      responses:
+        "200": { description: Counts, content: { application/json: { schema: { type: object } } } }
   /api/events:
     get:
       tags: [Devices]

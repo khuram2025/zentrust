@@ -4,13 +4,13 @@ Import a new OVA per controller. Do not duplicate a configured VM. Completing se
 
 ## Trial and updates
 
-The first successful registration starts one full 15-day trial per controller identity. Neither rebooting nor pausing resets it. Confirm the ID, check-in time and expiry under **Settings**. The controller retries every 30 seconds. Allow outbound DNS, time synchronization and HTTPS with WebSockets on TCP 443. A stale lease expires after 130 seconds. After expiry or revocation, hosted discovery, remote device connections and stable feed checks stop. Local administration and recovery remain available. Existing peer sessions may remain until policy expiry.
+The first successful registration starts one full 15-day trial per controller identity. Neither rebooting nor pausing resets it. Confirm the ID, check-in time and expiry under **System → Cloud and license**. The controller retries every 30 seconds. Allow outbound DNS, time synchronization and HTTPS with WebSockets on TCP 443. A stale lease expires after 130 seconds. After expiry or revocation, hosted discovery, remote device connections and stable feed checks stop. Local administration and recovery remain available. Existing peer sessions may remain until policy expiry.
 
 Use **Updates** to check the signed stable feed. Confirm the target is a standalone system, download the encrypted backup, verify the saved copy and confirm the release. Never use a standalone-only package for rolling HA. A heartbeat refreshes the reported version.
 
 ## Joining a network
 
-1. Choose a non-overlapping subnet per network and enable discovery under **Enrollment**. Wait for the 16-character ID to appear under **Settings → Cloud connectivity**. An unpublished or conflicting ID must be resolved before handing it out.
+1. Choose a non-overlapping subnet per network and enable discovery on the network's **Access** tab. Wait for the 16-character ID to appear under **System → Cloud and license**. An unpublished or conflicting ID must be resolved before handing it out.
 2. Install the signed ZenTrust Connect 0.0.44 or later MSI on an approved Windows machine. Verify the Zentryc LLC publisher and MSI hash. Open **Start → ZenTrust Connect**, enter the 16-character Network ID and select **Join network**. Windows may ask for permission to change the machine profile. Connect discovers the controller over HTTPS without asking for the controller address or its administrator password.
 3. Verify device identity under **Devices**, especially when machines share names. Approve the device and the network membership separately. Review reported posture and give only the access required.
 4. Check the virtual address, applied policy and actual peer traffic. The hosted outbound connection carries the pinned device API. Peer traffic needs a working direct UDP path or a separately configured compatible relay. A successful registration alone does not establish peer reachability.

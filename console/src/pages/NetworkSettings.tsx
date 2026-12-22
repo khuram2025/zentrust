@@ -47,7 +47,7 @@ export function NetworkSettings({id,tab,config,devices,canConfigure,canInvite,re
   <section className="card stack">
    <div className="line"><h2>Join a network</h2><span className={"badge "+(config.discoverable?"approved":"")}>{config.discoverable?"Discovery enabled":"Enrolled devices only"}</span></div>
    <div className="net-id"><code>{id}</code><button className="ghost" onClick={()=>action(async()=>{await navigator.clipboard.writeText(id);copy(true)})}>{copied?"Copied":"Copy ID"}</button></div>
-   <p>Install <a href="/devices">Windows Connect</a>, open ZenTrust, paste the ID or invitation and select Request access. New devices must be verified in Devices.</p>
+   <p>Install <a href="/devices">Windows Connect</a>, open ZenTrust, paste the ID or invitation and select Request access. New devices wait under <a href="/devices?tab=approvals">Approvals</a>.</p>
    <label className="check"><input type="checkbox" checked={discover} disabled={!canConfigure} onChange={e=>setDiscover(e.target.checked)}/>Allow new devices to find this network by ID</label>
    <p className="muted">The client contacts only trusted controllers configured by your organization. An ID alone never approves a device.</p>
    <label className="check"><input type="checkbox" checked={auto} disabled={!canConfigure} onChange={e=>setAuto(e.target.checked)}/>Automatically accept approved devices owned by active users</label>

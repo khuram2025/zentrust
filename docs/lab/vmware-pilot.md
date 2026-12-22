@@ -131,7 +131,7 @@ None of these touches the owner account, the authenticator or LDAP/SAML (both st
 
 | # | Check | How | Expected |
 | --- | --- | --- | --- |
-| 1 | Setup keys | Console, Setup keys: `pilot-win` (tag `pilot`), `pilot-linux` (tag `pilot`) | Keys shown once |
+| 1 | Setup keys | Console, Devices, Setup keys: `pilot-win` (tag `pilot`), `pilot-linux` (tag `pilot`) | Keys shown once |
 | 2 | Windows enrolment | Install the MSI as administrator (SmartScreen or Smart App Control may warn or block: unsigned lab build). On a VM without a virtual TPM: `msiexec /i zentrust-node.msi ZT_SERVICE_ARGS="up --windows-service"`. Then, in an elevated prompt, `zt-node enrol --controller https://<guest>:8443 --pin <pin> --setup-key <key> --name pilot-win` (add `--tpm platform` before `enrol` when the VM has a TPM). The `ZenTrust` service joins within seconds; `Get-Service ZenTrust`, `zt-node status` | Device listed, state up |
 | 3 | Linux enrolment | `sudo apt install ./zentrust-node_*.deb`, `sudo zt-node enrol ...`, `sudo systemctl enable --now zentrust-node` | Device listed, state up |
 | 4 | Default deny | No rule yet: ping the other device's 100.64.x.x address | No reply |

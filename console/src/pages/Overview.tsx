@@ -45,7 +45,7 @@ export default function Overview({ me }: { me: Me }) {
         <div className="figures">{cards.map(([title, icon, href, n, info]) => <a key={title} href={href}>
           <div><Icon name={icon} size={18} />{title}</div><strong>{n}</strong><span>{info}</span></a>)}</div>
         <section className="card">
-          <div className="line"><h2>Network health</h2><a href="/policy?tab=reach">Who can reach whom</a></div>
+          <div className="line"><h2>Network health</h2><a href="/policy?tab=test">Who can reach whom</a></div>
           {[...networks, ""].map((id) => {
             const nodes = approved.filter((n) => id ? n.networks?.[id] : !Object.keys(n.networks || {}).length);
             if (!nodes.length) return null;

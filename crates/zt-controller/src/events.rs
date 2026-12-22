@@ -22,7 +22,7 @@ use crate::{
     error::{ApiError, ApiResult},
 };
 use axum::{
-    Router,
+    Json, Router,
     extract::State,
     http::StatusCode,
     response::sse::{Event as SseEvent, KeepAlive, Sse},
@@ -181,7 +181,28 @@ impl Drop for Slot {
 }
 
 pub fn routes() -> Router<Arc<App>> {
-    Router::new().route("/events", get(events))
+    Router::new()
+        .route("/events", get(events))
+        .route("/pending", get(waiting))
+}
+
+/// `GET /api/pending`: how many things wait for an administrator, for the
+/// menu. `changes` is `null` while two-person approval is off and none waits.
+async fn waiting(State(app): State<Arc<App>>, s: Session) -> ApiResult<Json<serde_json::Value>> {
+    s.require(Perm::View)?;
+    let (devices, members, requests, routes) = pending(&app).await?;
+    let changes: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM change_requests WHERE state = 'pending'")
+            .fetch_one(&app.db)
+            .await?;
+    let asked = changes > 0 || crate::db::settings(&app.db).await?.two_person_approval;
+    Ok(Json(json!({
+        "devices": devices,
+        "members": members,
+        "requests": requests,
+        "routes": routes,
+        "changes": asked.then_some(changes),
+    })))
 }
 
 async fn pending(app: &App) -> sqlx::Result<Pending> {

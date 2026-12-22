@@ -408,3 +408,93 @@ async fn member_statuses_path_policy_route_settings_and_quarantine_steps() {
     assert_eq!(e["steps"], json!([]), "{e}");
     ctl.abort();
 }
+
+/// What the menu and the list of networks count, and setup keys that put
+/// their devices in a network.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn network_counts_pending_counts_and_setup_keys_of_a_network() {
+    let Some(db) = testing::fresh_database().await else {
+        return;
+    };
+    let ctl = testing::controller(db.clone()).await;
+    let pool = ctl.app.db.clone();
+    let mut people = Vec::new();
+    for role in ["owner", "auditor", "helpdesk"] {
+        let id = zt_controller::create_user(&db, role, "correct horse 123", Some(role))
+            .await
+            .unwrap();
+        people.push(Admin {
+            ctl: &ctl,
+            cookie: testing::session_cookie(&ctl.app, id).await,
+        });
+    }
+    let (a, au, desk) = (&people[0], &people[1], &people[2]);
+    let mut nets = Vec::new();
+    for name in ["Red", "Blue"] {
+        let n = a
+            .ok("POST", "/api/networks", Some(json!({ "name": name })))
+            .await;
+        nets.push(n["id"].as_str().unwrap().to_string());
+    }
+    let (red, blue) = (nets[0].as_str(), nets[1].as_str());
+
+    let up = add_device(&pool, 1, "up", Value::Null, &[red], &[]).await;
+    let held = add_device(&pool, 2, "held", Value::Null, &[red], &[]).await;
+    let gone = add_device(&pool, 3, "gone", Value::Null, &[red], &[]).await;
+    let asks = add_device(&pool, 4, "asks", Value::Null, &[], &[]).await;
+    testing::set_device_state(&ctl.app, gone, "revoked").await;
+    a.ok(
+        "POST",
+        &format!("/api/devices/{held}/quarantine"),
+        Some(json!({ "reason": "lost" })),
+    )
+    .await;
+    sqlx::query("INSERT INTO mesh_members (network_id, device_id, approved, requested_at) VALUES ($1, $2, false, 0)")
+        .bind(red)
+        .bind(asks)
+        .execute(&pool)
+        .await
+        .unwrap();
+    let (tx, _keep) = tokio::sync::mpsc::channel(64);
+    let _conn = ctl.app.hub.register(up, tx, vec![]).await;
+
+    // a revoked member counts nowhere, one asking to join counts as waiting
+    let list = au.ok("GET", "/api/networks", None).await;
+    let of = |id: &str| {
+        let n = list.as_array().unwrap().iter().find(|n| n["id"] == id);
+        let n = n.unwrap();
+        json!([n["members"], n["online"], n["waiting"], n["attention"]])
+    };
+    assert_eq!(of(red), json!([2, 1, 1, 1]), "{list}");
+    assert_eq!(of(blue), json!([0, 0, 0, 0]));
+
+    // the menu's counts; changes only once two-person approval asks for them
+    let counts = json!({ "devices": 0, "members": 1, "requests": 0, "routes": 0, "changes": null });
+    assert_eq!(au.ok("GET", "/api/pending", None).await, counts);
+    let (s, _) = testing::admin_call(&ctl, "GET", "/api/pending", None, None).await;
+    assert_eq!(s, 401);
+
+    // a key for a network approves members, so it takes both rights
+    let key = |net: &str| json!({ "name": "kiosks", "expires_in_hours": 1, "network_id": net });
+    for (who, net, want) in [
+        (a, blue, 200),
+        (a, "0000000000000000", 400),
+        (au, blue, 403),
+        (desk, blue, 403),
+    ] {
+        assert_eq!(
+            who.call("POST", "/api/setup-keys", Some(key(net))).await.0,
+            want
+        );
+    }
+    let keys = au.ok("GET", "/api/setup-keys", None).await;
+    assert_eq!(keys[0]["network_id"], blue);
+    // deleting the network ends its keys instead of leaving them general
+    a.ok("DELETE", &format!("/api/networks/{blue}"), None).await;
+    let keys = au.ok("GET", "/api/setup-keys", None).await;
+    assert_eq!(
+        (&keys[0]["network_id"], &keys[0]["revoked"]),
+        (&Value::Null, &json!(true))
+    );
+    ctl.abort();
+}

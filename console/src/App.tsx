@@ -1,19 +1,19 @@
-import { useEffect, useRef, useState } from "react";
-import { api, ApiError, can, Me } from "./api";
+import { useEffect, useState } from "react";
+import { api, ApiError, Me } from "./api";
 import { Icon, Mark } from "./icons";
 import { followLinks, navigate, useLocation } from "./nav";
-import { Density, useDensity } from "./ui";
+import { Density, useDensity, useDropdown } from "./ui";
+import { Finder } from "./find";
 import { LiveIndicator, startLive, stopLive } from "./live";
+import { approvals, Count, PendingCounts, usePending } from "./pending";
 import Login from "./pages/Login";
 import Onboarding from "./pages/Onboarding";
 import Overview from "./pages/Overview";
 import Networks from "./pages/Networks";
-import Users from "./pages/Users";
 import MyDevices from "./pages/MyDevices";
 import MyAccess from "./pages/MyAccess";
 import Account from "./pages/Account";
-import { RoutesPage } from "./pages/Routes";
-import { DevicesSection, Monitor, Policy, System } from "./pages/Sections";
+import { DevicesSection, Monitor, Policy, Routing, System, UsersSection } from "./pages/Sections";
 
 type PageId = "overview" | "networks" | "devices" | "users" | "policy" | "routing" | "monitor" | "system" | "mine" | "access" | "account";
 type Item = { id: PageId; path: string; label: string; icon: string };
@@ -50,16 +50,16 @@ export const MOVED: Partial<Record<string, (q: URLSearchParams) => string>> = {
   // before the eight-item menu
   "/firewall-rules": to("/policy"),
   "/health-checks": to("/policy?tab=health"),
-  "/access-requests": to("/policy?tab=requests"),
+  "/access-requests": to("/users?tab=requests"),
   "/pending-changes": to("/policy?tab=changes"),
   "/activity": to("/monitor?tab=activity"),
   "/topology": to("/monitor?tab=connections"),
   "/setup-keys": to("/devices?tab=keys"),
-  "/api-tokens": to("/system?tab=tokens"),
-  "/network-lock": to("/system?tab=lock"),
+  "/api-tokens": to("/system?tab=integrations&section=tokens"),
+  "/network-lock": to("/system?tab=advanced&section=lock"),
   "/settings": (q) => {
     // the settings tabs are System tabs now, except the routing table, which has its own page
-    const tab = q.get("tab") || "general";
+    const tab = q.get("tab") || "advanced";
     const rest = new URLSearchParams(q);
     rest.delete("tab");
     return tab === "routing" ? withQuery("/routing", rest) : withQuery("/system?tab=" + encodeURIComponent(tab), rest);
@@ -67,7 +67,7 @@ export const MOVED: Partial<Record<string, (q: URLSearchParams) => string>> = {
   // retired and renamed before that
   "/security-assistant": to("/overview"),
   "/simulator": to("/policy"),
-  "/firewall": to("/policy?tab=reach"),
+  "/firewall": to("/policy?tab=test"),
   "/access-rules": to("/policy"),
   "/device-health": to("/policy?tab=health"),
   "/audit-trail": to("/monitor?tab=activity"),
@@ -84,18 +84,27 @@ export const MOVED: Partial<Record<string, (q: URLSearchParams) => string>> = {
 // Tabs that became part of another tab, by page.
 const TABS: Partial<Record<string, Record<string, string>>> = {
   "/monitor": { topology: "/monitor?tab=connections", paths: "/monitor?tab=connections" },
-  "/system": { status: "/system", controller: "/system?section=controller", interfaces: "/system?section=interfaces" },
+  "/policy": { reach: "/policy?tab=test", requests: "/users?tab=requests" },
+  "/system": {
+    status: "/system", controller: "/system?section=controller", interfaces: "/system?section=interfaces",
+    general: "/system?tab=advanced", lock: "/system?tab=advanced&section=lock",
+    tokens: "/system?tab=integrations&section=tokens", license: "/system?tab=cloud&section=license",
+  },
 };
 
 /** Where an earlier address leads now; nothing for a current one. */
 function movedTo(path: string, q: URLSearchParams): string | undefined {
-  const page = MOVED[path];
-  if (page) return page(q);
-  const next = TABS[path]?.[q.get("tab") ?? ""];
+  const next = MOVED[path]?.(q) ?? (() => {
+    const tab = TABS[path]?.[q.get("tab") ?? ""];
+    if (!tab) return undefined;
+    const rest = new URLSearchParams(q);
+    rest.delete("tab");
+    return withQuery(tab, rest);
+  })();
   if (!next) return undefined;
-  const rest = new URLSearchParams(q);
-  rest.delete("tab");
-  return withQuery(next, rest);
+  // a page that moved may name a tab that moved since
+  const [page, query] = next.split("?");
+  return movedTo(page, new URLSearchParams(query)) ?? next;
 }
 
 const WIDE = "zt-nav-wide";
@@ -163,31 +172,16 @@ export default function App() {
     window.history.replaceState(null, "", "/");
     setMe(null);
   };
-  return <Console me={me} logout={logout} density={density} />;
+  return <PendingCounts on={!!me.role}><Console me={me} logout={logout} density={density} /></PendingCounts>;
 }
 
 /** The signed-in person's menu at the foot of the rail: their own pages, row density and sign-out. */
 function AccountMenu({ me, items, page, wide, density, logout }: {
   me: Me; items: Item[]; page: PageId | null; wide: boolean; density: [Density, (d: Density) => void]; logout: () => void;
 }) {
-  const [open, setOpen] = useState(false);
-  const box = useRef<HTMLDivElement>(null);
-  const button = useRef<HTMLButtonElement>(null);
+  const { open, set: setOpen, box } = useDropdown();
   const { pathname } = useLocation();
   useEffect(() => setOpen(false), [pathname]);
-  useEffect(() => {
-    if (!open) return;
-    const away = (e: Event) => { if (!box.current?.contains(e.target as Node)) setOpen(false); };
-    const key = (e: KeyboardEvent) => { if (e.key === "Escape") { setOpen(false); button.current?.focus(); } };
-    document.addEventListener("mousedown", away);
-    document.addEventListener("focusin", away);
-    document.addEventListener("keydown", key);
-    return () => {
-      document.removeEventListener("mousedown", away);
-      document.removeEventListener("focusin", away);
-      document.removeEventListener("keydown", key);
-    };
-  }, [open]);
   const name = me.display_name || me.username;
   const [rows, setRows] = density;
   return (
@@ -211,7 +205,7 @@ function AccountMenu({ me, items, page, wide, density, logout }: {
           <button type="button" className="ghost sign-out" onClick={logout}>Sign out</button>
         </div>
       )}
-      <button ref={button} type="button" className="account-button" aria-expanded={open} aria-controls="account-menu"
+      <button type="button" className="account-button" aria-expanded={open} aria-controls="account-menu"
         aria-label={"Account menu for " + name} title={wide ? undefined : name} onClick={() => setOpen(!open)}>
         <span className="avatar" aria-hidden="true">{initials(name)}</span>
         <span className="account-name">{name}<small>{me.role?.replace("_", " ") ?? "user"}</small></span>
@@ -235,6 +229,9 @@ function Console({ me, logout, density }: { me: Me; logout: () => void; density:
   // with no console pages to show, a person's own pages are the menu
   const rail = admin ? MAIN : PERSONAL;
   const own = admin ? PERSONAL : [];
+  const { counts } = usePending();
+  // what waits for a decision, on the item whose tabs hold it
+  const waiting: Partial<Record<PageId, number>> = { devices: approvals(counts), users: counts?.requests, policy: counts?.changes ?? 0 };
 
   // Every link to a console page, not only the rail, opens without reloading the console.
   useEffect(() => followLinks((p) => p === "/" || p in MOVED || [...MAIN, ...PERSONAL].some((x) => x.path === p)), []);
@@ -263,7 +260,7 @@ function Console({ me, logout, density }: { me: Me; logout: () => void; density:
           <svg width="18" height="18" viewBox="0 0 20 20" fill="none" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" aria-hidden="true"><path d="M3 5h14M3 10h14M3 15h14" /></svg>
         </button>
         <div className="brand"><Mark />ZenTrust</div>
-        <div className="where">Controller</div>
+        {admin && <Finder me={me} />}
         <LiveIndicator />
       </header>
       <nav className="rail" id="rail" aria-label="Main menu">
@@ -277,6 +274,7 @@ function Console({ me, logout, density }: { me: Me; logout: () => void; density:
           >
             <Icon name={p.icon} />
             <span>{p.label}</span>
+            <Count n={waiting[p.id] ?? 0} />
           </a>
         ))}
         <div className="rail-foot">
@@ -288,11 +286,11 @@ function Console({ me, logout, density }: { me: Me; logout: () => void; density:
       </nav>
       <main>
         {page === "overview" && <Overview me={me} />}
-        {page === "networks" && <Networks canKeys={can(me, "keys")} canEdit={can(me, "groups")} canRule={can(me, "rules")} />}
-        {page === "devices" && <DevicesSection canUpdate={can(me, "admins")} canRule={can(me, "rules")} canEdit={can(me, "devices")} canTag={can(me, "keys")} canKeys={can(me, "keys")} />}
-        {page === "users" && <Users me={me} />}
+        {page === "networks" && <Networks me={me} />}
+        {page === "devices" && <DevicesSection me={me} />}
+        {page === "users" && <UsersSection me={me} />}
         {page === "policy" && <Policy me={me} />}
-        {page === "routing" && <RoutesPage canEdit={can(me, "keys")} owner={can(me, "admins")} />}
+        {page === "routing" && <Routing me={me} />}
         {page === "monitor" && <Monitor me={me} />}
         {page === "system" && <System me={me} />}
         {page === "mine" && <MyDevices />}

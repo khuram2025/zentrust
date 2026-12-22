@@ -25,7 +25,7 @@ export function FirewallCaveat({ hits }: { hits: FirewallHits | null | undefined
 
 export function hitText(hits: number | undefined, last: number | null | undefined) {
   if (!hits) return <span className="muted">0</span>;
-  return <span title={last ? "Last " + when(last) : undefined}>{hits.toLocaleString()}{last && <small className="muted"> · {ago(last)}</small>}</span>;
+  return <span title={last ? "Last " + when(last) : undefined}>{hits.toLocaleString()}{last && <small className="muted inline"> · {ago(last)}</small>}</span>;
 }
 
 const ACTION: Record<string, [string, string]> = {
@@ -221,16 +221,16 @@ export function FlowLog({ canEdit }: { canEdit: boolean }) {
       </> : (
         <Empty title={filtered ? "No connections match these filters" : "No connections logged yet"}
           action={filtered && <button className="ghost" onClick={() => filter({ network: "", device: "", action: "", since: "" })}>Clear filters</button>}>
-          The flow log holds connections decided by rules with Log on{" "}and, when set in System, General, connections no rule allowed.
+          The flow log holds connections decided by rules with Log on{" "}and, when set in System, Advanced, connections no rule allowed.
           It fills as devices report.
         </Empty>
       ))}
-      <p className="caveat">What devices report and how long it is kept: <a href="/system?tab=general">System, General</a>.</p>
+      <p className="caveat">What devices report and how long it is kept: <a href="/system?tab=advanced&section=flows">System, Advanced</a>.</p>
     </Page>
   );
 }
 
-/** System, General: what devices report about their connections and how much of it is kept. */
+/** System, Advanced: what devices report about their connections and how much of it is kept. */
 export function FlowSettings({ canEdit }: { canEdit: boolean }) {
   const { data, error, reload } = useLoad(() => api.get<FirewallSettings>("/firewall/settings"));
   const [s, set] = useState<FirewallSettings | null>(null);

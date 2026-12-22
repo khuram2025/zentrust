@@ -147,6 +147,7 @@ async fn enrol_approve(
             user: Some(s.user.id),
             tags: vec![],
             setup_key: None,
+            network: None,
             approved: !settings.require_device_approval,
             actor: s.actor(),
         },

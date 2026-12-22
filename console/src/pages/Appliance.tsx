@@ -1,7 +1,6 @@
-import { useEffect, useRef } from "react";
+import { useEffect } from "react";
 import { api } from "../api";
-import { Err, Page, useLoad } from "../ui";
-import { useLocation } from "../nav";
+import { Err, Page, useLoad, useSection } from "../ui";
 import CloudSettings from "./CloudSettings";
 import FirstStart from "./FirstStart";
 import { InterfacesPanel } from "./Gateway";
@@ -33,21 +32,7 @@ export default function Appliance({ owner }: { owner: boolean }) {
     const timer = window.setInterval(reload, 30000);
     return () => window.clearInterval(timer);
   }, [reload]);
-  // a link to one part of the page scrolls to it once that part is there
-  const part = useLocation().params.get("section");
-  const ports = useRef<HTMLDivElement>(null), controller = useRef<HTMLDivElement>(null);
-  useEffect(() => {
-    const el = part === "interfaces" ? ports.current : part === "controller" ? controller.current : null;
-    if (!el) return;
-    // what loads above moves the part down: follow it for a few seconds, or until the person takes over
-    const over = new AbortController();
-    const seen = new ResizeObserver(() => el.scrollIntoView({ block: "start" }));
-    [...(el.parentElement?.children ?? [])].forEach((x) => seen.observe(x));
-    const stop = () => { seen.disconnect(); over.abort(); };
-    for (const kind of ["wheel", "pointerdown", "keydown"]) window.addEventListener(kind, stop, { signal: over.signal, passive: true });
-    const timer = window.setTimeout(stop, 4000);
-    return () => { window.clearTimeout(timer); stop(); };
-  }, [part, !!data]);
+  useSection(data);
   const r = data?.report;
   const stale = r && Math.abs(Date.now() / 1000 - r.time) > 180;
   const checks = Object.entries(r?.checks ?? {}).sort((a, b) => Number(a[1]) - Number(b[1]));
@@ -83,8 +68,8 @@ export default function Appliance({ owner }: { owner: boolean }) {
       {r.network?.configured && <Routing net={r.network} primary={r.ha?.role === "Primary"} />}
       <p className="caveat">Checked {new Date(r.time * 1000).toLocaleString()}. Package counts include Ubuntu updates outside the approved Zentryc release channel.</p>
     </div>}
-    {owner && r && <div ref={controller} id="controller" className="stack"><CloudSettings tab="controller" /></div>}
-    {owner && r && <div ref={ports} id="interfaces" className="stack"><InterfacesPanel /></div>}
+    {owner && r && <div id="controller" className="stack"><CloudSettings tab="controller" /></div>}
+    {owner && r && <div id="interfaces" className="stack"><InterfacesPanel /></div>}
     {!owner && r && <p className="muted">Owners also see the controller's registration and the appliance's network ports here.</p>}
   </Page>;
 }

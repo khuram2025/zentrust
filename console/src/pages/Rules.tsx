@@ -323,7 +323,7 @@ export default function Rules({ canEdit, network }: { canEdit: boolean; network?
   const nothing = rules.data && !rules.data.length && !net;
   return (
     <Page
-      title={initial ? (editing ? "Edit rule" : "New rule") : "Firewall rules"}
+      title={initial ? (editing ? "Edit rule" : "New rule") : network ? "Firewall rules" : scope ? "Rules of " + netName(scope) : "Global rules"}
       actions={
         initial ? (
           <button type="button" className="ghost" disabled={saving} onClick={back}>

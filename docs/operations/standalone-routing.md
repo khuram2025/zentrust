@@ -1,11 +1,11 @@
 # Standalone appliance routing in 0.0.44-1
 
-An owner can inspect interfaces and the installed IPv4 routes under **Settings**. The management interface remains in the system routing table. The gateway uses separate Ethernet ports and an isolated routing table. The appliance does not need a second NIC for normal mesh operation. This feature concerns access from network members to a private LAN through a dedicated port. HA transit configuration remains under **Appliance**.
+An owner can inspect interfaces and the installed IPv4 routes under **System → Appliance** and **Routing**. The management interface remains in the system routing table. The gateway uses separate Ethernet ports and an isolated routing table. The appliance does not need a second NIC for normal mesh operation. This feature concerns access from network members to a private LAN through a dedicated port. HA transit configuration remains under **Appliance**.
 
 ## Choose the route scope
 
-- **Settings → Routing table → Appliance** is the default. Routes created here are available to all current and future networks. Existing routes without an explicit network keep their original behavior.
-- **Network** limits a new route to approved members of the selected network. Opening **Networks → Routing → Manage network routes** selects that network. Inherited global routes are managed at appliance level. A device with memberships in multiple networks can receive the routes of each approved membership.
+- **Routing → Routes** is the default. Routes created here for all networks are available to all current and future networks. Existing routes without an explicit network keep their original behavior.
+- **Network** limits a new route to approved members of the selected network. A network's own **Routing** tab lists its routes with the ones it inherits, and adds new ones to that network. Changing an inherited route there changes it for every network. A device with memberships in multiple networks can receive the routes of each approved membership.
 - Neither scope grants access by itself. Route approval, the access policy, device health and isolation still apply. The policy compiler checks membership before issuing grants to the client and the gateway, including when a service rule covers a larger or smaller subnet.
 - The gateway has one forwarding table. Destination prefixes cannot overlap across scopes. To change scope, select **Edit**, review grants and withdraw any approval before saving. The installed IPv4 table is a read-only view of the appliance.
 
@@ -17,9 +17,9 @@ To publish a remote host, choose **Via router** and enter the address of a route
 
 ## Publish a destination
 
-1. Connect an additional Ethernet NIC to its virtual switch. Check the port group and link state. Compare the MAC address under **Settings → Interfaces** with the hypervisor inventory. The appliance periodically detects new links. A hypervisor that cannot hot-add a NIC may require a shutdown.
+1. Connect an additional Ethernet NIC to its virtual switch. Check the port group and link state. Compare the MAC address under **System → Appliance** with the hypervisor inventory. The appliance periodically detects new links. A hypervisor that cannot hot-add a NIC may require a shutdown.
 2. An enabled, connected spare NIC with a private DHCP lease can be selected directly in **Add route**. Confirm the move only if its current system routes can be replaced. Otherwise choose **Edit** on a free interface and enable it. Choose **DHCP** for a private lease or **Static IP** for an unused address and prefix, for example `172.20.8.1/24`. Save and check the address. The isolated DHCP client ignores gateway and DNS options. Confirm that giving up any automatic address on that interface is safe. The gateway isolates that port from the management namespace.
-3. Select **Settings → Routing table → Add route**. Choose the dedicated port and enter a private destination. For `172.20.8.0/24`, leave Next hop blank. For a separate subnet such as `172.20.9.0/24`, supply the router on the first subnet, for example `172.20.8.254`. Hosts on the LAN see the gateway port address as the source.
+3. Select **Routing → Add route**. Choose the dedicated port and enter a private destination. For `172.20.8.0/24`, leave Next hop blank. For a separate subnet such as `172.20.9.0/24`, supply the router on the first subnet, for example `172.20.8.254`. Hosts on the LAN see the gateway port address as the source.
 4. Review existing policies before **Approve route**. Existing broad grants can be effective immediately. An approval makes the destination eligible for policy. Choose **Create access rule**. Check the source and destination, especially when opening the editor from the global view. Select only the required protocols and ports. Preview the impact, save and complete any second approval.
 5. Verify a client route and reach a host behind the gateway using the allowed service. To test ping, allow ICMP and verify that the destination responds to echo requests. The gateway itself does not provide an echo test endpoint. Check that an unrelated network has no access. A controller dashboard alone cannot verify a destination.
 

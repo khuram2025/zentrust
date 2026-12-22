@@ -1,5 +1,6 @@
 import { Fragment, useState } from "react";
 import { api, ChangeRequest, Me, when } from "../api";
+import { usePending } from "../pending";
 import { act, Badge, Err, Page, useLoad, Empty, Table } from "../ui";
 
 const OPS: Record<string, string> = {
@@ -40,15 +41,17 @@ export default function Changes({ me, canDecide }: { me: Me; canDecide: boolean 
   const [err, setErr] = useState<string | null>(null);
   const [open, setOpen] = useState<string | null>(null);
   const [note, setNote] = useState("");
+  const waiting = usePending();
   const run = act(setErr, () => {
     setNote("");
     reload();
+    waiting.reload();
   });
   const rows = data ?? [];
   return (
     <Page title="Pending changes">
       <p className="muted">
-        With two-person approval on (System, General), changes to firewall rules and health checks wait here until a second owner or policy admin
+        With two-person approval on (System, Advanced), changes to firewall rules and health checks wait here until a second owner or policy admin
         approves them. Nobody approves their own change. A change to something that has changed since it was asked for cannot be
         approved, so what you approve is what you see.
       </p>

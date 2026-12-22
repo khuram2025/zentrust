@@ -1,11 +1,14 @@
 import { compareVersions, newestKnown, requestUpdate, status, type Client, type UpdateFeed } from "./Updates";
-import { useState } from "react";
+import { ReactNode, useState } from "react";
 import { api, Device, when } from "../api";
-import { act, Badge, confirmAction, Err, FilterGroup, Page, RowMenu, Search, useLoad, Empty } from "../ui";
+import { usePending } from "../pending";
+import { DataTable } from "../table";
+import { act, Badge, confirmAction, Err, FilterGroup, Page, Panel, RowMenu, Search, useLoad, Empty } from "../ui";
 
 import DeviceDetail from "./DeviceDetail";
 import { useParams } from "./security";
 import { useLive } from "../live";
+import { ago } from "../words";
 
 const STATUS: [string, string, (d: Device) => boolean][] = [
   ["online", "Online", (d) => d.online],
@@ -30,6 +33,45 @@ const HEALTH: [string, string, (d: Device) => boolean][] = [
   ["failing", "Failing a check", failing],
   ["routes", "Routes waiting", (d) => d.advertised_routes.some((r) => !d.approved_routes.includes(r))],
 ];
+
+/** What a device's checks come to, worst first: `[order, badge, text, why]`. */
+export function healthOf(d: Device): [order: number, badge: string, text: string, why: string] {
+  const all = results(d), bad = all.filter((r) => !r.ok);
+  const why = bad.map((r) => r.name + (r.detail ? ": " + r.detail : "")).join("\n");
+  if (d.quarantine) return [0, "revoked", "Quarantined", d.quarantine];
+  if (d.limited_by.length) return [1, "revoked", "Limited access", "Fails " + d.limited_by.join(", ")];
+  if (bad.length) return [2, "pending", bad.length + " of " + all.length + " failing", why];
+  return all.length ? [4, "approved", "Passes " + all.length, ""] : [3, "", "No checks", ""];
+}
+export function DeviceHealth({ d }: { d: Device }) {
+  const [, kind, text, why] = healthOf(d);
+  return kind ? <span title={why || undefined}><Badge kind={kind}>{text}</Badge></span> : <span className="muted">{text}</span>;
+}
+
+/** One device beside the list: what it is, how it does, and the ways into its own page. */
+function Peek({ d, close, actions }: { d: Device; close: () => void; actions: ReactNode }) {
+  const checks = results(d);
+  const page = (tab: string) => "/devices?device=" + d.id + (tab && "&tab=" + tab);
+  return <Panel title={d.name} sub={<Badge kind={d.state}>{d.state}</Badge>} onClose={close}>
+    <div className="line"><a className="button" href={page("")}>Open device</a><div className="actions row-actions">{actions}</div></div>
+    <dl className="facts">
+      <dt>Status</dt><dd><span className={d.online ? "dot on" : "dot"} />{d.online ? "Online" : "Offline, last seen " + ago(d.last_seen)}</dd>
+      <dt>Health</dt><dd><DeviceHealth d={d} />{d.quarantine && <div className="small">{d.quarantine}</div>}</dd>
+      <dt>System</dt><dd>{d.os}</dd>
+      <dt>Client</dt><dd>{d.client_version || "—"}</dd>
+      <dt>Owner</dt><dd>{d.user ?? "—"}</dd>
+      <dt>Tags</dt><dd>{d.tags.join(", ") || "—"}</dd>
+      <dt>Address</dt><dd><code>{d.ip}</code></dd>
+      {d.dns_name && <><dt>DNS name</dt><dd><code>{d.dns_name}</code></dd></>}
+      {!!d.advertised_routes.length && <><dt>Routes</dt><dd>{d.advertised_routes.map((r) => <div key={r}>{r}{!d.approved_routes.includes(r) && <span className="muted small"> waiting</span>}</div>)}</dd></>}
+      <dt>Enrolled</dt><dd>{when(d.created_at)}</dd>
+    </dl>
+    {!!checks.length && <><h3>Health checks</h3>
+      <table><tbody>{checks.map((r) => <tr key={r.name}><td>{r.name}{!r.ok && <div className="muted small">{r.detail}</div>}</td>
+        <td><Badge kind={r.ok ? "approved" : "revoked"}>{r.ok ? "Passed" : "Failed"}</Badge></td></tr>)}</tbody></table></>}
+    <p className="row wrap"><a href={page("health")}>Health</a><a href={page("access")}>Network access</a><a href={page("settings")}>Settings</a><a href={"/monitor?q=" + d.id}>Activity</a></p>
+  </Panel>;
+}
 
 type Installer = { version: string; size: number; sha256: string; lab_only: boolean };
 
@@ -69,7 +111,8 @@ export default function Devices({ canEdit, canTag, canRule, canUpdate }: { canUp
   const [chosen,choose] = useState<string[]>([]);
   const [requests,setRequests] = useState<Record<string,{version:string;at:number}>>({});
   const clients = new Map(feed.data?.clients.map(c=>[c.id,c]));
-  const run = act(setErr, () => {reload();feed.reload();});
+  const waiting = usePending();
+  const run = act(setErr, () => {reload();feed.reload();waiting.reload();});
   // devices coming online, asking to join or changing health refresh the list; every 5 s while the stream is down
   useLive(open ? [] : ["device_online","device_offline","approval_pending","health_changed","policy_changed"], ()=>{reload();feed.reload();}, open ? 0 : 5000);
   async function request(c:Client){
@@ -134,10 +177,35 @@ export default function Devices({ canEdit, canTag, canRule, canUpdate }: { canUp
       canRule={canRule} onChange={reload} error={error} />;
   }
 
+  const actions = (d: Device) => {
+    const client = clients.get(d.id), last = client?.connection?.last;
+    return <>
+      {canUpdate && client && d.state==="approved" && !isNewest(client) &&
+        <button disabled={!d.online || !client.connection?.enabled || !!sending || !!(last && Date.now()/1000-last.at<60)}
+          title={!d.online?"Connect the device first":!client.connection?.enabled?"Install Windows Connect 0.0.46 or later":last && Date.now()/1000-last.at<60?"Wait a minute before checking again":"Update from Zentryc"}
+          onClick={()=>request(client)}>{sending===d.id?"Sending…":"Update"}</button>}
+      {canEdit && d.state === "pending" && <button onClick={() => run(() => api.post(`/devices/${d.id}/approve`))}>Approve</button>}
+      {canEdit && <RowMenu label={"More actions for " + d.name}>
+        {canUpdate && client && isNewest(client) && <button className="ghost" disabled={!updatable(d) || !!sending} onClick={()=>request(client)}>Check for an update</button>}
+        {d.state !== "revoked" ? (
+          <button className="danger" onClick={() => confirmAction({ title: `Revoke ${d.name}?`, body: "The device loses all access at once.", action: "Revoke", danger: true })
+            .then(async (ok) => ok && run(() => api.post(`/devices/${d.id}/revoke`)))}>Revoke</button>
+        ) : (
+          <button className="ghost" onClick={() => confirmAction({ title: `Remove ${d.name}?`, body: "The revoked device and its record are deleted from the controller.", action: "Remove", danger: true })
+            .then(async (ok) => ok && run(() => api.del(`/devices/${d.id}`)))}>Remove</button>
+        )}
+      </RowMenu>}
+    </>;
+  };
+  const peek = data?.find((d) => d.id === params.get("peek"));
+
   return (
     <Page
       title="Devices"
-      actions={<WindowsDownload />}
+      actions={<>
+        <a className="button" href="/devices?tab=keys">Setup keys</a>
+        <WindowsDownload />
+      </>}
       filters={
         <>
           <Search label="Search devices" value={filter} onChange={setFilter} />
@@ -152,70 +220,44 @@ export default function Devices({ canEdit, canTag, canRule, canUpdate }: { canUp
           ))}
         </>
       }
+      panel={peek && <Peek key={peek.id} d={peek} close={() => change({ peek: "" }, true)} actions={actions(peek)} />}
     >
       <Err msg={error ?? err ?? feed.error} />
-      {canUpdate && <div className="row wrap device-bulk">
-        <button disabled={!chosen.some(id => shown.some(d => d.id === id && updatable(d))) || !!sending} onClick={requestSelected}>
-          {sending==="selected" ? "Sending…" : "Update selected" + (chosen.length ? " (" + chosen.length + ")" : "")}</button>
-        <span className="muted small">Select online Windows clients to update them from Zentryc together. <a href="/devices?tab=updates">Versions in use</a></span>
-      </div>}
-      {(!data || shown.length > 0) && <div className="table-wrap"><table>
-        <thead>
-          <tr>{canUpdate && <th aria-label="Select for update" />}<th>Name</th><th>Version</th><th>Status</th><th>Owner or tags</th><th>Address</th><th>State</th><th>Last seen</th><th style={{textAlign:"right"}}>Actions</th></tr>
-        </thead>
-        <tbody>
-          {shown.map((d) => {
-            const client=clients.get(d.id);
-            const last=client?.connection?.last;
-            const label=updateStatus(d,client);
-            return (
-            <tr key={d.id}>
-              {canUpdate && <td>{updatable(d) && <input type="checkbox" aria-label={"Select " + d.name + " for update"} checked={chosen.includes(d.id)}
-                onChange={e => choose(e.target.checked ? [...chosen, d.id] : chosen.filter(x => x !== d.id))} />}</td>}
-              <td>
-
-                <a href={"/devices?device=" + d.id}>{d.name}</a>
-                {(names.get(d.name.toLowerCase()) ?? 0) > 1 && d.state !== "revoked" && <> <span title="Another device has the same name. Rename one on its Settings tab."><Badge kind="pending">duplicate name</Badge></span>
-                  {d.dns_name && <div className="small"><code>{d.dns_name}</code></div>}</>}
-                <div className="muted small">{d.os}</div>
-              </td>
-              <td><code>{d.client_version || "—"}</code>
-                {label && <div role="status" className="small muted" style={{maxWidth:180}}>{label}{last && " · requested " + when(last.at)}</div>}
-              </td>
-              <td style={{whiteSpace:"nowrap"}}><span className={d.online?"dot on":"dot"} />{d.online?"Online":"Offline"}</td>
-              <td>{d.user ?? d.tags.map((t) => <Badge key={t} kind="tag">tag:{t}</Badge>)}</td>
-              <td><code>{d.ip}</code></td>
-              <td>
-                <Badge kind={d.state}>{d.state}</Badge>{" "}
-                {d.quarantine && <Badge kind="revoked">quarantined</Badge>}
-                {!d.quarantine && !!d.limited_by.length && <span title={"Fails " + d.limited_by.join(", ")}><Badge kind="revoked">limited access</Badge></span>}
-                {d.advertised_routes.some((r) => !d.approved_routes.includes(r)) && <Badge kind="pending">routes waiting</Badge>}
-              </td>
-              <td>{d.online ? "now" : when(d.last_seen)}</td>
-              <td className="row-actions">
-                {canUpdate && client && d.state==="approved" && !isNewest(client) &&
-                  <button disabled={!d.online || !client.connection?.enabled || !!sending || !!(last && Date.now()/1000-last.at<60)}
-                    title={!d.online?"Connect the device first":!client.connection?.enabled?"Install Windows Connect 0.0.46 or later":last && Date.now()/1000-last.at<60?"Wait a minute before checking again":"Update from Zentryc"}
-                    onClick={()=>request(client)}>{sending===d.id?"Sending…":"Update"}</button>}
-                {canEdit && d.state === "pending" && <button onClick={() => run(() => api.post(`/devices/${d.id}/approve`))}>Approve</button>}
-                {canEdit && <RowMenu label={"More actions for " + d.name}>
-                  {canUpdate && client && isNewest(client) && <button className="ghost" disabled={!updatable(d) || !!sending} onClick={()=>request(client)}>Check for an update</button>}
-                  {d.state !== "revoked" ? (
-                    <button className="danger" onClick={() => confirmAction({ title: `Revoke ${d.name}?`, body: "The device loses all access at once.", action: "Revoke", danger: true })
-                      .then(async (ok) => ok && run(() => api.post(`/devices/${d.id}/revoke`)))}>Revoke</button>
-                  ) : (
-                    <button className="ghost" onClick={() => confirmAction({ title: `Remove ${d.name}?`, body: "The revoked device and its record are deleted from the controller.", action: "Remove", danger: true })
-                      .then(async (ok) => ok && run(() => api.del(`/devices/${d.id}`)))}>Remove</button>
-                  )}
-                </RowMenu>}
-              </td>
-            </tr>
-          );})}
-        </tbody>
-      </table></div>}
-      {data && shown.length === 0 && (
-        (data.length ? <p className="empty">No devices match these filters.</p> : <Empty title="No devices yet" action={<a className="button" href="/devices?tab=keys">Create a setup key</a>}>Devices appear here once they enroll: install Windows Connect and sign in, or enroll a server with a setup key. New devices wait here for approval.</Empty>)
-      )}
+      {data && <DataTable id="devices" label="Devices" rows={shown} rowKey={(d) => d.id} open={peek?.id} onOpen={(d) => change({ peek: d.id }, true)}
+        toolbar={canUpdate && <>
+          <button disabled={!chosen.some(id => shown.some(d => d.id === id && updatable(d))) || !!sending} onClick={requestSelected}>
+            {sending==="selected" ? "Sending…" : "Update selected" + (chosen.length ? " (" + chosen.length + ")" : "")}</button>
+          <span className="muted small">Tick online Windows clients to update them together.</span>
+        </>}
+        columns={[
+          ...(canUpdate ? [{ id: "select", label: "Update", fixed: true, cell: (d: Device) => updatable(d) && <input type="checkbox" aria-label={"Select " + d.name + " for update"} checked={chosen.includes(d.id)}
+            onChange={e => choose(e.target.checked ? [...chosen, d.id] : chosen.filter(x => x !== d.id))} /> }] : []),
+          { id: "name", label: "Name", fixed: true, sort: (d) => d.name, cell: (d) => <>
+            <a className="nowrap" href={"/devices?device=" + d.id}>{d.name}</a>
+            {d.state !== "approved" && <> <Badge kind={d.state}>{d.state === "pending" ? "waiting for approval" : d.state}</Badge></>}
+            {d.advertised_routes.some((r) => !d.approved_routes.includes(r)) && <> <Badge kind="pending">routes waiting</Badge></>}
+            {(names.get(d.name.toLowerCase()) ?? 0) > 1 && d.state !== "revoked" && <> <span title="Another device has the same name. Rename one on its Settings tab."><Badge kind="pending">duplicate name</Badge></span>
+              {d.dns_name && <div className="small"><code>{d.dns_name}</code></div>}</>}
+          </> },
+          { id: "status", label: "Status", sort: (d) => (d.online ? Infinity : d.last_seen), cell: (d) => <span className="nowrap" title={d.online ? undefined : "Last seen " + when(d.last_seen)}>
+            <span className={d.online?"dot on":"dot"} />{d.online ? "Online" : <>Offline{d.last_seen && <span className="muted small"> · {ago(d.last_seen)}</span>}</>}</span> },
+          { id: "health", label: "Health", sort: (d) => healthOf(d)[0], cell: (d) => <DeviceHealth d={d} /> },
+          { id: "state", label: "State", off: true, sort: (d) => d.state, cell: (d) => <Badge kind={d.state}>{d.state}</Badge> },
+          { id: "owner", label: "Owner or tags", sort: (d) => d.user ?? d.tags.join(), cell: (d) => d.user ?? d.tags.map((t) => <Badge key={t} kind="tag">tag:{t}</Badge>) },
+          { id: "ip", label: "Address", sort: (d) => d.ip, cell: (d) => <code>{d.ip}</code> },
+          { id: "version", label: "Version", sort: (d) => d.client_version, cell: (d) => {
+            const client = clients.get(d.id), last = client?.connection?.last, label = updateStatus(d, client);
+            return <><code>{d.client_version || "—"}</code>
+              {label && <div role="status" className="small muted update-note">{label}{last && " · requested " + when(last.at)}</div>}</>;
+          } },
+          { id: "os", label: "System", off: true, sort: (d) => d.os, cell: (d) => d.os },
+          { id: "dns", label: "DNS name", off: true, sort: (d) => d.dns_name, cell: (d) => d.dns_name && <code>{d.dns_name}</code> },
+          { id: "seen", label: "Last seen", off: true, sort: (d) => (d.online ? Infinity : d.last_seen), cell: (d) => (d.online ? "now" : when(d.last_seen)) },
+          { id: "created", label: "Enrolled", off: true, sort: (d) => d.created_at, cell: (d) => when(d.created_at) },
+        ]}
+        actions={actions}
+        empty={data.length ? <p className="empty">No devices match these filters.</p>
+          : <Empty title="No devices yet" action={<a className="button" href="/devices?tab=keys">Create a setup key</a>}>Devices appear here once they enroll: install Windows Connect and sign in, or enroll a server with a setup key. New devices wait under Approvals.</Empty>} />}
     </Page>
   );
 }
