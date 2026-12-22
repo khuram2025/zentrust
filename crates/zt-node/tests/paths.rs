@@ -82,6 +82,16 @@ fn ping(src: std::net::Ipv4Addr, dst: std::net::Ipv4Addr) -> Vec<u8> {
     p
 }
 
+/// A UDP packet between the nodes from this source port.
+fn udp(src: std::net::Ipv4Addr, dst: std::net::Ipv4Addr, port: u16) -> Vec<u8> {
+    let mut p = ping(src, dst);
+    p[9] = 17;
+    p[20..22].copy_from_slice(&port.to_be_bytes());
+    p[22..24].copy_from_slice(&9u16.to_be_bytes());
+    p[24..26].copy_from_slice(&8u16.to_be_bytes());
+    p
+}
+
 async fn reaches(from: &TestNode, to: &mut TestNode) -> bool {
     let p = ping(from.enr.overlay_ip, to.enr.overlay_ip);
     from.h.from_os.send(p.clone()).await.unwrap();
@@ -184,6 +194,16 @@ async fn path_policy_is_enforced_by_the_nodes() {
     wait_path(&b, "a", "direct").await;
     // an authenticated probe gets an answer while direct paths are allowed
     assert!(probe_answered(&b, &a).await);
+
+    // a route through the mesh that covers b's own address brings a's
+    // transport packets back to a: carrying them would wrap them for ever
+    let own = a.h.status.borrow().local_addr.unwrap().port();
+    let (from, to) = (a.enr.overlay_ip, b.enr.overlay_ip);
+    let other = udp(from, to, own ^ 1);
+    a.h.from_os.send(udp(from, to, own)).await.unwrap();
+    a.h.from_os.send(other.clone()).await.unwrap();
+    let got = timeout(Duration::from_secs(5), b.h.to_os.recv()).await;
+    assert_eq!(got.unwrap().unwrap(), other, "only the other packet");
 
     let call = async |m: &str, p: String, body: Value| {
         let (s, r) = testing::admin_call(&ctl, m, &p, Some(&cookie), Some(body)).await;

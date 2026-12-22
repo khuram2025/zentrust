@@ -1090,6 +1090,11 @@ impl Runtime {
     }
 
     async fn on_os_packet(&mut self, mut pkt: Vec<u8>) {
+        if self.is_own_transport(&pkt) {
+            self.filtered += 1;
+            debug!("a packet of the tunnel itself was routed into the tunnel; dropped");
+            return;
+        }
         if !self.routed.to_peer(&self.returns, &mut pkt) {
             self.filtered += 1;
             return;
@@ -1129,6 +1134,22 @@ impl Runtime {
         if let Some(msg) = out {
             self.send_wg(&key, msg, now).await;
         }
+    }
+
+    /// Whether a packet from the system is one this node sent itself to carry
+    /// the mesh. A route through the mesh can cover a peer's own address, for
+    /// example that of another gateway on the network both serve, once the
+    /// port to that network is down. Carrying it would wrap every packet
+    /// again and again. Without it that path stops answering, and another
+    /// address or the relay takes over.
+    fn is_own_transport(&self, pkt: &[u8]) -> bool {
+        let Some(map) = &self.map else { return false };
+        let port = self.sock.local_addr().map_or(0, |a| a.port());
+        sent_from(pkt, port).is_some_and(|src| {
+            src == map.overlay_ip
+                || map.adapters.values().any(|(ip, _)| *ip == src)
+                || self.local_cands.iter().any(|a| a.ip() == IpAddr::V4(src))
+        })
     }
 
     /// Counts a packet towards a mesh address (the overlay or a network
@@ -1701,6 +1722,15 @@ fn usable(cands: &[SocketAddr], sock: &UdpSocket) -> Vec<SocketAddr> {
         .collect()
 }
 
+/// The source address of an IPv4 UDP packet sent from `port`.
+fn sent_from(pkt: &[u8], port: u16) -> Option<Ipv4Addr> {
+    let header = usize::from(pkt.first()? & 15) * 4;
+    let first_fragment = u16::from_be_bytes([*pkt.get(6)?, *pkt.get(7)?]) & 0x1fff == 0;
+    let udp = pkt[0] >> 4 == 4 && header >= 20 && *pkt.get(9)? == 17 && first_fragment;
+    let src: [u8; 4] = pkt.get(12..16)?.try_into().ok()?;
+    (udp && pkt.get(header..header + 2)? == port.to_be_bytes()).then(|| src.into())
+}
+
 fn write_private(path: &std::path::Path, bytes: &[u8]) -> std::io::Result<()> {
     let tmp = path.with_extension("tmp");
     let mut o = std::fs::OpenOptions::new();
@@ -1771,6 +1801,25 @@ mod tests {
         assert_eq!(ipv4_dst(&p), Some("100.64.0.2".parse().unwrap()));
         p[0] = 0x60;
         assert_eq!(ipv4_dst(&p), None);
+    }
+
+    #[test]
+    fn udp_source_ports() {
+        let mut p = vec![0u8; 28];
+        p[0] = 0x45;
+        p[9] = 17;
+        p[12..16].copy_from_slice(&[100, 64, 0, 1]);
+        p[20..22].copy_from_slice(&41641u16.to_be_bytes());
+        let ours: Ipv4Addr = "100.64.0.1".parse().unwrap();
+        assert_eq!(sent_from(&p, 41641), Some(ours));
+        assert_eq!(sent_from(&p, 41642), None);
+        for (at, value) in [(9, 6), (0, 0x65), (0, 0x41), (7, 1)] {
+            let mut other = p.clone();
+            other[at] = value; // TCP, IPv6, a bad header, a later fragment
+            assert_eq!(sent_from(&other, 41641), None, "{at}");
+        }
+        assert_eq!(sent_from(&p[..21], 41641), None);
+        assert_eq!(sent_from(&[], 41641), None);
     }
 
     #[test]

@@ -62,6 +62,27 @@ fn run_with_input(program: &str, args: &[&str], input: &str) -> bool {
     }
 }
 
+/// The metric of mesh routes on Linux. Routes that differ in it exist side by
+/// side, so a mesh route never takes the place of the system's own route to
+/// the same network, which would be missing once the mesh route goes away. The
+/// kernel gives a network the machine is on 0, so that one is used directly,
+/// and the mesh when its port is down. Network managers use 100 and more.
+const ROUTE_METRIC: &str = "5";
+
+/// The `ip` arguments that add or remove a mesh route.
+fn ip_route<'a>(tun: &'a str, net: &'a str, on: bool) -> [&'a str; 7] {
+    let verb = if on { "replace" } else { "del" };
+    ["route", verb, net, "dev", tun, "metric", ROUTE_METRIC]
+}
+
+/// The routes a device takes from its peers. A gateway reaches a network it
+/// offers itself by its own port, not through another gateway of it.
+pub fn mesh_routes(from_peers: &[Ipv4Net], offered: &[Ipv4Net]) -> Vec<Ipv4Net> {
+    let mut nets = from_peers.to_vec();
+    nets.retain(|n| !offered.contains(n));
+    nets
+}
+
 /// Points routes for networks behind gateways at the tunnel: adds the new
 /// ones and removes the ones that went away.
 pub fn sync_routes(tun: &str, old: &[Ipv4Net], new: &[Ipv4Net]) -> Vec<Ipv4Net> {
@@ -88,7 +109,7 @@ pub fn sync_routes(tun: &str, old: &[Ipv4Net], new: &[Ipv4Net]) -> Vec<Ipv4Net> 
         } else if cfg!(target_os = "macos") {
             run("route", &["-n", "delete", "-net", &net, "-interface", tun]);
         } else {
-            run("ip", &["route", "del", &net, "dev", tun]);
+            run("ip", &ip_route(tun, &net, false));
         }
     }
     for n in new.iter().filter(|n| !old.contains(n)) {
@@ -112,7 +133,7 @@ pub fn sync_routes(tun: &str, old: &[Ipv4Net], new: &[Ipv4Net]) -> Vec<Ipv4Net> 
         } else if cfg!(target_os = "macos") {
             run("route", &["-n", "add", "-net", &net, "-interface", tun]);
         } else {
-            run("ip", &["route", "replace", &net, "dev", tun]);
+            run("ip", &ip_route(tun, &net, true));
         }
     }
     applied
@@ -608,6 +629,25 @@ mod tests {
             .collect();
         assert!(off.iter().all(|c| !c.contains(" add ")));
         assert!(off.contains(&"-4 rule del pref 5250 lookup 5274".to_string()));
+    }
+
+    #[test]
+    fn mesh_routes_leave_the_systems_own_alone() {
+        // without its own metric, `replace` overwrites the route of the port
+        for (on, verb) in [(true, "replace"), (false, "del")] {
+            assert_eq!(
+                ip_route("zt0", "10.1.0.0/16", on).join(" "),
+                format!("route {verb} 10.1.0.0/16 dev zt0 metric 5")
+            );
+        }
+        let net = |s: &str| s.parse::<Ipv4Net>().unwrap();
+        let peers = [net("10.1.0.0/16"), net("10.1.5.0/24"), net("10.2.0.0/16")];
+        assert_eq!(mesh_routes(&peers, &[]), peers);
+        // another gateway of the same network; a part of it only that one has
+        assert_eq!(
+            mesh_routes(&peers, &[net("10.1.0.0/16")]),
+            [net("10.1.5.0/24"), net("10.2.0.0/16")]
+        );
     }
 
     #[test]

@@ -536,11 +536,12 @@ async fn run_up(args: &Args, o: UpOpts, stop: impl std::future::Future<Output = 
     // asks the task to stop between steps, so a stop never races a change
     // that is half done (a blocking call cannot be aborted)
     let (os_stop_tx, mut os_stop_rx) = tokio::sync::watch::channel(false);
+    let offered = advertise_routes.clone();
     let os_task = tokio::spawn(async move {
         let mut current: Vec<zt_policy::Ipv4Net> = Vec::new();
         let mut domain: Option<String> = None;
         loop {
-            let want = routes_rx.borrow_and_update().clone();
+            let want = os::mesh_routes(&routes_rx.borrow_and_update(), &offered);
             let required = lockdown_rx.borrow_and_update().clone();
             let (routes, mut p, mut s) = (want.clone(), protect, sys);
             let Ok((p, s, retry)) = tokio::task::spawn_blocking(move || {
