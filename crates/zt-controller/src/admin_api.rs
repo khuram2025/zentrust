@@ -296,6 +296,8 @@ pub fn router(app: Arc<App>) -> Router {
         .merge(crate::changes::routes())
         .merge(crate::ldap::routes())
         .merge(crate::routing::routes())
+        .merge(crate::route_auto::routes())
+        .merge(crate::route_path::routes())
         .merge(crate::health_api::routes())
         .merge(crate::paths::routes())
         .merge(crate::events::routes())

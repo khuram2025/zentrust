@@ -386,6 +386,51 @@ pub struct NetworkMap {
     /// never sends them a message they do not know.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub flows: Option<FlowReporting>,
+    /// Targets this gateway checks behind the routes it offers, and reports
+    /// with [`DeviceMsg::RouteChecks`]. Absent when it has none to check, so
+    /// maps of other devices do not change.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub route_checks: Option<RouteChecks>,
+}
+
+/// What a gateway checks to tell whether it still reaches the networks it
+/// offers.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RouteChecks {
+    /// Seconds between checks.
+    pub interval_secs: u64,
+    /// One target per route.
+    pub checks: Vec<RouteCheck>,
+}
+
+/// One target behind a route. A gateway only checks targets inside a route
+/// it offers itself.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RouteCheck {
+    /// The route, as the gateway offers it.
+    pub prefix: Ipv4Net,
+    /// The address that has to answer.
+    pub target: Ipv4Addr,
+    /// A TCP port to connect to; without one the target is pinged.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub port: Option<u16>,
+}
+
+/// What one route check found.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RouteCheckResult {
+    /// The check this answers.
+    #[serde(flatten)]
+    pub check: RouteCheck,
+    /// The target answered. A refused connection is an answer: the network
+    /// behind the gateway is there.
+    pub ok: bool,
+    /// How long the answer took.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rtt_ms: Option<u32>,
+    /// Why it failed, in a few words.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub detail: String,
 }
 
 /// How the client reports the connections its filter sees.
@@ -962,6 +1007,12 @@ pub enum DeviceMsg {
         #[serde(default)]
         lost: u64,
     },
+    /// Whether the targets behind this gateway's routes answer. Sent only
+    /// to controllers whose map asks for it ([`NetworkMap::route_checks`]).
+    RouteChecks {
+        /// One result per check in the map.
+        results: Vec<RouteCheckResult>,
+    },
 }
 
 /// Where one peer can currently be reached.
@@ -1053,6 +1104,10 @@ mod tests {
         );
     }
 
+    fn json_of(v: &impl Serialize) -> serde_json::Value {
+        serde_json::to_value(v).unwrap()
+    }
+
     fn map(serial: u64, expires_at: u64, device: Uuid, signer: &SigningKey) -> NetworkMap {
         NetworkMap {
             serial,
@@ -1096,6 +1151,7 @@ mod tests {
             lockdown: None,
             health: vec![],
             flows: None,
+            route_checks: None,
         }
     }
 
@@ -1112,6 +1168,30 @@ mod tests {
         let json = serde_json::to_value(&m).unwrap();
         let back: NetworkMap = serde_json::from_value(json).unwrap();
         assert_eq!(back.flows, m.flows);
+        assert!(json_of(&m).get("route_checks").is_none());
+        let check = RouteCheck {
+            prefix: "10.1.0.0/16".parse().unwrap(),
+            target: "10.1.0.1".parse().unwrap(),
+            port: None,
+        };
+        m.route_checks = Some(RouteChecks {
+            interval_secs: 10,
+            checks: vec![check.clone()],
+        });
+        let back: NetworkMap = serde_json::from_value(json_of(&m)).unwrap();
+        assert_eq!(back.route_checks, m.route_checks);
+        let msg = DeviceMsg::RouteChecks {
+            results: vec![RouteCheckResult {
+                check,
+                ok: false,
+                rtt_ms: None,
+                detail: "no answer".into(),
+            }],
+        };
+        let json = json_of(&msg);
+        assert_eq!(json["type"], "route_checks");
+        assert_eq!(json["results"][0]["target"], "10.1.0.1");
+        assert_eq!(serde_json::from_value::<DeviceMsg>(json).unwrap(), msg);
         let msg = DeviceMsg::Flows {
             records: vec![FlowRecord {
                 outbound: true,

@@ -33,6 +33,8 @@ const LABELS:Record<string,string>={
  "health.changed":"Health status changed","health.network_clear":"Network health requirement removed","health.network_set":"Network health requirement set",
  "health.profile_create":"Health profile created","health.profile_delete":"Health profile deleted","health.profile_update":"Health profile changed",
  "route.approve":"Route approved","route.reject":"Route declined","route.settings":"Route settings changed",
+ "route.auto_approve":"Route approved automatically","route.auto_approval_add":"Automatic route approval added","route.auto_approval_remove":"Automatic route approval removed",
+ "route.check_failed":"Route target stopped answering","route.check_recovered":"Route target answers again",
  "ldap.group.members":"Group members synced","ldap.group.update":"Group synced","ldap.user.update":"User synced",
  "webauthn.create":"Passkey registration checked","webauthn.get":"Passkey sign-in checked","node.log":"Client log entry",
  "posture.create":"Health check created","posture.delete":"Health check deleted","posture.update":"Health check changed",

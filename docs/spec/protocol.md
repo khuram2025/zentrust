@@ -414,14 +414,34 @@ get `REFUSED`.
 A node started with `--advertise-route 10.20.0.0/16` offers that network.
 The offer does nothing until an administrator approves the route for that
 device (networks must be /8 or longer and must not overlap the overlay).
-Rules then name the network as a destination. When several online devices
-serve a network the controller prefers one that is online, then the lowest
-id; a gateway that is quarantined serves no one. On Linux the gateway
+Rules then name the network as a destination. When several devices serve a
+network the controller prefers one that is connected and healthy, then a
+route scoped to one of the source's networks, then the administrator's
+priority, then the lowest id; a gateway that is quarantined serves no one.
+When routes of different size cover the same address, the most specific one
+carries it. A gateway is never sent to another gateway for a network it
+serves itself. On Linux the gateway
 enables forwarding and adds an nftables table `zentrust_gw` that accepts
 forwarding from the tunnel to the approved networks and masquerades it, so
 hosts behind the gateway need no route back. Only packets that passed the
 gateway node's own policy filter reach its tunnel interface, so the
 forwarding rule never widens what the policy allows.
+
+**Checks behind a gateway.** A connected gateway can still lose the network
+it serves. An administrator may name a target inside a route; the map then
+carries `route_checks` for that gateway: `{interval_secs, checks: [{prefix,
+target, port?}]}`. The gateway connects to the TCP port, or pings the target
+when there is none, and answers with a `route_checks` message holding one
+result per check (`ok`, `rtt_ms`, `detail`). A refused connection counts as
+an answer. It checks only targets inside a route it offers itself, whatever
+the map says, refuses its own address, and on Linux binds the check to the
+interface the route table names without the tunnel, so another gateway cannot
+answer for it. The first result decides at once; later three in a row change
+the verdict. A gateway whose target does not answer ranks behind every
+gateway that works, but ahead of one that is not connected. Results older
+than 90 seconds are dropped and then say nothing. A controller sends the
+field only when a check is set, and a client sends the message only when its
+map has the field, so either side may be older.
 
 **Exit gateways.** A device that advertises `0.0.0.0/0` and has it approved
 is an exit gateway: it carries internet traffic for devices that choose it.

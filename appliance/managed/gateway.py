@@ -101,6 +101,15 @@ def forward_rules(cfg, plan, overlay):
     return "\n".join(lines)
 
 
+def reply_rules(cfg):
+    """Answers to the gateway's own checks of a target behind its routes.
+
+    Only replies: nothing on the LAN can open a connection to the gateway.
+    """
+    ports = sorted({r["interface"] for r in active_routes(cfg)})
+    return "\n".join('iifname "%s" ct state established accept' % p for p in ports)
+
+
 def revision(cfg):
     return hashlib.sha256(json.dumps(cfg, sort_keys=True).encode()).hexdigest()
 
@@ -435,6 +444,7 @@ def up():
   udp sport 67 udp dport 68 accept
   iifname "{LINK}" ip saddr {{ {controller}, {GATEWAY} }} ct state established,related accept
   iifname "{LINK}" ip saddr {controller} udp sport 3478 udp dport 41641 accept
+  {reply_rules(cfg)}
  }}
  chain forward {{ type filter hook forward priority -20; policy drop;
   {forward}

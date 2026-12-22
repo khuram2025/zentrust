@@ -93,6 +93,11 @@ pub enum Event {
         /// `created`, `updated` or `deleted`.
         change: &'static str,
     },
+    /// The target behind one of this gateway's routes stopped answering, or
+    /// answers again.
+    RouteChanged {
+        device: Uuid,
+    },
     /// The compiled security snapshot is out of date; read models built on
     /// it will be recomputed on the next read.
     SnapshotInvalidated {
@@ -110,6 +115,7 @@ impl Event {
             Event::HealthChanged { .. } => "health_changed",
             Event::ApprovalPending { .. } => "approval_pending",
             Event::NetworkChanged { .. } => "network_changed",
+            Event::RouteChanged { .. } => "route_changed",
             Event::SnapshotInvalidated { .. } => "snapshot_invalidated",
         }
     }

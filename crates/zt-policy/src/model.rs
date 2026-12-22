@@ -848,8 +848,9 @@ pub const DEFAULT_ROUTE_PRIORITY: i32 = 100;
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct OwnerRank {
     /// 0: eligible to carry traffic. 1: connected but not eligible (no
-    /// recent heartbeat, or recovering within its hold-down), still a
-    /// better fallback than 2: not connected.
+    /// recent heartbeat, or recovering within its hold-down). 2: connected,
+    /// but the target it checks behind the route does not answer. 3: not
+    /// connected. A higher number is a worse fallback.
     pub ineligible: u8,
     /// 0 for a route scoped to one of the source's networks, 1 for a
     /// global route.
@@ -868,7 +869,7 @@ impl OwnerRank {
     /// gateways picks the same owner as [`route_owners`].
     pub fn plain(gw: &Device) -> Self {
         Self {
-            ineligible: if gw.online { 0 } else { 2 },
+            ineligible: if gw.online { 0 } else { 3 },
             scope: 0,
             priority: DEFAULT_ROUTE_PRIORITY,
             offline: !gw.online,
@@ -932,6 +933,11 @@ pub fn compile_scoped(
 /// `None` hides the route on that gateway from the source). Each source
 /// uses the best-ranked gateway it can see, so a network-scoped route can
 /// override a global one for that network's members only.
+///
+/// When a rule names addresses that lie in several routes, the most
+/// specific route carries them. A gateway is never sent to another gateway
+/// for a network it serves itself: it stays on its own connection, which a
+/// standby needs to take over.
 pub fn compile_ranked(
     rules: &[Rule],
     devices: &[Device],
@@ -1014,7 +1020,11 @@ pub fn compile_ranked(
             }
         }
         for s in &srcs {
-            let owned = routed.iter().filter_map(|(route, net)| {
+            let mut owned: BTreeMap<Ipv4Net, (Ipv4Net, &Device)> = BTreeMap::new();
+            let served = routed.iter().filter_map(|(route, net)| {
+                if route.prefix_len() > 0 && candidates[route].iter().any(|g| g.id == s.id) {
+                    return None;
+                }
                 let gw = candidates[route]
                     .iter()
                     // A route scoped to a network the source may not use now
@@ -1030,8 +1040,17 @@ pub fn compile_ranked(
                     .filter_map(|g| rank(s.id, g, *route).map(|r| (r, *g)))
                     .min_by_key(|(r, _)| *r)?
                     .1;
-                usable(gw).then_some((gw, *net))
+                usable(gw).then_some((*route, *net, gw))
             });
+            for (route, net, gw) in served {
+                match owned.get(&net) {
+                    Some((other, _)) if other.prefix_len() >= route.prefix_len() => {}
+                    _ => {
+                        owned.insert(net, (route, gw));
+                    }
+                }
+            }
+            let owned = owned.into_iter().map(|(net, (_, gw))| (gw, net));
             for (d, net) in hosts.iter().copied().chain(owned) {
                 if s.id == d.id || isolated(s.id, d.id) {
                     continue;
@@ -1518,6 +1537,47 @@ mod tests {
             assert_eq!(plain, ranked, "{online:?}");
             assert_eq!(via(&ranked, &a, "10.1.0.0/16"), vec![owner], "{online:?}");
         }
+    }
+
+    #[test]
+    fn a_standby_gateway_keeps_its_own_network() {
+        let a = dev(1, &["eng"], &[]);
+        let mut gw1 = dev(2, &["eng"], &["gw"]);
+        let mut gw2 = dev(3, &["eng"], &["gw"]);
+        for g in [&mut gw1, &mut gw2] {
+            g.routes = vec!["10.1.0.0/16".parse().unwrap()];
+            g.online = true;
+        }
+        // the rule names every device as a source, the gateways included
+        let r = rule("group:eng", "net:10.0.0.0/8", "any");
+        let views = compile(&[r], &[a.clone(), gw1.clone(), gw2.clone()]);
+        assert_eq!(via(&views, &a, "10.1.0.0/16"), vec![gw1.id]);
+        assert!(via(&views, &gw1, "10.1.0.0/16").is_empty());
+        assert!(
+            via(&views, &gw2, "10.1.0.0/16").is_empty(),
+            "a route through the other gateway would replace its LAN route"
+        );
+        assert!(!views[&gw1.id].peers.contains_key(&gw2.id));
+    }
+
+    #[test]
+    fn the_most_specific_route_carries_what_a_rule_names() {
+        let a = dev(1, &["eng"], &[]);
+        // the wide gateway has the lower id, which must not matter
+        let mut wide = dev(2, &[], &["gw"]);
+        wide.routes = vec!["10.1.0.0/16".parse().unwrap()];
+        let mut narrow = dev(3, &[], &["gw"]);
+        narrow.routes = vec!["10.1.5.0/24".parse().unwrap()];
+        let devices = [a.clone(), wide.clone(), narrow.clone()];
+        for want in ["net:10.1.5.0/24", "net:10.1.5.9/32"] {
+            let views = compile(&[rule("group:eng", want, "any")], &devices);
+            assert_eq!(via(&views, &a, "10.1.5.0/24"), vec![narrow.id], "{want}");
+        }
+        // a rule for both gives each gateway its own part
+        let views = compile(&[rule("group:eng", "net:10.0.0.0/8", "any")], &devices);
+        let nets = |g: &Device| views[&a.id].peers[&g.id].routed_nets(g.ip);
+        assert_eq!(nets(&wide), wide.routes);
+        assert_eq!(nets(&narrow), narrow.routes);
     }
 
     #[test]

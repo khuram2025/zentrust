@@ -348,3 +348,424 @@ async fn route_listing_scope_priority_and_approvals() {
     );
     ctl.abort();
 }
+
+/// Connects `id` as a gateway's control channel does.
+async fn connect(
+    app: &zt_controller::App,
+    id: Uuid,
+) -> tokio::sync::mpsc::Receiver<zt_wire::control::ControllerMsg> {
+    let (tx, rx) = tokio::sync::mpsc::channel(64);
+    app.hub.register(id, tx, vec![]).await;
+    rx
+}
+
+/// The checks in the newest map `rx` holds.
+fn checks_in_map(
+    rx: &mut tokio::sync::mpsc::Receiver<zt_wire::control::ControllerMsg>,
+    app: &zt_controller::App,
+    id: Uuid,
+) -> Option<zt_wire::control::RouteChecks> {
+    let key = zt_wire::control::public_key(&app.keys.map_key);
+    let mut last = None;
+    while let Ok(m) = rx.try_recv() {
+        if let zt_wire::control::ControllerMsg::Map { map } = m {
+            let now = zt_controller::util::now() as u64;
+            last = Some(map.verify(&key, id, None, now).unwrap());
+        }
+    }
+    last.expect("a map was sent").route_checks
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_gateway_that_lost_its_network_hands_the_route_over() {
+    let Some(db) = testing::fresh_database().await else {
+        return;
+    };
+    let ctl = testing::controller(db.clone()).await;
+    let app = &ctl.app;
+    let owner = zt_controller::create_user(&db, "owner", "correct horse 123", Some("owner"))
+        .await
+        .unwrap();
+    let cookie = testing::session_cookie(app, owner).await;
+    let call = |m: &str, p: String, b: Option<Value>| {
+        let (cookie, m, ctl) = (cookie.clone(), m.to_string(), &ctl);
+        async move { testing::admin_call(ctl, &m, &p, Some(&cookie), b).await }
+    };
+    let lan = "10.1.0.0/16";
+    let client = device(app, 1, "client", &[], &[]).await;
+    let gw_a = device(app, 2, "gw-a", &[lan], &[lan]).await;
+    let gw_b = device(app, 3, "gw-b", &[lan], &[lan]).await;
+    let rule = testing::add_rule(app, &["*"], &["net:10.0.0.0/8"], &["tcp:443"]).await;
+    let set = |gw: Uuid, body: Value| {
+        let mut b = json!({"gateway": gw, "prefix": lan});
+        b.as_object_mut()
+            .unwrap()
+            .extend(body.as_object().unwrap().clone());
+        call("PUT", "/api/routes/settings".into(), Some(b))
+    };
+    // A is preferred and checks a target; B has no check
+    for bad in [
+        json!({"check": {"address": "10.2.0.1"}}),
+        json!({"check": {"address": "10.1.0.0"}}),
+        json!({"check": {"address": "10.1.255.255"}}),
+        json!({"check": {"address": "10.1.0.1", "port": 0}}),
+        json!({}),
+    ] {
+        assert_eq!(set(gw_a, bad.clone()).await.0, 400, "{bad}");
+    }
+    let (s, b) = set(
+        gw_a,
+        json!({"priority": 10, "check": {"address": "10.1.0.1", "port": 443}}),
+    )
+    .await;
+    assert_eq!(s, 204, "{b}");
+    let mut rx_a = connect(app, gw_a).await;
+    let mut rx_b = connect(app, gw_b).await;
+    zt_controller::hub::recompute(app).await.unwrap();
+    let asked = checks_in_map(&mut rx_a, app, gw_a).expect("A is asked to check");
+    assert_eq!(asked.checks.len(), 1);
+    assert_eq!(asked.checks[0].target.to_string(), "10.1.0.1");
+    assert!(checks_in_map(&mut rx_b, app, gw_b).is_none());
+
+    let route = async |gw: Uuid| {
+        let (_, l) = call("GET", "/api/routes".into(), None).await;
+        find(&l["routes"], gw, lan).clone()
+    };
+    let carried_by = async || {
+        let (_, e) = call(
+            "GET",
+            format!("/api/devices/{client}/effective-routes"),
+            None,
+        )
+        .await;
+        (e["routes"][0]["gateway"].clone(), e)
+    };
+    let report = async |ok: bool| {
+        app.route_checks.report(
+            gw_a,
+            &[zt_wire::control::RouteCheckResult {
+                check: asked.checks[0].clone(),
+                ok,
+                rtt_ms: ok.then_some(3),
+                detail: if ok {
+                    String::new()
+                } else {
+                    "no answer".into()
+                },
+            }],
+            zt_controller::util::now(),
+        );
+        zt_controller::hub::recompute(app).await.unwrap();
+    };
+    let a = route(gw_a).await;
+    assert_eq!(
+        (&a["live"], &a["check"]["state"]),
+        (&json!("active"), &json!("waiting"))
+    );
+    assert_eq!(a["rules"][0]["id"], json!(rule));
+    report(true).await;
+    let a = route(gw_a).await;
+    assert_eq!(
+        (&a["check"]["state"], &a["check"]["rtt_ms"]),
+        (&json!("ok"), &json!(3))
+    );
+    assert_eq!(carried_by().await.0, json!(gw_a));
+
+    // one lost answer moves nothing, three do
+    report(false).await;
+    assert_eq!(carried_by().await.0, json!(gw_a));
+    report(false).await;
+    report(false).await;
+    let (gw, e) = carried_by().await;
+    assert_eq!(gw, json!(gw_b), "{e}");
+    let a = route(gw_a).await;
+    assert_eq!(a["live"], "unreachable");
+    assert_eq!(
+        a["reason"],
+        "10.1.0.1 port 443 behind this gateway does not answer"
+    );
+    assert_eq!(route(gw_b).await["live"], "active");
+    // the only gateway left still carries it, and says so
+    let (s, _) = call(
+        "PUT",
+        format!("/api/devices/{gw_b}/routes"),
+        Some(json!({"approved": []})),
+    )
+    .await;
+    assert_eq!(s, 204);
+    assert_eq!(carried_by().await.0, json!(gw_a));
+    let why = route(gw_a).await["reason"].as_str().unwrap().to_string();
+    assert!(
+        why.ends_with("Still used, because no other gateway is ready"),
+        "{why}"
+    );
+    let (s, _) = call(
+        "PUT",
+        format!("/api/devices/{gw_b}/routes"),
+        Some(json!({"approved": [lan]})),
+    )
+    .await;
+    assert_eq!(s, 204);
+    // it takes the route back after three answers
+    report(true).await;
+    report(true).await;
+    assert_eq!(carried_by().await.0, json!(gw_b));
+    report(true).await;
+    assert_eq!(carried_by().await.0, json!(gw_a));
+    // without a check nothing is asked or shown
+    assert_eq!(set(gw_a, json!({"check": null})).await.0, 204);
+    zt_controller::hub::recompute(app).await.unwrap();
+    assert!(checks_in_map(&mut rx_a, app, gw_a).is_none());
+    let a = route(gw_a).await;
+    assert_eq!((&a["check"], &a["priority"]), (&Value::Null, &json!(10)));
+    ctl.abort();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn trusted_tags_approve_their_routes() {
+    let Some(db) = testing::fresh_database().await else {
+        return;
+    };
+    let ctl = testing::controller(db.clone()).await;
+    let app = &ctl.app;
+    let mut cookies = Vec::new();
+    for role in ["owner", "auditor"] {
+        let id = zt_controller::create_user(&db, role, "correct horse 123", Some(role))
+            .await
+            .unwrap();
+        cookies.push(testing::session_cookie(app, id).await);
+    }
+    let call = |who: usize, m: &str, p: String, b: Option<Value>| {
+        let (cookie, m, ctl) = (cookies[who].clone(), m.to_string(), &ctl);
+        async move { testing::admin_call(ctl, &m, &p, Some(&cookie), b).await }
+    };
+    let offers = ["10.1.0.0/16", "192.0.2.0/24", "0.0.0.0/0", "100.64.9.0/24"];
+    let trusted = device(app, 1, "router", &offers, &[]).await;
+    let other = device(app, 2, "laptop", &["10.7.0.0/16"], &[]).await;
+    sqlx::query("UPDATE devices SET tags = '{router}' WHERE id = $1")
+        .bind(trusted)
+        .execute(&app.db)
+        .await
+        .unwrap();
+    let approved = async |id: Uuid| -> Vec<String> {
+        sqlx::query_scalar("SELECT unnest(approved_routes) FROM devices WHERE id = $1 ORDER BY 1")
+            .bind(id)
+            .fetch_all(&app.db)
+            .await
+            .unwrap()
+    };
+    let path = "/api/route-auto-approvals";
+    let add = |who: usize, tag: &str, prefix: &str| {
+        call(
+            who,
+            "POST",
+            path.into(),
+            Some(json!({"tag": tag, "prefix": prefix})),
+        )
+    };
+    assert_eq!(add(1, "router", "10.0.0.0/8").await.0, 403);
+    for (tag, prefix) in [
+        ("a b", "10.0.0.0/8"),
+        ("router", "10.0.0.1/8"),
+        ("router", "8.0.0.0/5"),
+    ] {
+        assert_eq!(add(0, tag, prefix).await.0, 400, "{tag} {prefix}");
+    }
+    let (s, r) = add(0, "tag:router", "10.0.0.0/8").await;
+    assert_eq!((s, &r["approved"]), (200, &json!(1)), "{r}");
+    assert_eq!(add(0, "router", "10.0.0.0/8").await.0, 409);
+    assert_eq!(
+        approved(trusted).await,
+        ["10.1.0.0/16"],
+        "nothing else is inside it"
+    );
+    assert!(
+        approved(other).await.is_empty(),
+        "the tag decides, not the subnet"
+    );
+    // the internet exit has to be named
+    assert_eq!(add(0, "router", "0.0.0.0/0").await.1["approved"], 1);
+    assert_eq!(approved(trusted).await, ["0.0.0.0/0", "10.1.0.0/16"]);
+
+    // a tag given later counts at the next recompute
+    sqlx::query("UPDATE devices SET tags = '{router}' WHERE id = $1")
+        .bind(other)
+        .execute(&app.db)
+        .await
+        .unwrap();
+    zt_controller::hub::recompute(app).await.unwrap();
+    assert_eq!(approved(other).await, ["10.7.0.0/16"]);
+    // an approval taken back is not given again
+    let (s, b) = call(
+        0,
+        "PUT",
+        format!("/api/devices/{other}/routes"),
+        Some(json!({"approved": []})),
+    )
+    .await;
+    assert_eq!(s, 204, "{b}");
+    zt_controller::hub::recompute(app).await.unwrap();
+    assert!(approved(other).await.is_empty());
+    let (_, l) = call(1, "GET", "/api/routes".into(), None).await;
+    assert_eq!(
+        find(&l["routes"], other, "10.7.0.0/16")["approval"],
+        "rejected"
+    );
+
+    let (s, l) = call(1, "GET", path.into(), None).await;
+    assert_eq!(s, 200, "{l}");
+    let item = l["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|i| i["prefix"] == "10.0.0.0/8")
+        .unwrap()
+        .clone();
+    assert_eq!(item["devices"].as_array().unwrap().len(), 2, "{item}");
+    assert_eq!(item["devices"][1]["routes"], json!(["10.1.0.0/16"]));
+    let one = format!("{path}/{}", item["id"].as_str().unwrap());
+    assert_eq!(call(1, "DELETE", one.clone(), None).await.0, 403);
+    assert_eq!(call(0, "DELETE", one.clone(), None).await.0, 204);
+    assert_eq!(call(0, "DELETE", one, None).await.0, 404);
+    assert_eq!(
+        approved(trusted).await,
+        ["0.0.0.0/0", "10.1.0.0/16"],
+        "approvals stay"
+    );
+    let recorded: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM audit_log WHERE action = 'route.auto_approve' AND actor = 'system'",
+    )
+    .fetch_one(&app.db)
+    .await
+    .unwrap();
+    assert_eq!(recorded, 3);
+    ctl.abort();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_path_to_an_address_is_explained() {
+    let Some(db) = testing::fresh_database().await else {
+        return;
+    };
+    let ctl = testing::controller(db.clone()).await;
+    let app = &ctl.app;
+    let owner = zt_controller::create_user(&db, "owner", "correct horse 123", Some("owner"))
+        .await
+        .unwrap();
+    let cookie = testing::session_cookie(app, owner).await;
+    let call = |p: String| {
+        let (cookie, ctl) = (cookie.clone(), &ctl);
+        async move { testing::admin_call(ctl, "GET", &p, Some(&cookie), None).await }
+    };
+    let (wide, narrow) = ("10.1.0.0/16", "10.1.5.0/24");
+    let client = device(app, 1, "client", &[], &[]).await;
+    let gw_a = device(app, 2, "gw-a", &[wide], &[wide]).await;
+    let gw_b = device(
+        app,
+        3,
+        "gw-b",
+        &[narrow, "0.0.0.0/0"],
+        &[narrow, "0.0.0.0/0"],
+    )
+    .await;
+    device(app, 4, "gw-c", &["10.1.6.0/24"], &[]).await;
+    let _online = (connect(app, gw_a).await, connect(app, gw_b).await);
+    let lan = testing::add_rule(app, &["*"], &["net:10.1.0.0/16"], &["tcp:443"]).await;
+    testing::add_rule(app, &["*"], &["net:10.1.9.0/24"], &["tcp:22"]).await;
+    let to = async |id: Uuid, address: &str| {
+        let (s, v) = call(format!("/api/devices/{id}/path-to?address={address}")).await;
+        assert_eq!(s, 200, "{v}");
+        v
+    };
+    let v = to(client, "10.1.2.3").await;
+    assert_eq!(
+        (&v["kind"], &v["peer"]["name"]),
+        (&json!("gateway"), &json!("gw-a")),
+        "{v}"
+    );
+    assert_eq!(
+        (&v["route"], &v["ports"]),
+        (&json!(wide), &json!(["tcp:443"]))
+    );
+    assert_eq!(v["rules"].as_array().unwrap().len(), 1, "{v}");
+    assert_eq!(v["rules"][0]["id"], json!(lan));
+    assert_eq!(v["summary"], "Through gw-a, by the route 10.1.0.0/16.");
+    // the more specific route wins, and the wide one says why it does not
+    let v = to(client, "10.1.5.9").await;
+    assert_eq!(
+        (&v["peer"]["name"], &v["route"]),
+        (&json!("gw-b"), &json!(narrow)),
+        "{v}"
+    );
+    let c = v["considered"].as_array().unwrap();
+    assert_eq!(
+        c.len(),
+        2,
+        "the internet exit never carries a private address"
+    );
+    assert_eq!(
+        (&c[0]["used"], &c[1]["used"]),
+        (&json!(true), &json!(false))
+    );
+    assert_eq!(c[1]["reason"], "10.1.5.0/24 is more specific");
+    // both rules open their own ports
+    assert_eq!(
+        to(client, "10.1.9.1").await["ports"],
+        json!(["tcp:22", "tcp:443"])
+    );
+    assert_eq!(to(gw_a, "10.1.2.3").await["kind"], "own_gateway");
+    assert_eq!(to(gw_a, "10.1.5.9").await["peer"]["name"], "gw-b");
+    let v = to(client, "100.64.0.18").await;
+    assert_eq!(
+        (&v["kind"], &v["peer"]["name"]),
+        (&json!("blocked"), &json!("gw-a")),
+        "{v}"
+    );
+    assert_eq!(to(client, "100.64.0.17").await["kind"], "self");
+    assert_eq!(to(client, "100.64.7.7").await["kind"], "unused");
+    assert_eq!(to(client, "192.168.77.1").await["kind"], "outside");
+    let v = to(client, "8.8.8.8").await;
+    assert_eq!(
+        (&v["kind"], &v["considered"][0]["gateway_name"]),
+        (&json!("outside"), &json!("gw-b"))
+    );
+    sqlx::query("DELETE FROM rules")
+        .execute(&app.db)
+        .await
+        .unwrap();
+    assert_eq!(to(client, "10.1.2.3").await["kind"], "blocked");
+    assert_eq!(
+        call(format!("/api/devices/{client}/path-to?address=nope"))
+            .await
+            .0,
+        400
+    );
+    assert_eq!(
+        call(format!(
+            "/api/devices/{}/path-to?address=10.1.2.3",
+            Uuid::new_v4()
+        ))
+        .await
+        .0,
+        404
+    );
+
+    // the listing says which routes share addresses
+    let (_, l) = call("/api/routes".into()).await;
+    let notes = |gw: Uuid, dst: &str| find(&l["routes"], gw, dst)["overlaps"].clone();
+    assert_eq!(
+        notes(gw_a, wide),
+        json!(["10.1.5.0/24 goes through gw-b, which has the more specific route"])
+    );
+    assert_eq!(
+        notes(gw_b, narrow),
+        json!(["Takes its part of 10.1.0.0/16 from gw-a: the more specific route is used"])
+    );
+    assert_eq!(notes(gw_b, "0.0.0.0/0"), json!([]));
+    let (_, inbox) = call("/api/route-approvals".into()).await;
+    assert_eq!(
+        inbox["items"][0]["overlaps"],
+        json!(["Would take its part of 10.1.0.0/16 from gw-a: the more specific route is used"])
+    );
+    ctl.abort();
+}

@@ -1131,6 +1131,27 @@ let failing; // the page to capture when a step fails
   await p.waitForSelector('text=No gateways yet');
   await tab('Exit nodes');
   await p.waitForSelector('text=No exit nodes yet');
+  // which way traffic goes: another device over the mesh, an address nothing covers
+  await tab('Test a path');
+  await p.selectOption('select[aria-label="From device"]', laptop);
+  await p.fill('input[aria-label="To address"]', devs.find((d) => d.id === desktop).ip);
+  await p.click('form[aria-label="Test a path"] button');
+  await p.waitForSelector('[aria-label="Path"] :text("lab-desktop")');
+  await p.fill('input[aria-label="To address"]', '192.0.2.10');
+  await p.click('form[aria-label="Test a path"] button');
+  await p.waitForSelector('[aria-label="Path"] .badge:text-is("Outside ZenTrust")');
+  await p.screenshot({ path: S('32-path-test'), fullPage: true });
+  // a trusted tag is added after a question, listed, and removed
+  await tab('Automatic approval');
+  await p.fill('input[aria-label="Tag"]', 'router');
+  await p.fill('input[aria-label="Prefix"]', '10.0.0.0/8');
+  await p.click('button:text-is("Trust tag")');
+  await p.click('dialog.modal button:text-is("Trust this tag")');
+  await p.waitForSelector('main td:has-text("Subnets inside 10.0.0.0/8")');
+  await p.screenshot({ path: S('32-route-trust'), fullPage: true });
+  await p.click('main tr:has-text("tag:router") button:text-is("Remove")');
+  await p.click('dialog.modal button:text-is("Stop trusting")');
+  await p.waitForSelector('text=Every route waits for approval');
   console.log('routes ok (empty: no gateway in this setup)');
 
   // the device list: sorted and with the columns someone picks, kept across a reload; a row opens beside it

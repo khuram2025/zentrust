@@ -962,6 +962,9 @@ async fn session(app: Arc<App>, id: Uuid, remote: std::net::IpAddr, socket: WebS
                                 warn!(device = %id, error = %e.message, "could not record flows");
                             }
                         }
+                        Ok(DeviceMsg::RouteChecks { results }) => {
+                            crate::route_checks::received(&app, id, results).await;
+                        }
                         Ok(DeviceMsg::Hello { .. }) | Err(_) => {
                             debug!(device = %id, "unexpected message; closing");
                             break;

@@ -635,6 +635,7 @@ async fn expired_map_fails_closed() {
             }],
         }],
         flows: None,
+        route_checks: None,
     };
     let health = map.health.clone();
     h.control.send(Update::Map(Box::new(map))).await.unwrap();
@@ -701,6 +702,7 @@ async fn required_lockdown_is_reported_only_once_in_force() {
         lockdown: Some(required.clone()),
         health: vec![],
         flows: None,
+        route_checks: None,
     };
     h.control
         .send(Update::Map(Box::new(map.clone())))
@@ -1121,6 +1123,76 @@ async fn gateway_round_trip(routed: bool) {
     not_delivered(&mut gw).await;
     // the gateway's own address is not part of the grant
     assert!(!reaches_node(&a, &mut gw).await);
+    ctl.abort();
+}
+
+/// A gateway that is connected but no longer reaches the network behind it
+/// says so itself, and clients move to the other gateway.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_gateway_that_lost_its_network_is_left() {
+    logs();
+    let Some(db) = testing::fresh_database().await else {
+        return;
+    };
+    let ctl = testing::controller(db).await;
+    let ck = testing::setup_key(&ctl.app, &["client"], true).await;
+    let gk = testing::setup_key(&ctl.app, &["gw"], true).await;
+    testing::add_rule(&ctl.app, &["tag:client"], &["net:192.0.2.0/24"], &["icmp"]).await;
+    let lan: zt_policy::Ipv4Net = "192.0.2.0/24".parse().unwrap();
+    let local: zt_policy::Ipv4Net = "127.0.0.0/8".parse().unwrap();
+    let a = join(&ctl, "a", &ck, false).await;
+    let mut first = join_with(&ctl, "first", &gk, false, vec![lan, local]).await;
+    let mut second = join_with(&ctl, "second", &gk, false, vec![lan]).await;
+    let id = first.enr.device_id;
+    for gw in [&first, &second] {
+        wait_status(&gw.h, "gateway up", |s| s.state == MeshState::Up).await;
+    }
+    sql(
+        &ctl,
+        "UPDATE devices SET approved_routes = advertised_routes",
+    )
+    .await;
+    sql(
+        &ctl,
+        &format!("INSERT INTO route_settings (gateway_id, prefix, priority, updated_at) VALUES ('{id}', '{lan}', 1, 0)"),
+    )
+    .await;
+    wait_path(&a, "first", "direct").await;
+    let host: Ipv4Addr = "192.0.2.77".parse().unwrap();
+    eventually("the preferred gateway serves", async || {
+        reaches(&a, &mut first, host).await
+    })
+    .await;
+    // one target answers; the other address is reserved for documentation,
+    // so nothing ever answers there
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    sql(
+        &ctl,
+        &format!(
+            "INSERT INTO route_settings (gateway_id, prefix, check_target, check_port, updated_at) VALUES ('{id}', '{local}', '127.0.0.1', {port}, 0)"
+        ),
+    )
+    .await;
+    sql(
+        &ctl,
+        "UPDATE route_settings SET check_target = '192.0.2.1', check_port = 9 WHERE priority = 1",
+    )
+    .await;
+    wait_path(&a, "second", "direct").await;
+    eventually("the other gateway serves", async || {
+        reaches(&a, &mut second, host).await
+    })
+    .await;
+    assert!(!reaches(&a, &mut first, host).await);
+    let found = ctl.app.route_checks.current();
+    let state = |net: zt_policy::Ipv4Net| {
+        found[&(id, net.to_string())]
+            .verdict
+            .as_ref()
+            .map(|v| v.down)
+    };
+    assert_eq!((state(lan), state(local)), (Some(true), Some(false)));
     ctl.abort();
 }
 

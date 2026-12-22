@@ -50,6 +50,7 @@ export const ROUTE_LIVE: Record<RouteView["live"], [badge: string, text: string]
   active: ["approved", "Primary"],
   standby: ["sel", "Standby"],
   held: ["pending", "Held down"],
+  unreachable: ["revoked", "Target not answering"],
   offline: ["revoked", "Offline"],
   withdrawn: ["", "Withdrawn"],
   paused: ["pending", "Paused"],

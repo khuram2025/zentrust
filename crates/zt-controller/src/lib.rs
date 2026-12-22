@@ -42,6 +42,9 @@ mod operations;
 mod paths;
 pub mod policy;
 pub mod ratelimit;
+pub mod route_auto;
+pub mod route_checks;
+mod route_path;
 pub mod routing;
 pub mod rule_sets;
 pub mod saml;
@@ -122,6 +125,8 @@ pub struct App {
     pub ldap: ldap::SyncState,
     /// Which gateways may carry routes now (heartbeat and hold-down).
     pub route_health: routing::Health,
+    /// Whether gateways reach the targets behind their routes.
+    pub route_checks: route_checks::Checks,
     /// Flow reports: the policy they are attributed to, rate limits.
     pub firewall: firewall::State,
 }
@@ -248,6 +253,7 @@ async fn start_inner(cfg: Config, bound_edge: Option<UdpSocket>) -> Result<Runni
         metrics: metrics::Metrics::default(),
         ldap: ldap::SyncState::default(),
         route_health: routing::Health::default(),
+        route_checks: Default::default(),
         firewall: firewall::State::default(),
     });
     let mut tasks = vec![

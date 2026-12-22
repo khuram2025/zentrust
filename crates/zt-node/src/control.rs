@@ -616,6 +616,11 @@ async fn session(
     // connection reports, while the controller's map asks for them
     let mut flow_cfg: Option<zt_wire::control::FlowReporting> = None;
     let mut next_flows = tokio::time::Instant::now();
+    // checks behind this gateway's routes, while the map asks for them; they
+    // run on their own so a silent target does not hold up this loop
+    let mut route_checks: Option<zt_wire::control::RouteChecks> = None;
+    let mut next_checks = tokio::time::Instant::now();
+    let (checked_tx, mut checked) = mpsc::channel::<Vec<zt_wire::control::RouteCheckResult>>(1);
     let mut requested = None;
     let mut tick = tokio::time::interval(Duration::from_secs(5));
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -662,6 +667,10 @@ async fn session(
                                     next_flows = tokio::time::Instant::now() + flow_interval(m.flows.as_ref());
                                 }
                                 flow_cfg = m.flows.clone();
+                                if route_checks != m.route_checks {
+                                    next_checks = tokio::time::Instant::now();
+                                    route_checks = m.route_checks.clone();
+                                }
                                 if let (Some((cfg, busy)), Some(offer)) = (updater, &m.update) {
                                     start_update(enr, identity, cfg, busy, offer.clone());
                                 }
@@ -747,6 +756,25 @@ async fn session(
                 };
                 let msg = DeviceMsg::Flows { records, lost };
                 sink.send(Message::Text(serde_json::to_string(&msg)?.into())).await?;
+            }
+            _ = tokio::time::sleep_until(next_checks), if route_checks.is_some() => {
+                if let Some(cfg) = route_checks.clone() {
+                    next_checks = tokio::time::Instant::now() + crate::probe::interval(&cfg);
+                    // the last round still waiting to be sent: skip this one
+                    if let Ok(slot) = checked_tx.clone().try_reserve_owned() {
+                        let own = routes.to_vec();
+                        tokio::spawn(async move {
+                            slot.send(crate::probe::run(&cfg, &own).await);
+                        });
+                    }
+                }
+            }
+            Some(results) = checked.recv() => {
+                let failed: Vec<_> = results.iter().filter(|r| !r.ok).map(|r| r.check.prefix).collect();
+                if !failed.is_empty() {
+                    debug!(?failed, "targets behind these routes do not answer");
+                }
+                sink.send(Message::Text(serde_json::to_string(&DeviceMsg::RouteChecks { results })?.into())).await?;
             }
             changed = candidates.changed() => {
                 if changed.is_err() {

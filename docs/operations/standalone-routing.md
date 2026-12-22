@@ -23,6 +23,20 @@ To publish a remote host, choose **Via router** and enter the address of a route
 4. Review existing policies before **Approve route**. Existing broad grants can be effective immediately. An approval makes the destination eligible for policy. Choose **Create access rule**. Check the source and destination, especially when opening the editor from the global view. Select only the required protocols and ports. Preview the impact, save and complete any second approval.
 5. Verify a client route and reach a host behind the gateway using the allowed service. To test ping, allow ICMP and verify that the destination responds to echo requests. The gateway itself does not provide an echo test endpoint. Check that an unrelated network has no access. A controller dashboard alone cannot verify a destination.
 
+## Fail over when a gateway loses its network
+
+A gateway that stays connected but loses the network behind it, for example through an unplugged port, keeps its routes unless it is told what to check.
+
+1. Offer and approve the same destination on a second gateway. Set **Priority** on each to choose which one carries it.
+2. Choose **Check a target** in the menu of the route and enter an address that is always on behind it, such as the router or a server. Use a TCP port if the target does not answer to ping. Do not use the gateway's own address.
+3. The gateway checks the target every 10 seconds. After three failures in a row the other gateway takes over, in about half a minute. After three answers the route returns.
+
+The state of the route names the target and whether it answers. **The gateway does not check** means that its client is too old. A gateway that is the only one left keeps the route even while its target is silent. The appliance accepts only replies to its own checks on its gateway ports.
+
+## Approve the routes of trusted gateways automatically
+
+Under **Routing → Automatic approval** an administrator who may approve routes can trust a tag for a prefix. An approved device with that tag then offers any subnet inside the prefix without waiting. Trust `0.0.0.0/0` to approve exit nodes; no other prefix does. Declining a route or withdrawing its approval holds for these devices too. Firewall rules still decide who may use a route.
+
 ## Changes and recovery
 
 - Filter by enabled state or search by name, address or MAC. Switching off a gateway port pauses its routes and retains their settings. Enabling it resumes forwarding once the port has a compatible address and the gateway is connected. Existing grants may take effect immediately.

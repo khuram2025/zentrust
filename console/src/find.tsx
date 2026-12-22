@@ -30,6 +30,8 @@ const PAGES: Hit[] = [
   page("Routes", "/routing", "subnet routing", "Routing"),
   page("Gateways", "/routing?tab=gateways", "subnet router", "Routing"),
   page("Exit nodes", "/routing?tab=exit", "internet full tunnel", "Routing"),
+  page("Test a path", "/routing?tab=path", "which way traffic goes trace gateway overlap", "Routing"),
+  page("Automatic route approval", "/routing?tab=trust", "trusted tag gateway auto approve", "Routing"),
   page("Activity", "/monitor", "audit log trail history", "Monitor"),
   page("Connections", "/monitor?tab=connections", "topology paths direct relay peer", "Monitor"),
   page("Flow log", "/monitor?tab=flows", "traffic hits", "Monitor"),

@@ -14,8 +14,10 @@
 //! 1. only gateways whose route the source may see: global, or scoped to a
 //!    network the source is an approved member of;
 //! 2. eligible gateways first: connected, with a recent control-channel
-//!    heartbeat, and not recovering within the hold-down; then connected
-//!    but ineligible ones, which beat gateways that are not connected;
+//!    heartbeat, not recovering within the hold-down, and reaching the
+//!    target it checks behind the route ([`crate::route_checks`]); then
+//!    recovering ones, then ones whose target does not answer, which still
+//!    beat gateways that are not connected;
 //! 3. a route scoped to one of the source's networks before a global one
 //!    (the network route overrides the global one for its members);
 //! 4. lower priority number first (default [`DEFAULT_ROUTE_PRIORITY`]);
@@ -31,6 +33,7 @@ use crate::{
     db::{self, Snapshot},
     error::{ApiError, ApiResult},
     policy,
+    route_checks::{Check, Target},
     util::now,
 };
 use axum::{
@@ -67,43 +70,77 @@ pub struct RouteSetting {
     /// Network a device-advertised route is limited to.
     pub network: Option<String>,
     pub rejected_at: Option<i64>,
+    /// What the gateway checks behind the route.
+    pub check: Option<Target>,
 }
+
+/// A route of a gateway: its id and the prefix, as in `approved_routes`.
+pub type Key = (Uuid, String);
 
 /// Route settings and gateway health, part of [`Snapshot`].
 #[derive(Clone, Debug, Default)]
 pub struct Routing {
     /// Keyed by gateway and prefix (as in `approved_routes`).
-    pub settings: BTreeMap<(Uuid, String), RouteSetting>,
+    pub settings: BTreeMap<Key, RouteSetting>,
     /// Connected gateways that may not carry routes now, with why. Empty
     /// when no health tracking applies: then a gateway is eligible when it
     /// is connected.
     pub held: BTreeMap<Uuid, String>,
+    /// What gateways found behind their routes.
+    pub checks: BTreeMap<Key, Check>,
 }
 
 impl Routing {
     pub(crate) async fn load<'e, E: sqlx::PgExecutor<'e>>(db: E) -> sqlx::Result<Self> {
-        type Row = (Uuid, String, Option<i32>, Option<String>, Option<i64>);
+        type Row = (
+            Uuid,
+            String,
+            Option<i32>,
+            Option<String>,
+            Option<i64>,
+            Option<String>,
+            Option<i32>,
+        );
         let rows: Vec<Row> = sqlx::query_as(
-            "SELECT gateway_id, prefix, priority, network_id, rejected_at FROM route_settings",
+            "SELECT gateway_id, prefix, priority, network_id, rejected_at, check_target, check_port
+               FROM route_settings",
         )
         .fetch_all(db)
         .await?;
         Ok(Self {
             settings: rows
                 .into_iter()
-                .map(|(gw, prefix, priority, network, rejected_at)| {
-                    (
-                        (gw, prefix),
-                        RouteSetting {
-                            priority,
-                            network,
-                            rejected_at,
-                        },
-                    )
-                })
+                .map(
+                    |(gw, prefix, priority, network, rejected_at, target, port)| {
+                        (
+                            (gw, prefix),
+                            RouteSetting {
+                                priority,
+                                network,
+                                rejected_at,
+                                check: target.and_then(|t| {
+                                    Some(Target {
+                                        address: t.parse().ok()?,
+                                        port: port.and_then(|p| p.try_into().ok()),
+                                    })
+                                }),
+                            },
+                        )
+                    },
+                )
                 .collect(),
             held: BTreeMap::new(),
+            checks: BTreeMap::new(),
         })
+    }
+
+    /// Why the target behind this route says the gateway should not carry
+    /// it, if it does.
+    pub fn failing(&self, gateway: Uuid, prefix: &str) -> Option<String> {
+        if self.checks.is_empty() {
+            return None;
+        }
+        self.checks.get(&(gateway, prefix.to_string()))?.failing()
     }
 
     fn setting(&self, gateway: Uuid, prefix: &str) -> Option<&RouteSetting> {
@@ -306,13 +343,19 @@ pub(crate) fn track(
         .collect();
     let (held, wake) = app.route_health.update(now, &gateways);
     snap.routing.held = held;
-    wake
+    let connected = heard.keys().copied().collect();
+    let expires = crate::route_checks::track(app, snap, &connected, now);
+    match (wake, expires) {
+        (Some(a), Some(b)) => Some(a.min(b)),
+        (a, b) => a.or(b),
+    }
 }
 
 /// Puts the health the latest recompute used into a snapshot, so what an
 /// API shows matches the maps devices hold.
 pub(crate) fn overlay(app: &App, snap: &mut Snapshot) {
     snap.routing.held = app.route_health.held();
+    snap.routing.checks = app.route_checks.current();
 }
 
 // ---- the read model ------------------------------------------------------------
@@ -339,8 +382,8 @@ pub(crate) struct RouteView {
     pub priority_set: bool,
     /// `approved`, `pending`, `rejected` or `draft`.
     pub approval: &'static str,
-    /// `active`, `standby`, `held`, `offline`, `withdrawn`, `paused`,
-    /// `not_approved`, `gateway_unavailable` or `draft`.
+    /// `active`, `standby`, `held`, `unreachable`, `offline`, `withdrawn`,
+    /// `paused`, `not_approved`, `gateway_unavailable` or `draft`.
     pub live: &'static str,
     pub reason: Option<String>,
     /// Where to change it: `appliance` (routing table) or `device`.
@@ -350,11 +393,51 @@ pub(crate) struct RouteView {
     /// An enabled allow rule names this destination. Without one the route
     /// is ready but carries nothing.
     pub ruled: bool,
+    /// Those rules.
+    pub rules: Vec<RuleRef>,
+    /// What the gateway checks behind the route, and what it found.
+    pub check: Option<CheckView>,
+    /// Other approved routes that share addresses with this one, and which
+    /// of them carries what.
+    pub overlaps: Vec<String>,
 }
 
-struct Ctx<'a> {
-    snap: &'a Snapshot,
-    inputs: &'a policy::Inputs,
+#[derive(Clone, Debug, Serialize, PartialEq, Eq)]
+pub(crate) struct RuleRef {
+    pub id: Uuid,
+    pub name: String,
+    /// The network whose rule set it is in; null for a global rule.
+    pub network: Option<String>,
+}
+
+#[derive(Clone, Debug, Serialize, PartialEq, Eq)]
+pub(crate) struct CheckView {
+    #[serde(flatten)]
+    pub target: Target,
+    /// `ok`, `failing`, `waiting` for a first report, or `silent`: the
+    /// gateway is connected but its client does not check.
+    pub state: &'static str,
+    pub since: Option<i64>,
+    pub rtt_ms: Option<u32>,
+    pub detail: String,
+}
+
+impl CheckView {
+    fn new(target: Target, c: Option<&Check>, now: i64) -> Self {
+        let v = c.and_then(|c| c.verdict.as_ref());
+        Self {
+            target,
+            state: c.map_or("waiting", |c| c.state(now)),
+            since: v.map(|v| v.since),
+            rtt_ms: v.and_then(|v| v.rtt_ms),
+            detail: v.map(|v| v.detail.clone()).unwrap_or_default(),
+        }
+    }
+}
+
+pub(crate) struct Ctx<'a> {
+    pub snap: &'a Snapshot,
+    pub inputs: &'a policy::Inputs,
     /// Network id to name.
     names: &'a BTreeMap<String, String>,
     /// The appliance's gateway snapshot (`/etc/zentrust/gateway-state.json`).
@@ -373,7 +456,7 @@ impl Ctx<'_> {
             .unwrap_or_default()
     }
 
-    fn device_name(&self, id: Uuid) -> String {
+    pub fn device_name(&self, id: Uuid) -> String {
         self.snap
             .devices
             .get(&id)
@@ -387,7 +470,7 @@ impl Ctx<'_> {
             .unwrap_or_else(|| format!("{id} (deleted)"))
     }
 
-    fn policy_device(&self, id: Uuid) -> Option<&Device> {
+    pub fn policy_device(&self, id: Uuid) -> Option<&Device> {
         self.inputs.devices.iter().find(|d| d.id == id)
     }
 }
@@ -404,12 +487,25 @@ fn kind_of(prefix: &str, appliance: bool) -> &'static str {
 
 fn build_list(cx: &Ctx) -> Vec<RouteView> {
     let snap = cx.snap;
-    let ruled = |prefix: &str| {
-        prefix.parse::<Ipv4Net>().is_ok_and(|net| {
-            let mut rules = cx.inputs.rules.iter();
-            rules.any(|r| r.enabled && r.action == Action::Allow && names_route(r, net))
-        })
+    let ruled = |prefix: &str| -> Vec<RuleRef> {
+        let Ok(net) = prefix.parse::<Ipv4Net>() else {
+            return Vec::new();
+        };
+        let mut seen = BTreeSet::new();
+        cx.inputs
+            .rules
+            .iter()
+            .filter(|r| r.enabled && r.action == Action::Allow && names_route(r, net))
+            // one rule may compile to several
+            .filter(|r| seen.insert(r.id))
+            .map(|r| RuleRef {
+                id: r.id,
+                name: r.name.clone(),
+                network: r.network.clone(),
+            })
+            .collect()
     };
+    let time = now();
     let appliance_id = cx.appliance_device();
     let mut out = Vec::new();
     for d in snap.devices.values() {
@@ -455,6 +551,7 @@ fn build_list(cx: &Ctx) -> Vec<RouteView> {
                 Some("nat".to_string())
             };
             let (live, reason) = live_state(cx, d, p, approved, advertised, online);
+            let rules = ruled(p);
             out.push(RouteView {
                 id: format!("{}:{p}", d.id),
                 destination: p.clone(),
@@ -477,7 +574,12 @@ fn build_list(cx: &Ctx) -> Vec<RouteView> {
                 reason,
                 managed_in: if appliance { "appliance" } else { "device" },
                 advertised,
-                ruled: ruled(p),
+                ruled: !rules.is_empty(),
+                rules,
+                check: setting
+                    .check
+                    .map(|t| CheckView::new(t, snap.routing.checks.get(&(d.id, p.clone())), time)),
+                overlaps: Vec::new(),
             });
         }
     }
@@ -490,6 +592,7 @@ fn build_list(cx: &Ctx) -> Vec<RouteView> {
                 .as_str()
                 .filter(|n| !n.is_empty())
                 .map(str::to_string);
+            let rules = ruled(p);
             out.push(RouteView {
                 id: format!("{gw}:{p}:draft"),
                 destination: p.to_string(),
@@ -515,11 +618,63 @@ fn build_list(cx: &Ctx) -> Vec<RouteView> {
                 reason: Some("drafts never reach the forwarding table or clients".into()),
                 managed_in: "appliance",
                 advertised: false,
-                ruled: ruled(p),
+                ruled: !rules.is_empty(),
+                rules,
+                check: None,
+                overlaps: Vec::new(),
             });
         }
     }
     out.sort_by(|a, b| (&a.destination, a.gateway).cmp(&(&b.destination, b.gateway)));
+    let notes: Vec<Vec<String>> = out.iter().map(|r| overlaps(r, &out)).collect();
+    for (r, n) in out.iter_mut().zip(notes) {
+        r.overlaps = n;
+    }
+    out
+}
+
+/// What `r` shares with the approved routes of other gateways that some
+/// device may see together with it. The internet exit is left out: it never
+/// carries what a subnet route covers.
+fn overlaps(r: &RouteView, all: &[RouteView]) -> Vec<String> {
+    let net = |r: &RouteView| {
+        r.destination
+            .parse::<Ipv4Net>()
+            .ok()
+            .filter(|n| n.prefix_len() > 0)
+    };
+    let Some(mine) = net(r) else {
+        return Vec::new();
+    };
+    let settled = r.approval == "approved";
+    let mut out = Vec::new();
+    for o in all {
+        let together = r.network.is_none() || o.network.is_none() || r.network == o.network;
+        let Some(theirs) = net(o).filter(|n| n.overlaps(&mine)) else {
+            continue;
+        };
+        if o.approval != "approved" || o.gateway == r.gateway || !together {
+            continue;
+        }
+        let (dst, gw) = (&o.destination, &o.gateway_name);
+        let note = if theirs == mine {
+            // an approved pair is one route with a standby
+            if settled {
+                continue;
+            }
+            format!("{gw} already carries this destination")
+        } else if theirs.prefix_len() > mine.prefix_len() {
+            format!("{dst} goes through {gw}, which has the more specific route")
+        } else if settled {
+            format!("Takes its part of {dst} from {gw}: the more specific route is used")
+        } else {
+            format!("Would take its part of {dst} from {gw}: the more specific route is used")
+        };
+        if !out.contains(&note) {
+            out.push(note);
+        }
+    }
+    out.truncate(4);
     out
 }
 
@@ -565,9 +720,6 @@ fn live_state(
     if !online {
         return ("offline", Some("gateway is not connected".into()));
     }
-    if let Some(why) = snap.routing.held.get(&d.id) {
-        return ("held", Some(why.clone()));
-    }
     let Ok(net) = prefix.parse::<Ipv4Net>() else {
         return ("withdrawn", Some("not a valid IPv4 prefix".into()));
     };
@@ -585,12 +737,36 @@ fn live_state(
         })
         .map(|g| crate::fabric::gateway_rank(snap, g, prefix))
         .min();
+    let first = best.is_some_and(|r| r.id == d.id);
+    let fallback = |why: String| {
+        Some(if first {
+            format!("{why}. Still used, because no other gateway is ready")
+        } else {
+            why
+        })
+    };
+    if let Some(why) = snap.routing.failing(d.id, prefix) {
+        return ("unreachable", fallback(why));
+    }
+    if let Some(why) = snap.routing.held.get(&d.id) {
+        return ("held", fallback(why.clone()));
+    }
     match best {
-        Some(r) if r.id == d.id => ("active", None),
-        Some(r) => (
-            "standby",
-            Some(format!("{} is preferred", cx.device_name(r.id))),
-        ),
+        Some(_) if first => ("active", None),
+        Some(r) => {
+            let name = cx.device_name(r.id);
+            (
+                "standby",
+                Some(if r.priority == snap.routing.priority(d.id, prefix) {
+                    format!(
+                        "{name} is preferred; both have priority {}, so set one lower to choose",
+                        r.priority
+                    )
+                } else {
+                    format!("{name} is preferred (priority {})", r.priority)
+                }),
+            )
+        }
         None => ("withdrawn", None),
     }
 }
@@ -669,15 +845,14 @@ fn excluded(cx: &Ctx, gw: &Device, prefix: &str) -> String {
     }
 }
 
-fn ineligible_why(cx: &Ctx, gw: Uuid, r: &OwnerRank) -> String {
+fn ineligible_why(cx: &Ctx, gw: Uuid, r: &OwnerRank, prefix: &str) -> String {
     if r.offline {
         "gateway is not connected".into()
     } else {
-        cx.snap
-            .routing
-            .held
-            .get(&gw)
-            .cloned()
+        let routing = &cx.snap.routing;
+        routing
+            .failing(gw, prefix)
+            .or_else(|| routing.held.get(&gw).cloned())
             .unwrap_or_else(|| "gateway is not eligible".into())
     }
 }
@@ -687,7 +862,7 @@ fn chosen_why(cx: &Ctx, w: &OwnerRank, prefix: &str) -> String {
     let mut parts = vec![if w.ineligible > 0 {
         format!(
             "no eligible gateway, best fallback ({})",
-            ineligible_why(cx, w.id, w)
+            ineligible_why(cx, w.id, w, prefix)
         )
     } else {
         "eligible".to_string()
@@ -720,10 +895,10 @@ fn chosen_why(cx: &Ctx, w: &OwnerRank, prefix: &str) -> String {
 }
 
 /// Why `r` lost to `w`: the first field where it ranks worse.
-fn lost_why(cx: &Ctx, r: &OwnerRank, w: &OwnerRank) -> String {
+fn lost_why(cx: &Ctx, r: &OwnerRank, w: &OwnerRank, prefix: &str) -> String {
     let winner = cx.device_name(w.id);
     if r.ineligible != w.ineligible {
-        format!("not eligible: {}", ineligible_why(cx, r.id, r))
+        format!("not eligible: {}", ineligible_why(cx, r.id, r, prefix))
     } else if r.scope != w.scope {
         format!("global route; the network route on {winner} overrides it for this device")
     } else if r.priority != w.priority {
@@ -769,7 +944,7 @@ fn route_grants(
         .unwrap_or_default()
 }
 
-fn explain(cx: &Ctx, device: Uuid) -> Option<Value> {
+pub(crate) fn explain(cx: &Ctx, device: Uuid) -> Option<Value> {
     let me = cx.policy_device(device)?;
     let snap = cx.snap;
     let devices = &cx.inputs.devices;
@@ -795,7 +970,7 @@ fn explain(cx: &Ctx, device: Uuid) -> Option<Value> {
                 let chosen = winner.is_some_and(|(w, _)| w.id == g.id);
                 let reason = match (r, winner) {
                     (Some(r), _) if chosen => chosen_why(cx, r, &prefix),
-                    (Some(r), Some((_, w))) => lost_why(cx, r, &w),
+                    (Some(r), Some((_, w))) => lost_why(cx, r, &w, &prefix),
                     _ => excluded(cx, g, &prefix),
                 };
                 json!({"gateway":g.id,"name":cx.device_name(g.id),"chosen":chosen,
@@ -816,9 +991,15 @@ fn explain(cx: &Ctx, device: Uuid) -> Option<Value> {
         item["network"] = json!(scope);
         item["network_name"] = json!(scope.map(|s| cx.network_name(s)));
         item["why_gateway"] = json!(chosen_why(cx, &wr, &prefix));
-        if w.id == device {
+        // a gateway of the route uses its own connection, also while it
+        // stands by for the others
+        if w.id == device || (route.prefix_len() > 0 && me.active && me.routes.contains(&route)) {
             item["status"] = json!("self");
-            item["reason"] = json!("this device is the chosen gateway for the route");
+            item["reason"] = json!(if w.id == device {
+                "this device is the chosen gateway for the route"
+            } else {
+                "this device is a gateway of the route and uses its own connection"
+            });
             routes.push(item);
             continue;
         }
@@ -878,7 +1059,11 @@ fn explain(cx: &Ctx, device: Uuid) -> Option<Value> {
 
 /// Why a prefix cannot be approved, if it cannot (the rules of
 /// `PUT /devices/{id}/routes`).
-fn approvable(prefix: &str, overlay: Ipv4Net, pools: &[Ipv4Net]) -> Result<Ipv4Net, String> {
+pub(crate) fn approvable(
+    prefix: &str,
+    overlay: Ipv4Net,
+    pools: &[Ipv4Net],
+) -> Result<Ipv4Net, String> {
     let n: Ipv4Net = prefix.parse()?;
     if n.to_string() != prefix {
         return Err(format!("use the network address {n}"));
@@ -899,7 +1084,7 @@ fn approvable(prefix: &str, overlay: Ipv4Net, pools: &[Ipv4Net]) -> Result<Ipv4N
     Ok(n)
 }
 
-async fn pools<'e, E: sqlx::PgExecutor<'e>>(db: E) -> ApiResult<Vec<Ipv4Net>> {
+pub(crate) async fn pools<'e, E: sqlx::PgExecutor<'e>>(db: E) -> ApiResult<Vec<Ipv4Net>> {
     let pools: Vec<String> = sqlx::query_scalar("SELECT pool FROM mesh_networks WHERE pool<>''")
         .fetch_all(db)
         .await?;
@@ -929,6 +1114,7 @@ fn approval_items(all: &[RouteView], cx: &Ctx, overlay: Ipv4Net, pools: &[Ipv4Ne
                 "permission": "setup_keys",
                 "two_person": false,
                 "blocked": approvable(&r.destination, overlay, pools).err(),
+                "overlaps": r.overlaps,
                 "actions": {
                     "approve": {"method":"POST","path":"/api/route-approvals/approve","body":body},
                     "reject": {"method":"POST","path":"/api/route-approvals/reject","body":body},
@@ -951,7 +1137,7 @@ async fn appliance_state() -> Option<Value> {
     serde_json::from_slice(&tokio::fs::read(APPLIANCE_STATE).await.ok()?).ok()
 }
 
-struct Loaded {
+pub(crate) struct Loaded {
     snap: Snapshot,
     inputs: policy::Inputs,
     names: BTreeMap<String, String>,
@@ -959,7 +1145,7 @@ struct Loaded {
 }
 
 impl Loaded {
-    fn cx(&self) -> Ctx<'_> {
+    pub fn cx(&self) -> Ctx<'_> {
         Ctx {
             snap: &self.snap,
             inputs: &self.inputs,
@@ -969,7 +1155,7 @@ impl Loaded {
     }
 }
 
-async fn load(app: &App) -> ApiResult<Loaded> {
+pub(crate) async fn load(app: &App) -> ApiResult<Loaded> {
     let mut snap = db::snapshot(&app.db).await?;
     overlay(app, &mut snap);
     let settings = db::settings(&app.db).await?;
@@ -1155,6 +1341,43 @@ struct SettingsReq {
     /// keep the stored value.
     #[serde(default, deserialize_with = "present")]
     network: Option<Option<String>>,
+    /// What the gateway checks behind the route; null for nothing; absent
+    /// to keep the stored value.
+    #[serde(default, deserialize_with = "present")]
+    check: Option<Option<CheckReq>>,
+}
+
+#[derive(Clone, Copy, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct CheckReq {
+    address: std::net::Ipv4Addr,
+    /// A TCP port to connect to; without one the address is pinged.
+    #[serde(default)]
+    port: Option<u16>,
+}
+
+/// Why a target cannot be checked behind `route`, if it cannot.
+fn checkable(c: CheckReq, route: Ipv4Net) -> ApiResult<()> {
+    if c.port == Some(0) {
+        return Err(ApiError::bad("ports are 1 to 65535"));
+    }
+    // for the internet exit this means a public address
+    if !route.covers(c.address) {
+        return Err(ApiError::bad(if route.prefix_len() == 0 {
+            "choose a public address on the internet for the check".to_string()
+        } else {
+            format!("the checked address has to be inside {route}")
+        }));
+    }
+    let host = u32::from(c.address) - u32::from(route.addr());
+    let last = u32::MAX.checked_shr(route.prefix_len().into()).unwrap_or(0);
+    if route.prefix_len() < 31 && (host == 0 || host == last) {
+        return Err(ApiError::bad(format!(
+            "{} is not the address of a device in {route}",
+            c.address
+        )));
+    }
+    Ok(())
 }
 
 /// Tells a field given as null (`Some(None)`) from one left out (`None`,
@@ -1184,8 +1407,11 @@ async fn save_settings(
     {
         return Err(ApiError::bad("priority is 0 to 1000; lower is preferred"));
     }
-    if r.priority.is_none() && r.network.is_none() {
-        return Err(ApiError::bad("give priority, network or both"));
+    if r.priority.is_none() && r.network.is_none() && r.check.is_none() {
+        return Err(ApiError::bad("give priority, network or check"));
+    }
+    if let Some(Some(c)) = r.check {
+        checkable(c, net)?;
     }
     let mut tx = app.db.begin().await?;
     let exists: bool = sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM devices WHERE id = $1)")
@@ -1219,10 +1445,13 @@ async fn save_settings(
     // a field left out keeps what is stored; a new row starts from the
     // defaults (null) for it
     sqlx::query(
-        "INSERT INTO route_settings (gateway_id, prefix, priority, network_id, updated_at) VALUES ($1, $2, $3, $4, $5)
+        "INSERT INTO route_settings (gateway_id, prefix, priority, network_id, updated_at, check_target, check_port)
+         VALUES ($1, $2, $3, $4, $5, $8, $9)
          ON CONFLICT (gateway_id, prefix) DO UPDATE SET
            priority = CASE WHEN $6 THEN $3 ELSE route_settings.priority END,
            network_id = CASE WHEN $7 THEN $4 ELSE route_settings.network_id END,
+           check_target = CASE WHEN $10 THEN $8 ELSE route_settings.check_target END,
+           check_port = CASE WHEN $10 THEN $9 ELSE route_settings.check_port END,
            updated_at = $5",
     )
     .bind(r.gateway)
@@ -1232,6 +1461,9 @@ async fn save_settings(
     .bind(now())
     .bind(r.priority.is_some())
     .bind(r.network.is_some())
+    .bind(r.check.flatten().map(|c| c.address.to_string()))
+    .bind(r.check.flatten().and_then(|c| c.port).map(i32::from))
+    .bind(r.check.is_some())
     .execute(&mut *tx)
     .await?;
     let mut detail = json!({"prefix": r.prefix});
@@ -1240,6 +1472,15 @@ async fn save_settings(
     }
     if let Some(n) = &r.network {
         detail["network"] = json!(n);
+    }
+    if let Some(c) = r.check {
+        detail["check"] = json!(c.map(|c| {
+            Target {
+                address: c.address,
+                port: c.port,
+            }
+            .to_string()
+        }));
     }
     audit::append(
         &mut tx,

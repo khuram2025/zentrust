@@ -389,6 +389,8 @@ pub(crate) fn scope_of<'a>(snap: &'a db::Snapshot, gateway: Uuid, prefix: &str) 
 pub(crate) fn gateway_rank(snap: &db::Snapshot, gw: &zt_policy::Device, prefix: &str) -> OwnerRank {
     OwnerRank {
         ineligible: if !gw.online {
+            3
+        } else if snap.routing.failing(gw.id, prefix).is_some() {
             2
         } else if snap.routing.held.contains_key(&gw.id) {
             1

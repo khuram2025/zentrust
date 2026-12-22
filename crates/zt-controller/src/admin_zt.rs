@@ -1096,16 +1096,21 @@ async fn set_routes(
     }
     nets.sort();
     nets.dedup();
-    let n = sqlx::query("UPDATE devices SET approved_routes = $2 WHERE id = $1")
+    let before: Vec<String> = sqlx::query_scalar::<_, Vec<String>>(
+        "SELECT approved_routes FROM devices WHERE id = $1 FOR UPDATE",
+    )
+    .bind(id)
+    .fetch_optional(&mut *tx)
+    .await?
+    .ok_or_else(ApiError::not_found)?;
+    sqlx::query("UPDATE devices SET approved_routes = $2 WHERE id = $1")
         .bind(id)
         .bind(&nets)
         .execute(&mut *tx)
-        .await?
-        .rows_affected();
+        .await?;
+    let gone: Vec<String> = before.into_iter().filter(|p| !nets.contains(p)).collect();
+    crate::route_auto::withdrawn(&mut tx, id, &gone).await?;
     tx.commit().await?;
-    if n == 0 {
-        return Err(ApiError::not_found());
-    }
     audit::record(
         &app.db,
         &s.actor(),

@@ -31,6 +31,7 @@ pub mod os;
 pub mod path;
 pub mod portmap;
 pub mod posture;
+pub mod probe;
 pub mod report;
 pub mod routed;
 pub mod tray;

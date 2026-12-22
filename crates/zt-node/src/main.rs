@@ -430,6 +430,7 @@ async fn run_up(args: &Args, o: UpOpts, stop: impl std::future::Future<Output = 
         .context("creating TUN device (needs root or CAP_NET_ADMIN)")?;
     let tun_name = dev.name().unwrap_or(tun_name);
     let tun_name = tun_name.as_str();
+    zt_node::probe::set_tunnel(tun_name);
     let dev = Arc::new(dev);
     info!(name = %tun_name, ip = %enr.overlay_ip, "TUN device up");
     // Windows: pin the node's own sockets to the physical network before it

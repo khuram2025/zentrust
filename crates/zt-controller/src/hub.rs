@@ -298,6 +298,16 @@ impl Hub {
         self.security.builds()
     }
 
+    /// Whether a connected device last said it is on `net` itself, by one of
+    /// the addresses it can be reached at.
+    pub(crate) async fn is_on(&self, id: Uuid, net: Ipv4Net) -> bool {
+        self.conns.lock().await.get(&id).is_some_and(|c| {
+            c.candidates
+                .iter()
+                .any(|a| matches!(a.ip(), std::net::IpAddr::V4(ip) if net.covers(ip)))
+        })
+    }
+
     /// Number of connected devices.
     pub async fn connected(&self) -> Vec<Uuid> {
         self.conns.lock().await.keys().copied().collect()
@@ -447,6 +457,9 @@ pub async fn recompute(app: &App) -> anyhow::Result<Option<i64>> {
     // snapshot below does not show yet; they are left for the next round,
     // which their registration has already requested.
     let first_unseen = app.hub.next_conn.load(Ordering::Relaxed);
+    if let Err(e) = crate::route_auto::apply(app).await {
+        warn!(error = %e.message, "could not approve routes of trusted tags");
+    }
     let mut snap = crate::db::snapshot(&app.db).await?;
     let settings = crate::db::settings(&app.db).await?;
     let now = unix_now();
@@ -602,6 +615,7 @@ pub async fn recompute(app: &App) -> anyhow::Result<Option<i64>> {
                 &settings.dns_domain,
             ),
         });
+        let route_checks = crate::route_checks::for_map(&snap, dev);
         // Everything that goes into the map below must be in this hash, or a
         // change to it waits until the current map is half expired.
         let content = {
@@ -621,7 +635,7 @@ pub async fn recompute(app: &App) -> anyhow::Result<Option<i64>> {
                     lock_chain.len(),
                     lockdowns.get(id),
                     &health,
-                    &flows,
+                    (&flows, &route_checks),
                 ))
                 .unwrap_or_default(),
             );
@@ -654,6 +668,7 @@ pub async fn recompute(app: &App) -> anyhow::Result<Option<i64>> {
             lockdown: lockdowns.get(id).cloned(),
             health,
             flows: flows.clone(),
+            route_checks,
         };
         let peer_ids: BTreeSet<Uuid> = map.peers.iter().map(|p| p.id).collect();
         let endpoints = ControllerMsg::Endpoints {

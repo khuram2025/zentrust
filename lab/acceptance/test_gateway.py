@@ -47,6 +47,9 @@ class GatewayTests(unittest.TestCase):
             plan = gw.routed_plan(self.cfg)
         self.assertEqual(plan, {route["prefix"]: [route["network"], "10.201.0.0/24"]})
         rules = gw.forward_rules(self.cfg, plan, "100.64.0.0/10")
+        replies = gw.reply_rules(self.cfg).splitlines()
+        self.assertEqual(len(replies), len({r["interface"] for r in gw.active_routes(self.cfg)}))
+        self.assertTrue(all(r.startswith('iifname "') and r.endswith("ct state established accept") for r in replies))
         self.assertIn("ip saddr 10.201.0.0/24 ip daddr 172.20.9.0/24", rules)
         self.assertIn("ip saddr 100.64.0.0/10 ip daddr 172.20.8.0/24", rules)
 

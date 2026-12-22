@@ -16,6 +16,7 @@ import { CheckList, usePostureChecks } from "./Posture";
 import Reach from "./Reach";
 import Requests from "./Requests";
 import { Gateways, RoutesPage } from "./Routes";
+import { PathTest, RouteTrusts } from "./RouteTools";
 import Rules from "./Rules";
 import { Advanced, ApplianceTab, Integrations, SignIn } from "./Settings";
 import { UpdateSummary, type UpdateFeed } from "./Updates";
@@ -129,6 +130,8 @@ export function Routing({ me }: { me: Me }) {
       { id: "routes", label: "Routes", render: () => <RoutesPage {...rights} /> },
       { id: "gateways", label: "Gateways", render: () => <Gateways /> },
       { id: "exit", label: "Exit nodes", render: () => <RoutesPage {...rights} exits /> },
+      { id: "path", label: "Test a path", render: () => <PathTest /> },
+      { id: "trust", label: "Automatic approval", render: () => <RouteTrusts canEdit={rights.canEdit} /> },
     ]} />;
 }
 

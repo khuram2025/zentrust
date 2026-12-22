@@ -1,8 +1,8 @@
-// Subnet and exit routes in one place: which gateway carries each (primary) and which stand by, their
-// priority and scope, hold-down, approvals, and the appliance's own routes; the same for one network, with what it
+// Subnet and exit routes in one place: which gateway carries each (primary) and which stand by, why, and the rules
+// that allow it; what each gateway checks behind the route, approvals, and the appliance's own routes; the same for one network, with what it
 // inherits; the gateways themselves; and the routes one device receives.
-import { useEffect, useState } from "react";
-import { api, Device, EffectiveRoute, NetworkRoute, RouteApproval, RouteView } from "../api";
+import { useEffect, useRef, useState } from "react";
+import { api, Device, EffectiveRoute, NetworkRoute, RouteApproval, RouteCheck, RouteView, when } from "../api";
 import { Badge, confirmAction, Empty, Err, isPending, Page, PendingNote, RowMenu, Table, Toolbar, useLoad } from "../ui";
 import { useLive } from "../live";
 import { DataTable } from "../table";
@@ -13,7 +13,7 @@ import RouteEditor, { connected, type Edit } from "./ClientRouteEditor";
 import { ROUTE_APPROVAL, ROUTE_LIVE, ROUTE_MODE } from "../words";
 
 type Net = { id: string; name: string };
-const RANK: Record<string, number> = { active: 0, standby: 1, held: 2, offline: 3, paused: 4, gateway_unavailable: 5, not_approved: 6, withdrawn: 7, draft: 8 };
+const RANK: Record<string, number> = { active: 0, standby: 1, held: 2, unreachable: 2.5, offline: 3, paused: 4, gateway_unavailable: 5, not_approved: 6, withdrawn: 7, draft: 8 };
 const waiting = (r: RouteView) => r.approval === "pending" && r.advertised;
 
 /** Routes grouped by destination, the primary gateway first, then the ones standing by. */
@@ -27,10 +27,72 @@ function State({ r }: { r: RouteView }) {
   if (r.approval === "pending" || r.approval === "rejected")
     return <><Badge kind="pending">{ROUTE_APPROVAL[r.approval]}</Badge>{r.reason && <div className="muted small">{r.reason}</div>}</>;
   const [kind, text] = ROUTE_LIVE[r.live] ?? ["", r.live];
-  // a route that forwards but that no rule names carries nothing
-  if (!r.ruled && (r.live === "active" || r.live === "standby"))
-    return <><Badge kind="pending">No rule allows it</Badge><div className="muted small">{text} gateway, ready. <a href={"/policy?route=" + encodeURIComponent(r.destination)}>Create a rule</a></div></>;
-  return <><Badge kind={kind}>{text}</Badge>{r.reason && <div className="muted small">{r.reason}</div>}</>;
+  return <><Badge kind={kind}>{text}</Badge>{r.reason && <div className="muted small">{r.reason}</div>}<Checked r={r} /></>;
+}
+
+const targetText = (c: RouteCheck) => c.address + (c.port ? " port " + c.port : "");
+
+/** What the gateway's check of a target behind the route says, unless the state above already does. */
+function Checked({ r }: { r: RouteView }) {
+  const c = r.check;
+  if (!c || r.live === "unreachable" || !r.gateway_online) return null;
+  const at = targetText(c);
+  return <div className={(c.state === "failing" ? "bad" : "muted") + " small"} title={c.since ? "Since " + when(c.since) : undefined}>
+    {c.state === "ok" ? at + " answers" + (c.rtt_ms != null ? " in " + (c.rtt_ms || "under 1") + " ms" : "")
+      : c.state === "failing" ? at + " does not answer" + (c.detail ? ": " + c.detail : "")
+      : c.state === "silent" ? "The gateway does not check " + at + ". Update its client."
+      : "Waiting for the first check of " + at}</div>;
+}
+
+/** The rules that let anyone use the route; without one it carries nothing. */
+function AllowedBy({ r }: { r: RouteView }) {
+  if (r.approval === "draft") return null;
+  if (r.rules.length) return <>{r.rules.slice(0, 3).map((x) => <div key={x.id}><a href={"/policy?edit=" + x.id}>{x.name}</a></div>)}
+    {r.rules.length > 3 && <div className="muted small">and {r.rules.length - 3} more</div>}</>;
+  return <><span className={r.approval === "approved" ? "warn-text" : "muted"}>No rule yet</span>
+    <div className="small"><a href={"/policy?route=" + encodeURIComponent(r.destination) + (r.network ? "&network=" + r.network : "")}>Create a rule</a></div></>;
+}
+
+/** Sets what a gateway checks behind one of its routes. */
+function CheckDialog({ r, close, saved }: { r: RouteView; close: () => void; saved: (message: string) => void }) {
+  const box = useRef<HTMLDialogElement>(null);
+  useEffect(() => { const d = box.current!; d.showModal(); return () => d.close(); }, []);
+  const [address, setAddress] = useState(r.check?.address ?? "");
+  const [how, setHow] = useState(r.check?.port ? "tcp" : "ping");
+  const [port, setPort] = useState(String(r.check?.port ?? 443));
+  const [busy, setBusy] = useState(false);
+  const [err, setErr] = useState("");
+  const inside = validNet(address.trim() + "/32") && lookupMatch(address.trim() + "/32", r.destination);
+  const problem = !address.trim() ? "" : !inside ? (r.kind === "exit" ? "Enter an IPv4 address." : "Enter an address inside " + r.destination + ".")
+    : how === "tcp" && !(/^\d{1,5}$/.test(port) && +port >= 1 && +port <= 65535) ? "Ports are 1 to 65535." : "";
+  const save = async (check: { address: string; port: number | null } | null) => {
+    setBusy(true); setErr("");
+    try {
+      await api.put("/routes/settings", { gateway: r.gateway, prefix: r.destination, check });
+      saved(check ? "The gateway starts checking within a few seconds." : "The check was removed.");
+      close();
+    } catch (e) { setErr((e as Error).message); setBusy(false); }
+  };
+  return (
+    <dialog ref={box} className="modal" aria-labelledby="check-title" onCancel={(e) => { e.preventDefault(); if (!busy) close(); }}>
+      <form onSubmit={(e) => { e.preventDefault(); if (address.trim() && !problem && !busy) save({ address: address.trim(), port: how === "tcp" ? Number(port) : null }); }}>
+        <h2 id="check-title">Check a target behind {r.gateway_name}</h2>
+        <p>{r.gateway_name} checks this address every 10 seconds. When it stops answering, another gateway of {r.kind === "exit" ? "the internet exit" : r.destination} takes over in about half a minute, and hands back once it answers again.</p>
+        <label>Address<input autoFocus placeholder={r.kind === "exit" ? "A public address" : "Always on, inside " + r.destination} value={address} onChange={(e) => setAddress(e.target.value)} /></label>
+        <div className="inline-form">
+          <label>Check with<select value={how} onChange={(e) => setHow(e.target.value)}><option value="ping">Ping</option><option value="tcp">TCP connection</option></select></label>
+          {how === "tcp" && <label>Port<input type="number" min={1} max={65535} value={port} onChange={(e) => setPort(e.target.value)} /></label>}
+        </div>
+        <p className="muted small">Use the router or a server on that network, not the gateway's own address.</p>
+        <Err msg={err || problem || null} />
+        <div className="row">
+          <button type="button" className="ghost" disabled={busy} onClick={close}>Cancel</button>
+          {r.check && <button type="button" className="ghost" disabled={busy} onClick={() => save(null)}>Stop checking</button>}
+          <button disabled={!address.trim() || !!problem || busy}>Save check</button>
+        </div>
+      </form>
+    </dialog>
+  );
 }
 
 /** Priority and scope of one gateway's route; only the field that changed is sent, so the other keeps its value. */
@@ -141,8 +203,9 @@ export function RoutesPage({ canEdit, owner, fixed, exits = false }: { canEdit: 
   const [notice, say] = useState("");
   const [pending, setPending] = useState(false);
   const [editing, edit] = useState<Edit>();
+  const [checking, check] = useState<RouteView>();
   const refresh = () => { routes.reload(); approvals.reload(); };
-  useLive(["policy_changed", "device_online", "device_offline", "approval_pending"], () => { refresh(); devices.reload(); });
+  useLive(["policy_changed", "device_online", "device_offline", "approval_pending", "route_changed"], () => { refresh(); devices.reload(); });
   // the appliance took a new configuration, here or in another window
   useEffect(() => { if (g?.revision) refresh(); }, [g?.revision, g?.state]);
   const done = (message: string) => { say(message); refresh(); };
@@ -214,6 +277,7 @@ export function RoutesPage({ canEdit, owner, fixed, exits = false }: { canEdit: 
           close(scope && network && scope !== network ? { network: scope } : {});
           done(draftOnly ? (deleting ? "Draft deleted." : "Draft saved. No live routes changed.") : deleting ? "Route deleted. Firewall rules were kept." : "Route saved. Approve it once the gateway offers it, then review the firewall rules.");
         }} />}
+      {checking && <CheckDialog r={checking} close={() => check(undefined)} saved={done} />}
       {technical ? <>
         <p><a href={"/routing" + (network ? "?network=" + network : "")}>All routes</a></p>
         <KernelTable gw={gw} edit={(r) => open("edit", r)} publish={(name) => open("create", undefined, ports.find((n) => n.name === name))} />
@@ -226,10 +290,11 @@ export function RoutesPage({ canEdit, owner, fixed, exits = false }: { canEdit: 
           </select>}
         </Toolbar>
         {lookup && <p className="caveat" role="status">{peer ? <>{text} is the device <a href={"/devices?device=" + peer.id}>{peer.name}</a>, reached directly over the mesh.</>
-          : shown.length ? "Routes that carry " + text + ", most specific first." : "No route carries " + text + "."}</p>}
+          : shown.length ? "Routes that cover " + text + ", most specific first." : "No route covers " + text + "."}
+          {!text.includes("/") && <> <a href={"/routing?tab=path&address=" + text}>Test the path from a device</a></>}</p>}
         {routes.data && (shown.length ? (
           <Table>
-            <thead><tr><th>Destination</th><th>Gateway</th><th>State</th>{fixed && <th>Applies from</th>}<th>Priority and scope</th><th>Mode</th><th /></tr></thead>
+            <thead><tr><th>Destination</th><th>Gateway</th><th>State</th><th>Allowed by</th>{fixed && <th>Applies from</th>}<th>Priority and scope</th><th /></tr></thead>
             <tbody>{shown.map((r, i) => {
               const own = !!g?.standalone && r.managed_in === "appliance" && r.gateway === g.device, draft = r.approval === "draft";
               const same = (x: Route) => x.prefix === r.destination && (x.network ?? null) === r.network;
@@ -242,17 +307,20 @@ export function RoutesPage({ canEdit, owner, fixed, exits = false }: { canEdit: 
                   <td>{(i === 0 || shown[i - 1].destination !== r.destination) && <strong>{r.destination}</strong>}
                     {r.kind === "exit" && <span className="muted small"> internet exit</span>}
                     {saved && <div className="muted small">{saved.interface} · {saved.via ? "via " + saved.via : "directly connected"}</div>}
+                    {r.mode && <div className="muted small" title={ROUTE_MODE[r.mode]?.[1]}>{ROUTE_MODE[r.mode]?.[0] ?? r.mode}</div>}
+                    {r.overlaps.map((o) => <div key={o} className="muted small">{o}</div>)}
                     {blocked && <div className="error small">{blocked}</div>}</td>
                   <td><a href={"/devices?device=" + r.gateway + "&tab=access"}>{r.gateway_name}</a>{!r.gateway_online && <span className="muted small"> · offline</span>}</td>
                   <td><State r={r} /></td>
+                  <td><AllowedBy r={r} /></td>
                   {fixed && <td>{r.relation && <span title={RELATION[r.relation][1]}>{RELATION[r.relation][0]}</span>}</td>}
                   <td><RouteSettings key={r.id + r.priority + r.network} r={r} nets={nets.data ?? []} canEdit={canEdit} saved={done} setErr={setErr} />
                     {r.managed_in === "appliance" && <div className="muted small">{r.network_name ? r.network_name + " only" : "All networks"} · set on the appliance</div>}</td>
-                  <td>{r.mode ? <span title={ROUTE_MODE[r.mode]?.[1]}>{ROUTE_MODE[r.mode]?.[0] ?? r.mode}</span> : <span className="muted">-</span>}</td>
                   <td className="row-actions">
                     {canEdit && offered && <button disabled={!!blocked} onClick={() => approve(r)}>Approve</button>}
                     {canEdit && waiting(r) && <button className="ghost" onClick={() => decline(r)}>Decline</button>}
                     <RowMenu label={"More actions for " + r.destination + " on " + r.gateway_name}>
+                      {canEdit && r.approval === "approved" && <button className="ghost" onClick={() => check(r)}>{r.check ? "Change the check" : "Check a target"}</button>}
                       {!draft && <a className="button" href={"/policy?route=" + encodeURIComponent(r.destination) + (r.network ? "&network=" + r.network : "")}>Create a rule</a>}
                       {saved && <button className="ghost" disabled={gw.locked} onClick={() => open("edit", saved, undefined, draft ? draftIndex : undefined)}>{draft ? "Edit draft" : "Edit route"}</button>}
                       {canEdit && r.approval === "approved" && <button className="danger" onClick={() => withdraw(r.gateway, r.destination)}>Withdraw approval</button>}
@@ -271,7 +339,7 @@ export function RoutesPage({ canEdit, owner, fixed, exits = false }: { canEdit: 
               : "A route appears when a gateway offers a subnet. Approve it, then a firewall rule decides who may use it."}
           </Empty>
         ))}
-        <p className="caveat">Among gateways that are connected and not held down, a network's own route wins over a global one, then the lowest priority number. Default priority {routes.data?.default_priority ?? 100}.
+        <p className="caveat">The most specific route carries an address. Among its gateways that are connected and whose target answers, a network's own route wins over a global one, then the lowest priority number. Default priority {routes.data?.default_priority ?? 100}.
           {fixed && <> A route for all networks can be limited to one of them under Priority and scope.</>}
           {g && !fixed && !exits && <> <a href="/routing?view=technical">Technical view: the appliance's IPv4 table</a></>}</p>
       </>}
@@ -282,7 +350,7 @@ export function RoutesPage({ canEdit, owner, fixed, exits = false }: { canEdit: 
 /** Routing, Gateways: each device or appliance that offers routes, and how many it carries. */
 export function Gateways() {
   const routes = useLoad(() => api.get<{ routes: RouteView[] }>("/routes"));
-  useLive(["policy_changed", "device_online", "device_offline", "approval_pending"], routes.reload);
+  useLive(["policy_changed", "device_online", "device_offline", "approval_pending", "route_changed"], routes.reload);
   const gateways = new Map<string, { id: string; name: string; online: boolean; appliance: boolean; list: RouteView[] }>();
   for (const r of routes.data?.routes ?? []) {
     const g = gateways.get(r.gateway) ?? { id: r.gateway, name: r.gateway_name, online: r.gateway_online, appliance: false, list: [] };
@@ -319,7 +387,7 @@ const EFFECTIVE: Record<EffectiveRoute["status"], [string, string]> = {
 /** Device detail: the routes this device receives, through which gateway, and why. */
 export function EffectiveRoutes({ id }: { id: string }) {
   const data = useLoad(() => api.get<{ routes: EffectiveRoute[] }>("/devices/" + id + "/effective-routes"), [id]);
-  useLive(["policy_changed"], data.reload);
+  useLive(["policy_changed", "route_changed"], data.reload);
   return (
     <>
       <h2>Routes</h2>

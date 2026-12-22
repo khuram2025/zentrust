@@ -619,10 +619,18 @@ paths:
         (`global` or `network`), mode (`nat` or `routed`), priority (lower
         is preferred, default 100), approval (`approved`, `pending`,
         `rejected`, `draft`), live state (`active`, `standby`, `held`,
-        `offline`, `withdrawn`, `paused`, `not_approved`,
+        `unreachable`, `offline`, `withdrawn`, `paused`, `not_approved`,
         `gateway_unavailable`, `draft`) and where it is managed
         (`appliance` or `device`). Appliance drafts are listed but never
-        reach clients.
+        reach clients. `reason` says why a route is not in use.
+
+        `rules` are the enabled allow rules that name the destination
+        ({id, name, network}). `overlaps` says in words which other approved
+        routes share addresses with this one and which carries what: the
+        most specific route always does. `check` is what the gateway checks
+        behind the route, or null: {address, port, state, since, rtt_ms,
+        detail}, state `ok`, `failing`, `waiting` (no report yet) or
+        `silent` (connected, but its client is too old to check).
 
         `mode` is passed through as the gateway configuration stores it:
         - `nat`: the gateway translates traffic to its own address on the
@@ -639,18 +647,24 @@ paths:
   /api/routes/settings:
     put:
       tags: [Routes]
-      summary: Set a route's priority, and limit a device's route to one network
+      summary: Set a route's priority, what its gateway checks, and limit a device's route to one network
       description: |
         Among eligible gateways (connected, with a recent heartbeat, not in
-        their recovery hold-down) a member of a network uses that network's
+        their recovery hold-down, and reaching the target they check) a member of a network uses that network's
         route before a global one, then the lowest priority number, then a
         connected gateway, then the lowest id. Appliance routes take their
         network in the appliance routing table, not here.
 
-        Each of priority and network is changed only when given: a field
-        left out keeps the stored value, null clears it (priority back to
-        the default, network back to global), a value sets it. At least one
-        must be given.
+        `check` names an address inside the route that the gateway checks
+        every 10 seconds, by ping or by connecting to a TCP port (a refused
+        connection is an answer). After three failures in a row another
+        gateway of the route is preferred, after three answers it takes the
+        route back.
+
+        Each field is changed only when given: a field left out keeps the
+        stored value, null clears it (priority back to the default, network
+        back to global, no check), a value sets it. At least one must be
+        given.
       x-zentrust-permission: setup_keys
       requestBody:
         required: true
@@ -665,9 +679,17 @@ paths:
                 prefix: { type: string, examples: ["10.20.0.0/16"] }
                 priority: { type: [integer, "null"], minimum: 0, maximum: 1000, description: "null for the default (100); left out to keep" }
                 network: { type: [string, "null"], description: "Network id; null for global; left out to keep" }
+                check:
+                  description: Null for no check; left out to keep
+                  type: [object, "null"]
+                  required: [address]
+                  additionalProperties: false
+                  properties:
+                    address: { type: string, format: ipv4, examples: ["10.20.0.1"], description: "Inside the route; a public address for the internet exit" }
+                    port: { type: [integer, "null"], minimum: 1, maximum: 65535, description: "TCP port; without one the address is pinged" }
       responses:
         "204": { description: Saved; devices get new maps }
-        "400": { description: Invalid prefix, priority or network, or neither given }
+        "400": { description: "Invalid prefix, priority, network or check, or none given" }
         "409": { description: Appliance routes take their network on the appliance }
   /api/networks/{id}/routes:
     get:
@@ -686,6 +708,69 @@ paths:
       parameters: [{ $ref: "#/components/parameters/Id" }]
       responses:
         "200": { description: "Status per destination: `granted`, `no_rule`, `no_gateway` or `self`", content: { application/json: { schema: { type: object } } } }
+  /api/devices/{id}/path-to:
+    get:
+      tags: [Routes]
+      summary: Which way traffic from a device to an address goes, and why
+      description: |
+        From the policy clients hold now. `kind` is `device` (straight over
+        the mesh to `peer`), `gateway` (through `peer`, by `route`),
+        `own_gateway` (the device serves the route itself), `blocked` (a
+        device or route has the address, but no rule lets this device use
+        it), `unused` (a ZenTrust address no device has), `self` or
+        `outside` (no approved subnet route covers it). `summary` says the
+        same in one sentence; `ports` and `rules` are what is open;
+        `considered` lists every route that covers the address, the most
+        specific first, each with whether it is used and why. Whether one
+        port is allowed is `POST /api/firewall/explain`.
+      x-zentrust-permission: view
+      parameters:
+        - { $ref: "#/components/parameters/Id" }
+        - { in: query, name: address, required: true, schema: { type: string, format: ipv4 } }
+      responses:
+        "200": { description: The path, content: { application/json: { schema: { type: object } } } }
+        "400": { description: Not an IPv4 address }
+        "404": { description: Unknown device }
+  /api/route-auto-approvals:
+    get:
+      tags: [Routes]
+      summary: Tags whose devices offer routes without waiting for approval
+      x-zentrust-permission: view
+      responses:
+        "200": { description: "`{items: [{id, tag, prefix, devices: [{id, name, routes}]}]}`, with the approved devices that carry the tag and their approved routes inside the prefix", content: { application/json: { schema: { type: object } } } }
+    post:
+      tags: [Routes]
+      summary: Trust a tag to offer any subnet inside a prefix
+      description: |
+        Approves what waits now and what is offered later, for every
+        approved device with the tag, under the same checks as an approval
+        by hand. `0.0.0.0/0` stands for the internet exit alone. A route an
+        administrator declined, or whose approval was withdrawn, stays so.
+      x-zentrust-permission: setup_keys
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [tag, prefix]
+              additionalProperties: false
+              properties:
+                tag: { type: string, examples: [router] }
+                prefix: { type: string, examples: ["10.0.0.0/8"] }
+      responses:
+        "200": { description: "`{id, approved}`: how many waiting routes it approved", content: { application/json: { schema: { type: object } } } }
+        "400": { description: Invalid tag or prefix }
+        "409": { description: Already trusted }
+  /api/route-auto-approvals/{id}:
+    delete:
+      tags: [Routes]
+      summary: Stop trusting a tag; routes already approved stay approved
+      x-zentrust-permission: setup_keys
+      parameters: [{ $ref: "#/components/parameters/Id" }]
+      responses:
+        "204": { description: Removed }
+        "404": { description: Unknown }
   /api/route-approvals:
     get:
       tags: [Routes]
@@ -2124,7 +2209,8 @@ paths:
         {device, quarantined}; approval_pending {devices, members, requests, routes} (routes:
         routes gateways offer that wait for approval, as GET /api/route-approvals lists them);
         network_changed {network, change} (change is created, updated or deleted; refetch the
-        list of networks); snapshot_invalidated {generation}. Events carry only ids and counts:
+        list of networks); route_changed {device} (the target behind one of this gateway's
+        routes stopped answering, or answers again); snapshot_invalidated {generation}. Events carry only ids and counts:
         refetch the read model they point to. A client more than 256 events behind gets
         `resync` {missed} and should refetch everything. A comment line is sent every 15
         seconds; the stream ends after 300 seconds and the client reconnects (EventSource does

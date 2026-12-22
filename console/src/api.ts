@@ -415,12 +415,49 @@ export interface RouteView {
   priority: number;
   priority_set: boolean;
   approval: "approved" | "pending" | "rejected" | "draft";
-  live: "active" | "standby" | "held" | "offline" | "withdrawn" | "paused" | "not_approved" | "gateway_unavailable" | "draft";
+  live: "active" | "standby" | "held" | "unreachable" | "offline" | "withdrawn" | "paused" | "not_approved" | "gateway_unavailable" | "draft";
   reason: string | null;
   managed_in: "appliance" | "device";
   advertised: boolean;
   /** A firewall rule that applies now names the destination. */
   ruled: boolean;
+  rules: { id: string; name: string; network: string | null }[];
+  /** What the gateway checks behind the route, and what it found. */
+  check: RouteCheck | null;
+  /** Other approved routes that share addresses with this one, in words. */
+  overlaps: string[];
+}
+
+export interface RouteCheck {
+  address: string;
+  port: number | null;
+  state: "ok" | "failing" | "waiting" | "silent";
+  since: number | null;
+  rtt_ms: number | null;
+  detail: string;
+}
+
+/** Routes of approved devices with `tag` inside `prefix` need no approval. */
+export interface RouteTrust {
+  id: string;
+  tag: string;
+  prefix: string;
+  devices: { id: string; name: string; routes: string[] }[];
+}
+
+/** Which way traffic from a device to an address goes, and why. */
+export interface PathTo {
+  device: string;
+  address: string;
+  kind: "self" | "device" | "gateway" | "own_gateway" | "blocked" | "unused" | "outside";
+  summary: string;
+  peer?: { id: string; name: string; online: boolean };
+  route?: string;
+  ports: string[];
+  rules: { id: string; name: string }[];
+  considered: { destination: string; gateway: string | null; gateway_name: string | null; used: boolean; reason: string;
+    candidates?: { gateway: string; name: string; chosen: boolean; reason: string }[] }[];
+  notes: string[];
 }
 
 export interface NetworkRoute extends RouteView {
@@ -441,6 +478,7 @@ export interface RouteApproval {
   network_name: string | null;
   managed_in: string;
   blocked: string | null;
+  overlaps: string[];
 }
 
 export interface EffectiveRoute {

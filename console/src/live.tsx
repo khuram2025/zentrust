@@ -6,7 +6,7 @@ import { useEffect, useRef, useState } from "react";
 export type LiveState = "off" | "connecting" | "live" | "reconnecting" | "polling";
 export type LiveEvent =
   | "device_online" | "device_offline" | "path_changed" | "policy_changed" | "health_changed"
-  | "approval_pending" | "network_changed" | "snapshot_invalidated";
+  | "approval_pending" | "network_changed" | "route_changed" | "snapshot_invalidated";
 
 type Listener = { kinds: LiveEvent[]; fire: (kind: LiveEvent, data: unknown) => void };
 
@@ -60,7 +60,7 @@ function connect() {
     set("live");
   });
   for (const kind of ["device_online", "device_offline", "path_changed", "policy_changed", "health_changed",
-    "approval_pending", "network_changed", "snapshot_invalidated"] as LiveEvent[])
+    "approval_pending", "network_changed", "route_changed", "snapshot_invalidated"] as LiveEvent[])
     es.addEventListener(kind, (e) => {
       let data: unknown = null;
       try { data = JSON.parse((e as MessageEvent).data); } catch { /* ids only; a page refetches anyway */ }
