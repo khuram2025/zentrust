@@ -150,6 +150,7 @@ async fn enrol_approve(
             setup_key: None,
             network: None,
             approved: !settings.require_device_approval,
+            temporary: false,
             actor: s.actor(),
         },
         &r.from_addr,

@@ -416,6 +416,7 @@ pub async fn ingest(
     let cfg = settings(&app.db).await?;
     let mut hits: BTreeMap<Uuid, i64> = BTreeMap::new();
     let mut rows = Vec::new();
+    let (mut allowed, mut denied) = (0i64, 0i64);
     for r in records.into_iter().take(MAX_RECORDS) {
         if r.count == 0 {
             continue;
@@ -444,6 +445,7 @@ pub async fn ingest(
             _ => None,
         };
         *hits.entry(rule.unwrap_or(Uuid::nil())).or_default() += i64::from(r.count);
+        *(if r.allowed { &mut allowed } else { &mut denied }) += i64::from(r.count);
         let deciding = rule.and_then(|id| c.rules.iter().find(|x| x.id == id));
         let log = match deciding {
             Some(x) => x.log,
@@ -488,6 +490,7 @@ pub async fn ingest(
         .execute(&mut *tx)
         .await?;
     }
+    crate::overview_history::add_connections(&mut tx, now, allowed, denied).await?;
     for r in rows {
         sqlx::query(
             "INSERT INTO flow_log (at, first_at, reporter, src_device, dst_device, src_ip, dst_ip,

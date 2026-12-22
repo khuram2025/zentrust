@@ -542,6 +542,8 @@ path.mesh-hit { fill: none; pointer-events: stroke; }
 
 /* one measure over time */
 .trends { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 340px), 1fr)); gap: 12px; margin-top: 10px; }
+/* four charts: two and two */
+.trends.two { grid-template-columns: repeat(auto-fit, minmax(min(100%, max(320px, 40%)), 1fr)); }
 .trend { margin: 0; padding: 10px 12px; border: 1px solid var(--line); border-radius: 6px; min-width: 0; }
 .trend figcaption { display: flex; flex-wrap: wrap; justify-content: space-between; gap: 2px 12px; font-size: 12px; min-height: 20px; }
 .trend svg { display: block; width: 100%; touch-action: pan-y; }

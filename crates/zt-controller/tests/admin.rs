@@ -802,6 +802,7 @@ async fn audit_log_reaches_the_siem() {
         port,
         tls: false,
         ca_pem: None,
+        flows: false,
     });
     zt_controller::db::save_settings(&ctl.app.db, &s)
         .await

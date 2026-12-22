@@ -4,6 +4,7 @@ import { Attention } from "../attention";
 import { useLive } from "../live";
 import { Err, Page, useLoad } from "../ui";
 import { attention, compliant } from "./Devices";
+import { History } from "./OverviewHistory";
 import { Updated, useSecurity } from "./security";
 
 interface Ov {
@@ -61,6 +62,7 @@ export default function Overview({ me }: { me: Me }) {
           })}
           {!approved.length && <p>No approved devices yet.</p>}
         </section>
+        <History />
       </>}
     </div>
     {data && <details className="card"><summary>Controller and enrollment · {data.version} · {data.users} {data.users===1?"user":"users"} · {data.rules} active {data.rules===1?"rule":"rules"}</summary>

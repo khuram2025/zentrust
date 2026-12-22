@@ -83,5 +83,8 @@ groups:
         expr: zentrust_api_tokens_expiring_soon > 0
 ```
 
+The controller can also send what needs an administrator by webhook or email,
+without Prometheus: see [notifications](notifications.md).
+
 The appliance's own health (disk, memory, backups, the standby) is better
 watched with the Prometheus node exporter beside these metrics.

@@ -4,13 +4,26 @@ import { api, PathHistory } from "../api";
 import { Err, Table, useLoad } from "../ui";
 import { rtt } from "../words";
 
-type Point = { at: number; v: number | null; text: string };
+export type Point = { at: number; v: number | null; text: string };
 const DAY = 86400;
-const clock = (t: number, long: boolean) =>
+export const clock = (t: number, long: boolean) =>
   new Date(t * 1000).toLocaleString([], long ? { day: "numeric", month: "short", hour: "2-digit", minute: "2-digit" } : { hour: "2-digit", minute: "2-digit" });
 
+/** A round number at or above the highest point, whose half is round too. */
+export function niceTop(points: Point[]): number {
+  const most = Math.max(2, ...points.map((p) => p.v ?? 0));
+  const ten = 10 ** Math.floor(Math.log10(most));
+  return [1, 2, 4, 10].map((n) => n * ten).find((n) => n >= most && n > 1)!;
+}
+
+/** The two ranges a history is shown for. */
+export function Span({ hours, set }: { hours: number; set: (h: number) => void }) {
+  return <div className="segment" role="group" aria-label="Time range">{([[24, "24 hours"], [336, "14 days"]] as const).map(([h, text]) =>
+    <button key={h} className="ghost" aria-pressed={hours === h} onClick={() => set(h)}>{text}</button>)}</div>;
+}
+
 /** One measure over time. Hours without a sample are gaps, not zeros. */
-function Line({ label, points, top, axis }: { label: string; points: Point[]; top: number; axis: (v: number) => string }) {
+export function Line({ label, points, top, axis }: { label: string; points: Point[]; top: number; axis: (v: number) => string }) {
   const [over, setOver] = useState<number | null>(null);
   const W = 560, H = 132, L = 46, R = 10, T = 10, B = 22;
   const x = (i: number) => L + ((W - L - R) * i) / Math.max(1, points.length - 1);
@@ -54,7 +67,7 @@ export function History({ pair }: { pair?: { a: string; b: string } }) {
   return (
     <section className="path-history" aria-label="History">
       <div className="line">
-        <div className="segment" role="group" aria-label="Time range">{([[24, "24 hours"], [336, "14 days"]] as const).map(([h, text]) => <button key={h} className="ghost" aria-pressed={hours === h} onClick={() => setHours(h)}>{text}</button>)}</div>
+        <Span hours={hours} set={setHours} />
         {data && data.hours.length > 0 && <button className="ghost" aria-pressed={table} onClick={() => setTable(!table)}>{table ? "Show charts" : "Show as a table"}</button>}
       </div>
       <Err msg={error} />

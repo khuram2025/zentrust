@@ -204,6 +204,11 @@ pub fn build(snap: &Snapshot, posture_interval: u64, online: &BTreeSet<Uuid>, no
         .values()
         .flatten()
         .filter_map(|h| h.next_change)
+        .chain(
+            snap.devices
+                .values()
+                .filter_map(|d| d.access_until.filter(|t| *t > now)),
+        )
         .min();
     let devices: Vec<Device> = snap
         .devices
@@ -563,6 +568,9 @@ mod tests {
             platform: String::new(),
             lock_sig: None,
             last_addr: None,
+            access_until: None,
+            access_unlimited: false,
+            temporary: false,
         }
     }
 

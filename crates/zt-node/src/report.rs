@@ -10,6 +10,9 @@ pub fn state_text(s: MeshState) -> &'static str {
         MeshState::PendingApproval => "waiting for an administrator to approve this device",
         MeshState::Up => "up",
         MeshState::MapExpired => "map expired: no traffic until the controller answers",
+        MeshState::AccessEnded => {
+            "access ended: renew this device under My devices in the console, or ask an administrator"
+        }
         MeshState::Revoked => "revoked by an administrator",
     }
 }
@@ -122,6 +125,12 @@ pub fn status(s: &Status, now: u64) -> String {
         };
         line("map", format!("serial {serial}, {left}"));
     }
+    if let Some(end) = s.access_until.filter(|t| *t > now) {
+        line(
+            "access",
+            format!("ends in {}, renew it before", duration(end - now)),
+        );
+    }
     let mut net = Vec::new();
     if let Some(a) = s.local_addr {
         net.push(format!("local {a}"));
@@ -214,6 +223,7 @@ mod tests {
             overlay_ip: Some("100.64.0.1".parse().unwrap()),
             map_serial: Some(7),
             map_expires_at: Some(1000 + 3600),
+            access_until: Some(1000 + 3 * 86400),
             reflexive: Some("203.0.113.11:41641".parse().unwrap()),
             relay_transport: Some("tcp".into()),
             lockdown: vec!["lan".into(), "kill-switch".into()],
@@ -223,6 +233,7 @@ mod tests {
         let t = status(&s, 1000);
         assert!(t.starts_with("a: up\n"), "{t}");
         assert!(t.contains("map          serial 7, expires in 1h 0m"), "{t}");
+        assert!(t.contains("access       ends in 3d 0h"), "{t}");
         assert!(t.contains("public 203.0.113.11:41641"), "{t}");
         assert!(t.contains("over TLS to the controller"), "{t}");
         assert!(t.contains("lockdown     lan, kill-switch"), "{t}");

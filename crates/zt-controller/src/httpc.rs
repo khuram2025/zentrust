@@ -1,4 +1,4 @@
-//! A small HTTPS client for talking to identity providers.
+//! A small HTTPS client for talking to identity providers and webhooks.
 //!
 //! HTTPS only, TLS through rustls with the system's CA bundle plus any CA
 //! the administrator configured (on-premises IdPs often use a private CA),
@@ -73,6 +73,47 @@ pub async fn send(
     basic_auth: Option<(&str, &str)>,
     extra_ca: Option<&str>,
 ) -> Result<Response> {
+    let body = form.map(|f| {
+        let text = f
+            .iter()
+            .map(|(k, v)| format!("{}={}", form_urlencode(k), form_urlencode(v)))
+            .collect::<Vec<_>>()
+            .join("&");
+        ("application/x-www-form-urlencoded", text)
+    });
+    request(url, body, basic_auth, extra_ca).await
+}
+
+/// Sends a POST with a JSON body.
+pub async fn post_json(
+    url: &str,
+    body: &serde_json::Value,
+    extra_ca: Option<&str>,
+) -> Result<Response> {
+    request(
+        url,
+        Some(("application/json", body.to_string())),
+        None,
+        extra_ca,
+    )
+    .await
+}
+
+/// Whether the URL is one this client can use.
+pub fn check_url(url: &str) -> Result<()> {
+    let (host, _, path) = split(url)?;
+    ServerName::try_from(host).map_err(|_| anyhow!("bad host"))?;
+    path.parse::<hyper::Uri>().context("bad path")?;
+    Ok(())
+}
+
+/// A GET, or a POST of a body with its content type.
+async fn request(
+    url: &str,
+    body: Option<(&str, String)>,
+    basic_auth: Option<(&str, &str)>,
+    extra_ca: Option<&str>,
+) -> Result<Response> {
     let (host, port, path) = split(url)?;
     let tls = rustls::ClientConfig::builder_with_provider(zt_tls::provider())
         .with_safe_default_protocol_versions()?
@@ -105,16 +146,10 @@ pub async fn send(
                 base64::engine::general_purpose::STANDARD.encode(format!("{}:{}", enc(u), enc(p)));
             req = req.header(hyper::header::AUTHORIZATION, format!("Basic {v}"));
         }
-        let body = match form {
-            Some(f) => {
-                req = req.method("POST").header(
-                    hyper::header::CONTENT_TYPE,
-                    "application/x-www-form-urlencoded",
-                );
-                f.iter()
-                    .map(|(k, v)| format!("{}={}", form_urlencode(k), form_urlencode(v)))
-                    .collect::<Vec<_>>()
-                    .join("&")
+        let body = match body {
+            Some((kind, text)) => {
+                req = req.method("POST").header(hyper::header::CONTENT_TYPE, kind);
+                text
             }
             None => {
                 req = req.method("GET");

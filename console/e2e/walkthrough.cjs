@@ -574,6 +574,17 @@ let failing; // the page to capture when a step fails
   await section('System', 'Integrations');
   await selected('System', 'Integrations');
   if (await p.locator('main h1').count() !== 1 || await p.textContent('main h1') !== 'System') throw new Error('System page headings: ' + await p.locator('main h1').allTextContents());
+  await group('Notifications').waitFor();
+  await p.check('label:has-text("Post to a webhook") input');
+  await p.fill('label:has-text("Webhook address") input', 'https://127.0.0.1:9/hook/s3cret');
+  await p.uncheck('label:has-text("The license ends") input');
+  await saveGroup('Notifications');
+  await p.waitForSelector('input[placeholder="leave blank to keep the one at 127.0.0.1:9"]');
+  const told = await p.evaluate(async () => (await fetch('/api/notices/settings')).text());
+  if (told.includes('s3cret') || JSON.parse(told).kinds.length !== 5) throw new Error('notification settings: ' + told);
+  await p.uncheck('label:has-text("Post to a webhook") input');
+  await saveGroup('Notifications');
+  console.log('notifications ok');
   await group('SIEM forwarding').waitFor();
   if (!(await group('SIEM forwarding').locator('button:text-is("Save")').isDisabled())) throw new Error('Save offered with nothing to save');
   await p.check('label:has-text("Send the activity log") input');
@@ -643,6 +654,11 @@ let failing; // the page to capture when a step fails
   await p.waitForSelector('.ok');
   await new Promise(r => node.on('exit', r));
   console.log('node said:', out.trim().split('\n').slice(-2).join(' | '));
+  // a device of a user has to be renewed after a while, which its user does here
+  const ownRow = p.locator('main tr', { hasText: 'lab-laptop' });
+  await ownRow.locator('text=/^Until /').waitFor();
+  await ownRow.locator('button:text-is("Renew")').click();
+  await p.waitForSelector('.ok:has-text("lab-laptop keeps its access until")');
   await p.screenshot({path:S('11-my-devices')});
 
   const report = await p.evaluate(async () => {
@@ -692,6 +708,11 @@ let failing; // the page to capture when a step fails
   await p.waitForSelector('tr:has(td:text-is("edr_healthy")) td:text-is("edr-server")');
   await tab('Settings');
   await p.waitForSelector('h2:has-text("Device settings")');
+  await p.click('button:text-is("Never end")');
+  await p.click('dialog button:text-is("Never end")');
+  await p.waitForSelector('main p:has-text("Never ends.")');
+  await p.click('button:text-is("Let it end again")');
+  await p.waitForSelector('button:text-is("Renew now")');
   await p.fill('input[placeholder^="reason"]','suspected malware');
   await p.click('button:has-text("Quarantine")');
   await p.waitForSelector('button:has-text("Release")');
@@ -702,6 +723,7 @@ let failing; // the page to capture when a step fails
   await p.waitForSelector('section[aria-label="Needs attention"] li:has(.badge:text-is("1 quarantined")) a:text-is("lab-laptop")');
   // the overview only counts; each number opens the list it counted
   if (await p.locator('main table').count()) throw new Error('the overview repeats the device table');
+  await p.waitForSelector('section[aria-label="History"] :is(.trend svg, p:has-text("Nothing recorded yet"))');
   await p.screenshot({ path: S('12-overview'), fullPage: true });
   await p.click('.figures a:has-text("Quarantined"):has(strong:text-is("1"))');
   await p.waitForURL((url) => url.pathname === '/devices' && url.searchParams.get('health') === 'quarantined');

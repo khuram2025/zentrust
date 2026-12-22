@@ -557,7 +557,9 @@ pub async fn recompute(app: &App) -> anyhow::Result<Option<i64>> {
             continue;
         };
         match dev.state.as_str() {
-            "approved" => {}
+            // one whose access ended gets a map without peers, so that its
+            // client drops what it had
+            "approved" | crate::db::ENDED => {}
             "pending" => {
                 if !conn.told_pending {
                     conn.told_pending = true;
@@ -672,6 +674,7 @@ pub async fn recompute(app: &App) -> anyhow::Result<Option<i64>> {
                     lockdowns.get(id),
                     &health,
                     (&flows, &route_checks),
+                    (dev.access_until, &dev.state),
                 ))
                 .unwrap_or_default(),
             );
@@ -705,6 +708,7 @@ pub async fn recompute(app: &App) -> anyhow::Result<Option<i64>> {
             health,
             flows: flows.clone(),
             route_checks,
+            access_until: dev.access_until.and_then(|t| u64::try_from(t).ok()),
         };
         let peer_ids: BTreeSet<Uuid> = map.peers.iter().map(|p| p.id).collect();
         let endpoints = ControllerMsg::Endpoints {
@@ -727,6 +731,11 @@ pub async fn recompute(app: &App) -> anyhow::Result<Option<i64>> {
             crate::metrics::Metrics::inc(&m.maps_undelivered);
             gone.push(*id);
             continue;
+        }
+        if dev.state == crate::db::ENDED {
+            // clients that do not know about ending access show that they
+            // wait for an administrator
+            let _ = conn.tx.try_send(ControllerMsg::Pending);
         }
         info!(device = %dev.name, peers = peer_ids.len(), serial = map.serial, "map sent");
         crate::metrics::Metrics::inc(&m.maps_sent);

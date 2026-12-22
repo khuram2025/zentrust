@@ -8,7 +8,7 @@ import { usePending } from "./pending";
 import { ruleBody } from "./pages/Conditions";
 
 const DAY = 86400;
-/** Rules are announced a week before they end, the trial two weeks. */
+/** Rules and device access are announced a week before they end, the trial two weeks. */
 const RULE_NOTICE = 7 * DAY;
 const PLAN_NOTICE = 14 * DAY;
 
@@ -84,6 +84,12 @@ export function useAttention(me: Me) {
   const limited = all.filter((d) => !d.quarantine && d.limited_by.length);
   if (limited.length) entries.push({ id: "limited", tone: "revoked", tag: limited.length + " with limited access",
     body: <>{deviceLinks(limited, "health")}{more(limited.length)}: failing {[...new Set(limited.flatMap((d) => d.limited_by))].join(", ")}</> });
+  const over = all.filter((d) => d.access_ended);
+  if (over.length) entries.push({ id: "access-ended", tone: "revoked", tag: "Access ended",
+    body: <>{deviceLinks(over, "settings")}{more(over.length)}: {over.length === 1 ? "it reaches" : "they reach"} nothing until renewed</> });
+  const ending = all.filter((d) => d.state === "approved" && !d.access_ended && d.access_until && d.access_until - now <= RULE_NOTICE);
+  if (ending.length) entries.push({ id: "access-ending", tone: "pending", tag: "Access ends " + until(Math.min(...ending.map((d) => d.access_until!))),
+    body: <>{deviceLinks(ending, "settings")}{more(ending.length)}</> });
   const pending = all.filter((d) => d.state === "pending");
   if (pending.length) entries.push({ id: "pending", tone: "pending", tag: pending.length + " waiting for approval",
     body: <>{deviceLinks(pending, "overview")}{more(pending.length)}. <a href="/devices?tab=approvals">Review</a></> });

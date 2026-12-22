@@ -151,6 +151,8 @@ pub enum MeshState {
     Up,
     /// The map expired without a new one. No traffic flows.
     MapExpired,
+    /// The device's access ended. It has no peers until it is renewed.
+    AccessEnded,
     /// The device was revoked.
     Revoked,
 }
@@ -190,6 +192,9 @@ pub struct Status {
     pub map_serial: Option<u64>,
     /// When the map in use expires (Unix seconds).
     pub map_expires_at: Option<u64>,
+    /// When this device's access ends unless it is renewed (Unix seconds).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub access_until: Option<u64>,
     /// Packets dropped by the filter since start.
     pub filtered_packets: u64,
     /// WireGuard public key (base64).
@@ -362,6 +367,11 @@ struct PqState {
     agreed: Option<Instant>,
     /// Our last reply as responder, resent if the init is retransmitted.
     last_reply: Option<([u8; 8], DiscoMsg)>,
+}
+
+/// Whether the map says that this device's access has ended.
+fn access_ended(m: &NetworkMap) -> bool {
+    m.access_until.is_some_and(|t| t <= unix_now())
 }
 
 fn unix_now() -> u64 {
@@ -1500,6 +1510,11 @@ impl Runtime {
             self.state = MeshState::MapExpired;
             return;
         }
+        if self.state == MeshState::Up && self.map.as_ref().is_some_and(access_ended) {
+            warn!("this device's access ended; dropping all peers until it is renewed");
+            self.clear_peers();
+            self.state = MeshState::AccessEnded;
+        }
         if self.next_grant_end.is_some_and(|t| t <= unix_now())
             && let Some(m) = self.map.clone()
         {
@@ -1545,8 +1560,11 @@ impl Runtime {
             Update::TestPath(request, peer, reply) => self.start_test(request, peer, reply),
             Update::Pending => {
                 self.connect_session = None;
-                info!("waiting for an administrator to approve this device");
-                self.state = MeshState::PendingApproval;
+                // also said about a device whose access ended, after its map
+                if self.state != MeshState::AccessEnded {
+                    info!("waiting for an administrator to approve this device");
+                    self.state = MeshState::PendingApproval;
+                }
             }
             Update::Revoked => {
                 warn!("this device was revoked; dropping all peers");
@@ -1720,8 +1738,13 @@ impl Runtime {
             peers = self.peers.len(),
             "network map applied"
         );
+        self.state = if access_ended(&map) {
+            info!("this device's access ended; renew it in the console");
+            MeshState::AccessEnded
+        } else {
+            MeshState::Up
+        };
         self.map = Some(map);
-        self.state = MeshState::Up;
         if edge_changed {
             self.probes.clear();
             self.replies.clear();
@@ -1944,6 +1967,7 @@ impl Runtime {
             }),
             map_serial: self.map.as_ref().map(|m| m.serial),
             map_expires_at: self.map.as_ref().map(|m| m.expires_at),
+            access_until: self.map.as_ref().and_then(|m| m.access_until),
             filtered_packets: self.filtered,
             wg_key: self.wg_public.to_base64(),
             local_addr: self.sock.local_addr().ok(),

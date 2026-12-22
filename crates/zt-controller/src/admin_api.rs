@@ -302,6 +302,9 @@ pub fn router(app: Arc<App>) -> Router {
         .merge(crate::paths::routes())
         .merge(crate::path_history::routes())
         .merge(crate::path_tests::routes())
+        .merge(crate::lifecycle::routes())
+        .merge(crate::notices::routes())
+        .merge(crate::overview_history::routes())
         .merge(crate::events::routes())
         .merge(crate::firewall_api::routes())
         .merge(crate::local_access::routes())
@@ -638,19 +641,19 @@ async fn totp_verify(
 
 #[derive(Serialize)]
 pub(crate) struct DeviceView {
-    id: Uuid,
-    name: String,
-    user: Option<String>,
+    pub(crate) id: Uuid,
+    pub(crate) name: String,
+    pub(crate) user: Option<String>,
     os: String,
     ip: String,
     tags: Vec<String>,
-    state: String,
+    pub(crate) state: String,
     created_at: i64,
     last_seen: Option<i64>,
-    online: bool,
+    pub(crate) online: bool,
     client_version: String,
     /// Why the device is quarantined, if it is (by hand or by posture).
-    quarantine: Option<String>,
+    pub(crate) quarantine: Option<String>,
     /// Quarantined by an administrator (as opposed to by posture).
     quarantined_by_admin: bool,
     posture: serde_json::Value,
@@ -660,22 +663,48 @@ pub(crate) struct DeviceView {
     server_posture: Vec<zt_wire::control::PostureResult>,
     /// Failing checks that limit what the device may reach. Other failures
     /// are report only.
-    limited_by: Vec<String>,
+    pub(crate) limited_by: Vec<String>,
     /// What outside systems last reported about the device.
     signals: Vec<crate::signals::Signal>,
     advertised_routes: Vec<String>,
-    approved_routes: Vec<String>,
+    pub(crate) approved_routes: Vec<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     appliance_routes: Option<BTreeMap<String, String>>,
     dns_name: Option<String>,
+    /// When the device's access ends, if it does.
+    pub(crate) access_until: Option<i64>,
+    /// It has ended: the device reaches nothing until it is renewed.
+    access_ended: bool,
+    /// An administrator decided that it does not end.
+    access_unlimited: bool,
+    /// Removed once it has been offline for a while.
+    temporary: bool,
 }
 
 impl DeviceView {
-    /// Whether an approved device is online and whether it needs someone: in
-    /// quarantine, or limited by a check it fails.
+    /// Whether other devices may use it to reach networks behind it.
+    pub(crate) fn is_gateway(&self) -> bool {
+        self.state == "approved"
+            && !self.access_ended
+            && self
+                .approved_routes
+                .iter()
+                .any(|r| self.advertised_routes.contains(r))
+    }
+
+    /// Whether it needs someone: in quarantine, limited by a check it fails,
+    /// without access or waiting for approval. The console counts the same.
+    pub(crate) fn attention(&self) -> bool {
+        self.state != "revoked"
+            && (self.quarantine.is_some()
+                || !self.limited_by.is_empty()
+                || self.access_ended
+                || self.state == "pending")
+    }
+
+    /// Whether an approved device is online and whether it needs someone.
     pub(crate) fn member_state(&self) -> Option<(Uuid, (bool, bool))> {
-        let attention = self.quarantine.is_some() || !self.limited_by.is_empty();
-        (self.state == "approved").then_some((self.id, (self.online, attention)))
+        (self.state == "approved").then(|| (self.id, (self.online, self.attention())))
     }
 }
 
@@ -716,6 +745,10 @@ pub(crate) async fn device_views(app: &App, rows: Vec<DeviceRow>) -> ApiResult<V
                         .map(|l| format!("{l}.{}", settings.dns_domain))
                 })
                 .flatten(),
+            access_ended: d.access_ended(now()),
+            access_until: d.access_until,
+            access_unlimited: d.access_unlimited,
+            temporary: d.temporary,
             client_version: d.client_version,
             posture: d.posture,
             posture_at: d.posture_at,
@@ -1329,6 +1362,8 @@ struct SetupKeyView {
     created_at: i64,
     /// The network devices enrolled with the key join.
     network_id: Option<String>,
+    /// Its devices are removed once they have been offline for a while.
+    temporary: bool,
 }
 
 async fn list_setup_keys(
@@ -1337,7 +1372,7 @@ async fn list_setup_keys(
 ) -> ApiResult<Json<Vec<SetupKeyView>>> {
     s.require(Perm::View)?;
     Ok(Json(
-        sqlx::query_as("SELECT id, name, tags, reusable, uses, expires_at, revoked, created_at, network_id FROM setup_keys ORDER BY created_at DESC")
+        sqlx::query_as("SELECT id, name, tags, reusable, uses, expires_at, revoked, created_at, network_id, temporary FROM setup_keys ORDER BY created_at DESC")
             .fetch_all(&app.db)
             .await?,
     ))
@@ -1355,6 +1390,10 @@ struct NewSetupKey {
     /// Devices enrolled with the key join this network as approved members.
     #[serde(default)]
     network_id: Option<String>,
+    /// Devices enrolled with the key are removed once they have been
+    /// offline for a while.
+    #[serde(default)]
+    temporary: bool,
 }
 
 async fn create_setup_key(
@@ -1385,7 +1424,7 @@ async fn create_setup_key(
     let secret = random::<32>();
     let t = now();
     sqlx::query(
-        "INSERT INTO setup_keys (id, name, secret_hash, tags, reusable, expires_at, created_by, created_at, network_id) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)",
+        "INSERT INTO setup_keys (id, name, secret_hash, tags, reusable, expires_at, created_by, created_at, network_id, temporary) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)",
     )
     .bind(id)
     .bind(&k.name)
@@ -1396,9 +1435,11 @@ async fn create_setup_key(
     .bind(s.user.id)
     .bind(t)
     .bind(&k.network_id)
+    .bind(k.temporary)
     .execute(&app.db)
     .await?;
-    let mut detail = json!({ "name": k.name, "tags": k.tags, "reusable": k.reusable });
+    let mut detail =
+        json!({ "name": k.name, "tags": k.tags, "reusable": k.reusable, "temporary": k.temporary });
     if let Some(net) = &k.network_id {
         detail["network"] = json!(net);
     }
@@ -1806,6 +1847,11 @@ async fn put_settings(
     if !(30..=3600).contains(&new.posture_interval_secs) {
         return Err(ApiError::bad(
             "posture checks run every 30 seconds to 1 hour",
+        ));
+    }
+    if new.device_access_days > 3650 {
+        return Err(ApiError::bad(
+            "devices are renewed after 1 to 3650 days, or never (0)",
         ));
     }
     if !(5..=7 * 24 * 60).contains(&new.max_request_minutes) {

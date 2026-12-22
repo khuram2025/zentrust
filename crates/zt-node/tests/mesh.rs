@@ -636,6 +636,7 @@ async fn expired_map_fails_closed() {
         }],
         flows: None,
         route_checks: None,
+        access_until: None,
     };
     let health = map.health.clone();
     h.control.send(Update::Map(Box::new(map))).await.unwrap();
@@ -703,6 +704,7 @@ async fn required_lockdown_is_reported_only_once_in_force() {
         health: vec![],
         flows: None,
         route_checks: None,
+        access_until: None,
     };
     h.control
         .send(Update::Map(Box::new(map.clone())))
@@ -817,6 +819,63 @@ async fn time_limited_grant_ends_even_without_the_controller() {
         !reaches_node(&a, &mut b).await,
         "the grant ended on the device itself"
     );
+}
+
+/// A device whose access ends loses its peers and its peers lose it, while it
+/// stays enrolled and connected; renewing brings everything back.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn access_that_ended_comes_back_when_renewed() {
+    logs();
+    let Some(db) = testing::fresh_database().await else {
+        return;
+    };
+    let ctl = testing::controller(db.clone()).await;
+    let owner = zt_controller::create_user(&db, "owner", "correct horse 123", Some("owner"))
+        .await
+        .unwrap();
+    let cookie = testing::session_cookie(&ctl.app, owner).await;
+    let k = testing::setup_key(&ctl.app, &["lab"], true).await;
+    testing::add_rule(&ctl.app, &["tag:lab"], &["tag:lab"], &["any"]).await;
+    let a = join(&ctl, "a", &k, false).await;
+    let mut b = join(&ctl, "b", &k, false).await;
+    wait_path(&a, "b", "direct").await;
+    let id = b.enr.device_id;
+    // the end passes while everything is connected
+    let until = unix_now() + 6;
+    sql(
+        &ctl,
+        &format!("UPDATE devices SET access_until = {until} WHERE id = '{id}'"),
+    )
+    .await;
+    wait_status(&b.h, "b knows the end", |s| {
+        s.access_until == Some(until as u64)
+    })
+    .await;
+    assert_eq!(b.h.status.borrow().state, MeshState::Up);
+    wait_status(&b.h, "b's access ended", |s| {
+        s.state == MeshState::AccessEnded && s.peers.is_empty()
+    })
+    .await;
+    wait_status(&a.h, "b gone from a", |s| s.peers.is_empty()).await;
+    assert!(!reaches_node(&a, &mut b).await);
+    sleep(Duration::from_secs(1)).await;
+    assert_eq!(b.h.status.borrow().state, MeshState::AccessEnded);
+    let (s, r) = testing::admin_call(
+        &ctl,
+        "PUT",
+        &format!("/api/devices/{id}/access"),
+        Some(&cookie),
+        Some(serde_json::json!({ "unlimited": false })),
+    )
+    .await;
+    assert_eq!(s, 200, "{r}");
+    wait_status(&b.h, "b is back", |s| {
+        s.state == MeshState::Up && s.access_until > Some(until as u64)
+    })
+    .await;
+    wait_path(&a, "b", "direct").await;
+    eventually("a reaches b again", async || reaches_node(&a, &mut b).await).await;
+    ctl.abort();
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -1394,6 +1453,15 @@ async fn browser_enrolment_by_code() {
         owner,
         Some(uid),
         "the device belongs to the user who entered the code"
+    );
+    let end: Option<i64> = sqlx::query_scalar("SELECT access_until FROM devices WHERE id = $1")
+        .bind(enr.device_id)
+        .fetch_one(&ctl.app.db)
+        .await
+        .unwrap();
+    assert!(
+        end.is_some_and(|t| (t - unix_now() - 180 * 86_400).abs() < 60),
+        "its access ends unless it is renewed: {end:?}"
     );
     // the code cannot be used twice
     let (s, _) = testing::admin_call(

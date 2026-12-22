@@ -928,6 +928,9 @@ mod policy_tests {
             platform: String::new(),
             lock_sig: None,
             last_addr: None,
+            access_until: None,
+            access_unlimited: false,
+            temporary: false,
         }
     }
 

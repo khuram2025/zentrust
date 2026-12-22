@@ -72,6 +72,13 @@ export interface Device {
   approved_routes: string[];
   appliance_routes?: Record<string, string>;
   dns_name: string | null;
+  /** When the device's access ends, if it does; it then reaches nothing until it is renewed. */
+  access_until: number | null;
+  access_ended: boolean;
+  /** An administrator decided that it does not end. */
+  access_unlimited: boolean;
+  /** Removed once it has been offline for an hour. */
+  temporary: boolean;
 }
 
 export interface Signal {
@@ -524,6 +531,14 @@ export interface Paths {
   pairs: { a: string; b: string; state: PairState; a_side?: PathSide; b_side?: PathSide; relay_rtt_us?: number; networks: string[]; policy: PathPolicy }[];
 }
 
+/** Per hour: averages of the devices, totals of the rest. */
+export interface OverviewHistory {
+  since: number;
+  hours: { at: number; online: number | null; attention: number | null; bytes: number; allowed: number; denied: number }[];
+  /** Whether devices report connections; without it none are counted. */
+  reporting: boolean;
+}
+
 /** Hours in which a sample was taken; `rtt_us` is their average. */
 export interface PathHistory {
   since: number;
@@ -664,6 +679,42 @@ export interface SiemConfig {
   port: number;
   tls: boolean;
   ca_pem: string | null;
+  /** The flow log goes there too. */
+  flows: boolean;
+}
+
+export type NoticeKind = "device_blocked" | "gateway_down" | "approval_waiting" | "rule_ending" | "access_ending" | "license_ending";
+
+/** Where administrators are told what needs them. Secrets arrive empty; sent back empty, the stored one stays. */
+export interface NoticeSettings {
+  webhook: { url: string; ca_pem: string | null; host?: string } | null;
+  email: {
+    host: string;
+    port: number;
+    security: "tls" | "starttls" | "none";
+    username: string;
+    password: string;
+    has_password?: boolean;
+    from: string;
+    to: string[];
+    ca_pem: string | null;
+  } | null;
+  kinds: NoticeKind[];
+}
+
+/** How a channel did last. */
+export interface NoticeChannel {
+  sent_at: number | null;
+  error: string | null;
+}
+
+export interface Notice {
+  id: number;
+  kind: NoticeKind;
+  title: string;
+  link: string;
+  at: number;
+  ended_at: number | null;
 }
 
 export interface OidcConfig {
@@ -695,6 +746,8 @@ export interface SamlConfig {
 
 export interface Settings {
   require_device_approval: boolean;
+  /** Days until a device a user enrolled has to be renewed; 0: never. */
+  device_access_days: number;
   require_mfa_for_enrolment: boolean;
   require_mfa_for_console: boolean;
   min_password_length: number;
@@ -837,6 +890,8 @@ export interface SetupKey {
   created_at: number;
   /** The network a device joins when it enrolls with the key. */
   network_id: string | null;
+  /** Its devices are removed once they have been offline for an hour. */
+  temporary: boolean;
 }
 
 export interface ApiToken {

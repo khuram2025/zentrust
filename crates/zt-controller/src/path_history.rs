@@ -21,7 +21,7 @@ use uuid::Uuid;
 /// Time between two samples.
 const EVERY: Duration = Duration::from_secs(300);
 /// How long the history is kept.
-const KEEP_HOURS: i64 = 14 * 24;
+pub(crate) const KEEP_HOURS: i64 = 14 * 24;
 /// With more connected pairs than this only the totals are kept.
 const MAX_PAIRS: usize = 10_000;
 
@@ -130,13 +130,13 @@ pub async fn run(app: Arc<App>) {
 }
 
 #[derive(Deserialize)]
-struct Range {
+pub(crate) struct Range {
     /// How far back, 24 hours unless given.
     hours: Option<i64>,
 }
 
 impl Range {
-    fn since(&self, now: i64) -> ApiResult<i64> {
+    pub(crate) fn since(&self, now: i64) -> ApiResult<i64> {
         let h = self.hours.unwrap_or(24);
         if !(1..=KEEP_HOURS).contains(&h) {
             return Err(ApiError::bad(format!("Use 1 to {KEEP_HOURS} hours.")));

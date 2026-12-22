@@ -375,6 +375,8 @@ if($env:ZT_CONNECT_ROUTES){
                                 }
                             }catch(InvalidDataException){view["notice"]="Invalid DNS policy.";}
                         }
+                    }else if(Field(state,"state")=="access_ended"){
+                        result="Access ended";
                     }else if(Field(state,"state")=="pending_approval" || Field(state,"state")=="up"){
                         result="Awaiting approval";
                     }else result="Syncing";

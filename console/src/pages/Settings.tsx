@@ -5,9 +5,10 @@ import { ReactNode, useState } from "react";
 import { api, LdapConfig, OidcConfig, SamlConfig, Settings as S, SiemConfig } from "../api";
 import { LdapFields, LdapSync, newLdap } from "./Ldap";
 import { FlowSettings } from "./Firewall";
-import { act, Err, InFrame, isPending, Page, PendingNote, splitList, useLoad, useSection } from "../ui";
+import Notices from "./Notices";
+import { act, confirmAction, Err, InFrame, isPending, Page, PendingNote, splitList, useLoad, useSection } from "../ui";
 
-const newSiem: SiemConfig = { host: "", port: 6514, tls: true, ca_pem: null };
+const newSiem: SiemConfig = { host: "", port: 6514, tls: true, ca_pem: null, flows: false };
 
 function newSaml(): SamlConfig {
   return {
@@ -133,6 +134,11 @@ export function SignIn({ canEdit }: { canEdit: boolean }) {
           <input type="checkbox" disabled={off} checked={s.require_mfa_for_enrolment} onChange={(e) => set({ require_mfa_for_enrolment: e.target.checked })} />
           Users need an authenticator before they can enroll devices
         </label>
+        <label>
+          Days until a user renews a device by signing in here; 0 for never. Devices enrolled with a setup key, such as servers, have no end.
+          <input type="number" min={0} max={3650} disabled={off} value={s.device_access_days} onChange={(e) => set({ device_access_days: Number(e.target.value) })} />
+        </label>
+        {!off && from.data.device_access_days > 0 && <GiveAll days={from.data.device_access_days} />}
     </>}</Part>
 
     <Part id="console" title="Console address and sessions" from={from}>{({ s, set, off }) => <>
@@ -254,9 +260,31 @@ export function SignIn({ canEdit }: { canEdit: boolean }) {
   </>}</SettingsPage>;
 }
 
+/** Devices enrolled before access could end keep it until someone decides here that it does. */
+function GiveAll({ days }: { days: number }) {
+  const [err, setErr] = useState<string | null>(null);
+  const [done, setDone] = useState<string | null>(null);
+  const run = act(setErr);
+  return <>
+    <div className="row wrap">
+      <button type="button" className="ghost" onClick={async () => {
+        if (await confirmAction({ title: "Give the devices people enrolled earlier an end?", action: "Give them an end",
+          body: `Devices of users that have no end yet have to be renewed within ${days} days. Gateways and devices set to never end are left out.` }))
+          run(async () => {
+            const r = await api.post<{ devices: number }>("/devices/access");
+            setDone(r.devices === 0 ? "No device was without an end." : r.devices === 1 ? "One device has an end now." : r.devices + " devices have an end now.");
+          });
+      }}>Apply to devices enrolled earlier</button>
+      {done && <span className="ok" role="status">{done}</span>}
+    </div>
+    <Err msg={err} />
+  </>;
+}
+
 /** System, Integrations: where events go, and the tokens other systems call the controller with. */
 export function Integrations({ canEdit }: { canEdit: boolean }) {
   return <SettingsPage title="Integrations" description="Send events to your own systems, and let them call the controller." canEdit={canEdit}>{(from) => <>
+    <Notices canEdit={canEdit} />
     <Part id="siem" title="SIEM forwarding" from={from}>{({ s, set, off }) => {
       const siem = s.siem;
       const setSiem = (p: Partial<SiemConfig>) => siem && set({ siem: { ...siem, ...p } });
@@ -273,6 +301,9 @@ export function Integrations({ canEdit }: { canEdit: boolean }) {
             </div>
             <label className="check">
               <input type="checkbox" disabled={off} checked={siem.tls} onChange={(e) => setSiem({ tls: e.target.checked })} /> Use TLS (recommended)
+            </label>
+            <label className="check">
+              <input type="checkbox" disabled={off} checked={siem.flows} onChange={(e) => setSiem({ flows: e.target.checked })} /> Send the flow log too, from now on
             </label>
             {siem.tls && (
               <label>

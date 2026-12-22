@@ -58,6 +58,8 @@ pub(crate) struct Enrollee {
     /// The network a setup key puts its devices in.
     pub network: Option<String>,
     pub approved: bool,
+    /// Remove the device once it has been offline for a while.
+    pub temporary: bool,
     pub actor: Actor,
 }
 
@@ -74,9 +76,10 @@ async fn check_setup_key(app: &App, key: &str) -> ApiResult<Enrollee> {
         expires_at: i64,
         revoked: bool,
         network_id: Option<String>,
+        temporary: bool,
     }
     let row: Option<Row> = sqlx::query_as(
-        "SELECT secret_hash, tags, reusable, uses, expires_at, revoked, network_id FROM setup_keys WHERE id = $1 FOR UPDATE",
+        "SELECT secret_hash, tags, reusable, uses, expires_at, revoked, network_id, temporary FROM setup_keys WHERE id = $1 FOR UPDATE",
     )
     .bind(id)
     .fetch_optional(&mut *tx)
@@ -89,6 +92,7 @@ async fn check_setup_key(app: &App, key: &str) -> ApiResult<Enrollee> {
         expires_at,
         revoked,
         network_id,
+        temporary,
     }) = row
     else {
         return Err(refuse());
@@ -111,6 +115,7 @@ async fn check_setup_key(app: &App, key: &str) -> ApiResult<Enrollee> {
         setup_key: Some(id),
         network: network_id,
         approved: true,
+        temporary,
         actor: Actor::System,
     })
 }
@@ -279,6 +284,7 @@ async fn enrol(
                 setup_key: None,
                 network: None,
                 approved: false,
+                temporary: false,
                 actor: Actor::System,
             }
         }
@@ -310,6 +316,7 @@ async fn enrol(
                 setup_key: None,
                 network: None,
                 approved: !settings.require_device_approval,
+                temporary: false,
                 actor: Actor::User(user.username),
             }
         }
@@ -358,6 +365,10 @@ pub(crate) async fn create_device(
     who: Enrollee,
     from: &str,
 ) -> ApiResult<EnrolResponse> {
+    let access_until = match who.user {
+        Some(_) => crate::lifecycle::access_until(&db::settings(&app.db).await?, now()),
+        None => None,
+    };
     // allocate an address; retry if another enrolment took it first
     let id = Uuid::new_v4();
     let mut ip = None;
@@ -366,8 +377,8 @@ pub(crate) async fn create_device(
         let state = if who.approved { "approved" } else { "pending" };
         let t = now();
         let r = sqlx::query(
-            "INSERT INTO devices (id, name, user_id, os, wg_key, disco_key, identity_key, overlay_ip, tags, state, setup_key_id, created_at, approved_at)
-             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13)",
+            "INSERT INTO devices (id, name, user_id, os, wg_key, disco_key, identity_key, overlay_ip, tags, state, setup_key_id, created_at, approved_at, access_until, temporary)
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15)",
         )
         .bind(id)
         .bind(&req.name)
@@ -382,6 +393,8 @@ pub(crate) async fn create_device(
         .bind(who.setup_key)
         .bind(t)
         .bind(who.approved.then_some(t))
+        .bind(access_until)
+        .bind(who.temporary)
         .execute(&app.db)
         .await;
         match r {

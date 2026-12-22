@@ -96,6 +96,13 @@ Added in Phase 3:
 - **Connections.** Which device pairs run direct or through the relay, why,
   and what to change; a test between two devices from the console; two weeks
   of history ([how devices connect](docs/operations/connections.md)).
+- **Notifications and history.** Administrators hear by webhook or email about
+  blocked devices, gateways that are down, waiting approvals and what is about
+  to end; the overview charts two weeks of devices, traffic and refused
+  connections ([notifications](docs/operations/notifications.md)).
+- **Device lifetime.** Devices of users are renewed every 180 days by signing
+  in, servers have no end, and temporary devices remove themselves
+  ([device access](docs/operations/device-access.md)).
 - **Local control socket.** `zt-node status` asks the running client over a
   socket limited to root and the `zentrust-users` group (a local-only named
   pipe on Windows).

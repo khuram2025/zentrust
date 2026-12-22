@@ -315,6 +315,130 @@ paths:
       x-zentrust-permission: self
       responses:
         "200": { description: Devices, content: { application/json: { schema: { type: array, items: { $ref: "#/components/schemas/Device" } } } } }
+  /api/me/devices/{id}/renew:
+    post:
+      tags: [Self-service]
+      summary: Renew the access of one of your own devices
+      description: Only in a console session, not with an API token.
+      x-zentrust-permission: self
+      parameters: [{ $ref: "#/components/parameters/Id" }]
+      responses:
+        "200": { description: Renewed, content: { application/json: { schema: { $ref: "#/components/schemas/AccessEnd" } } } }
+        "403": { description: Called with an API token }
+        "404": { description: Not a device of yours }
+        "409": { description: The device's access has no end, or it is revoked }
+  /api/devices/access:
+    post:
+      tags: [Devices]
+      summary: Give user devices that have no end one, counted from now
+      description: >-
+        Leaves out devices without a user, devices set to never end and gateways with approved
+        routes. Refused while `device_access_days` is 0.
+      x-zentrust-permission: admins
+      responses:
+        "200": { description: How many devices have an end now, content: { application/json: { schema: { type: object, properties: { devices: { type: integer }, access_until: { type: integer } } } } } }
+  /api/devices/{id}/access:
+    put:
+      tags: [Devices]
+      summary: Renew a device's access from now, or lift its end
+      x-zentrust-permission: devices
+      parameters: [{ $ref: "#/components/parameters/Id" }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { type: object, required: [unlimited], properties: { unlimited: { type: boolean, description: The access has no end } } }
+      responses:
+        "200": { description: Saved, content: { application/json: { schema: { $ref: "#/components/schemas/AccessEnd" } } } }
+        "409": { description: The device is revoked }
+  /api/notices:
+    get:
+      tags: [Settings]
+      summary: What needed an administrator in the last 30 days, open matters first
+      x-zentrust-permission: view
+      responses:
+        "200":
+          description: At most 100 notices, and how each channel that is set up did last
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  notices:
+                    type: array
+                    items:
+                      type: object
+                      properties:
+                        id: { type: integer }
+                        kind: { $ref: "#/components/schemas/NoticeKind" }
+                        title: { type: string }
+                        link: { type: string, description: Path in the console }
+                        at: { type: integer }
+                        ended_at: { type: [integer, "null"] }
+                  webhook: { $ref: "#/components/schemas/NoticeChannel" }
+                  email: { $ref: "#/components/schemas/NoticeChannel" }
+  /api/notices/settings:
+    get:
+      tags: [Settings]
+      summary: Where administrators are told, without the webhook's address and the mail password
+      x-zentrust-permission: admins
+      responses:
+        "200": { description: Settings, content: { application/json: { schema: { $ref: "#/components/schemas/NoticeSettings" } } } }
+    put:
+      tags: [Settings]
+      summary: Change where administrators are told
+      description: >-
+        An empty webhook address keeps the stored one. An empty password keeps the stored one while
+        server, port and username stay the same.
+      x-zentrust-permission: admins
+      requestBody:
+        required: true
+        content: { application/json: { schema: { $ref: "#/components/schemas/NoticeSettings" } } }
+      responses:
+        "200": { description: Saved, content: { application/json: { schema: { $ref: "#/components/schemas/NoticeSettings" } } } }
+        "400": { description: The settings cannot work }
+  /api/notices/test:
+    post:
+      tags: [Settings]
+      summary: Send a test over a saved channel
+      x-zentrust-permission: admins
+      requestBody:
+        required: true
+        content: { application/json: { schema: { type: object, required: [channel], properties: { channel: { type: string, enum: [webhook, email] } } } } }
+      responses:
+        "204": { description: Taken by the webhook or the mail server }
+        "400": { description: Why it was not sent }
+  /api/overview/history:
+    get:
+      tags: [Devices]
+      summary: Devices, traffic and connections per hour
+      description: >-
+        Devices are averages of samples every five minutes; traffic and connections are totals.
+        Kept for two weeks. An hour in which the controller did not run is missing.
+      x-zentrust-permission: view
+      parameters:
+        - { name: hours, in: query, schema: { type: integer, minimum: 1, maximum: 336, default: 24 } }
+      responses:
+        "200":
+          description: The hours, oldest first
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  since: { type: integer }
+                  reporting: { type: boolean, description: Whether devices report connections }
+                  hours:
+                    type: array
+                    items:
+                      type: object
+                      properties:
+                        at: { type: integer }
+                        online: { type: [number, "null"] }
+                        attention: { type: [number, "null"] }
+                        bytes: { type: integer }
+                        allowed: { type: integer }
+                        denied: { type: integer }
   /api/me/enrol/{code}:
     get:
       tags: [Self-service]
@@ -1949,6 +2073,7 @@ paths:
                 reusable: { type: boolean, default: false }
                 expires_in_hours: { type: integer, minimum: 1, maximum: 2160 }
                 network_id: { type: string, description: "Devices enrolled with the key join this network as approved members. Also requires groups permission." }
+                temporary: { type: boolean, default: false, description: Its devices are deleted once they have been offline for an hour }
       responses:
         "200": { description: Created, content: { application/json: { schema: { type: object, properties: { id: { type: string, format: uuid }, key: { type: string } } } } } }
   /api/setup-keys/{id}:
@@ -2583,6 +2708,45 @@ components:
         advertised_routes: { type: array, items: { type: string } }
         approved_routes: { type: array, items: { type: string } }
         dns_name: { type: [string, "null"] }
+        access_until: { type: [integer, "null"], description: When the device's access ends unless it is renewed }
+        access_ended: { type: boolean, description: It reaches nothing until it is renewed }
+        access_unlimited: { type: boolean, description: An administrator decided that it does not end }
+        temporary: { type: boolean, description: Deleted once it has been offline for an hour }
+    AccessEnd:
+      type: object
+      properties:
+        access_until: { type: [integer, "null"] }
+    NoticeKind:
+      type: string
+      enum: [device_blocked, gateway_down, approval_waiting, rule_ending, access_ending, license_ending]
+    NoticeChannel:
+      type: [object, "null"]
+      description: null when the channel is not set up
+      properties:
+        sent_at: { type: [integer, "null"] }
+        error: { type: [string, "null"], description: Why the latest attempt failed }
+    NoticeSettings:
+      type: object
+      properties:
+        kinds: { type: array, items: { $ref: "#/components/schemas/NoticeKind" }, description: "Default: all" }
+        webhook:
+          type: [object, "null"]
+          properties:
+            url: { type: string, writeOnly: true, description: "https only" }
+            host: { type: string, readOnly: true }
+            ca_pem: { type: [string, "null"] }
+        email:
+          type: [object, "null"]
+          properties:
+            host: { type: string }
+            port: { type: integer }
+            security: { type: string, enum: [tls, starttls, none], description: No password without TLS }
+            username: { type: string }
+            password: { type: string, writeOnly: true }
+            has_password: { type: boolean, readOnly: true }
+            from: { type: string }
+            to: { type: array, items: { type: string }, maxItems: 20 }
+            ca_pem: { type: [string, "null"] }
     User:
       type: object
       properties:
@@ -2989,6 +3153,7 @@ components:
       type: object
       properties:
         require_device_approval: { type: boolean, default: false }
+        device_access_days: { type: integer, minimum: 0, maximum: 3650, default: 180, description: "Days until a device a user enrolled has to be renewed; 0: never" }
         require_mfa_for_enrolment: { type: boolean, default: true }
         require_mfa_for_console:
           type: boolean
@@ -3029,6 +3194,7 @@ components:
             port: { type: integer }
             tls: { type: boolean }
             ca_pem: { type: [string, "null"] }
+            flows: { type: boolean, default: false, description: Also send the flow log }
         oidc:
           type: [object, "null"]
           properties:

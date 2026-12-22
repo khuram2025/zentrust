@@ -5,6 +5,7 @@ import { usePending } from "../pending";
 import { DataTable } from "../table";
 import { act, Badge, confirmAction, Err, FilterGroup, Page, Panel, RowMenu, Search, useLoad, Empty } from "../ui";
 
+import { AccessBadge, accessEndsSoon, accessText } from "./DeviceAccess";
 import DeviceDetail from "./DeviceDetail";
 import { useParams } from "./security";
 import { useLive } from "../live";
@@ -23,14 +24,15 @@ const failing = (d: Device) => results(d).some((r) => !r.ok);
 const results = (d: Device) => [...(d.posture ?? []), ...d.server_posture];
 /** Approved, in no quarantine, with health checks that all pass. */
 export const compliant = (d: Device) => d.state === "approved" && !d.quarantine && results(d).length > 0 && !failing(d);
-// cut off, limited by a check it fails, or waiting for approval; a check that only reports needs no one
-export const attention = (d: Device) => d.state !== "revoked" && (!!d.quarantine || !!d.limited_by.length || d.state === "pending");
+// cut off, limited by a check it fails, without access or waiting for approval; a check that only reports needs no one
+export const attention = (d: Device) => d.state !== "revoked" && (!!d.quarantine || !!d.limited_by.length || d.access_ended || d.state === "pending");
 const HEALTH: [string, string, (d: Device) => boolean][] = [
   ["attention", "Needs attention", attention],
   ["compliant", "Passes every check", compliant],
   ["quarantined", "In quarantine", (d) => !!d.quarantine],
   ["limited", "Limited by a check", (d) => !!d.limited_by.length],
   ["failing", "Failing a check", failing],
+  ["access", "Access ended or ending", (d) => d.access_ended || accessEndsSoon(d)],
   ["routes", "Routes waiting", (d) => d.advertised_routes.some((r) => !d.approved_routes.includes(r))],
 ];
 
@@ -64,6 +66,7 @@ function Peek({ d, close, actions }: { d: Device; close: () => void; actions: Re
       <dt>Address</dt><dd><code>{d.ip}</code></dd>
       {d.dns_name && <><dt>DNS name</dt><dd><code>{d.dns_name}</code></dd></>}
       {!!d.advertised_routes.length && <><dt>Routes</dt><dd>{d.advertised_routes.map((r) => <div key={r}>{r}{!d.approved_routes.includes(r) && <span className="muted small"> waiting</span>}</div>)}</dd></>}
+      <dt>Access</dt><dd>{accessText(d)}</dd>
       <dt>Enrolled</dt><dd>{when(d.created_at)}</dd>
     </dl>
     {!!checks.length && <><h3>Health checks</h3>
@@ -235,6 +238,8 @@ export default function Devices({ canEdit, canTag, canRule, canUpdate }: { canUp
           { id: "name", label: "Name", fixed: true, sort: (d) => d.name, cell: (d) => <>
             <a className="nowrap" href={"/devices?device=" + d.id}>{d.name}</a>
             {d.state !== "approved" && <> <Badge kind={d.state}>{d.state === "pending" ? "waiting for approval" : d.state}</Badge></>}
+            {" "}<AccessBadge d={d} />
+            {d.temporary && <> <span title="Removed once it has been offline for an hour"><Badge kind="tag">temporary</Badge></span></>}
             {d.advertised_routes.some((r) => !d.approved_routes.includes(r)) && <> <Badge kind="pending">routes waiting</Badge></>}
             {(names.get(d.name.toLowerCase()) ?? 0) > 1 && d.state !== "revoked" && <> <span title="Another device has the same name. Rename one on its Settings tab."><Badge kind="pending">duplicate name</Badge></span>
               {d.dns_name && <div className="small"><code>{d.dns_name}</code></div>}</>}
@@ -253,6 +258,7 @@ export default function Devices({ canEdit, canTag, canRule, canUpdate }: { canUp
           { id: "os", label: "System", off: true, sort: (d) => d.os, cell: (d) => d.os },
           { id: "dns", label: "DNS name", off: true, sort: (d) => d.dns_name, cell: (d) => d.dns_name && <code>{d.dns_name}</code> },
           { id: "seen", label: "Last seen", off: true, sort: (d) => (d.online ? Infinity : d.last_seen), cell: (d) => (d.online ? "now" : when(d.last_seen)) },
+          { id: "access", label: "Access", off: true, sort: (d) => d.access_until ?? Infinity, cell: (d) => accessText(d) },
           { id: "created", label: "Enrolled", off: true, sort: (d) => d.created_at, cell: (d) => when(d.created_at) },
         ]}
         actions={actions}

@@ -32,13 +32,16 @@ pub mod hub;
 mod installer;
 pub mod keys;
 pub mod ldap;
+pub mod lifecycle;
 mod local_access;
 pub mod lock;
 pub mod metrics;
 pub mod networks;
+pub mod notices;
 pub mod objects;
 pub mod oidc;
 mod operations;
+pub mod overview_history;
 pub mod path_history;
 pub mod path_tests;
 mod paths;
@@ -56,6 +59,7 @@ mod security;
 pub mod server;
 pub mod siem;
 pub mod signals;
+pub mod smtp;
 pub mod testing;
 pub mod tiers;
 pub mod tokens;
@@ -131,6 +135,8 @@ pub struct App {
     pub route_checks: route_checks::Checks,
     /// Connection tests between devices, started from the console.
     pub path_tests: path_tests::Tests,
+    /// How the channels for notices did.
+    pub channels: notices::Channels,
     /// Flow reports: the policy they are attributed to, rate limits.
     pub firewall: firewall::State,
 }
@@ -259,6 +265,7 @@ async fn start_inner(cfg: Config, bound_edge: Option<UdpSocket>) -> Result<Runni
         route_health: routing::Health::default(),
         route_checks: Default::default(),
         path_tests: Default::default(),
+        channels: Default::default(),
         firewall: firewall::State::default(),
     });
     let mut tasks = vec![
@@ -268,6 +275,9 @@ async fn start_inner(cfg: Config, bound_edge: Option<UdpSocket>) -> Result<Runni
         tokio::spawn(ldap::run_loop(app.clone())),
         tokio::spawn(firewall::run(app.clone())),
         tokio::spawn(path_history::run(app.clone())),
+        tokio::spawn(lifecycle::run(app.clone())),
+        tokio::spawn(notices::run(app.clone())),
+        tokio::spawn(overview_history::run(app.clone())),
         tokio::spawn(server::serve(
             device_l,
             device_tls,

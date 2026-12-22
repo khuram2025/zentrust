@@ -15,7 +15,7 @@ export default function SetupKeys({ canEdit, canNetwork, network }: { canEdit: b
   const nets = useLoad(() => api.get<{ id: string; name: string }[]>("/networks"));
   const [err, setErr] = useState<string | null>(null);
   const [made, setMade] = useState<string | null>(null);
-  const blank = { name: "", tags: "", reusable: false, hours: 24, network: network ?? "" };
+  const blank = { name: "", tags: "", reusable: false, temporary: false, hours: 24, network: network ?? "" };
   const [nk, setNk] = useState(blank);
   const run = act(setErr, reload);
   const netName = (id: string | null) => (id ? nets.data?.find((n) => n.id === id)?.name ?? id : "");
@@ -32,7 +32,7 @@ export default function SetupKeys({ canEdit, canNetwork, network }: { canEdit: b
           e.preventDefault();
           run(async () => {
             const r = await api.post<{ key: string }>("/setup-keys", {
-              name: nk.name, tags: splitList(nk.tags), reusable: nk.reusable, expires_in_hours: nk.hours, network_id: nk.network || null,
+              name: nk.name, tags: splitList(nk.tags), reusable: nk.reusable, temporary: nk.temporary, expires_in_hours: nk.hours, network_id: nk.network || null,
             });
             setMade(r.key);
             setNk(blank);
@@ -46,13 +46,14 @@ export default function SetupKeys({ canEdit, canNetwork, network }: { canEdit: b
           </select></label>}
           <label>Valid for (hours)<input type="number" min={1} max={2160} value={nk.hours} onChange={(e) => setNk({ ...nk, hours: Number(e.target.value) })} /></label>
           <label className="check"><input type="checkbox" checked={nk.reusable} onChange={(e) => setNk({ ...nk, reusable: e.target.checked })} /> Reusable</label>
+          <label className="check" title="For containers and test machines"><input type="checkbox" checked={nk.temporary} onChange={(e) => setNk({ ...nk, temporary: e.target.checked })} /> Remove its devices after an hour offline</label>
           <button disabled={!nk.name}>Create key</button>
         </form>
       )}
       {data && <DataTable id={network ? "network-keys" : "setup-keys"} label="Setup keys" rows={rows} rowKey={(k) => k.id} rowClass={(k) => (dead(k) ? "disabled" : undefined)}
         search={rows.length > 5 ? { label: "Search setup keys", text: (k) => [k.name, ...k.tags, netName(k.network_id)].join(" ") } : undefined}
         columns={[
-          { id: "name", label: "Name", fixed: true, sort: (k) => k.name, cell: (k) => <>{k.name} {k.reusable && <Badge kind="tag">reusable</Badge>}</> },
+          { id: "name", label: "Name", fixed: true, sort: (k) => k.name, cell: (k) => <>{k.name} {k.reusable && <Badge kind="tag">reusable</Badge>} {k.temporary && <Badge kind="tag">temporary devices</Badge>}</> },
           { id: "tags", label: "Tags", cell: (k) => k.tags.map((t) => <Badge key={t} kind="tag">tag:{t}</Badge>) },
           ...(network ? [] : [{ id: "network", label: "Joins network", sort: (k: SetupKey) => netName(k.network_id), cell: (k: SetupKey) => k.network_id && <a href={"/networks?id=" + k.network_id + "&tab=access"}>{netName(k.network_id)}</a> }]),
           { id: "state", label: "State", sort: state, cell: (k) => <Badge kind={dead(k) ? "revoked" : "approved"}>{state(k)}</Badge> },

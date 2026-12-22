@@ -1571,6 +1571,7 @@ async fn upgrades_from_schema_18_and_20_keep_every_rule_and_its_effect() {
         sqlx::raw_sql(
             "CREATE TEMP VIEW rules AS SELECT r.*, NULL::text AS network_id, false AS log, NULL::text AS min_health, NULL::jsonb AS src_when, NULL::jsonb AS dst_when FROM public.rules r;
              CREATE TEMP TABLE policy_objects (id uuid, name text, kind text, members text[], description text, updated_at bigint);
+             CREATE TEMP VIEW devices AS SELECT d.*, NULL::bigint AS access_until, false AS access_unlimited, false AS temporary FROM public.devices d;
              CREATE TEMP VIEW route_settings AS SELECT s.*, NULL::text AS check_target, NULL::integer AS check_port FROM public.route_settings s;
              CREATE TEMP VIEW mesh_networks AS SELECT n.*, false AS members_reach FROM public.mesh_networks n;",
         )

@@ -391,6 +391,11 @@ pub struct NetworkMap {
     /// maps of other devices do not change.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub route_checks: Option<RouteChecks>,
+    /// When the device's access ends unless its user or an administrator
+    /// renews it (Unix seconds). In a map for a device whose access ended,
+    /// this time has passed and there are no peers. Absent: no end.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub access_until: Option<u64>,
 }
 
 /// What a gateway checks to tell whether it still reaches the networks it
@@ -1240,6 +1245,7 @@ mod tests {
             health: vec![],
             flows: None,
             route_checks: None,
+            access_until: None,
         }
     }
 

@@ -7,6 +7,7 @@ import { DevicePathsPanel } from "./Paths";
 import { Icon } from "../icons";
 import { useLive } from "../live";
 import { navigate as go, useLocation } from "../nav";
+import { AccessEnd, accessText } from "./DeviceAccess";
 import { DraftPreview } from "./DraftPreview";
 import { useSecurity } from "./security";
 
@@ -86,7 +87,7 @@ function Settings({ d, canEdit, canTag, onChange }: DeviceProps) {
       {canEdit && !d.quarantine && (
         <DraftPreview scenario={{ kind: "quarantine", device: d.id }} />
       )}
-
+      <AccessEnd d={d} canEdit={canEdit} onChange={onChange} />
     </div>
   );
 }
@@ -443,6 +444,7 @@ export default function DeviceDetail(props: DeviceProps & {canRule: boolean; err
     </header>
     <Err msg={props.error || inventory.error || access.error} />
     {d.quarantine && <p className="error">Quarantined · {d.quarantine}</p>}
+    {d.access_ended && <p className="error">Access ended {when(d.access_until)} · It reaches nothing until it is renewed. <a href={link("settings")}>Renew</a></p>}
     <div className="device-grid">
       <aside className="card device-profile">
         <div className="device-identity"><Machine windows={win} />
@@ -453,7 +455,7 @@ export default function DeviceDetail(props: DeviceProps & {canRule: boolean; err
         <Facts rows={[
           ["Network IP",<code>{d.ip}</code>],["DNS name",d.dns_name],["Client",d.client_version],
           ["Last seen",d.online ? "Now" : when(d.last_seen)],["Owner",d.user],["Tags",d.tags.join(", ")],
-          ["Networks",networks.join(", ")],["Enrolled",new Date(d.created_at*1000).toLocaleDateString()]
+          ["Networks",networks.join(", ")],["Access",accessText(d)],["Enrolled",new Date(d.created_at*1000).toLocaleDateString()]
         ]} />
         <details><summary>Device ID</summary><code>{d.id}</code>
           <button className="link" onClick={async () => {

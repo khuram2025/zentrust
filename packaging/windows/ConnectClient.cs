@@ -27,6 +27,7 @@ sealed partial class ConnectClient : Form {
         note=new Label(),updates=new Label(),lamp=new Label(),checkedAt=new Label();
     readonly CheckBox automatic=new CheckBox();
     readonly ComboBox source=new ComboBox{DropDownStyle=ComboBoxStyle.DropDownList,AccessibleName="Update source"};
+    const string AccessEnded="This device's access ended. Renew it in the ZenTrust console under My devices, or ask the owner.";
     static readonly string[] sources={"auto","controller","internet"};
     bool prompted;
     readonly Button join=new Button(),check=new Button();
@@ -296,6 +297,7 @@ sealed partial class ConnectClient : Form {
             if(last!=status){
                 last=status;
                 if(!Visible&&status=="Awaiting approval")tray.ShowBalloonTip(3500,"ZenTrust Connect","Ask the owner to approve the device and network membership.",ToolTipIcon.Info);
+                if(!Visible&&status=="Access ended")tray.ShowBalloonTip(3500,"ZenTrust Connect",AccessEnded,ToolTipIcon.Warning);
             }
             bool paused=status=="Disconnected";
             bool ready=live&&!busy&&!submitting&&Read("ConnectionRequest")=="";
@@ -319,6 +321,7 @@ sealed partial class ConnectClient : Form {
             firstId.ReadOnly=submitting||busy||queued;
             string help=enrolled?"Choose a saved network or enter a new ID. Esc restores the current ID.":"Find this ID in Networks. Ask the owner to enable discovery.";
             if(status=="Awaiting approval")help="Ask the owner to approve the device and network membership.";
+            if(status=="Access ended")help=AccessEnded;
             if(!live)help="Waiting for the ZenTrust Connect service. Check Windows Services.";
             if(paused)help="Reconnect to resume access or switch networks.";
             note.Text=DateTime.UtcNow<until?localNote:Value("notice",help);
@@ -329,7 +332,7 @@ sealed partial class ConnectClient : Form {
             if(!source.DroppedDown)source.SelectedIndex=Math.Max(0,Array.IndexOf(sources,Read("UpdateSource")));
             string dnsStatus=Read("DnsStatus");
             if(dnsStatus.StartsWith("Could not apply"))note.Text=dnsStatus;
-            footer.Text=enrolled && (DateTime.UtcNow<until || !live || status=="Awaiting approval" ||
+            footer.Text=enrolled && (DateTime.UtcNow<until || !live || status=="Awaiting approval" || status=="Access ended" ||
                 Value("notice")!="" || dnsStatus.StartsWith("Could not apply"))?
                 note.Text:warning?health:"Closing this window keeps the service running.";
             footer.AutoEllipsis=true;

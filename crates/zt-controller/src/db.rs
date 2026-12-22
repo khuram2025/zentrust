@@ -45,9 +45,24 @@ pub struct DeviceRow {
     /// Source address of the latest control connection, as the
     /// controller's own socket saw it.
     pub last_addr: Option<String>,
+    /// When the device's access ends (Unix seconds), if it does.
+    pub access_until: Option<i64>,
+    /// An administrator decided that it does not end.
+    pub access_unlimited: bool,
+    /// Removed once it has been offline for a while.
+    pub temporary: bool,
 }
 
+/// The state policy sees for an approved device whose access has ended. It is
+/// never stored.
+pub const ENDED: &str = "ended";
+
 impl DeviceRow {
+    /// Whether the device is approved but its access has ended.
+    pub fn access_ended(&self, now: i64) -> bool {
+        self.state == "approved" && self.access_until.is_some_and(|t| t <= now)
+    }
+
     pub fn ip(&self) -> Ipv4Addr {
         ip_from_db(self.overlay_ip)
     }
@@ -109,7 +124,7 @@ pub async fn connect(url: &str) -> anyhow::Result<PgPool> {
 #[macro_export]
 macro_rules! device_cols {
     () => {
-        "id, name, user_id, os, wg_key, disco_key, identity_key, overlay_ip, tags, state, setup_key_id, created_at, approved_at, last_seen, quarantined, quarantine_reason, posture, posture_at, client_version, advertised_routes, approved_routes, platform, lock_sig, last_addr"
+        "id, name, user_id, os, wg_key, disco_key, identity_key, overlay_ip, tags, state, setup_key_id, created_at, approved_at, last_seen, quarantined, quarantine_reason, posture, posture_at, client_version, advertised_routes, approved_routes, platform, lock_sig, last_addr, access_until, access_unlimited, temporary"
     };
 }
 
@@ -444,7 +459,12 @@ pub async fn snapshot(db: &PgPool) -> sqlx::Result<Snapshot> {
         .collect();
     // This projection is local to the policy snapshot. Never persist
     // membership as a tag that can be assigned via the tags API.
+    let at = now();
     for dev in devices.values_mut() {
+        // out of the mesh until it is renewed
+        if dev.access_ended(at) {
+            dev.state = ENDED.into();
+        }
         dev.tags.retain(|tag| !tag.starts_with("network:"));
     }
     let mut networks: BTreeMap<Uuid, BTreeMap<String, String>> = BTreeMap::new();
@@ -536,6 +556,9 @@ use crate::auth as auth_defaults;
 pub struct Settings {
     /// Devices that users enrol wait for an administrator.
     pub require_device_approval: bool,
+    /// Days until a device a user enrolls has to be renewed; 0: never.
+    /// Devices without a user, such as servers, have no end.
+    pub device_access_days: u32,
     /// Users must have TOTP before they can enrol a device.
     pub require_mfa_for_enrolment: bool,
     /// Console sign-in needs a second factor (authenticator code, passkey
@@ -586,6 +609,7 @@ impl Default for Settings {
     fn default() -> Self {
         Self {
             require_device_approval: false,
+            device_access_days: 180,
             require_mfa_for_enrolment: true,
             require_mfa_for_console: true,
             min_password_length: auth_defaults::MIN_PASSWORD_LEN,

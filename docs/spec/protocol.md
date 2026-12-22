@@ -284,6 +284,12 @@ owning user's groups), `tag:NAME` (setup-key devices), `user:ID` and
 traffic between them in at least one direction. Pending, revoked and
 disabled-user devices appear in no map.
 
+A device's access may have an end. Every map of that device carries it as
+`access_until` (Unix seconds). From then on the device appears in no other
+map and is sent a map without peers, followed by `pending`, which clients
+that do not know the field show as waiting for approval. A client that knows
+it also drops its peers by itself at that time. Renewing sends a full map.
+
 Destinations may also be IPv4 networks (`10.20.0.0/16`) served by a gateway
 (8.8); sources may not. A rule has these further fields:
 
@@ -567,7 +573,8 @@ the client returns to its local settings.
 - **SIEM**: every audit entry is sent, in order and without gaps, as RFC 5424
   syslog with RFC 6587 octet counting over TCP or TLS (verified against a
   configured CA). The position is stored, so a collector outage delays
-  entries but loses none.
+  entries but loses none. With `flows` on, rows of the flow log follow with
+  the message id `flow`; rows pruned before they were sent are lost.
 
 ## 11. Measured behaviour (NAT lab)
 

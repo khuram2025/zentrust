@@ -1,6 +1,7 @@
 import { useState } from "react";
 import { api, Device, when } from "../api";
 import { WindowsDownload } from "./Devices";
+import { AccessBadge, accessText } from "./DeviceAccess";
 import { cameFrom } from "../words";
 import { act, Badge, Err, Page, useLoad } from "../ui";
 
@@ -36,6 +37,12 @@ export default function MyDevices() {
           ? `${p.name} is added and waits for an administrator to approve it.`
           : `${p.name} is added with address ${r.ip}. It connects within a few seconds.`,
       );
+      reload();
+    });
+  const renew = (d: Device) =>
+    run(async () => {
+      const r = await api.post<{ access_until: number | null }>(`/me/devices/${d.id}/renew`);
+      setDone(`${d.name} keeps its access${r.access_until ? " until " + when(r.access_until) : ""}.`);
       reload();
     });
   const deny = (p: Pending) =>
@@ -79,15 +86,17 @@ export default function MyDevices() {
       </div>
       <Err msg={error} />
       <table>
-        <thead><tr><th>Name</th><th>Address</th><th>State</th><th>Last seen</th></tr></thead>
+        <thead><tr><th>Name</th><th>Access</th><th>State</th><th>Address</th><th>Last seen</th></tr></thead>
         <tbody>
           {(data ?? []).map((d) => (
             <tr key={d.id}>
               <td><span className={d.online ? "dot on" : "dot"} /> {d.name}{d.dns_name && <div className="muted small">{d.dns_name}</div>}</td>
-              <td><code>{d.ip}</code></td>
+              <td><AccessBadge d={d} />{!d.access_ended && <div className="muted small">{accessText(d)}</div>}
+                {d.access_until && d.state !== "revoked" && <button className={d.access_ended ? undefined : "link"} onClick={() => renew(d)}>Renew</button>}</td>
               <td>
                 <Badge kind={d.state}>{d.state}</Badge> {d.quarantine && <Badge kind="revoked">quarantined: {d.quarantine}</Badge>}
               </td>
+              <td><code>{d.ip}</code></td>
               <td>{d.online ? "now" : when(d.last_seen)}</td>
             </tr>
           ))}
