@@ -205,6 +205,11 @@ package zentrust-controller \
  On-premises controller for the ZenTrust zero trust mesh: enrolment,
  identity, policy, signed network maps, relay and the admin console." \
   "$(shlib_deps "$bin/zt-controller")adduser, systemd, python3 (>= 3.11), openssl, iproute2, busybox-static"
+# a package that installed appliances could not start is not built at all
+if ! python3 "$root/packaging/deb/check-migrations.py" "$out/zentrust-controller_${version}_${arch}.deb"; then
+  rm -f "$out/zentrust-controller_${version}_${arch}.deb"
+  exit 1
+fi
 
 # ---- node -------------------------------------------------------------------
 n="$work/zentrust-node"

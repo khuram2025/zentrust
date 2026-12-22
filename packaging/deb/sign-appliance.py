@@ -5,6 +5,7 @@ import json
 from pathlib import Path
 import shutil
 import subprocess as sp
+import sys
 import time
 
 
@@ -44,6 +45,10 @@ def main():
             cli.error("Unsupported Ubuntu package")
     elif package != "zentrust-controller":
         cli.error("Expected the controller Debian package")
+    elif sp.run([sys.executable, Path(__file__).with_name("check-migrations.py"), deb,
+                 "--schema", str(args.schema)]).returncode:
+        shutil.rmtree(folder)
+        cli.error("The migrations in this package do not match what was released")
     with deb.open("rb") as source:
         digest = hashlib.file_digest(source, "sha256").hexdigest()
     metadata = folder / "release.json"

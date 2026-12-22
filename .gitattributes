@@ -2,7 +2,6 @@
 appliance/ha/* text eol=lf
 services/registration/* text eol=lf
 crates/zt-controller/migrations/*.sql text eol=lf
-# 0014 shipped with a CRLF on the last line. Preserve the original bytes.
-crates/zt-controller/migrations/0014_networks.sql -text whitespace=cr-at-eol
-# Preserve the original 0017 SQLx checksum, including its closing blank line.
-crates/zt-controller/migrations/0017_fabric.sql -text whitespace=cr-at-eol,-blank-at-eof
+# 0014 and 0017 once had a CRLF line here. Every package since 0.0.38 has them
+# with LF, so that is what appliances have applied.
+packaging/deb/migrations.sha384 text eol=lf
