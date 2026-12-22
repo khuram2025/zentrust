@@ -254,6 +254,23 @@ async fn rule_sets_deny_health_defaults_and_explain() {
     assert_eq!(r["rules"][0]["log"], true);
     assert_eq!(r["members_can_reach"], false);
     assert_eq!(r["default_rule"]["enabled"], false);
+    // the global rules that also apply between its members: not one that
+    // reaches none of them, and not a disabled one
+    assert_eq!(r["inherited"], json!([]), "{r}");
+    let mut test = json!({ "name": "ICMP test", "src": ["*"], "dst": ["*"], "ports": ["any"] });
+    let wide = a.create("/api/firewall/global/rules", test.clone()).await;
+    let own = format!("/api/networks/{red}/firewall");
+    let (_, r) = a.call("GET", &own, None).await;
+    assert_eq!(r["inherited"], json!([wide]), "{r}");
+    test["enabled"] = json!(false);
+    let (s, e) = a
+        .call("PUT", &format!("/api/rules/{wide}"), Some(test))
+        .await;
+    assert!(s < 300, "{e}");
+    let (_, r) = a.call("GET", &own, None).await;
+    assert_eq!(r["inherited"], json!([]), "{r}");
+    let (s, e) = a.call("DELETE", &format!("/api/rules/{wide}"), None).await;
+    assert!(s < 300, "{e}");
     let default_id = r["default_rule"]["id"].as_str().unwrap().to_string();
     assert_eq!(default_id, firewall::default_id(&red).to_string());
     // the classic list shows every rule with its section

@@ -269,7 +269,10 @@ export default function Rules({ canEdit, network }: { canEdit: boolean; network?
     run(() => api.put("/networks/" + net.network_id + "/firewall/default", { members_can_reach: on }),
       on ? "Members can now reach each other." : "Members no longer reach each other by default.");
   };
-  const row = (r: Rule, builtin = false) => (
+  // global rules decide in a network too, whatever its own rules say
+  const inherited = net && all.data ? all.data.filter((r) => net.inherited.includes(r.id)) : null;
+  const wideOpen = (inherited ?? []).filter((r) => r.status === "active" && r.action === "allow" && r.ports.includes("any"));
+  const row = (r: Rule, builtin = false, global = false) => (
     <tr key={r.id} className={builtin ? "builtin" : undefined}>
       <td>
         <strong>{r.name}</strong>
@@ -285,7 +288,7 @@ export default function Rules({ canEdit, network }: { canEdit: boolean; network?
         {r.schedule ? describeSchedule(r) : r.valid_from || r.valid_until ? "Fixed dates" : "Always"}
         {r.valid_from && <small>From {when(r.valid_from)}</small>}
         {r.valid_until && <small>Until {when(r.valid_until)}</small>}
-        <RuleEnd rule={r} canExtend={canEdit && !saving} run={(f) => run(f, "Rule extended.")} />
+        <RuleEnd rule={r} canExtend={canEdit && !saving && !global} run={(f) => run(f, "Rule extended.")} />
         {!!r.require_posture.length && <small>Requires {r.require_posture.join(", ")}</small>}
         {r.min_health && <small>Source must be {r.min_health === "healthy" ? HEALTH.healthy[1].toLowerCase() : "healthy or at risk"}</small>}
         {r.remediation && <small>Open while quarantined</small>}
@@ -296,7 +299,7 @@ export default function Rules({ canEdit, network }: { canEdit: boolean; network?
       <td className="num">{hitText(r.hits, r.last_hit_at)}</td>
       {canEdit && (
         <td>
-          {builtin ? (
+          {global ? <a href={"/policy?edit=" + r.id}>Edit global rule</a> : builtin ? (
             <label className="check" title="Members can reach each other">
               <input type="checkbox" aria-label="Members can reach each other" checked={net?.members_can_reach ?? false} disabled={saving}
                 onChange={(e) => setDefault(e.target.checked)} />
@@ -418,7 +421,7 @@ export default function Rules({ canEdit, network }: { canEdit: boolean; network?
                   <span>
                     {visible.length} of {rules.data?.length ?? 0} rules{scope ? " in " + netName(scope) : " for all networks"}
                   </span>
-                  <span>{net ? (net.members_can_reach ? "Members can reach each other, then default deny" : "Default deny") : "Default deny, except where a network lets its members reach each other"} · Deny and isolation take precedence over allow · Listed in saved order, which does not affect access</span>
+                  <span>{net ? (net.members_can_reach ? "Members can reach each other, then default deny" : "Default deny") : "Default deny, except where a network lets its members reach each other"}{!!inherited?.length && <> · <a href="#inherited">{inherited.length} global {inherited.length === 1 ? "rule also applies" : "rules also apply"}</a></>} · Deny and isolation take precedence over allow · Listed in saved order, which does not affect access</span>
                 </div>
                 <FirewallCaveat hits={hits.data} />
                 {!scope && hits.data && <p className="caveat">Connections no rule allowed: {hitText(hits.data.default_deny.hits, hits.data.default_deny.last_hit_at)} · <a href="/monitor?tab=flows&action=deny">See them in the flow log</a></p>}
@@ -445,6 +448,16 @@ export default function Rules({ canEdit, network }: { canEdit: boolean; network?
                 {!visible.length && (
                   <div className="empty">{rules.data ? (rules.data.length ? "No matching rules." : "No rules of its own yet.") : "Loading rules…"}</div>
                 )}
+                {inherited && <section id="inherited" aria-label="Global rules that also apply here">
+                  <h2 className="sub-title">Global rules that also apply here</h2>
+                  <p className="muted small">{inherited.length ? "These cover members of this network too. They count together with the rules above, and are changed under Policy."
+                    : "No global rule covers members of this network."}</p>
+                  {wideOpen.map((r) => <p key={r.id} className="note warn">“{r.name}” opens every service between the devices it names, not only what its name or this network’s own rules suggest.</p>)}
+                  {!!inherited.length && <div className="table-wrap policies"><table>
+                    <thead><tr><th>Rule</th><th>Source</th><th>Destination</th><th>Service</th><th>Schedule &amp; conditions</th><th>Action</th><th className="num">Hits</th>{canEdit && <th>Manage</th>}</tr></thead>
+                    <tbody>{inherited.map((r) => row(r, false, true))}</tbody>
+                  </table></div>}
+                </section>}
               </>
             )}
           </>

@@ -212,6 +212,8 @@ export interface NetworkFirewall {
   members_can_reach: boolean;
   default_rule: Rule;
   rules: Rule[];
+  /** The global rules that also apply to members, by id. */
+  inherited: string[];
 }
 
 export interface FirewallHits {

@@ -69,7 +69,8 @@ async fn security_snapshot_is_compiled_once_per_change() {
     // many viewers at once share one computation
     // Without a change the snapshot is still recompiled every ten seconds,
     // for health evidence that ages out; a slow debug build may cross that.
-    let ttl_builds = |since: std::time::Instant| since.elapsed().as_secs() / 10;
+    // The controller counts in whole seconds, so ten can be just over nine.
+    let ttl_builds = |since: std::time::Instant| (since.elapsed().as_secs() + 1) / 10;
     let t0 = std::time::Instant::now();
     let generation = hub.generation();
     let before = hub.security_builds();
@@ -176,9 +177,10 @@ async fn security_snapshot_is_compiled_once_per_change() {
     let conn = hub.register(ids[5], tx, vec![]).await;
     changed("a device online").await;
     hub.unregister(ids[5], conn).await;
+    // the last compilation is no older than this
+    let t = std::time::Instant::now();
     changed("a device offline").await;
     // nothing changed: nothing compiled
-    let t = std::time::Instant::now();
     for _ in 0..5 {
         get("/api/security").await;
         get("/api/paths").await;

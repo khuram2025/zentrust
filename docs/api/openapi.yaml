@@ -1351,7 +1351,9 @@ paths:
         default_rule is the rule "members can reach each other" stands for
         (members to members, every port, members whose health blocks the
         network left out). It has a fixed id, is enabled while
-        members_can_reach is on, and is not editable as a rule.
+        members_can_reach is on, and is not editable as a rule. inherited
+        lists the ids of the enabled global rules that also decide what the
+        members may reach.
       x-zentrust-permission: view
       parameters:
         - { in: path, name: id, required: true, schema: { type: string } }
