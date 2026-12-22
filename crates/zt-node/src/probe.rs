@@ -187,24 +187,41 @@ fn echo(target: Ipv4Addr) -> std::io::Result<()> {
 }
 
 /// An echo request whose identifier and sequence number are `id`.
-fn echo_request(id: [u8; 4]) -> [u8; 16] {
+pub(crate) fn echo_request(id: [u8; 4]) -> [u8; 16] {
     let mut p = [0u8; 16];
     p[0] = 8;
     p[4..8].copy_from_slice(&id);
     p[8..].copy_from_slice(b"zentrust");
+    let sum = checksum(&p);
+    p[2..4].copy_from_slice(&sum.to_be_bytes());
+    p
+}
+
+/// The Internet checksum of an even number of bytes.
+fn checksum(p: &[u8]) -> u16 {
     let mut sum: u32 = p
-        .chunks(2)
+        .chunks_exact(2)
         .map(|c| u32::from(u16::from_be_bytes([c[0], c[1]])))
         .sum();
     while sum > 0xffff {
         sum = (sum & 0xffff) + (sum >> 16);
     }
-    p[2..4].copy_from_slice(&(!(sum as u16)).to_be_bytes());
+    !(sum as u16)
+}
+
+/// The same request as a whole IPv4 packet, as the system would send it.
+pub(crate) fn echo_packet(src: Ipv4Addr, dst: Ipv4Addr, id: [u8; 4]) -> Vec<u8> {
+    let mut p = vec![0x45, 0, 0, 36, 0, 0, 0, 0, 64, 1, 0, 0];
+    p.extend(src.octets());
+    p.extend(dst.octets());
+    let sum = checksum(&p);
+    p[10..12].copy_from_slice(&sum.to_be_bytes());
+    p.extend(echo_request(id));
     p
 }
 
 /// Whether an IPv4 packet is `target`'s reply to the request `id`.
-fn is_reply(pkt: &[u8], target: Ipv4Addr, id: [u8; 4]) -> bool {
+pub(crate) fn is_reply(pkt: &[u8], target: Ipv4Addr, id: [u8; 4]) -> bool {
     let header = pkt.first().map_or(0, |b| usize::from(b & 15) * 4);
     header >= 20
         && pkt.get(12..16) == Some(&target.octets()[..])

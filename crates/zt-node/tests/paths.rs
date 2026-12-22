@@ -332,8 +332,8 @@ async fn path_reports_reach_the_controller() {
     let cookie = testing::session_cookie(&ctl.app, owner).await;
     let k = testing::setup_key(&ctl.app, &["lab"], true).await;
     testing::add_rule(&ctl.app, &["tag:lab"], &["tag:lab"], &["any"]).await;
-    let a = join(&ctl, "a", &k, false).await;
-    let b = join(&ctl, "b", &k, false).await;
+    let mut a = join(&ctl, "a", &k, false).await;
+    let mut b = join(&ctl, "b", &k, false).await;
     let c = join(&ctl, "c", &k, true).await;
     wait_path(&a, "b", "direct").await;
     wait_path(&a, "c", "relay").await;
@@ -507,8 +507,28 @@ async fn path_reports_reach_the_controller() {
         }
         panic!("the test never finished");
     };
-    let r = finished(&ab).await;
+    // b's system answers pings; a's does not, as behind its own firewall
+    let system = async {
+        while let Some(mut p) = b.h.to_os.recv().await {
+            if p[9] == 1 && p[20] == 8 {
+                let (src, dst) = p[12..20].split_at_mut(4);
+                src.swap_with_slice(dst);
+                p[20] = 0;
+                b.h.from_os.send(p).await.unwrap();
+            }
+        }
+    };
+    let r = tokio::select! {
+        r = finished(&ab) => r,
+        _ = system => panic!("b stopped"),
+    };
     assert_eq!(r["verdict"], json!("direct"), "{r}");
+    let ping = |side: &str, field: &str| r[side]["result"]["ping"][field].as_u64().unwrap();
+    assert!(ping("a", "answered") >= 3, "{r}");
+    assert!(ping("b", "sent") >= 3 && ping("b", "answered") == 0, "{r}");
+    while let Ok(p) = a.h.to_os.try_recv() {
+        assert_ne!(p[20], 0, "the answers are the test's, not the system's");
+    }
     for side in ["a", "b"] {
         let t = &r[side]["result"];
         assert_eq!(r[side]["progress"], json!("done"), "{r}");

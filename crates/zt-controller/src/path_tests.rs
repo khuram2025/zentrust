@@ -260,6 +260,7 @@ fn clean(mut r: PathTest) -> PathTest {
         t.rtt_us = t.rtt_us.filter(|v| t.answered > 0 && *v < 60_000_000);
     };
     tidy(&mut r.relay);
+    r.ping.iter_mut().for_each(tidy);
     r.addresses.truncate(MAX_ADDRESSES);
     r.addresses.iter_mut().for_each(|a| tidy(&mut a.probes));
     if r.direct {
@@ -326,6 +327,7 @@ mod tests {
                 rtt_us: None,
             },
             addresses: Vec::new(),
+            ping: None,
         }
     }
 

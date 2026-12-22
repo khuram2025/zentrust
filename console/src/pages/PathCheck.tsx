@@ -64,12 +64,15 @@ export function ConnectionTest({ pair, data, canTest }: { pair: Pair; data: Path
   const shown = new Set([[pair.a, pair.a_side], [pair.b, pair.b_side]].map(([d, s]) => d + ":" + (s as typeof pair.a_side)?.relay_reason));
   const news = why.some((w) => !shown.has(w.device + ":" + w.reason));
   const sides = t ? [t.a, t.b] : [];
+  // the connection works and the rules allow ping, but the device's own system stays silent
+  const silent = v && (t!.verdict === "direct" || t!.verdict === "relay")
+    ? sides.flatMap((s, i) => (s.result?.ping?.sent && !s.result.ping.answered ? [{ from: name(s.device), to: name(sides[1 - i].device) }] : [])) : [];
   const kinds = [...new Set(sides.flatMap((s) => s.result?.addresses.map((a) => a.kind) ?? []))];
   if (!canTest && !t) return null;
   return (
     <section className="path-test" aria-label="Connection test">
       <div className="line">
-        <div><h3>Test this connection</h3><small className="muted">Both devices try to reach each other for five seconds, directly and through the relay. Nothing is changed.</small></div>
+        <div><h3>Test this connection</h3><small className="muted">Both devices try to reach each other for five seconds, directly, through the relay and by ping. Nothing is changed.</small></div>
         {canTest && <button disabled={!online || !!t?.running} onClick={() => run(async () => setTest(await api.post<PathTest>("/paths/tests", { a: pair.a, b: pair.b })))}>{t?.running ? "Testing…" : t ? "Test again" : "Test now"}</button>}
       </div>
       <Err msg={err} />
@@ -83,8 +86,13 @@ export function ConnectionTest({ pair, data, canTest }: { pair: Pair; data: Path
             return <td key={s.device}>{tried.length ? tried.map((a, i) => <div key={i}>{tally(a.probes)}</div>) : s.result ? "Not tried" : "—"}</td>;
           })}</tr>)}
           {!kinds.length && <tr><td>Directly</td>{sides.map((s) => <td key={s.device}>{s.result ? "Not tried" : "—"}</td>)}</tr>}
+          {sides.some((s) => s.result?.ping) && <tr><td>Ping, answered by the other device itself</td>{sides.map((s) => {
+            const ping = s.result?.ping;
+            return <td key={s.device}>{!s.result ? "—" : !ping ? "Its client is too old to try" : ping.sent ? tally(ping) : "No rule allows it"}</td>;
+          })}</tr>}
         </tbody>
       </Table>}
+      {silent.map((x) => <p key={x.to} className="note warn"><strong>{x.to} does not answer ping from {x.from}.</strong> The connection works and the rules allow ping, so the cause is on {x.to} itself, usually its own firewall. Windows does not answer ping unless its firewall is told to.</p>)}
       {news && <Advice pair={pair} data={data} why={why} />}
     </section>
   );

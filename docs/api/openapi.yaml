@@ -2315,7 +2315,7 @@ paths:
       tags: [Devices]
       summary: Test the connection between two devices
       description: >-
-        Both devices probe each other for five seconds, on every address and through the relay.
+        Both devices probe each other for five seconds, on every address, through the relay and by ping.
         The test changes no policy and no path. Read the result with GET. Addresses are never
         reported, only their kind. A device with an older client does not take part.
       x-zentrust-permission: devices
@@ -2519,6 +2519,11 @@ components:
                 properties:
                   kind: { type: string, enum: [local, public, learned, unknown] }
                   probes: { $ref: "#/components/schemas/ProbeTally" }
+            ping:
+              description: >-
+                Pings answered by the other device's system, not its client.
+                None sent when no rule allows them; absent from older clients.
+              allOf: [{ $ref: "#/components/schemas/ProbeTally" }]
     PathTest:
       type: object
       properties:

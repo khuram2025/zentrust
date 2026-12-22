@@ -1000,6 +1000,13 @@ pub struct PathTest {
     pub relay: ProbeTally,
     /// Each address of the peer that was tried; empty when none may be.
     pub addresses: Vec<AddressTest>,
+    /// Pings of the peer's system through the tunnel, as a program on this
+    /// device would send them. The other probes are answered by the peer's
+    /// client, so these tell a connection that does not work from a system
+    /// that does not answer. None sent: no rule allows ping. Absent from
+    /// older clients.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ping: Option<ProbeTally>,
 }
 
 /// What a client reports about its paths: per-peer samples and its own
@@ -1611,6 +1618,7 @@ mod tests {
                     kind: AddressKind::Local,
                     probes: ProbeTally::default(),
                 }],
+                ping: Some(relay),
             }),
         };
         let text = serde_json::to_string(&msg).unwrap();

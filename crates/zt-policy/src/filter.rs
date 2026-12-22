@@ -294,6 +294,14 @@ impl<K: Hash + Eq + Clone> PacketFilter<K> {
         self.flows.len()
     }
 
+    /// Whether the rules let this device open what `pkt` opens to `peer`.
+    /// Opens and records nothing.
+    pub fn permits(&self, peer: &K, pkt: &[u8]) -> bool {
+        parse(pkt)
+            .zip(self.acl.get(peer))
+            .is_some_and(|(m, acl)| allowed(&acl.outbound, &m))
+    }
+
     /// Checks a packet this device wants to send to `peer`.
     pub fn outbound(&mut self, peer: &K, pkt: &[u8], now: Instant) -> Result<(), Drop> {
         self.check(peer, pkt, now, true)
@@ -612,6 +620,12 @@ mod tests {
             ]
         );
         assert_eq!(ev[0].dst, PEER);
+        // asking what is allowed opens and records nothing
+        let open = f.flow_count();
+        assert!(f.permits(&7, &tcp(ME, 40003, PEER, 22, 0x02)));
+        assert!(!f.permits(&7, &tcp(ME, 40003, PEER, 23, 0x02)));
+        assert!(!f.permits(&9, &tcp(ME, 40003, PEER, 22, 0x02)));
+        assert_eq!(f.flow_count(), open);
         assert!(f.take_events().0.is_empty(), "taking empties the buffer");
         // the buffer is bounded; the rest is counted
         for i in 0..(MAX_EVENTS as u16 + 10) {

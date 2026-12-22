@@ -1056,6 +1056,36 @@ let failing; // the page to capture when a step fails
   await p.waitForSelector('[aria-label="Connection details"] th:text-is("Last handshake")');
   await p.waitForSelector('[aria-label="Connection details"] td:text-is("Offline") >> nth=1');
   await p.screenshot({ path: S('30-connections-device'), fullPage: true });
+  // a global rule that opens everything shows in the network it reaches, with what it opens
+  const wide = await call('POST', '/rules', { name: 'Short ICMP test', enabled: true, position: 92, src: ['*'], dst: ['*'], ports: ['any'],
+    action: 'allow', network: null, log: false, min_health: null, schedule: null, valid_from: null, valid_until: null,
+    require_posture: [], remediation: false, requestable: false, max_request_minutes: 60, mfa_max_age_minutes: null });
+  if (wide.status >= 300) throw new Error('create wide rule: ' + wide.status);
+  const pairView = p.url();
+  await go('/networks?id=' + N + '&tab=firewall');
+  const inherited = p.locator('section[aria-label="Global rules that also apply here"]');
+  await inherited.locator('tr', { hasText: 'Short ICMP test' }).locator('.badge:text-is("All services")').waitFor();
+  await inherited.locator('tr', { hasText: 'Lab pair' }).waitFor();
+  await inherited.locator('.note:has-text("opens every service")').waitFor();
+  await p.screenshot({ path: S('30-inherited-rules'), fullPage: true });
+  await call('DELETE', '/rules/' + (await call('GET', '/rules')).body.find((r) => r.name === 'Short ICMP test').id);
+  await inherited.locator('tr', { hasText: 'Short ICMP test' }).waitFor({ state: 'detached' });
+  // a connection that works to a device that does not answer: this setup has no two live devices, so the answers are made up
+  const side = (device, answered) => ({ device, progress: 'done', result: { direct: true, relay: { sent: 5, answered: 5, rtt_us: 900 }, addresses: [], ping: { sent: 5, answered, ...(answered ? { rtt_us: 800 } : {}) } } });
+  await p.route('**/api/paths', async (r) => {
+    const real = await r.fetch(), body = await real.json();
+    for (const d of Object.values(body.devices)) d.online = true;
+    await r.fulfill({ response: real, json: body });
+  });
+  await p.route('**/api/paths/tests', (r) => r.fulfill({ json: { id: laptop, at: 1, running: false, policy: 'automatic', verdict: 'direct', a: side(laptop, 0), b: side(desktop, 5) } }));
+  await p.goto(pairView);
+  await p.locator('button:text-is("Test now")').click();
+  await p.waitForSelector('[aria-label="Connection test"] .note:has-text("lab-desktop does not answer ping from lab-laptop")');
+  if (await p.locator('[aria-label="Connection test"] .note').count() !== 1) throw new Error('the device that answers is blamed too');
+  await p.screenshot({ path: S('30-ping-test'), fullPage: true });
+  await p.unroute('**/api/paths'); await p.unroute('**/api/paths/tests');
+  await p.goto(pairView);
+  console.log('inherited rules and ping ok');
   // both are offline: the panel says so, and there is nothing to test or to draw a history from
   await p.waitForSelector('main :text("There is no connection until both devices are online")');
   if (await p.locator('button:text-is("Test now")').isEnabled()) throw new Error('two offline devices can be tested');
@@ -1070,20 +1100,6 @@ let failing; // the page to capture when a step fails
   await p.waitForSelector('[aria-label="Connections of lab-laptop"] button:has-text("lab-desktop")');
   await p.click('[aria-label="Show as"] button:text-is("History")');
   await p.waitForSelector('h2:text-is("All connections")');
-  // a global rule that opens everything shows in the network it reaches, with what it opens
-  const wide = await call('POST', '/rules', { name: 'Short ICMP test', enabled: true, position: 92, src: ['*'], dst: ['*'], ports: ['any'],
-    action: 'allow', network: null, log: false, min_health: null, schedule: null, valid_from: null, valid_until: null,
-    require_posture: [], remediation: false, requestable: false, max_request_minutes: 60, mfa_max_age_minutes: null });
-  if (wide.status >= 300) throw new Error('create wide rule: ' + wide.status);
-  await go('/networks?id=' + N + '&tab=firewall');
-  const inherited = p.locator('section[aria-label="Global rules that also apply here"]');
-  await inherited.locator('tr', { hasText: 'Short ICMP test' }).locator('.badge:text-is("All services")').waitFor();
-  await inherited.locator('tr', { hasText: 'Lab pair' }).waitFor();
-  await inherited.locator('.note:has-text("opens every service")').waitFor();
-  await p.screenshot({ path: S('30-inherited-rules'), fullPage: true });
-  await call('DELETE', '/rules/' + (await call('GET', '/rules')).body.find((r) => r.name === 'Short ICMP test').id);
-  await inherited.locator('tr', { hasText: 'Short ICMP test' }).waitFor({ state: 'detached' });
-  console.log('inherited rules ok');
   await call('DELETE', '/rules/' + (await call('GET', '/rules')).body.find((r) => r.name === 'Lab pair').id);
   await go('/devices?device=' + laptop + '&tab=access');
   await p.waitForSelector('h2:text-is("Paths")');

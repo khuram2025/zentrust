@@ -540,6 +540,17 @@ def gateways(lab, new):
     ns("site", "ip", "link", "set", "g1", "master", "br0")
     moves("g1", 150)
 
+    log("-- the site server's own firewall drops ping")
+    ns("s", "nft", "-f", "-", data="table inet zl {\nchain i {\ntype filter hook input priority 0\nicmp type echo-request drop\n}\n}\n")
+    test = lab.ok("POST", "/paths/tests", {"a": lab.device("c")["id"], "b": lab.device("s")["id"]})
+    wait("connection test", lambda: not lab.ok("GET", "/paths/tests/" + test["id"])["running"], 30)
+    test = lab.ok("GET", "/paths/tests/" + test["id"])
+    to_s, to_c = (test[x]["result"]["ping"] for x in "ab")
+    ns("s", "nft", "delete", "table", "inet", "zl")
+    log(f"path {test['verdict']}; pings to it {to_s}, pings from it {to_c}")
+    need(test["verdict"] in ("direct", "relay") and to_s["sent"] and not to_s["answered"] and to_c["answered"],
+         "the test does not tell the connection from the device")
+
     log("-- a server on the site stops its client")
     lab.stop("s")
     need(not own_lan(lab), "the server lost its LAN with the client")

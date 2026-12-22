@@ -540,7 +540,9 @@ export interface ProbeTally {
 export interface PathTestSide {
   device: string;
   progress: "running" | "done" | "offline" | "unsupported" | "no_answer";
-  result: { direct: boolean; relay_reason?: string; relay: ProbeTally; addresses: { kind: string; probes: ProbeTally }[] } | null;
+  result: { direct: boolean; relay_reason?: string; relay: ProbeTally; addresses: { kind: string; probes: ProbeTally }[];
+    /** Pings answered by the other device's system rather than its client; none sent when no rule allows them, absent from older clients. */
+    ping?: ProbeTally } | null;
 }
 
 export interface PathTest {

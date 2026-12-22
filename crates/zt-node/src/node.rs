@@ -317,7 +317,32 @@ struct Test {
     next: Instant,
     relay: zt_wire::control::ProbeTally,
     pending: Vec<([u8; 12], Instant)>,
+    ping: zt_wire::control::ProbeTally,
+    /// Source and destination of the pings; none when no rule allows them.
+    ping_between: Option<(Ipv4Addr, Ipv4Addr)>,
+    ping_id: [u8; 2],
+    /// Identifier and sequence number of the pings under way.
+    pinged: Vec<([u8; 4], Instant)>,
     reply: mpsc::Sender<Tested>,
+}
+
+/// Counts `pkt` when it answers a ping of a test of this peer. The system
+/// did not ask for it, so it does not get it.
+fn answers_ping(tests: &mut [Test], peer: &Key32, pkt: &[u8], now: Instant) -> bool {
+    tests.iter_mut().filter(|t| t.peer == *peer).any(|t| {
+        let Some((_, target)) = t.ping_between else {
+            return false;
+        };
+        let found = t
+            .pinged
+            .iter()
+            .position(|(id, _)| crate::probe::is_reply(pkt, target, *id));
+        found.is_some_and(|i| {
+            let (_, sent) = t.pinged.swap_remove(i);
+            t.ping.answer(now.saturating_duration_since(sent));
+            true
+        })
+    })
 }
 
 struct Peer {
@@ -1066,6 +1091,7 @@ impl Runtime {
         }
         info!(peer = %p.info.name, "testing the connection for the controller");
         p.path.start_test(now, now + TEST_PROBES);
+        let ping_between = self.ping_between(&key);
         self.tests.push(Test {
             request,
             peer: key,
@@ -1073,11 +1099,35 @@ impl Runtime {
             next: now,
             relay: Default::default(),
             pending: Vec::new(),
+            ping: Default::default(),
+            ping_between,
+            ping_id: rand::random(),
+            pinged: Vec::new(),
             reply,
         });
     }
 
-    /// Sends the relay probes of running tests and reports finished ones.
+    /// This device's address and the peer's for a ping: the mesh addresses,
+    /// or those in a network of both, whichever the rules allow.
+    fn ping_between(&self, key: &Key32) -> Option<(Ipv4Addr, Ipv4Addr)> {
+        let map = self.map.as_ref()?;
+        let info = &self.peers.get(key)?.info;
+        let in_networks = map.adapters.values().flat_map(|(ours, pool)| {
+            info.allowed_ips
+                .iter()
+                .filter(|n| n.prefix_len() == 32 && pool.contains(n.addr()))
+                .map(|n| (*ours, n.addr()))
+        });
+        std::iter::once((map.overlay_ip, info.overlay_ip))
+            .chain(in_networks)
+            .find(|(src, dst)| {
+                self.filter
+                    .permits(key, &crate::probe::echo_packet(*src, *dst, [0; 4]))
+            })
+    }
+
+    /// Sends the relay probes and pings of running tests and reports finished
+    /// ones.
     async fn run_tests(&mut self, now: Instant) {
         if self.tests.is_empty() {
             return;
@@ -1096,14 +1146,25 @@ impl Runtime {
                     relay_reason: p.path.relay_reason(now, ctx),
                     relay: t.relay,
                     addresses,
+                    ping: Some(t.ping),
                 };
                 let _ = t.reply.try_send((t.request, Some(result)));
                 continue;
             }
             if now >= t.next && now.saturating_duration_since(t.started) < TEST_PROBES {
                 let (disco, tx) = (p.info.disco_key, random_tx());
+                t.next = now + Duration::from_secs(1);
+                if let Some((src, dst)) = t.ping_between {
+                    // one identifier for the test, so it is one flow
+                    let id = [t.ping_id[0], t.ping_id[1], 0, t.ping.sent as u8];
+                    let pkt = crate::probe::echo_packet(src, dst, id);
+                    if self.filter.outbound(&t.peer, &pkt, now).is_ok() {
+                        t.ping.sent += 1;
+                        t.pinged.push((id, now));
+                        self.send_ip(&t.peer, &pkt, now).await;
+                    }
+                }
                 if self.edge().is_some() {
-                    t.next = now + Duration::from_secs(1);
                     t.relay.sent += 1;
                     t.pending.push((tx, now));
                     self.relay_disco(&t.peer, &disco, &DiscoMsg::Ping { tx })
@@ -1258,6 +1319,7 @@ impl Runtime {
                     && ipv4_src(ip).is_some_and(owns)
                 {
                     match self.filter.inbound(&key, ip, now) {
+                        Ok(()) if answers_ping(&mut self.tests, &key, ip, now) => {}
                         Ok(()) => {
                             let mut packet = ip.to_vec();
                             if !self
@@ -1322,14 +1384,19 @@ impl Runtime {
             debug!(peer = %key.short(), ?why, "outbound packet filtered");
             return;
         }
-        let Some(peer) = self.peers.get_mut(&key) else {
+        self.send_ip(&key, &pkt, now).await;
+    }
+
+    /// Sends an IP packet the filter let through to a peer.
+    async fn send_ip(&mut self, key: &Key32, pkt: &[u8], now: Instant) {
+        let Some(peer) = self.peers.get_mut(key) else {
             return;
         };
         let out = peer
             .tunn
-            .handle_outgoing_packet(Packet::from_bytes(BytesMut::from(&pkt[..])), || OVERLAY_MTU);
+            .handle_outgoing_packet(Packet::from_bytes(BytesMut::from(pkt)), || OVERLAY_MTU);
         if let Some(msg) = out {
-            self.send_wg(&key, msg, now).await;
+            self.send_wg(key, msg, now).await;
         }
     }
 
