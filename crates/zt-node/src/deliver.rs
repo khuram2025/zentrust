@@ -418,7 +418,10 @@ mod tests {
         settle(60_000).await;
         assert!(drain(&b.log).is_empty(), "an open adapter is left alone");
         b.stop.store(true, std::sync::atomic::Ordering::Relaxed);
-        while b.log.lock().unwrap().is_empty() {
+        for _ in 0..100 {
+            if !b.log.lock().unwrap().is_empty() {
+                break;
+            }
             settle(20).await;
         }
         b.stop.store(false, std::sync::atomic::Ordering::Relaxed);
