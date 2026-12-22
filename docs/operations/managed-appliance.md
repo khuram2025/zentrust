@@ -9,9 +9,20 @@ For internal templates, run `sudo bash packaging/deb/appliance-images.sh cloud.v
 On a fresh VM review the package reduction with `sudo bash appliance/managed/baseline.sh`. Only apply with `--apply` after inspecting the removal set. Verify the management CIDR includes your workstation. Run `sudo /opt/zentrust/provision` from a trusted template, or use the package and `sudo zt setup`. Record the initial certificate fingerprint over the pinned management channel. Enroll the first owner's authenticator. Configure DNS or reserve the DHCP address before depending on it.
 
 - `zt status` and `zt network show` work for an operator. Enroll a dedicated read-only key with `sudo bash /usr/share/zentrust/appliance/managed/operator.sh < operator.pub`. This sets one key and replaces any previous operator key. Keep the maintenance key separate.
-- `sudo zt network stage` trials a management CIDR. Reconnect and run `sudo zt network confirm` within 90 seconds. Expiry reloads the persisted policy. This operation manages the firewall only.
+- `sudo zt network stage` trials a management CIDR. Reconnect and run `sudo zt network confirm` within 90 seconds. Expiry reloads the persisted policy. This operation manages the firewall only. Once local access was changed in the console, it adds the network to those rules for the console and SSH, on every interface.
 - The authenticated System page reads `GET /api/v1/appliance`. Its snapshot comes from `zentrust-health.timer`. Check the sample time and review failures. The collector reports local package cache data and backup age. Run `sudo zt inventory` for OS package, unit and socket inventories under `/var/lib/zt-maintenance`. Review the inventory and the application dependency lockfiles together.
 - Before maintenance run `sudo zt audit verify` and `sudo zt backup create`. Export the encrypted archive to independent storage. Escrow its passphrase separately. Test restoration into a fresh database on a fenced machine. See [recovery procedures](backup-and-standby.md). Keep the standby promotion hold in force.
+
+## Local access
+
+**System → Local access** lists which computers reach the appliance itself: the console on HTTPS 9443, SSH on port 22 and ping. Only owners in a console session can read or change it. A rule has an IPv4 address or subnet, one interface or every interface, and the services it allows. Everything that no rule allows is blocked. Device enrollment, relays, STUN, mesh traffic, routing and HA use other firewall rules, which this page neither shows nor changes. IPv6 reaches none of the three services except ping.
+
+- The first time, the page shows what setup configured. The file `/etc/nftables.conf` changes only when a change is confirmed. If it was edited by hand in a way the page does not know, the page says so and changes nothing.
+- **Test changes** loads the new rules for 90 seconds. The browser then has to connect again; an open connection proves nothing, since the firewall lets it continue. **Keep these rules** works from the computer that started the test, once it has connected again. Without it the saved rules return through a systemd timer that needs neither the console nor the controller. A restart during a test also loads the saved rules.
+- A rule that keeps your own address and interface on the console is required. SSH that was turned off at setup stays off. The console and SSH accept private addresses only.
+- Updates, network changes and `zt network stage` wait for a running test, and a test waits for them.
+- Changes appear in **Activity** as requested, being tested, saved, reverted, expired or refused.
+- Locked out all the same, for example after the management network was renumbered: at the VM console, run `sudo zt network stage` with the new network, then `sudo zt network confirm`.
 
 ## Product releases
 

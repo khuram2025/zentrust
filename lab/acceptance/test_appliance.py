@@ -23,6 +23,7 @@ class TestAppliance(unittest.TestCase):
         folder = Path(work.name)
         for name in ("ETC", "STAGE", "STATE"):
             self.enterContext(patch.object(ops, name, folder))
+        self.enterContext(patch.object(ops, "no_trial"))  # see test_local_access.py
         self.folder = folder
         for name in ("release.pub", "release.sig", "controller.deb"):
             (folder/name).write_bytes(b"fixture")
