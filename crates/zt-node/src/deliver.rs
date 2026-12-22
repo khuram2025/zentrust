@@ -56,7 +56,7 @@ pub fn system_routes() -> std::io::Result<Vec<Ipv4Net>> {
     Ok(zt_winsys::net::routes(false)?
         .into_iter()
         .filter_map(|r| match r.prefix {
-            std::net::IpAddr::V4(a) => Ipv4Net::new(a, r.prefix_len).ok(),
+            std::net::IpAddr::V4(a) => Ipv4Net::new(a, r.prefix_len),
             std::net::IpAddr::V6(_) => None,
         })
         .collect())

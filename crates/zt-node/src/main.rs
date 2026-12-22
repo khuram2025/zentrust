@@ -480,7 +480,7 @@ async fn run_up(args: &Args, o: UpOpts, stop: impl std::future::Future<Output = 
             "could not configure gateway forwarding or return routes"
         );
     }
-    let mut handle = node::spawn_gateway(cfg, plan).await?;
+    let handle = node::spawn_gateway(cfg, plan).await?;
     let udp_port = handle.status.borrow().local_addr.map_or(port, |a| a.port());
     if lan_lockdown {
         if !lockdown::lan_on(tun_name, udp_port) {
