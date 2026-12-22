@@ -284,69 +284,96 @@ const NEEDS: &str = if cfg!(windows) {
     "needs ip, nft and CAP_NET_ADMIN"
 };
 
-struct NetworkPort {
-    lease: (std::net::Ipv4Addr, zt_policy::Ipv4Net),
+/// The mesh interface, or the virtual adapter of one network.
+struct Adapter {
     device: Arc<tun_rs::AsyncDevice>,
-    reader: tokio::task::JoinHandle<()>,
+    /// Reads what the system sends to a network's adapter.
+    reader: Option<tokio::task::JoinHandle<()>>,
 }
-impl Drop for NetworkPort {
+
+impl Drop for Adapter {
     fn drop(&mut self) {
-        self.reader.abort();
+        if let Some(r) = &self.reader {
+            r.abort();
+        }
     }
 }
-impl NetworkPort {
-    async fn open(
-        id: &str,
-        lease: (std::net::Ipv4Addr, zt_policy::Ipv4Net),
-        uplink: tokio::sync::mpsc::Sender<Vec<u8>>,
-    ) -> Result<Self> {
-        let (addr, net) = lease;
-        anyhow::ensure!(
-            net.contains(addr)
-                && addr.is_private()
-                && (16..=29).contains(&net.prefix_len())
-                && id.len() == 16
-                && id.bytes().all(|v| v.is_ascii_hexdigit()),
-            "invalid lease"
-        );
-        let name = format!("zt-{}", &id[..12]);
-        let device=tokio::task::spawn_blocking(move||->Result<_>{
-            #[cfg(windows)]
-            {
-                use std::os::windows::process::CommandExt;
-                let check=std::process::Command::new(r"C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe")
-                    .args(["-NoProfile","-NonInteractive","-Command","$ErrorActionPreference='Stop';Get-NetRoute -AddressFamily IPv4 -PolicyStore ActiveStore | Select-Object -ExpandProperty DestinationPrefix"])
-                    .creation_flags(0x08000000).output()?;
-                anyhow::ensure!(check.status.success(),"cannot check connected networks");
-                for route in String::from_utf8_lossy(&check.stdout).lines().filter_map(|s|s.trim().parse::<zt_policy::Ipv4Net>().ok()){
-                    anyhow::ensure!(route.prefix_len()==0||!net.overlaps(&route),"local route conflict with {route}");
-                }
-            }
-            Ok(tun_rs::DeviceBuilder::new().name(&name).ipv4(addr,net.prefix_len(),None).mtu(OVERLAY_MTU).build_async()?)
-        }).await??;
-        let device = Arc::new(device);
-        let input = device.clone();
-        let reader = tokio::spawn(async move {
-            let mut buf = vec![0u8; 65536];
-            while let Ok(n) = input.recv(&mut buf).await {
-                if n < 20
-                    || buf[0] >> 4 != 4
-                    || buf[12..16] != addr.octets()
-                    || !net.contains(std::net::Ipv4Addr::new(buf[16], buf[17], buf[18], buf[19]))
-                {
-                    continue;
-                }
-                if uplink.send(buf[..n].to_vec()).await.is_err() {
-                    break;
-                }
-            }
-        });
-        Ok(Self {
-            lease,
-            device,
-            reader,
-        })
+
+impl zt_node::deliver::Port for Adapter {
+    async fn send(&self, pkt: &[u8]) -> std::io::Result<()> {
+        self.device.send(pkt).await.map(|_| ())
     }
+
+    fn stopped(&self) -> bool {
+        self.reader.as_ref().is_some_and(|r| r.is_finished())
+    }
+
+    async fn close(mut self) {
+        // the reader holds the device too: the adapter is gone only once
+        // both let go of it
+        if let Some(r) = self.reader.take() {
+            r.abort();
+            let _ = r.await;
+        }
+        let _ = tokio::task::spawn_blocking(move || drop(self)).await;
+    }
+}
+
+/// Opens the virtual adapter of network `id`. What the system sends to it
+/// goes to `uplink`.
+async fn open_adapter(
+    id: String,
+    (addr, net): zt_node::deliver::Lease,
+    uplink: tokio::sync::mpsc::Sender<Vec<u8>>,
+) -> Result<Adapter> {
+    anyhow::ensure!(
+        net.contains(addr)
+            && addr.is_private()
+            && (16..=29).contains(&net.prefix_len())
+            && id.len() == 16
+            && id.bytes().all(|v| v.is_ascii_hexdigit()),
+        "invalid lease"
+    );
+    let name = format!("{}{}", node::ADAPTER_PREFIX, &id[..12]);
+    // creating an adapter blocks, on Windows for up to seconds
+    let runtime = tokio::runtime::Handle::current();
+    let device = tokio::task::spawn_blocking(move || -> Result<_> {
+        let _runtime = runtime.enter();
+        #[cfg(windows)]
+        {
+            let routes = zt_node::deliver::system_routes().context("reading connected networks")?;
+            if let Some(route) = zt_node::deliver::conflict(net, routes) {
+                anyhow::bail!("local route conflict with {route}");
+            }
+        }
+        Ok(tun_rs::DeviceBuilder::new()
+            .name(&name)
+            .ipv4(addr, net.prefix_len(), None)
+            .mtu(OVERLAY_MTU)
+            .build_async()?)
+    })
+    .await??;
+    let device = Arc::new(device);
+    let input = device.clone();
+    let reader = tokio::spawn(async move {
+        let mut buf = vec![0u8; 65536];
+        while let Ok(n) = input.recv(&mut buf).await {
+            if n < 20
+                || buf[0] >> 4 != 4
+                || buf[12..16] != addr.octets()
+                || !net.contains(std::net::Ipv4Addr::new(buf[16], buf[17], buf[18], buf[19]))
+            {
+                continue;
+            }
+            if uplink.send(buf[..n].to_vec()).await.is_err() {
+                break;
+            }
+        }
+    });
+    Ok(Adapter {
+        device,
+        reader: Some(reader),
+    })
 }
 
 async fn run_up(args: &Args, o: UpOpts, stop: impl std::future::Future<Output = ()>) -> Result<()> {
@@ -453,7 +480,7 @@ async fn run_up(args: &Args, o: UpOpts, stop: impl std::future::Future<Output = 
             "could not configure gateway forwarding or return routes"
         );
     }
-    let mut handle = node::spawn_gateway(cfg, plan).await?;
+    let handle = node::spawn_gateway(cfg, plan).await?;
     let udp_port = handle.status.borrow().local_addr.map_or(port, |a| a.port());
     if lan_lockdown {
         if !lockdown::lan_on(tun_name, udp_port) {
@@ -608,48 +635,18 @@ async fn run_up(args: &Args, o: UpOpts, stop: impl std::future::Future<Output = 
             }
         }
     });
-    let writer = dev.clone();
-    let mut snapshots = handle.status.clone();
+    let mesh = Adapter {
+        device: dev.clone(),
+        reader: None,
+    };
     let uplink = handle.from_os.clone();
-    tokio::spawn(async move {
-        // Keep ownership of each Wintun device only during its signed lease.
-        let mut ports = std::collections::BTreeMap::<String, NetworkPort>::new();
-        let mut retry = std::time::Instant::now();
-        let mut last = std::collections::BTreeMap::new();
-        loop {
-            let pkt = tokio::select! {
-                changed=snapshots.changed()=>{
-                    if changed.is_err(){break;}
-                    let current=snapshots.borrow_and_update().adapters.clone();
-                    if last!=current||std::time::Instant::now()>=retry&&ports.len()!=current.len(){
-                        ports.retain(|id,p|current.get(id)==Some(&p.lease)&&!p.reader.is_finished());
-                        for (id,lease) in &current {
-                            if ports.contains_key(id){continue}
-                            match NetworkPort::open(id,*lease,uplink.clone()).await {
-                                Ok(port)=>{ports.insert(id.clone(),port);}
-                                Err(e)=>warn!(network=%id,error=%e,"virtual network adapter unavailable"),
-                            }
-                        }
-                        last=current;
-                        retry=std::time::Instant::now()+std::time::Duration::from_secs(30);
-                    }
-                    continue
-                }
-                r=handle.to_os.recv()=>match r{Some(v)=>v,None=>break},
-            };
-            let Some(dst) = pkt.get(16..20) else { continue };
-            let ip = std::net::Ipv4Addr::new(dst[0], dst[1], dst[2], dst[3]);
-            let output = if let Some((id, _)) = last.iter().find(|(_, v)| v.0 == ip) {
-                let Some(port) = ports.get(id) else { continue };
-                &port.device
-            } else {
-                &writer
-            };
-            if let Err(e) = output.send(&pkt).await {
-                warn!(error = %e, "TUN write failed");
-            }
-        }
-    });
+    // Keep ownership of each adapter only during its signed lease.
+    tokio::spawn(zt_node::deliver::run(
+        handle.to_os,
+        handle.adapters.clone(),
+        mesh,
+        move |id, lease| open_adapter(id, lease, uplink.clone()),
+    ));
 
     let result = tokio::select! {
         r = control => {

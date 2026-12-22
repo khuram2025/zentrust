@@ -44,6 +44,9 @@ use zt_wire::{Datagram, Key32, classify, frame_kind, relay};
 /// plus the relay header (37 bytes) inside a 1500-byte path, and is the IPv6
 /// minimum.
 pub const OVERLAY_MTU: u16 = 1280;
+/// Starts the name of every network's virtual adapter; 12 hexadecimal digits
+/// of the network id follow.
+pub const ADAPTER_PREFIX: &str = "zt-";
 const TICK: Duration = Duration::from_millis(200);
 const STUN_EVERY: Duration = Duration::from_secs(10);
 // Keep a warm second path when the signed map supplies multiple relays.
@@ -225,6 +228,9 @@ pub struct NodeHandle {
     /// Networks outside the overlay that peers route for this device. The
     /// binary points operating system routes at the tunnel for these.
     pub routes: watch::Receiver<Vec<Ipv4Net>>,
+    /// The virtual adapters the latest map grants: network id, address and
+    /// network. The binary opens and closes them.
+    pub adapters: watch::Receiver<std::collections::BTreeMap<String, crate::deliver::Lease>>,
     /// Mesh DNS domain while the map has one.
     pub dns_domain: watch::Receiver<Option<String>>,
     /// Lockdown the administrator requires, from the latest map: `None`
@@ -349,6 +355,7 @@ struct Runtime {
     cand_tx: watch::Sender<Vec<SocketAddr>>,
     status_tx: watch::Sender<Status>,
     routes_tx: watch::Sender<Vec<Ipv4Net>>,
+    adapters_tx: watch::Sender<std::collections::BTreeMap<String, crate::deliver::Lease>>,
     dns_tx: watch::Sender<Option<String>>,
     lockdown_tx: watch::Sender<Option<zt_wire::control::Lockdown>>,
     lockdown_in_force: watch::Receiver<Vec<String>>,
@@ -421,6 +428,7 @@ pub async fn spawn_gateway(cfg: NodeConfig, routed: crate::routed::Routes) -> Re
     let (to_os_tx, to_os_rx) = mpsc::channel(1024);
     let (ctl_tx, ctl_rx) = mpsc::channel(16);
     let (routes_tx, routes_rx) = watch::channel(Vec::new());
+    let (adapters_tx, adapters_rx) = watch::channel(Default::default());
     let (dns_tx, dns_rx) = watch::channel(None);
     let (lockdown_tx, lockdown_rx) = watch::channel(None);
     let (in_force_tx, in_force_rx) = watch::channel(cfg.lockdown.clone());
@@ -464,6 +472,7 @@ pub async fn spawn_gateway(cfg: NodeConfig, routed: crate::routed::Routes) -> Re
         cand_tx,
         status_tx,
         routes_tx,
+        adapters_tx,
         dns_tx,
         lockdown_tx,
         lockdown_in_force: in_force_rx,
@@ -487,6 +496,7 @@ pub async fn spawn_gateway(cfg: NodeConfig, routed: crate::routed::Routes) -> Re
         candidates: cand_rx,
         control: ctl_tx,
         routes: routes_rx,
+        adapters: adapters_rx,
         dns_domain: dns_rx,
         map_lockdown: lockdown_rx,
         lockdown_in_force: in_force_tx,
@@ -1705,6 +1715,11 @@ impl Runtime {
                 .map(|m| m.health.clone())
                 .unwrap_or_default(),
         };
+        self.adapters_tx.send_if_modified(|a| {
+            let changed = *a != status.adapters;
+            a.clone_from(&status.adapters);
+            changed
+        });
         if let Some(path) = &self.cfg.status_file {
             write_status_file(path, &status);
         }
