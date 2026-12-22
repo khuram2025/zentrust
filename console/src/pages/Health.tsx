@@ -25,9 +25,9 @@ function useOutcome() {
 type Draft = { id: string | null; name: string; description: string; checks: ProfileCheck[] };
 
 /** Policy, Health checks: the profiles networks can require, beside the checks they are made of. */
-export function HealthProfiles({ canEdit }: { canEdit: boolean }) {
+export function HealthProfiles({ canEdit, checks }: { canEdit: boolean; checks: { data: PostureCheck[] | null; error: string | null } }) {
   const profiles = useLoad(() => api.get<HealthProfile[]>("/health-profiles"));
-  const checks = useLoad(() => api.get<PostureCheck[]>("/posture-checks"));
+
   const networks = useLoad(() => api.get<{ id: string; name: string }[]>("/networks"));
   const [draft, setDraft] = useState<Draft | null>(null);
   const [err, setErr] = useState<string | null>(null);

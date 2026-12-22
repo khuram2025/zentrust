@@ -9,7 +9,7 @@ import Changes from "./Changes";
 import Devices from "./Devices";
 import NetworkLock from "./NetworkLock";
 import { useObjects } from "./PolicyObjects";
-import Posture from "./Posture";
+import { CheckList, usePostureChecks } from "./Posture";
 import Reach from "./Reach";
 import Requests from "./Requests";
 import Rules from "./Rules";
@@ -90,10 +90,11 @@ function ReachTab({ canEdit }: { canEdit: boolean }) {
 
 /** Health checks and the profiles that group them, on one tab. */
 function HealthTab({ canEdit }: { canEdit: boolean }) {
+  const checks = usePostureChecks();
   return <Page title="Health checks" description="What devices are checked for, and the profiles networks require.">
     <InFrame frame={{ embedded: true, tab: "Health checks" }}>
-      <Posture canEdit={canEdit} />
-      <HealthProfiles canEdit={canEdit} />
+      <CheckList canEdit={canEdit} checks={checks} />
+      <HealthProfiles canEdit={canEdit} checks={checks} />
     </InFrame>
   </Page>;
 }

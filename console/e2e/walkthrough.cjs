@@ -324,6 +324,11 @@ let failing; // the page to capture when a step fails
   await p.check('label:has-text("Required") input');
   await p.click('button:has-text("Add check")');
   await p.waitForSelector('td:has-text("firewall-on")');
+  // The profile editor must see a newly created check without reloading the tab.
+  await p.click('main button:text-is("New profile")');
+  const justCreated = p.locator('form[aria-label="New profile"]');
+  await justCreated.locator('label.check:has-text("firewall-on") input').check();
+  await justCreated.locator('button:text-is("Cancel")').click();
   await p.click('button:has-text("New check")');
   await p.fill('input[placeholder="edr-running"]','edr-running');
   await p.selectOption('label:has-text("What to check") select','process');

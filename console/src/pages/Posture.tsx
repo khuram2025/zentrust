@@ -213,8 +213,19 @@ function describe(s: CheckSpec): string {
 }
 
 /** Health checks; `fixedNetwork` shows the checks that apply to one network: its own and the global ones. */
-export default function Posture({ canEdit, fixedNetwork }: { canEdit: boolean; fixedNetwork?: string }) {
-  const { data, error, reload } = useLoad(() => api.get<PostureCheck[]>("/posture-checks"));
+export default function Posture(props: { canEdit: boolean; fixedNetwork?: string }) {
+  const checks = usePostureChecks();
+  return <CheckList {...props} checks={checks} />;
+}
+
+export function usePostureChecks() {
+  return useLoad(() => api.get<PostureCheck[]>("/posture-checks"));
+}
+
+export function CheckList({ canEdit, fixedNetwork, checks }: {
+  canEdit: boolean; fixedNetwork?: string; checks: ReturnType<typeof usePostureChecks>;
+}) {
+  const { data, error, reload } = checks;
   const [err, setErr] = useState<string | null>(null);
   const {params,change}=useParams();
   const network=fixedNetwork||params.get("network")||"";
