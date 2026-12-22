@@ -669,3 +669,93 @@ async fn required_checks_keep_quarantining_everywhere_after_migration() {
     assert!(!no_health);
     ctl.abort();
 }
+
+/// What the device list and the security view say about the laptop's `disk`
+/// check: the checks that limit it, whether the check is enforced and its result.
+async fn disk_check(ctl: &zt_controller::Running, cookie: &str, laptop: Uuid) -> (Value, Value) {
+    let find = |list: &Value| {
+        let mut all = list.as_array().unwrap().iter();
+        let id = json!(laptop.to_string());
+        all.find(|d| d["id"] == id).unwrap().clone()
+    };
+    let (s, devices) = testing::admin_call(ctl, "GET", "/api/devices", Some(cookie), None).await;
+    assert_eq!(s, 200, "{devices}");
+    let (s, security) = testing::admin_call(ctl, "GET", "/api/security", Some(cookie), None).await;
+    assert_eq!(s, 200, "{security}");
+    let node = find(&security["devices"]);
+    let mut checks = node["health"].as_array().unwrap().iter();
+    let disk = checks.find(|c| c["name"] == "disk").unwrap().clone();
+    assert_eq!(disk["ok"], false, "the check fails throughout: {disk}");
+    (
+        find(&devices)["limited_by"].clone(),
+        disk["enforced"].clone(),
+    )
+}
+
+/// Seen on 0.0.54: a failing check that nothing asks for was shown as a
+/// problem to solve. It is only one when failing it takes access away.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_check_that_only_reports_limits_nobody() {
+    let Some(db) = testing::fresh_database().await else {
+        return;
+    };
+    let ctl = testing::controller(db.clone()).await;
+    let owner = zt_controller::create_user(&db, "owner", "correct horse 123", Some("owner"))
+        .await
+        .unwrap();
+    let cookie = testing::session_cookie(&ctl.app, owner).await;
+    let call = |m: &'static str, p: String, b: Value| {
+        let (cookie, ctl) = (cookie.clone(), &ctl);
+        async move {
+            let (s, e) = testing::admin_call(ctl, m, &p, Some(&cookie), Some(b)).await;
+            assert!(s < 300, "{m} {p}: {s} {e}");
+            e
+        }
+    };
+    for name in ["disk", "patch"] {
+        let check = json!({ "name": name, "spec": { "kind": "firewall" } });
+        call("POST", "/api/posture-checks".into(), check).await;
+    }
+    let net = call("POST", "/api/networks".into(), json!({ "name": "Red" })).await;
+    let net = net["id"].as_str().unwrap().to_string();
+    let laptop = add_device(&ctl.app.db, 1, "laptop", results(false, true), &[&net]).await;
+    ctl.app.hub.mark_dirty();
+    let reports_only = (json!([]), json!(false));
+    let limits = (json!(["disk"]), json!(true));
+    assert_eq!(disk_check(&ctl, &cookie, laptop).await, reports_only);
+
+    // a network that only warns still takes nothing away
+    let profile =
+        json!({ "name": "Laptops", "checks": [{ "check": "disk", "severity": "critical" }] });
+    let profile = call("POST", "/api/health-profiles".into(), profile).await["id"].clone();
+    let health = format!("/api/networks/{net}/health");
+    let bind = |on_unhealthy: &str| json!({ "profile_id": profile, "on_unhealthy": on_unhealthy });
+    call("PUT", health.clone(), bind("warn")).await;
+    assert_eq!(disk_check(&ctl, &cookie, laptop).await, reports_only);
+    call("PUT", health.clone(), bind("block_network")).await;
+    assert_eq!(disk_check(&ctl, &cookie, laptop).await, limits);
+
+    // the profile gives the failure an hour: nothing is limited until then
+    let path = format!("/api/health-profiles/{}", profile.as_str().unwrap());
+    let graced = |minutes: u32| {
+        json!({ "name": "Laptops", "checks": [{ "check": "disk", "severity": "critical",
+            "grace_minutes": minutes }] })
+    };
+    call("PUT", path.clone(), graced(60)).await;
+    let (limited_by, enforced) = disk_check(&ctl, &cookie, laptop).await;
+    assert_eq!((limited_by, enforced), (json!([]), json!(true)));
+    let started = zt_controller::util::now() - 3601;
+    sqlx::query(
+        "INSERT INTO health_failures (device_id, check_name, since) VALUES ($1, 'disk', $2)
+         ON CONFLICT (device_id, check_name) DO UPDATE SET since = $2",
+    )
+    .bind(laptop)
+    .bind(started)
+    .execute(&ctl.app.db)
+    .await
+    .unwrap();
+    assert_eq!(disk_check(&ctl, &cookie, laptop).await, limits);
+    call("PUT", path, graced(0)).await;
+    call("PUT", health, bind("warn")).await;
+    assert_eq!(disk_check(&ctl, &cookie, laptop).await, reports_only);
+}

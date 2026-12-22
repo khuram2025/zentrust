@@ -2,7 +2,9 @@ import { useEffect, useState } from "react";
 import { api, when } from "../api";
 import { navigate, useLocation } from "../nav";
 
-export type Result = { name:string; source:string; required:boolean; enforced:boolean; ok:boolean|null; detail?:string };
+export type Result = { name:string; source:string; required:boolean; enforced:boolean; ok:boolean|null; detail?:string;
+ /** Fails, and takes access away only from then on. */
+ grace_until?:number|null };
 export type Grant = {net:string;ports:string[];until?:number};
 export type Sample={peer:string;direct:boolean;rtt_us:number|null;tx:number;rx:number;handshake_secs:number|null};
 export type Node = {
@@ -39,13 +41,15 @@ export function useSecurity(period=8000){
 export function status(n:Node){
  if(n.quarantine)return "Quarantined";
  if(n.state!=="approved")return n.state==="pending"?"Pending":"Revoked";
- if(n.health.some(r=>r.ok===false&&r.enforced))return "Failing";
+ const failed=n.health.filter(r=>r.ok===false&&r.enforced);
+ if(failed.some(r=>!r.grace_until))return "Failing";
+ if(failed.length)return "In grace period";
  if(n.health.some(r=>r.ok===false))return "Report only";
  if(n.health.some(r=>r.ok==null))return "Awaiting report";
  return n.health.length?"Compliant":"No checks";
 }
 export function State({value}:{value:string}){
- const tone=["Quarantined","Failing","Failed","Blocked"].includes(value)?"revoked": value==="Report only"?"pending": ["Passed","Compliant","Online","Allowed"].includes(value)?"approved":"";
+ const tone=["Quarantined","Failing","Failed","Blocked"].includes(value)?"revoked": ["Report only","In grace period"].includes(value)?"pending": ["Passed","Compliant","Online","Allowed"].includes(value)?"approved":"";
  return <span className={"badge "+tone}>{value}</span>;
 }
 /** When the page last heard from the controller; pages that show it refresh by themselves. */
@@ -58,7 +62,7 @@ export function DeviceName({node}:{node:Node}){
 }
 export function Issues({node}:{node:Node}){
  const failed=node.health.filter(r=>!r.ok);
- return <div>{node.quarantine || failed.map(r=>r.name+(r.ok!==false?" (not reported)":r.enforced?"":" (report only)")).join(", ") || (node.health.length?"All checks passed":"No applicable checks")}
+ return <div>{node.quarantine || failed.map(r=>r.name+(r.ok!==false?" (not reported)":!r.enforced?" (report only)":r.grace_until?" (limits access from "+when(r.grace_until)+")":"")).join(", ") || (node.health.length?"All checks passed":"No applicable checks")}
  <div className="muted small">{node.reported?"Client report "+when(node.reported):node.os}</div></div>;
 }
 

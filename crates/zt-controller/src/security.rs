@@ -17,6 +17,7 @@ use std::{
     sync::Arc,
 };
 use uuid::Uuid;
+use zt_policy::HealthStatus;
 
 /// The selectors a rule may name each device by.
 pub(crate) fn selectors(input: &policy::Inputs) -> BTreeMap<Uuid, Vec<String>> {
@@ -41,45 +42,100 @@ pub(crate) fn selectors(input: &policy::Inputs) -> BTreeMap<Uuid, Vec<String>> {
         .collect()
 }
 
-/// Whether failing `check` takes access away from the device: it is required
-/// for everything, one of the device's networks does more than report when it
-/// fails, or an enabled rule for the device asks for it. A check that does
-/// none of this is report only.
-fn enforced(
-    snap: &db::Snapshot,
-    d: &db::DeviceRow,
-    nets: &[NetworkHealth],
-    selectors: &[String],
-    check: &db::PostureRow,
-) -> bool {
-    let member = |id: &String| snap.networks.get(&d.id).is_some_and(|n| n.contains_key(id));
-    check.required
-        || nets.iter().any(|n| {
-            n.checks.iter().any(|c| {
-                let consequence = match c.severity {
-                    Severity::Critical => n.on_unhealthy,
-                    Severity::Warning => n.on_at_risk,
-                };
-                c.name == check.name && consequence != Consequence::Warn
-            })
-        })
-        || snap.rules.iter().any(|r| {
-            r.enabled
-                && r.require_posture.contains(&check.name)
-                && r.network_id.as_ref().is_none_or(member)
-                && r.src.iter().any(|s| selectors.contains(s))
-        })
+/// What failing a check does to the device's access.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Limit {
+    /// Nothing: the check is report only.
+    Never,
+    /// The check fails, and this is when its grace period ends. Until then
+    /// the device keeps its access.
+    From(i64),
+    /// It takes access away as soon as it fails.
+    AtOnce,
 }
 
-/// The names of the checks that fail and limit access, of what [`health`] says.
+/// The device's rules, as stored and as the policy reads them.
+type Rules<'a> = Vec<(&'a db::RuleRow, zt_policy::Rule)>;
+
+/// The enabled rules that can be about the device in one of its networks.
+fn rules_of<'a>(snap: &'a db::Snapshot, d: &db::DeviceRow) -> Rules<'a> {
+    let member = |id: &String| snap.networks.get(&d.id).is_some_and(|n| n.contains_key(id));
+    snap.rules
+        .iter()
+        .filter(|r| r.enabled && r.network_id.as_ref().is_none_or(member))
+        .map(|r| (r, r.to_policy()))
+        .collect()
+}
+
+/// Whether a rule of `network` stops applying to a source whose health there
+/// falls to `status`.
+fn lost_by_health(rule: &zt_policy::Rule, network: &str, status: HealthStatus) -> bool {
+    rule.network.as_deref() == Some(network) && rule.min_health.is_some_and(|least| status > least)
+}
+
+/// Whether failing `check` takes access away from the device: it is required
+/// for everything, an enabled rule for the device asks for it, or its failure
+/// lowers the device's health in a network that then does more than report,
+/// or that a rule for the device wants healthy. Only health waits for the
+/// grace period the profile gives the check.
+fn limit(
+    nets: &[NetworkHealth],
+    rules: &Rules,
+    selectors: &[String],
+    check: &db::PostureRow,
+) -> Limit {
+    let about = |side: &[String]| side.iter().any(|s| selectors.contains(s));
+    let asked = check.required
+        || rules
+            .iter()
+            .any(|(r, _)| r.require_posture.contains(&check.name) && about(&r.src));
+    if asked {
+        return Limit::AtOnce;
+    }
+    let mut grace = Limit::Never;
+    for n in nets {
+        for c in n.checks.iter().filter(|c| c.name == check.name) {
+            let (consequence, status) = match c.severity {
+                Severity::Critical => (n.on_unhealthy, HealthStatus::Unhealthy),
+                Severity::Warning => (n.on_at_risk, HealthStatus::AtRisk),
+            };
+            let limits = consequence != Consequence::Warn
+                || rules
+                    .iter()
+                    .any(|(r, rule)| lost_by_health(rule, &n.network_id, status) && about(&r.src));
+            if !limits {
+                continue;
+            }
+            match c.grace_until.filter(|_| c.in_grace) {
+                None => return Limit::AtOnce,
+                // the network where the grace ends first
+                Some(t) => {
+                    grace = match grace {
+                        Limit::From(first) => Limit::From(first.min(t)),
+                        _ => Limit::From(t),
+                    }
+                }
+            }
+        }
+    }
+    grace
+}
+
+/// The names of the checks that fail and limit access now, of what
+/// [`health`] says. One in its grace period does not yet.
 pub(crate) fn limiting(checks: &[Value]) -> Vec<&str> {
     checks
         .iter()
-        .filter(|c| c["ok"] == json!(false) && c["enforced"] == json!(true))
+        .filter(|c| {
+            c["ok"] == json!(false) && c["enforced"] == json!(true) && c["grace_until"].is_null()
+        })
         .filter_map(|c| c["name"].as_str())
         .collect()
 }
 
+/// The checks that apply to a device, with their results. `enforced` says
+/// that failing the check takes access away, `grace_until` that it fails and
+/// will do so only then.
 pub(crate) fn health(
     snap: &db::Snapshot,
     d: &db::DeviceRow,
@@ -90,11 +146,14 @@ pub(crate) fn health(
 ) -> Vec<Value> {
     let client = policy::fresh_results(d, interval, t);
     let server = policy::server_results(snap, d, t);
+    let rules = rules_of(snap, d);
     snap.posture.iter().filter(|c| policy::applies(snap,c,d)).map(|c| {
                 let remote = server.iter().find(|r| r.name == c.name);
                 let result = remote.or_else(|| client.iter().find(|r| r.name == c.name));
                 let why = policy::cannot_run(c,d);
-                json!({"name":c.name,"required":c.required,"enforced":enforced(snap,d,nets,selectors,c),"scoped":c.device_id.is_some(),"network_id":c.network_id,
+                let limit = limit(nets,&rules,selectors,c);
+                json!({"name":c.name,"required":c.required,"enforced":limit != Limit::Never,
+                    "grace_until": match limit { Limit::From(t) => Some(t), _ => None },"scoped":c.device_id.is_some(),"network_id":c.network_id,
                     "source": if remote.is_some() { "Controller" } else { "Agent" },
                     "ok": if why.is_some() { Some(false) } else { result.map(|r| r.ok) },
                     "detail":why.as_deref().or_else(||result.map(|r| r.detail.as_str()))})
@@ -347,8 +406,8 @@ mod tests {
         }
     }
 
-    /// Whether the failing `disk` check limits the device's access.
-    fn limits(snap: &db::Snapshot, id: Uuid) -> bool {
+    /// What the views say about the failing `disk` check at 1000.
+    fn disk(snap: &db::Snapshot, id: Uuid) -> Value {
         let input = policy::build(snap, 300, &BTreeSet::new(), 1000);
         let selectors = selectors(&input);
         let d = &snap.devices[&id];
@@ -361,7 +420,13 @@ mod tests {
             1000,
         );
         assert_eq!(checks[0]["ok"], json!(false));
-        limiting(&checks) == ["disk"]
+        let limits = limiting(&checks) == ["disk"];
+        json!({ "limits": limits, "grace_until": checks[0]["grace_until"] })
+    }
+
+    /// Whether the failing `disk` check limits the device's access now.
+    fn limits(snap: &db::Snapshot, id: Uuid) -> bool {
+        disk(snap, id)["limits"] == json!(true)
     }
 
     #[test]
@@ -412,6 +477,17 @@ mod tests {
             .networks
             .insert(NET.into(), bind(Consequence::BlockNetwork));
         assert!(limits(&snap, id));
+
+        // in its grace period the failure limits nothing yet
+        snap.health.profiles.get_mut(&profile).unwrap().members[0].grace_secs = 60;
+        let grace = json!({ "limits": false, "grace_until": 1060 });
+        assert_eq!(disk(&snap, id), grace, "first seen now");
+        let seen = (id, "disk".to_string());
+        snap.health.failing_since.insert(seen.clone(), 941);
+        assert!(!limits(&snap, id), "a second left");
+        snap.health.failing_since.insert(seen, 940);
+        let over = json!({ "limits": true, "grace_until": null });
+        assert_eq!(disk(&snap, id), over);
         snap.health.networks.clear();
 
         // a rule counts only when it is for the device
@@ -440,7 +516,26 @@ mod tests {
         assert!(!limits(&snap, id));
         snap.rules = vec![rule("tag:staff")];
         assert!(limits(&snap, id));
+
+        // a rule that wants a healthy device, where the network only reports
+        snap.health
+            .networks
+            .insert(NET.into(), bind(Consequence::Warn));
+        let by_health = |least: Option<&str>| {
+            let mut r = rule("tag:staff");
+            (r.require_posture, r.network_id) = (vec![], Some(NET.into()));
+            r.min_health = least.map(str::to_string);
+            vec![r]
+        };
+        for (least, expected) in [(None, false), (Some("healthy"), true)] {
+            snap.rules = by_health(least);
+            assert_eq!(limits(&snap, id), expected, "{least:?}");
+        }
+        // which also waits for the grace period
+        snap.health.failing_since.clear();
+        assert_eq!(disk(&snap, id), grace);
         snap.rules.clear();
+        snap.health.networks.clear();
 
         snap.posture[0].required = true;
         assert!(limits(&snap, id));

@@ -64,7 +64,7 @@ export interface Device {
   posture: PostureResult[] | null;
   posture_at: number | null;
   server_posture: PostureResult[];
-  /** Failing checks that take access away; other failures are report only. */
+  /** Failing checks that take access away now; other failures are report only or in their grace period. */
   limited_by: string[];
   signals: Signal[];
   advertised_routes: string[];

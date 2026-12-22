@@ -559,11 +559,39 @@ let failing; // the page to capture when a step fails
     return r.json();
   });
   if (report.updated !== 1) throw new Error('signal report: ' + JSON.stringify(report));
+  // A check that only reports asks nobody for anything; one that limits the device does. This client
+  // never reported the required check, so it is in quarantine: show it here without that.
+  const seen = async (limited_by) => {
+    await p.unroute('**/api/devices');
+    await p.route('**/api/devices', async (r) => {
+      const list = await (await r.fetch()).json();
+      await r.fulfill({ json: list.map((d) => ({ ...d, quarantine: null, limited_by, server_posture: [{ name: 'edr-report', ok: false, detail: 'reported false' }] })) });
+    });
+    await p.goto(new URL('/overview', CONSOLE).href);
+    await p.waitForSelector('.figures a:has-text("Alerts"):has(strong:text-is("' + limited_by.length + '"))');
+    return p.locator('section[aria-label="Needs attention"] a:text-is("lab-laptop")').count();
+  };
+  if (await seen([])) throw new Error('a check that only reports is announced on the overview');
+  await p.goto(new URL('/devices?health=failing', CONSOLE).href);
+  await p.waitForSelector('main td a:text-is("lab-laptop")');
+  if (await p.locator('main .badge:text-is("limited access")').count()) throw new Error('a check that only reports shows as limited access');
+  if (await seen(['edr-report']) !== 1) throw new Error('a check that limits the device is not announced on the overview');
+  await p.unroute('**/api/devices');
+  console.log('report-only check ok');
+  // A failing check in its grace period says when it starts to limit access, and is not one that does.
+  const ends = Math.floor(Date.now() / 1000) + 3600;
+  await p.route('**/api/devices/*/access', async (r) => {
+    const all = await (await r.fetch()).json();
+    all.health = all.health.map((h) => h.name === 'edr-report' ? { ...h, ok: false, enforced: true, grace_until: ends } : h);
+    await r.fulfill({ json: all });
+  });
   await nav('Devices');
   await p.click('main td a:text-is("lab-laptop")');
   await tab('Health');
   await p.waitForSelector('h2:has-text("Health checks")');
-  await p.waitForSelector('tr:has(a:text-is("edr-report"))');
+  await p.waitForSelector('tr:has(a:text-is("edr-report")):has-text("Limits access from ") .badge.pending:text-is("Failed")');
+  await p.unroute('**/api/devices/*/access');
+  console.log('grace period ok');
   if (await p.locator('.card table:has(th:text-is("Next action"))').count() !== 1) throw new Error('health tab should show one check table');
   // the client exits after enrolling, so the recheck is offered but waits for an online client
   await p.waitForSelector('button:text-is("Recheck now")[disabled]');
@@ -838,6 +866,20 @@ let failing; // the page to capture when a step fails
   await p.waitForSelector('[aria-label="Connection details"] th:text-is("Last handshake")');
   await p.waitForSelector('[aria-label="Connection details"] td:text-is("Offline") >> nth=1');
   await p.screenshot({ path: S('30-connections-device'), fullPage: true });
+  // a global rule that opens everything shows in the network it reaches, with what it opens
+  const wide = await call('POST', '/rules', { name: 'Short ICMP test', enabled: true, position: 92, src: ['*'], dst: ['*'], ports: ['any'],
+    action: 'allow', network: null, log: false, min_health: null, schedule: null, valid_from: null, valid_until: null,
+    require_posture: [], remediation: false, requestable: false, max_request_minutes: 60, mfa_max_age_minutes: null });
+  if (wide.status >= 300) throw new Error('create wide rule: ' + wide.status);
+  await go('/networks?id=' + N + '&tab=firewall');
+  const inherited = p.locator('section[aria-label="Global rules that also apply here"]');
+  await inherited.locator('tr', { hasText: 'Short ICMP test' }).locator('.badge:text-is("All services")').waitFor();
+  await inherited.locator('tr', { hasText: 'Lab pair' }).waitFor();
+  await inherited.locator('.note:has-text("opens every service")').waitFor();
+  await p.screenshot({ path: S('30-inherited-rules'), fullPage: true });
+  await call('DELETE', '/rules/' + (await call('GET', '/rules')).body.find((r) => r.name === 'Short ICMP test').id);
+  await inherited.locator('tr', { hasText: 'Short ICMP test' }).waitFor({ state: 'detached' });
+  console.log('inherited rules ok');
   await call('DELETE', '/rules/' + (await call('GET', '/rules')).body.find((r) => r.name === 'Lab pair').id);
   await go('/devices?device=' + laptop + '&tab=access');
   await p.waitForSelector('h2:text-is("Paths")');
