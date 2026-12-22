@@ -284,6 +284,8 @@ sealed partial class ConnectClient : Form {
             activeId.Text=enrolled?Value("name","Network")+"   ·   "+Value("network"):"Join a network";
             ip.Text=connected?Value("address","—"):"—";path.Text=connected?Value("route","—"):"—";
             peers.Text=connected?Value("peers","0"):"—";
+            viewPeers.Enabled=connected;
+            FillPeers(connected);
             string tip="ZenTrust Connect · "+state.Text;
             if(connected&&enrolled){
                 // NotifyIcon on .NET Framework is limited to 63 characters.
@@ -400,10 +402,13 @@ sealed partial class ConnectClient : Form {
         TextAt(overview,ip,"—",19,123,136,27,15,ink,true);
         ActionAt(overview,copyIp,"Copy IP",156,121,88,29,false);
         copyIp.Click+=delegate{CopyValue(ip.Text);};
-        Caption(overview,"Connection",261,100,189,22,13,muted);
-        TextAt(overview,path,"—",261,123,195,27,15,ink,true);
-        Caption(overview,"Peers",460,100,81,22,13,muted);
-        TextAt(overview,peers,"—",460,123,72,27,15,ink,true);
+        Caption(overview,"Connection",261,100,170,22,13,muted);
+        TextAt(overview,path,"—",261,123,175,27,15,ink,true);
+        Caption(overview,"Peers",440,100,91,22,13,muted);
+        TextAt(overview,peers,"—",440,123,30,27,15,ink,true);
+        ActionAt(overview,viewPeers,"View",471,121,61,29,false);
+        viewPeers.AccessibleName="View peers";
+        viewPeers.Click+=delegate{ShowPeers();};
         overview.Controls.Add(new Panel{BackColor=line,Bounds=new Rectangle(20,162,510,1)});
         Caption(overview,"Duration",19,171,119,22,13,muted);
         Caption(overview,"Best direct RTT",146,171,128,22,13,muted);
@@ -465,12 +470,14 @@ sealed partial class ConnectClient : Form {
         var done=new Button();ActionAt(settingsWindow,done,"Done",455,380,115,36,true);
         done.DialogResult=DialogResult.Cancel;settingsWindow.CancelButton=done;
         settingsWindow.ResumeLayout(true);
+        BuildPeers();
         TextAt(this,footer,"",24,317,368,54,13,muted);
         var details=new Button();ActionAt(this,details,"Diagnostics and logs",405,327,167,34,false);
         details.Click+=delegate{Diagnostics();};
         var menu=new ContextMenuStrip();
         menu.Items.Add("Open status",null,delegate{ShowStatus();});
         menu.Items.Add("Change network",null,delegate{ShowStatus();OpenSettings();});
+        menu.Items.Add("Peers",null,delegate{ShowStatus();ShowPeers();});
         menu.Items.Add("Connection details",null,delegate{ShowStatus();Diagnostics();});
         menu.Items.Add(new ToolStripSeparator());
         menu.Items.Add("Exit tray",null,delegate{quit=true;Application.Exit();});
@@ -495,7 +502,7 @@ sealed partial class ConnectClient : Form {
         settingsWindow.ShowDialog(this);
     }
     protected override void Dispose(bool disposing){
-        if(disposing){timer.Dispose();hints.Dispose();settingsWindow.Dispose();tray.Visible=false;tray.Dispose();}
+        if(disposing){timer.Dispose();hints.Dispose();settingsWindow.Dispose();peersWindow.Dispose();tray.Visible=false;tray.Dispose();}
         base.Dispose(disposing);
     }
     [DllImport("kernel32.dll",CharSet=CharSet.Unicode)]

@@ -266,6 +266,25 @@ if($env:ZT_CONNECT_ROUTES){
         }
         return best==long.MaxValue?"":Math.Ceiling(best/1000.0).ToString(System.Globalization.CultureInfo.InvariantCulture);
     }
+    // What the client window shows about each peer: its name, how it is
+    // connected, the round trip and why it is on the relay. Never addresses.
+    internal static string PeerRows(System.Collections.IList peers){
+        var rows=new List<string[]>();
+        if(peers!=null)foreach(var item in peers){
+            var peer=item as Dictionary<string,object>;
+            string name=System.Text.RegularExpressions.Regex.Replace(Field(peer,"name"),@"[\p{Cc}\p{Cf}]"," ").Trim();
+            if(name.Length==0)continue;
+            bool direct=Field(peer,"path").StartsWith("direct",StringComparison.Ordinal);
+            long us,age;
+            string ms=direct&&long.TryParse(Field(peer,"direct_rtt_us"),out us)&&us>=0?
+                Math.Ceiling(us/1000.0).ToString(System.Globalization.CultureInfo.InvariantCulture):"";
+            // Sessions renew every two minutes while a peer answers.
+            bool answers=long.TryParse(Field(peer,"handshake_age_secs"),out age)&&age>=0&&age<180;
+            rows.Add(new[]{name,direct?"direct":answers?"relay":"none",ms,direct?"":Field(peer,"relay_reason")});
+            if(rows.Count==500)break;
+        }
+        return new JavaScriptSerializer().Serialize(rows);
+    }
     internal static bool Ready(string current,string received,bool applied){
         return current!="" && current==received && applied;
     }
@@ -331,6 +350,10 @@ if($env:ZT_CONNECT_ROUTES){
                 var peers=state["peers"] as System.Collections.IList;
                 if(peers!=null)view["peers"]=peers.Count.ToString();
                 view["latency"]=BestLatency(peers);
+                view["paths"]=PeerRows(peers);
+                long relay;
+                if(long.TryParse(Field(state,"relay_rtt_us"),out relay)&&relay>=0)
+                    view["relay"]=Math.Ceiling(relay/1000.0).ToString(System.Globalization.CultureInfo.InvariantCulture);
                 if(running && File.GetLastWriteTimeUtc(file)>DateTime.UtcNow.AddSeconds(-12)){
                     if(Field(state,"state")=="up" && nets!=null && nets.ContainsKey(network)){
                         bool valid=Convert.ToInt64(state["map_expires_at"])>DateTimeOffset.UtcNow.ToUnixTimeSeconds();

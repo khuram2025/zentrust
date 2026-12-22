@@ -33,6 +33,8 @@ struct Observation {
 
 struct Conn {
     connect_updates: bool,
+    /// The client runs connection tests.
+    path_tests: bool,
     portal: Option<(Uuid, i64, Option<zt_wire::control::PortalStatus>)>,
     observation: Observation,
     conn_id: u64,
@@ -89,6 +91,39 @@ impl Hub {
             .filter(|c| c.conn_id == conn)
         {
             c.connect_updates = true;
+        }
+    }
+
+    /// The connected client said it can run connection tests.
+    pub(crate) async fn enable_path_tests(&self, id: Uuid, conn: u64) {
+        if let Some(c) = self
+            .conns
+            .lock()
+            .await
+            .get_mut(&id)
+            .filter(|c| c.conn_id == conn)
+        {
+            c.path_tests = true;
+        }
+    }
+
+    /// Asks a device to test its connection to a peer of its map.
+    pub(crate) async fn request_path_test(
+        &self,
+        id: Uuid,
+        peer: Uuid,
+        request: Uuid,
+    ) -> crate::path_tests::Progress {
+        use crate::path_tests::Progress;
+        let conns = self.conns.lock().await;
+        match conns.get(&id).filter(|c| c.content.is_some()) {
+            None => Progress::Offline,
+            Some(c) if !c.path_tests => Progress::Unsupported,
+            Some(c) if !c.peers.contains(&peer) => Progress::NoAnswer,
+            Some(c) => match c.tx.try_send(ControllerMsg::TestPath { request, peer }) {
+                Ok(()) => Progress::Running,
+                Err(_) => Progress::NoAnswer,
+            },
         }
     }
 
@@ -339,6 +374,7 @@ impl Hub {
             id,
             Conn {
                 connect_updates: false,
+                path_tests: false,
                 portal: None,
                 conn_id,
                 tx,

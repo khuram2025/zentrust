@@ -868,7 +868,7 @@ async fn record_addr(app: &App, id: Uuid, ip: std::net::IpAddr) -> sqlx::Result<
 async fn session(app: Arc<App>, id: Uuid, remote: std::net::IpAddr, socket: WebSocket) {
     let (mut sink, mut stream) = socket.split();
     let hello = tokio::time::timeout(Duration::from_secs(10), stream.next()).await;
-    let (candidates, modern, connect_updates) = match hello {
+    let (candidates, modern, connect_updates, path_tests) = match hello {
         Ok(Some(Ok(Message::Text(t)))) => match serde_json::from_str::<DeviceMsg>(&t) {
             Ok(DeviceMsg::Hello {
                 version,
@@ -877,6 +877,7 @@ async fn session(app: Arc<App>, id: Uuid, remote: std::net::IpAddr, socket: WebS
                 routes,
                 platform,
                 connect_updates,
+                path_tests,
                 ..
             }) if version == PROTOCOL_VERSION => {
                 debug!(device = %id, %client_version, "device connected");
@@ -891,6 +892,7 @@ async fn session(app: Arc<App>, id: Uuid, remote: std::net::IpAddr, socket: WebS
                     zt_wire::update::compare_versions(&client_version, "0.0.29")
                         .is_some_and(|o| !o.is_lt()),
                     connect_updates && platform == "windows-x86_64",
+                    path_tests,
                 )
             }
             _ => {
@@ -907,6 +909,9 @@ async fn session(app: Arc<App>, id: Uuid, remote: std::net::IpAddr, socket: WebS
     let conn = app.hub.register(id, tx, candidates).await;
     if connect_updates {
         app.hub.enable_connect_updates(id, conn).await;
+    }
+    if path_tests {
+        app.hub.enable_path_tests(id, conn).await;
     }
     db::touch_device(&app.db, id).await;
     let mut ping = tokio::time::interval(Duration::from_secs(25));
@@ -961,6 +966,9 @@ async fn session(app: Arc<App>, id: Uuid, remote: std::net::IpAddr, socket: WebS
                             if let Err(e) = crate::firewall::ingest(&app, id, records, lost, now).await {
                                 warn!(device = %id, error = %e.message, "could not record flows");
                             }
+                        }
+                        Ok(DeviceMsg::PathTested { request, result }) => {
+                            crate::path_tests::received(&app, id, request, result).await;
                         }
                         Ok(DeviceMsg::RouteChecks { results }) => {
                             crate::route_checks::received(&app, id, results).await;

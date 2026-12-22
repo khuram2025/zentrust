@@ -935,6 +935,71 @@ pub struct NetReport {
     /// Family of the public endpoint, when STUN answered.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub public_family: Option<IpFamily>,
+    /// Round trip to the relay in use, over UDP. The times of both devices
+    /// together are about the round trip between them through the relay.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub relay_rtt_us: Option<u64>,
+}
+
+/// Which kind of address of a peer a connection test tried. The address
+/// itself is never reported.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AddressKind {
+    /// A private address: works on the same local network.
+    Local,
+    /// A public address the peer knows of itself.
+    Public,
+    /// Seen only when a probe of the peer arrived from it.
+    Learned,
+    /// A kind this build does not know.
+    #[serde(other)]
+    Unknown,
+}
+
+/// Probes sent, answered, and the best round trip.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProbeTally {
+    /// Probes sent.
+    pub sent: u32,
+    /// Authenticated answers.
+    pub answered: u32,
+    /// Best round trip of the answered ones.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rtt_us: Option<u64>,
+}
+
+impl ProbeTally {
+    /// Counts an answer that took `rtt`.
+    pub fn answer(&mut self, rtt: std::time::Duration) {
+        let us = u64::try_from(rtt.as_micros()).unwrap_or(u64::MAX);
+        self.answered += 1;
+        self.rtt_us = Some(self.rtt_us.map_or(us, |b| b.min(us)));
+    }
+}
+
+/// One address of the peer in a connection test.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AddressTest {
+    /// Kind of address.
+    pub kind: AddressKind,
+    /// What became of the probes.
+    pub probes: ProbeTally,
+}
+
+/// What one device found when it tested its connection to a peer.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PathTest {
+    /// Whether traffic goes directly after the test.
+    pub direct: bool,
+    /// Why not, if it does not.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub relay_reason: Option<RelayReason>,
+    /// Probes through the relay, answered by the peer itself. A peer whose
+    /// client is too old does not answer them.
+    pub relay: ProbeTally,
+    /// Each address of the peer that was tried; empty when none may be.
+    pub addresses: Vec<AddressTest>,
 }
 
 /// What a client reports about its paths: per-peer samples and its own
@@ -987,6 +1052,19 @@ pub enum DeviceMsg {
         /// Only the managed Windows Connect service can act on these requests.
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         connect_updates: bool,
+        /// The client runs connection tests ([`ControllerMsg::TestPath`])
+        /// and answers those of its peers.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        path_tests: bool,
+    },
+    /// Result of a requested connection test; nothing when the peer is not
+    /// in the device's map.
+    PathTested {
+        /// The request it answers.
+        request: Uuid,
+        /// What the test found.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        result: Option<PathTest>,
     },
     /// Results of the posture checks in the current map.
     Posture {
@@ -1046,6 +1124,9 @@ pub enum ControllerMsg {
     Observe,
     /// Rerun the signed map's existing health checks now.
     Recheck { request: Uuid },
+    /// Test the connection to one peer of the map now. Sent only to clients
+    /// that said they can.
+    TestPath { request: Uuid, peer: Uuid },
     /// A new network map.
     Map {
         /// The signed map.
@@ -1474,6 +1555,7 @@ mod tests {
                 nat_evidence: 2,
                 port_mapping: PortMapState::NatPmp,
                 public_family: Some(IpFamily::Ipv6),
+                relay_rtt_us: Some(21_000),
             }),
         };
         let text = serde_json::to_string(&msg).unwrap();
@@ -1508,6 +1590,47 @@ mod tests {
             serde_json::from_str(r#"{"nat":"weird","port_mapping":"carrier_pigeon"}"#).unwrap();
         assert_eq!(n.nat, NatType::Unknown);
         assert_eq!(n.port_mapping, PortMapState::Unknown);
+    }
+
+    #[test]
+    fn connection_tests_round_trip_and_stay_compatible() {
+        let mut relay = ProbeTally {
+            sent: 5,
+            ..Default::default()
+        };
+        relay.answer(std::time::Duration::from_micros(900));
+        relay.answer(std::time::Duration::from_micros(700));
+        assert_eq!((relay.answered, relay.rtt_us), (2, Some(700)));
+        let msg = DeviceMsg::PathTested {
+            request: Uuid::from_u128(7),
+            result: Some(PathTest {
+                direct: false,
+                relay_reason: Some(RelayReason::NoResponse),
+                relay,
+                addresses: vec![AddressTest {
+                    kind: AddressKind::Local,
+                    probes: ProbeTally::default(),
+                }],
+            }),
+        };
+        let text = serde_json::to_string(&msg).unwrap();
+        assert!(text.contains(r#""kind":"local""#), "{text}");
+        assert_eq!(serde_json::from_str::<DeviceMsg>(&text).unwrap(), msg);
+        let ask = ControllerMsg::TestPath {
+            request: Uuid::from_u128(7),
+            peer: Uuid::from_u128(8),
+        };
+        let text = serde_json::to_string(&ask).unwrap();
+        assert!(text.contains(r#""type":"test_path""#), "{text}");
+        assert_eq!(serde_json::from_str::<ControllerMsg>(&text).unwrap(), ask);
+        let kind: AddressKind = serde_json::from_str(r#""satellite""#).unwrap();
+        assert_eq!(kind, AddressKind::Unknown);
+        // an older client says nothing about tests, so it is never asked
+        let hello = r#"{"type":"hello","version":"1","client_version":"0.0.54","have_serial":null,"candidates":[]}"#;
+        match serde_json::from_str::<DeviceMsg>(hello).unwrap() {
+            DeviceMsg::Hello { path_tests, .. } => assert!(!path_tests),
+            other => panic!("{other:?}"),
+        }
     }
 
     #[test]

@@ -93,6 +93,9 @@ Added in Phase 3:
   read with an auditor API token: devices, connections, quarantines,
   policy recomputes, sign-in failures, expiring tokens
   ([monitoring](docs/operations/monitoring.md)).
+- **Connections.** Which device pairs run direct or through the relay, why,
+  and what to change; a test between two devices from the console; two weeks
+  of history ([how devices connect](docs/operations/connections.md)).
 - **Local control socket.** `zt-node status` asks the running client over a
   socket limited to root and the `zentrust-users` group (a local-only named
   pipe on Windows).

@@ -71,6 +71,12 @@ const PQ_RETRY: Duration = Duration::from_secs(1);
 /// No WireGuard handshake for this long (sessions renew every two
 /// minutes): the peer may have lost the key, so agree a new one.
 const PQ_STALE: Duration = Duration::from_secs(150);
+/// A connection test sends a probe each second for this long, then waits a
+/// little for the last answers.
+const TEST_PROBES: Duration = Duration::from_millis(4900);
+const TEST_WAIT: Duration = Duration::from_millis(1000);
+/// Most connection tests at once.
+const MAX_TESTS: usize = 16;
 
 /// Node configuration.
 #[derive(Clone, Debug)]
@@ -127,6 +133,9 @@ pub struct PeerStatus {
     /// A post-quantum pre-shared key is agreed with this peer.
     #[serde(default)]
     pub post_quantum: bool,
+    /// Why traffic goes through the relay, while it does.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub relay_reason: Option<zt_wire::control::RelayReason>,
 }
 
 /// Where the node stands with the controller.
@@ -167,6 +176,9 @@ pub struct Status {
     /// Best responding signed relay, or the first candidate during startup.
     #[serde(default)]
     pub relay_selected: Option<SocketAddr>,
+    /// Round trip to that relay over UDP, in microseconds.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub relay_rtt_us: Option<u64>,
     /// Windows Connect session for which a live, verified map was received.
     /// A cached map never acknowledges a network change.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -284,10 +296,28 @@ pub enum Update {
     ConnectLost,
     /// Peer candidate addresses.
     Endpoints(Vec<PeerEndpoints>),
+    /// Test the connection to a peer and send what it found, with the
+    /// request; nothing for a device that is no peer.
+    TestPath(Uuid, Uuid, mpsc::Sender<Tested>),
     /// The device awaits approval.
     Pending,
     /// The device was revoked.
     Revoked,
+}
+
+/// A finished connection test and the request it answers.
+pub type Tested = (Uuid, Option<zt_wire::control::PathTest>);
+
+/// A connection test that runs.
+struct Test {
+    request: Uuid,
+    peer: Key32,
+    started: Instant,
+    /// When the next probe through the relay is due.
+    next: Instant,
+    relay: zt_wire::control::ProbeTally,
+    pending: Vec<([u8; 12], Instant)>,
+    reply: mpsc::Sender<Tested>,
 }
 
 struct Peer {
@@ -327,6 +357,7 @@ struct Runtime {
     index_table: IndexTable,
     rate_limiter: Arc<RateLimiter>,
     peers: HashMap<Key32, Peer>,
+    tests: Vec<Test>,
     by_id: HashMap<Uuid, Key32>,
     /// Overlay routes, longest prefix first.
     routes: Vec<(Ipv4Net, Key32)>,
@@ -457,6 +488,7 @@ pub async fn spawn_gateway(cfg: NodeConfig, routed: crate::routed::Routes) -> Re
         wg_public,
         disco,
         peers: HashMap::new(),
+        tests: Vec::new(),
         by_id: HashMap::new(),
         routes: Vec::new(),
         by_addr: HashMap::new(),
@@ -704,6 +736,7 @@ impl Runtime {
                         }
                     }
                     self.on_tick(now).await;
+                    self.run_tests(now).await;
                     if now.duration_since(last_status) >= STATUS_EVERY {
                         last_status = now;
                         self.publish_status(now);
@@ -943,7 +976,27 @@ impl Runtime {
             .peers
             .get(&key)
             .is_some_and(|p| p.path.policy() == zt_wire::control::PathPolicy::RelayOnly);
-        if path_probe && (self.cfg.relay_only || relayed.is_some() || relay_only_peer) {
+        if path_probe && relayed.is_some() {
+            // Part of a connection test. It is answered the way it came and
+            // teaches no address, so it never moves the path.
+            match msg {
+                DiscoMsg::Ping { tx } => {
+                    let pong = DiscoMsg::Pong { tx, observed: from };
+                    self.relay_disco(&key, &sender, &pong).await;
+                }
+                DiscoMsg::Pong { tx, .. } => {
+                    for t in self.tests.iter_mut().filter(|t| t.peer == key) {
+                        if let Some(i) = t.pending.iter().position(|(x, _)| *x == tx) {
+                            let (_, sent) = t.pending.swap_remove(i);
+                            t.relay.answer(now.saturating_duration_since(sent));
+                        }
+                    }
+                }
+                _ => {}
+            }
+            return;
+        }
+        if path_probe && (self.cfg.relay_only || relay_only_peer) {
             return;
         }
         match msg {
@@ -986,6 +1039,87 @@ impl Runtime {
                         .await;
                 }
             }
+        }
+    }
+
+    /// Sends a sealed discovery message to a peer through the relay,
+    /// whatever its current path.
+    async fn relay_disco(&mut self, key: &Key32, disco: &Key32, msg: &DiscoMsg) {
+        if let Some(edge) = self.edge()
+            && let Some(sealed) = self.disco.seal(disco, msg)
+        {
+            self.forward_relay(&relay::encode_forward(key, &sealed), edge)
+                .await;
+        }
+    }
+
+    fn start_test(&mut self, request: Uuid, peer: Uuid, reply: mpsc::Sender<Tested>) {
+        let now = Instant::now();
+        let key = self.by_id.get(&peer).copied();
+        let Some((key, p)) = key.and_then(|k| Some((k, self.peers.get_mut(&k)?))) else {
+            let _ = reply.try_send((request, None));
+            return;
+        };
+        if self.tests.len() >= MAX_TESTS || self.tests.iter().any(|t| t.peer == key) {
+            let _ = reply.try_send((request, None));
+            return;
+        }
+        info!(peer = %p.info.name, "testing the connection for the controller");
+        p.path.start_test(now, now + TEST_PROBES);
+        self.tests.push(Test {
+            request,
+            peer: key,
+            started: now,
+            next: now,
+            relay: Default::default(),
+            pending: Vec::new(),
+            reply,
+        });
+    }
+
+    /// Sends the relay probes of running tests and reports finished ones.
+    async fn run_tests(&mut self, now: Instant) {
+        if self.tests.is_empty() {
+            return;
+        }
+        let ctx = self.reason_context(self.net_report(now).nat);
+        for mut t in std::mem::take(&mut self.tests) {
+            let Some(p) = self.peers.get_mut(&t.peer) else {
+                // policy took the peer away while the test ran
+                let _ = t.reply.try_send((t.request, None));
+                continue;
+            };
+            if now.saturating_duration_since(t.started) >= TEST_PROBES + TEST_WAIT {
+                let addresses = p.path.finish_test();
+                let result = zt_wire::control::PathTest {
+                    direct: matches!(p.path.path(now), Path::Direct(_)),
+                    relay_reason: p.path.relay_reason(now, ctx),
+                    relay: t.relay,
+                    addresses,
+                };
+                let _ = t.reply.try_send((t.request, Some(result)));
+                continue;
+            }
+            if now >= t.next && now.saturating_duration_since(t.started) < TEST_PROBES {
+                let (disco, tx) = (p.info.disco_key, random_tx());
+                if self.edge().is_some() {
+                    t.next = now + Duration::from_secs(1);
+                    t.relay.sent += 1;
+                    t.pending.push((tx, now));
+                    self.relay_disco(&t.peer, &disco, &DiscoMsg::Ping { tx })
+                        .await;
+                }
+            }
+            self.tests.push(t);
+        }
+    }
+
+    /// What decides why a peer is on the relay, beyond its own probes.
+    fn reason_context(&self, nat: zt_wire::control::NatType) -> crate::path::ReasonContext {
+        crate::path::ReasonContext {
+            local_relay_only: self.cfg.relay_only,
+            udp_blocked: self.stream_tx.is_some() || *self.want_stream.borrow(),
+            nat,
         }
     }
 
@@ -1341,6 +1475,7 @@ impl Runtime {
                     }
                 }
             }
+            Update::TestPath(request, peer, reply) => self.start_test(request, peer, reply),
             Update::Pending => {
                 self.connect_session = None;
                 info!("waiting for an administrator to approve this device");
@@ -1651,17 +1786,18 @@ impl Runtime {
                     IpFamily::Ipv6
                 }
             }),
+            relay_rtt_us: self
+                .edge()
+                .filter(|_| self.stream_tx.is_none())
+                .and_then(|e| self.fresh_rtt(&e, now))
+                .map(|d| d.as_micros() as u64),
         }
     }
 
     fn publish_status(&mut self, now: Instant) {
         self.collect_flows();
         let net = self.net_report(now);
-        let ctx = crate::path::ReasonContext {
-            local_relay_only: self.cfg.relay_only,
-            udp_blocked: self.stream_tx.is_some() || *self.want_stream.borrow(),
-            nat: net.nat,
-        };
+        let ctx = self.reason_context(net.nat);
         let local_relay_only = self.cfg.relay_only;
         let mut links = Vec::with_capacity(self.peers.len().min(1024));
         let mut peers: Vec<PeerStatus> = self
@@ -1674,6 +1810,7 @@ impl Runtime {
                     Path::Direct(_) => p.path.selected_rtt().map(|v| v.as_micros() as u64),
                     _ => None,
                 };
+                let relay_reason = p.path.relay_reason(now, ctx);
                 if links.len() < 1024 {
                     let policy = if local_relay_only {
                         zt_wire::control::PathPolicy::RelayOnly
@@ -1687,7 +1824,7 @@ impl Runtime {
                         handshake_secs: hs.map(|d| d.as_secs()),
                         tx: tx as u64,
                         rx: rx as u64,
-                        relay_reason: p.path.relay_reason(now, ctx),
+                        relay_reason,
                         policy: Some(policy),
                     });
                 }
@@ -1700,6 +1837,7 @@ impl Runtime {
                     tx_bytes: tx,
                     rx_bytes: rx,
                     post_quantum: p.pq.agreed.is_some(),
+                    relay_reason,
                 }
             })
             .collect();
@@ -1718,6 +1856,7 @@ impl Runtime {
                 .map(|m| m.adapters.clone())
                 .unwrap_or_default(),
             relay_selected: self.edge(),
+            relay_rtt_us: net.relay_rtt_us,
             networks: self
                 .map
                 .as_ref()

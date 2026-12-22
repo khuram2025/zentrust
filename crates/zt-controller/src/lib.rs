@@ -39,6 +39,8 @@ pub mod networks;
 pub mod objects;
 pub mod oidc;
 mod operations;
+pub mod path_history;
+pub mod path_tests;
 mod paths;
 pub mod policy;
 pub mod ratelimit;
@@ -127,6 +129,8 @@ pub struct App {
     pub route_health: routing::Health,
     /// Whether gateways reach the targets behind their routes.
     pub route_checks: route_checks::Checks,
+    /// Connection tests between devices, started from the console.
+    pub path_tests: path_tests::Tests,
     /// Flow reports: the policy they are attributed to, rate limits.
     pub firewall: firewall::State,
 }
@@ -254,6 +258,7 @@ async fn start_inner(cfg: Config, bound_edge: Option<UdpSocket>) -> Result<Runni
         ldap: ldap::SyncState::default(),
         route_health: routing::Health::default(),
         route_checks: Default::default(),
+        path_tests: Default::default(),
         firewall: firewall::State::default(),
     });
     let mut tasks = vec![
@@ -262,6 +267,7 @@ async fn start_inner(cfg: Config, bound_edge: Option<UdpSocket>) -> Result<Runni
         tokio::spawn(siem::run(app.clone())),
         tokio::spawn(ldap::run_loop(app.clone())),
         tokio::spawn(firewall::run(app.clone())),
+        tokio::spawn(path_history::run(app.clone())),
         tokio::spawn(server::serve(
             device_l,
             device_tls,

@@ -1,15 +1,16 @@
 // Monitor, Connections: every pair of devices that may talk, how they connect now, and what each end of a pair
-// measured. Choosing a device also draws its connections as a map.
-import { Paths, PairState, when } from "../api";
+// measured; the same as a map, and how it was over the last two weeks.
+import { PairState, when } from "../api";
 import { DataTable } from "../table";
 import { Badge, Empty, Err, Page, Panel, Table, Toolbar } from "../ui";
-import { Icon } from "../icons";
 import { DeviceName, Node, useParams, useSecurity } from "./security";
-import { latency, reasons, reportText, usePaths } from "./Paths";
-import { ago, PATH_POLICY, PATH_STATE } from "../words";
+import { Advice, ConnectionTest } from "./PathCheck";
+import { History } from "./PathHistory";
+import { MeshMap, Pair, pairId, PathMap } from "./PathMap";
+import { pairLatency, reasons, reportText, usePaths } from "./Paths";
+import { ago, PATH_POLICY, PATH_STATE, rtt } from "../words";
 
-type Pair = Paths["pairs"][number];
-const pairId = (p: { a: string; b: string }) => p.a + ":" + p.b;
+const VIEWS = [["", "List"], ["map", "Map"], ["history", "History"]] as const;
 
 function size(b: number) {
   const unit = Math.min(4, Math.floor(Math.log2(Math.max(b, 1)) / 10));
@@ -25,7 +26,7 @@ function measured(a: Node, b: Node, now: number) {
 }
 
 /** Both ends of one pair, as each device reports it. */
-function PairDetail({ a, b }: { a: string; b: string }) {
+function PairDetail({ a, b, relay }: { a: string; b: string; relay?: number }) {
   const { data, devices, error } = useSecurity(5000);
   const x = devices.find((n) => n.id === a), y = devices.find((n) => n.id === b);
   return (
@@ -39,45 +40,23 @@ function PairDetail({ a, b }: { a: string; b: string }) {
             return (
               <tr key={n.id}>
                 <td><DeviceName node={n} /></td><td>{text}</td>
-                <td>{sample?.direct && sample.rtt_us != null ? (sample.rtt_us / 1000).toFixed(2) + " ms" : "—"}</td>
+                <td>{sample?.direct && sample.rtt_us != null ? (sample.rtt_us / 1000).toFixed(2) + " ms" : sample && !sample.direct && relay != null ? "about " + rtt(relay) : "—"}</td>
                 <td>{sample?.handshake_secs != null ? sample.handshake_secs + " s ago" : "—"}</td>
                 <td>{sample ? size(sample.tx) : "—"}</td><td>{sample ? size(sample.rx) : "—"}</td>
               </tr>
             );
           })}</tbody>
         </Table>
-        <p className="caveat">Round trip is measured on direct paths only. <a href={"/policy?tab=test&mode=devices&src=device:" + a + "&dst=device:" + b}>What the rules allow between these two</a></p>
+        <p className="caveat"><a href={"/policy?tab=test&mode=devices&src=device:" + a + "&dst=device:" + b}>What the rules allow between these two</a></p>
       </>}
     </div>
   );
 }
 
-/** One device in the middle of its connections. */
-function PathMap({ id, data, pairs, open, choose }: { id: string; data: Paths; pairs: Pair[]; open: string; choose: (p: Pair) => void }) {
-  const d = data.devices[id];
-  if (!d) return null;
-  return (
-    <div className="path-map" aria-label={"Connections of " + d.name}>
-      <div className="path-origin"><Icon name="devices" size={30} /><strong>{d.name}</strong><small>{d.online ? "Online" : "Offline"} · {reportText(d)}</small></div>
-      <div>
-        {pairs.map((p) => {
-          const peer = p.a === id ? p.b : p.a, ms = latency([p.a_side, p.b_side]);
-          return (
-            <div key={pairId(p)} className={"path-link " + (p.state === "direct" ? "direct" : "unknown")}>
-              <div><span>{PATH_STATE[p.state][1]}{ms && " · " + ms}</span></div>
-              <button className="ghost" aria-pressed={open === pairId(p)} onClick={() => choose(p)}><Icon name="devices" size={19} /><span>{data.devices[peer]?.name ?? peer}</span></button>
-            </div>
-          );
-        })}
-      </div>
-    </div>
-  );
-}
-
-export default function Connections() {
+export default function Connections({ canTest }: { canTest: boolean }) {
   const paths = usePaths();
   const { params, change } = useParams();
-  const network = params.get("network") ?? "", device = params.get("device") ?? "", state = params.get("state") ?? "";
+  const network = params.get("network") ?? "", device = params.get("device") ?? "", state = params.get("state") ?? "", view = params.get("view") ?? "";
   const data = paths.data;
   const name = (id: string) => data?.devices[id]?.name ?? id;
   const net = data?.networks.find((n) => n.id === network);
@@ -94,8 +73,16 @@ export default function Connections() {
   const devices = Object.entries(data?.devices ?? {}).sort((a, b) => a[1].name.localeCompare(b[1].name));
   return (
     <Page title="Connections" description="Whether each pair of devices that may talk connects directly or through the relay, and why."
-      panel={shown && <Panel title={name(shown.a) + " and " + name(shown.b)} onClose={() => choose(shown)}><PairDetail a={shown.a} b={shown.b} /></Panel>}>
+      panel={shown && <Panel title={name(shown.a) + " and " + name(shown.b)} onClose={() => choose(shown)}>
+        {data && <Advice pair={shown} data={data} />}
+        <PairDetail a={shown.a} b={shown.b} relay={shown.relay_rtt_us} />
+        {data && <ConnectionTest pair={shown} data={data} canTest={canTest} />}
+        <h3>History</h3>
+        <History pair={shown} />
+      </Panel>}>
       <Toolbar>
+        <div className="segment" role="group" aria-label="Show as">{VIEWS.map(([id, text]) => <button key={id} className="ghost" aria-pressed={view === id} onClick={() => change({ view: id, ...(id === "history" && { pair: "", peer: "" }) }, true)}>{text}</button>)}</div>
+        {view !== "history" && <>
         <select aria-label="Filter network" value={network} onChange={(e) => change({ network: e.target.value }, true)}>
           <option value="">All networks</option>
           {data?.networks.map((n) => <option key={n.id} value={n.id}>{n.name}</option>)}
@@ -109,6 +96,7 @@ export default function Connections() {
           {(Object.keys(PATH_STATE) as PairState[]).map((k) => <option key={k} value={k}>{PATH_STATE[k][1]}</option>)}
         </select>
         {(network || device || state) && <button className="ghost" onClick={() => change({ network: "", device: "", state: "", peer: "", pair: "" }, true)}>Clear filters</button>}
+        </>}
       </Toolbar>
       <Err msg={paths.error} />
       {s && <div className="facts-line" aria-label="Path summary">
@@ -125,14 +113,16 @@ export default function Connections() {
       {silent.length > 0 && <p className="caveat" role="note">
         Not reporting paths: {silent.map((d) => d.name + (d.agent ? " (client " + d.agent + ")" : "")).join(", ")}. Their pairs show as no report.
       </p>}
-      {data && device && pairs.length > 0 && <PathMap id={device} data={data} pairs={pairs} open={open} choose={choose} />}
-      {data && <DataTable id="connections" label="Connections" rows={pairs} rowKey={pairId} open={open} onOpen={choose}
+      {view === "history" && <><h2>All connections</h2><History /></>}
+      {data && view === "map" && !device && <MeshMap data={data} pairs={pairs} open={open} choose={choose} pick={(id) => change({ device: id, peer: "", pair: "" })} />}
+      {data && view !== "history" && device && pairs.length > 0 && <PathMap id={device} data={data} pairs={pairs} open={open} choose={choose} />}
+      {data && (view === "" || (view === "map" && device && !pairs.length)) && <DataTable id="connections" label="Connections" rows={pairs} rowKey={pairId} open={open} onOpen={choose}
         columns={[
           { id: "device", label: "Device", fixed: true, sort: (p) => name(p.a), cell: (p) => <a href={"/devices?device=" + p.a + "&tab=access"}>{name(p.a)}</a> },
           { id: "peer", label: "Peer", fixed: true, sort: (p) => name(p.b), cell: (p) => <a href={"/devices?device=" + p.b + "&tab=access"}>{name(p.b)}</a> },
           { id: "path", label: "Path", sort: (p) => PATH_STATE[p.state][1], cell: (p) => <Badge kind={PATH_STATE[p.state][0]}>{PATH_STATE[p.state][1]}</Badge> },
           { id: "why", label: "Why relayed", sort: (p) => reasons([p.a_side, p.b_side]).join(), cell: (p) => reasons([p.a_side, p.b_side]).join(", ") },
-          { id: "rtt", label: "Round trip", num: true, sort: (p) => [p.a_side?.rtt_us, p.b_side?.rtt_us].filter((x) => x != null).sort((a, b) => a! - b!)[0], cell: (p) => latency([p.a_side, p.b_side]) },
+          { id: "rtt", label: "Round trip", num: true, sort: (p) => [p.a_side?.rtt_us, p.b_side?.rtt_us, p.relay_rtt_us].filter((x) => x != null).sort((a, b) => a! - b!)[0], cell: pairLatency },
           { id: "policy", label: "Policy", sort: (p) => PATH_POLICY[p.policy][0], cell: (p) => PATH_POLICY[p.policy][0] },
           { id: "report", label: "Last report", sort: last, cell: (p) => (last(p) ? ago(last(p)) : <span className="muted">{[p.a, p.b].map((id) => !data.devices[id]?.reported && name(id) + ": " + reportText(data.devices[id]).toLowerCase()).filter(Boolean).join("; ")}</span>) },
         ]}

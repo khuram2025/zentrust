@@ -506,6 +506,7 @@ button.switch[aria-checked="true"] span { transform: translateX(16px); }
 .path-origin small { color: var(--muted); }
 .path-link { --path: #768394; display: grid; grid-template-columns: minmax(126px, 1fr) minmax(130px, 40%); align-items: center; position: relative; }
 .path-link.direct { --path: #148555; }
+.path-link:is(.relay, .mixed) { --path: var(--warn); }
 .path-link::before { content: ""; position: absolute; left: 0; top: 0; bottom: 0; border-left: 1px solid #ccdae7; }
 .path-link:first-child::before { top: 50%; }
 .path-link:last-child::before { bottom: 50%; }
@@ -515,6 +516,49 @@ button.switch[aria-checked="true"] span { transform: translateX(16px); }
 .path-link > div span { padding: 2px 9px; background: #fff; border: 1px solid var(--line); border-radius: 10px; max-width: 85%; }
 .path-link button.ghost { justify-content: flex-start; text-align: left; margin: 4px 0; }
 .path-link button.ghost[aria-pressed="true"] { border-color: var(--blue); background: #f2f8ff; }
+
+/* every device in a ring, a line per pair */
+.mesh-map { margin: 12px 0; padding: 12px 14px; border-radius: 6px; background: #f9fbfd; }
+.mesh-map figcaption { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 16px; font-size: 12px; }
+.mesh-map .key { display: inline-flex; align-items: center; gap: 6px; }
+.mesh-map { overflow-x: auto; }
+.mesh-map > svg { display: block; width: 100%; min-width: 620px; max-width: 1100px; margin: 0 auto; }
+.mesh-line { fill: none; stroke: #a3adb9; stroke-width: 1.5; stroke-dasharray: 2 4; }
+.mesh-line.direct { stroke: #148555; stroke-width: 2; stroke-dasharray: none; }
+.mesh-line.relay { stroke: #b57a00; stroke-width: 2; stroke-dasharray: 7 4; }
+.mesh-hit { fill: transparent; stroke: transparent; stroke-width: 14; }
+path.mesh-hit { fill: none; pointer-events: stroke; }
+.mesh-pair { cursor: pointer; }
+.mesh-pair.dim { opacity: .18; }
+.mesh-pair:is(:hover, .open) .mesh-line { stroke-width: 3.5; }
+.mesh-node { cursor: pointer; }
+.mesh-node circle:not(.mesh-hit) { fill: #fff; stroke: #8b95a1; stroke-width: 2; }
+.mesh-node.online circle:not(.mesh-hit) { fill: var(--blue); stroke: #fff; }
+.mesh-node text { font-size: 13px; fill: var(--ink); }
+.mesh-node:not(.online) text { fill: var(--muted); }
+.mesh-node:is(:hover, :focus-visible) text { fill: var(--link); text-decoration: underline; }
+.mesh-node:focus-visible { outline: none; }
+.mesh-node:focus-visible circle:not(.mesh-hit) { stroke: #66a9ff; stroke-width: 4; }
+
+/* one measure over time */
+.trends { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 340px), 1fr)); gap: 12px; margin-top: 10px; }
+.trend { margin: 0; padding: 10px 12px; border: 1px solid var(--line); border-radius: 6px; min-width: 0; }
+.trend figcaption { display: flex; flex-wrap: wrap; justify-content: space-between; gap: 2px 12px; font-size: 12px; min-height: 20px; }
+.trend svg { display: block; width: 100%; touch-action: pan-y; }
+.trend text { font-size: 11px; fill: var(--muted); }
+.trend .grid { stroke: var(--line); stroke-width: 1; }
+.trend .cross { stroke: #a3adb9; stroke-width: 1; }
+.trend-line { fill: none; stroke: var(--blue); stroke-width: 2; stroke-linejoin: round; stroke-linecap: round; }
+.trend-dot { fill: var(--blue); stroke: #fff; stroke-width: 2; }
+
+/* why a pair is relayed, and its test */
+.path-why ul { margin: 6px 0; padding-left: 18px; }
+.path-why li { margin: 6px 0; }
+.path-why h3, .path-test h3 { margin: 4px 0; }
+.path-test { margin: 12px 0; padding: 12px; border: 1px solid var(--line); border-radius: 6px; }
+.path-test .line { flex-wrap: nowrap; align-items: flex-start; }
+.path-test .line button { flex: none; }
+.path-test .verdict { flex-wrap: wrap; }
 
 /* one device: who it is on the left, its tabs on the right */
 .device-top { padding: 14px 0; }

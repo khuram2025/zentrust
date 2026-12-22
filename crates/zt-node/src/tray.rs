@@ -136,6 +136,7 @@ mod tests {
             tx_bytes: 0,
             rx_bytes: 0,
             post_quantum: true,
+            relay_reason: None,
         }
     }
 

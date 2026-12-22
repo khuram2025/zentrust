@@ -35,7 +35,7 @@ use std::collections::BTreeMap;
 use std::fmt;
 use std::net::{IpAddr, SocketAddr};
 use std::time::{Duration, Instant};
-use zt_wire::control::{NatType, PathPolicy, RelayReason};
+use zt_wire::control::{AddressKind, AddressTest, NatType, PathPolicy, ProbeTally, RelayReason};
 
 /// Ping interval while no direct path is trusted.
 pub const PING_SEARCHING: Duration = Duration::from_secs(1);
@@ -97,6 +97,8 @@ struct Candidate {
     last_pong: Option<Instant>,
     rtt: Option<Duration>,
     pending: Vec<([u8; 12], Instant)>,
+    /// Counts probes while a connection test runs.
+    tally: Option<ProbeTally>,
 }
 
 impl Candidate {
@@ -118,6 +120,9 @@ pub struct PathManager {
     searching_since: Option<Instant>,
     /// When the last direct path stopped being trusted.
     lost_at: Option<Instant>,
+    /// A connection test sends probes to every address from the first until
+    /// the second moment.
+    test: Option<(Instant, Instant)>,
 }
 
 impl PathManager {
@@ -196,6 +201,38 @@ impl PathManager {
         }
     }
 
+    /// Starts a connection test: until `end` every address is pinged as
+    /// often as while searching, and probes are counted.
+    pub fn start_test(&mut self, now: Instant, end: Instant) {
+        self.test = Some((now, end));
+        for c in self.cands.values_mut() {
+            c.tally = Some(ProbeTally::default());
+            c.last_ping = None;
+        }
+    }
+
+    /// Ends the test and returns what became of the probes, by address.
+    pub fn finish_test(&mut self) -> Vec<AddressTest> {
+        self.test = None;
+        let mut out: Vec<AddressTest> = self
+            .cands
+            .iter_mut()
+            .filter_map(|(a, c)| {
+                let probes = c.tally.take().filter(|t| t.sent > 0)?;
+                let kind = if is_local(a.ip()) {
+                    AddressKind::Local
+                } else if c.advertised {
+                    AddressKind::Public
+                } else {
+                    AddressKind::Learned
+                };
+                Some(AddressTest { kind, probes })
+            })
+            .collect();
+        out.sort_by_key(|t| t.kind);
+        out
+    }
+
     /// Returns the pings due at `now`, recording them as pending. `new_tx`
     /// supplies fresh random transaction ids. None under relay only.
     pub fn due_pings(
@@ -215,9 +252,11 @@ impl PathManager {
             PathPolicy::DirectPreferred => PING_BACKGROUND_PREFERRED,
             _ => PING_BACKGROUND,
         };
+        let testing = self.test.is_some_and(|(_, end)| now < end);
         let mut out = Vec::new();
         for (addr, c) in &mut self.cands {
             let interval = match active {
+                _ if testing => PING_SEARCHING,
                 None => PING_SEARCHING,
                 Some(a) if a == *addr => PING_ACTIVE,
                 Some(_) => background,
@@ -229,6 +268,9 @@ impl PathManager {
                 let tx = new_tx();
                 c.last_ping = Some(now);
                 c.pending.push((tx, now));
+                if testing {
+                    c.tally.get_or_insert_default().sent += 1;
+                }
                 out.push((*addr, tx));
             }
         }
@@ -257,6 +299,11 @@ impl PathManager {
         }
         c.last_pong = Some(now);
         c.rtt = Some(rtt);
+        if let (Some(t), Some((started, end))) = (&mut c.tally, self.test)
+            && (started..end).contains(&sent)
+        {
+            t.answer(rtt);
+        }
         self.reselect(now);
         true
     }
@@ -384,6 +431,14 @@ impl PathManager {
     }
 }
 
+/// Whether an address only works on a local network.
+fn is_local(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v) => v.is_private() || v.is_link_local() || v.is_loopback(),
+        IpAddr::V6(v) => v.is_loopback() || v.is_unique_local() || v.is_unicast_link_local(),
+    }
+}
+
 /// The NAT type that STUN answers show, and how many relays at distinct
 /// addresses gave them. `answers` holds (relay address, mapped address) for
 /// recent answers; `local` holds this node's own socket addresses.
@@ -462,6 +517,38 @@ mod tests {
         assert_eq!(pings.len(), 1);
         assert!(pm.on_pong(pings[0].1, a, t0 + Duration::from_millis(20)));
         assert_eq!(pm.path(t0 + Duration::from_millis(20)), Path::Direct(a));
+    }
+
+    #[test]
+    fn a_test_counts_probes_to_every_address() {
+        let t0 = Instant::now();
+        let s = Duration::from_secs(1);
+        let mut pm = PathManager::new();
+        let mut tx = txs();
+        let (lan, public) = (addr("192.168.7.9:41641"), addr("203.0.113.11:41641"));
+        pm.set_advertised(&[lan, public]);
+        let old = pm.due_pings(t0, &mut tx);
+        pm.start_test(t0 + s / 2, t0 + s * 5);
+        // an answer to a probe from before the test is not counted
+        assert!(pm.on_pong(old[0].1, old[0].0, t0 + s / 2));
+        for i in 1..=6 {
+            let now = t0 + s * i;
+            let pings = pm.due_pings(now, &mut tx);
+            // direct or not, every address is probed each second of the test
+            assert_eq!(pings.len() == 2, i < 5, "second {i}");
+            for (a, t) in pings.iter().filter(|(a, _)| *a == lan) {
+                assert!(pm.on_pong(*t, *a, now + Duration::from_millis(3)));
+            }
+        }
+        let r = pm.finish_test();
+        assert_eq!(
+            (r[0].kind, r[1].kind),
+            (AddressKind::Local, AddressKind::Public)
+        );
+        assert_eq!((r[0].probes.sent, r[0].probes.answered), (4, 4));
+        assert_eq!(r[0].probes.rtt_us, Some(3000));
+        assert_eq!((r[1].probes.sent, r[1].probes.answered), (4, 0));
+        assert!(pm.finish_test().is_empty());
     }
 
     #[test]

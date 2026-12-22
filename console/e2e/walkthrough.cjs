@@ -1056,6 +1056,20 @@ let failing; // the page to capture when a step fails
   await p.waitForSelector('[aria-label="Connection details"] th:text-is("Last handshake")');
   await p.waitForSelector('[aria-label="Connection details"] td:text-is("Offline") >> nth=1');
   await p.screenshot({ path: S('30-connections-device'), fullPage: true });
+  // both are offline: the panel says so, and there is nothing to test or to draw a history from
+  await p.waitForSelector('main :text("There is no connection until both devices are online")');
+  if (await p.locator('button:text-is("Test now")').isEnabled()) throw new Error('two offline devices can be tested');
+  await p.waitForSelector('[aria-label="History"] :text("No samples in this time")');
+  // every device in one map; choosing one shows its own connections
+  await go('/monitor?tab=connections');
+  await p.click('[aria-label="Show as"] button:text-is("Map")');
+  await p.waitForSelector('[aria-label="Map of connections"]');
+  await p.screenshot({ path: S('30-connections-map'), fullPage: true });
+  await p.locator('[role="button"][aria-label^="Connections of lab-laptop"]').press('Enter');
+  await p.waitForURL((url) => url.searchParams.get('device') === laptop);
+  await p.waitForSelector('[aria-label="Connections of lab-laptop"] button:has-text("lab-desktop")');
+  await p.click('[aria-label="Show as"] button:text-is("History")');
+  await p.waitForSelector('h2:text-is("All connections")');
   // a global rule that opens everything shows in the network it reaches, with what it opens
   const wide = await call('POST', '/rules', { name: 'Short ICMP test', enabled: true, position: 92, src: ['*'], dst: ['*'], ports: ['any'],
     action: 'allow', network: null, log: false, min_health: null, schedule: null, valid_from: null, valid_until: null,

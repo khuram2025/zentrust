@@ -140,7 +140,7 @@ export function Monitor({ me }: { me: Me }) {
   return <Section path="/monitor" title="Monitor" description="What happened on the controller, and how devices reach each other right now."
     tabs={[
       { id: "activity", label: "Activity", render: () => <Audit /> },
-      { id: "connections", label: "Connections", render: () => <Connections /> },
+      { id: "connections", label: "Connections", render: () => <Connections canTest={can(me, "devices")} /> },
       { id: "flows", label: "Flow log", render: () => <FlowLog canEdit={can(me, "rules")} /> },
     ]} />;
 }

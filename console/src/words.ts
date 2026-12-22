@@ -46,6 +46,20 @@ export const RELAY_REASON: Record<string, string> = {
   unknown: "reason not reported",
 };
 
+/** What to change so that the pair connects directly. */
+export const RELAY_FIX: Record<string, string> = {
+  policy_relay_only: "A network both are in allows only the relay. Change its path policy if direct connections are wanted.",
+  local_relay_only: "The client on this device was started with its relay only option. Remove the option there.",
+  udp_blocked: "The firewall on this device's network blocks UDP. Allow outgoing UDP there.",
+  no_candidates: "The other device has not said where it can be reached. Check its network connection and restart its client.",
+  probing: "The devices are still trying. This takes up to a minute after one of them connects.",
+  direct_lost: "A direct path worked before and stopped. The devices keep trying. If it happens often, look for an unstable link or a firewall that closes idle UDP connections.",
+  no_response: "A firewall or router drops the direct packets. At one of the two ends, allow incoming UDP port 41641 or turn on UPnP or NAT-PMP in the router.",
+  symmetric_nat_suspected: "The router here uses a different port for each destination. Turn on UPnP or NAT-PMP in it, or forward UDP port 41641 to this device.",
+  symmetric_nat_both: "Both routers use a different port for each destination. It is enough to change one: turn on UPnP or NAT-PMP, or forward UDP port 41641 to the device.",
+  unknown: "Test the connection to see what is answered.",
+};
+
 export const ROUTE_LIVE: Record<RouteView["live"], [badge: string, text: string]> = {
   active: ["approved", "Primary"],
   standby: ["sel", "Standby"],

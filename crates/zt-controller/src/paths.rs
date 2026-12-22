@@ -293,6 +293,10 @@ pub(crate) struct Pair {
     pub a_side: Option<Side>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub b_side: Option<Side>,
+    /// About how long a round trip through the relay takes: what both
+    /// devices measure to it. Only while the pair uses the relay.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub relay_rtt_us: Option<u64>,
     /// Networks both are members of.
     pub networks: Vec<String>,
     /// The policy the controller sends both for this pair.
@@ -317,6 +321,12 @@ impl Live<'_> {
             .and_then(|r| r.net)
             .map(|n| n.nat)
             .unwrap_or_default()
+    }
+
+    /// The round trip between two devices through the relay.
+    fn relay_rtt(&self, a: Uuid, b: Uuid, online: &BTreeSet<Uuid>) -> Option<u64> {
+        let leg = |id| self.fresh(id, online)?.net?.relay_rtt_us;
+        leg(a)?.checked_add(leg(b)?)
     }
 
     fn side(&self, c: &Compiled, from: Uuid, to: Uuid) -> Option<Side> {
@@ -360,16 +370,20 @@ pub(crate) fn pairs(c: &Compiled, live: &Live) -> Vec<Pair> {
         .map(|(a, b)| {
             let a_side = live.side(c, a, b);
             let b_side = live.side(c, b, a);
+            let state = pair_state(
+                c.online.contains(&a) && c.online.contains(&b),
+                a_side.as_ref(),
+                b_side.as_ref(),
+            );
             Pair {
                 a,
                 b,
-                state: pair_state(
-                    c.online.contains(&a) && c.online.contains(&b),
-                    a_side.as_ref(),
-                    b_side.as_ref(),
-                ),
+                state,
                 a_side,
                 b_side,
+                relay_rtt_us: live
+                    .relay_rtt(a, b, &c.online)
+                    .filter(|_| matches!(state, PairState::Relay | PairState::Mixed)),
                 networks: shared_networks(&c.memberships, a, b),
                 policy: pair_policy(&c.path_policies, &c.memberships, a, b),
             }
@@ -463,6 +477,10 @@ pub(crate) fn device_view(c: &Compiled, live: &Live, id: Uuid) -> Option<Value> 
                     Some(_) => "relay",
                 },
                 "rtt_us": side.as_ref().and_then(|s| s.rtt_us),
+                "relay_rtt_us": side
+                    .as_ref()
+                    .filter(|s| !s.direct && c.online.contains(&p))
+                    .and_then(|_| live.relay_rtt(id, p, &c.online)),
                 "relay_reason": side.as_ref().and_then(|s| s.relay_reason),
                 "reported_policy": side.as_ref().and_then(|s| s.policy),
                 "policy": pair_policy(&c.path_policies, &c.memberships, id, p),

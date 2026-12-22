@@ -605,6 +605,7 @@ async fn session(
         candidates: candidates.borrow_and_update().clone(),
         routes: routes.to_vec(),
         platform: zt_wire::update::this_platform(),
+        path_tests: true,
     };
     sink.send(Message::Text(serde_json::to_string(&hello)?.into()))
         .await?;
@@ -621,6 +622,7 @@ async fn session(
     let mut route_checks: Option<zt_wire::control::RouteChecks> = None;
     let mut next_checks = tokio::time::Instant::now();
     let (checked_tx, mut checked) = mpsc::channel::<Vec<zt_wire::control::RouteCheckResult>>(1);
+    let (tested_tx, mut tested) = mpsc::channel::<crate::node::Tested>(16);
     let mut requested = None;
     let mut tick = tokio::time::interval(Duration::from_secs(5));
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -695,6 +697,9 @@ async fn session(
                         requested=Some(request);
                         posture.due=tokio::time::Instant::now();
                         continue;
+                    }
+                    ControllerMsg::TestPath { request, peer } => {
+                        Update::TestPath(request, peer, tested_tx.clone())
                     }
                     ControllerMsg::Endpoints { peers } => Update::Endpoints(peers),
                     ControllerMsg::Pending => Update::Pending,
@@ -775,6 +780,10 @@ async fn session(
                     debug!(?failed, "targets behind these routes do not answer");
                 }
                 sink.send(Message::Text(serde_json::to_string(&DeviceMsg::RouteChecks { results })?.into())).await?;
+            }
+            Some((request, result)) = tested.recv() => {
+                let msg = DeviceMsg::PathTested { request, result };
+                sink.send(Message::Text(serde_json::to_string(&msg)?.into())).await?;
             }
             changed = candidates.changed() => {
                 if changed.is_err() {

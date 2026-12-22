@@ -76,6 +76,10 @@ These reports come from the device and cannot prove a compromised host is safe.
 Use **Installed apps** to remove ZenTrust. The protected identity directory
 remains so reinstalling can reuse it. Revoke retired devices in the console.
 
+### Peers and their connections
+
+**View** beside the number of peers lists every device this computer may reach: whether it is connected directly or through the relay, the round trip of a direct connection, and why a device is on the relay. Choose a device to read what to change. **No answer** means that nothing came from it for three minutes. The list never shows addresses.
+
 ### Command-line setup
 
 1. Install `zentrust-node.msi` (as an administrator). It installs

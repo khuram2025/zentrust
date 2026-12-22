@@ -21,7 +21,7 @@ const LABELS:Record<string,string>={
  "change.reject":"Pending change rejected","change.request":"Change submitted for approval","controller.restore":"Controller restored from backup",
  "device.client_version":"Client version reported","device.delete":"Device removed","device.enrol":"Device enrolled",
  "device.enrol_refused":"Enrollment refused","device.posture":"Health report received","device.quarantine":"Device quarantined",
- "device.recheck":"Health recheck requested","device.rechecked":"Health rechecked","device.release":"Device released from quarantine",
+ "device.recheck":"Health recheck requested","device.path_test":"Connection test between two devices","device.rechecked":"Health rechecked","device.release":"Device released from quarantine",
  "device.routes_advertised":"Routes advertised","device.routes_approved":"Route approval changed","device.signals":"Device signals reported",
  "device.update":"Device updated","group.create":"Group created","group.delete":"Group deleted","ldap.sync":"Directory synced",
  "lock.sign_device":"Device signed for network lock","lock.update":"Network lock changed",

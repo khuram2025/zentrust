@@ -65,6 +65,16 @@ class ReleaseTest {
         peers.Add(new Dictionary<string,object>{{"direct_rtt_us",99300}});
         peers.Add(new Dictionary<string,object>{{"direct_rtt_us",8001}});
         if((string)measure.Invoke(null,new object[]{peers})!="9")throw new Exception("Incorrect direct RTT");
+        var peerRows=service.GetMethod("PeerRows",flags);
+        peers.Clear();
+        peers.Add(new Dictionary<string,object>{{"name","near\n"},{"path","direct 192.0.2.9:41641"},{"direct_rtt_us",8001},{"handshake_age_secs",30}});
+        peers.Add(new Dictionary<string,object>{{"name","far"},{"path","relay"},{"relay_reason","udp_blocked"},{"handshake_age_secs",30}});
+        peers.Add(new Dictionary<string,object>{{"name","away"},{"path","relay"},{"relay_reason","no_response"}});
+        var listed=(string)peerRows.Invoke(null,new object[]{peers});
+        if(listed!="[[\"near\",\"direct\",\"9\",\"\"],[\"far\",\"relay\",\"\",\"udp_blocked\"],[\"away\",\"none\",\"\",\"no_response\"]]")
+            throw new Exception("Peer list "+listed);
+        if((string)peerRows.Invoke(null,new object[]{null})!="[]")throw new Exception("Missing peers");
+        Console.WriteLine("Verified peer list without addresses");
         var failure=service.GetMethod("UpdateFailure",flags);
         var reason=(string)failure.Invoke(null,new object[]{new IOException("private path",new InvalidDataException("private response"))});
         if(reason.Contains("private")||!reason.Contains("verification"))throw new Exception("Update failure classification");

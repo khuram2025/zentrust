@@ -521,7 +521,36 @@ export interface Paths {
   summary: PathSummary;
   networks: { id: string; name: string; policy: PathPolicy; members: number; summary: PathSummary }[];
   devices: Record<string, { name: string; online: boolean; agent: string; reported: number | null; net: { nat: string } | null }>;
-  pairs: { a: string; b: string; state: PairState; a_side?: PathSide; b_side?: PathSide; networks: string[]; policy: PathPolicy }[];
+  pairs: { a: string; b: string; state: PairState; a_side?: PathSide; b_side?: PathSide; relay_rtt_us?: number; networks: string[]; policy: PathPolicy }[];
+}
+
+/** Hours in which a sample was taken; `rtt_us` is their average. */
+export interface PathHistory {
+  since: number;
+  hours: { at: number; direct: number; relay: number; rtt_us: number | null }[];
+  direct_ratio: number | null;
+}
+
+export interface ProbeTally {
+  sent: number;
+  answered: number;
+  rtt_us?: number;
+}
+
+export interface PathTestSide {
+  device: string;
+  progress: "running" | "done" | "offline" | "unsupported" | "no_answer";
+  result: { direct: boolean; relay_reason?: string; relay: ProbeTally; addresses: { kind: string; probes: ProbeTally }[] } | null;
+}
+
+export interface PathTest {
+  id: string;
+  at: number;
+  running: boolean;
+  policy: PathPolicy;
+  verdict: "direct" | "relay" | "no_path" | "unclear" | null;
+  a: PathTestSide;
+  b: PathTestSide;
 }
 
 export interface DevicePaths {
@@ -536,6 +565,7 @@ export interface DevicePaths {
     online: boolean;
     state: PairState;
     rtt_us: number | null;
+    relay_rtt_us?: number | null;
     relay_reason: string | null;
     reported_policy: PathPolicy | null;
     policy: PathPolicy;

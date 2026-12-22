@@ -2271,9 +2271,10 @@ paths:
                       properties:
                         a: { type: string, format: uuid }
                         b: { type: string, format: uuid }
-                        state: { type: string, enum: [direct, relay, mixed, unknown] }
+                        state: { type: string, enum: [direct, relay, mixed, offline, unknown] }
                         a_side: { $ref: "#/components/schemas/PathSide" }
                         b_side: { $ref: "#/components/schemas/PathSide" }
+                        relay_rtt_us: { type: integer, description: "About the round trip through the relay, while the pair uses it" }
                         networks: { type: array, items: { type: string } }
                         policy: { $ref: "#/components/schemas/PathPolicy" }
   /api/paths/devices/{id}:
@@ -2283,8 +2284,64 @@ paths:
       x-zentrust-permission: view
       parameters: [{ $ref: "#/components/parameters/Id" }]
       responses:
-        "200": { description: "Device with `net` and `peers` (state, rtt_us, relay_reason, reported_policy, policy, networks, handshake_secs, tx, rx)" }
+        "200": { description: "Device with `net` and `peers` (state, rtt_us, relay_rtt_us, relay_reason, reported_policy, policy, networks, handshake_secs, tx, rx)" }
         "404": { description: No such device }
+  /api/paths/history:
+    get:
+      tags: [Devices]
+      summary: How many pairs ran direct and how long a round trip took, per hour
+      description: >-
+        Every connected pair is sampled every five minutes and added to its hour. Kept for two
+        weeks.
+      x-zentrust-permission: view
+      parameters:
+        - { name: hours, in: query, schema: { type: integer, minimum: 1, maximum: 336, default: 24 } }
+      responses:
+        "200": { description: All pairs together, content: { application/json: { schema: { $ref: "#/components/schemas/PathHistory" } } } }
+  /api/paths/history/{a}/{b}:
+    get:
+      tags: [Devices]
+      summary: The same for one pair of devices
+      description: Not kept for single pairs while more than 10,000 pairs are connected.
+      x-zentrust-permission: view
+      parameters:
+        - { name: a, in: path, required: true, schema: { type: string, format: uuid } }
+        - { name: b, in: path, required: true, schema: { type: string, format: uuid } }
+        - { name: hours, in: query, schema: { type: integer, minimum: 1, maximum: 336, default: 24 } }
+      responses:
+        "200": { description: The pair's hours, content: { application/json: { schema: { $ref: "#/components/schemas/PathHistory" } } } }
+  /api/paths/tests:
+    post:
+      tags: [Devices]
+      summary: Test the connection between two devices
+      description: >-
+        Both devices probe each other for five seconds, on every address and through the relay.
+        The test changes no policy and no path. Read the result with GET. Addresses are never
+        reported, only their kind. A device with an older client does not take part.
+      x-zentrust-permission: devices
+      requestBody:
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [a, b]
+              properties:
+                a: { type: string, format: uuid }
+                b: { type: string, format: uuid }
+      responses:
+        "200": { description: The running test, content: { application/json: { schema: { $ref: "#/components/schemas/PathTest" } } } }
+        "400": { description: The same device twice, or no rule lets the two talk }
+        "404": { description: No such approved device }
+        "409": { description: "Being tested already, too many tests, or neither device can run it now" }
+  /api/paths/tests/{id}:
+    get:
+      tags: [Devices]
+      summary: A connection test, kept for ten minutes
+      x-zentrust-permission: view
+      parameters: [{ $ref: "#/components/parameters/Id" }]
+      responses:
+        "200": { description: The test, content: { application/json: { schema: { $ref: "#/components/schemas/PathTest" } } } }
+        "404": { description: No such test }
   /api/audit:
     get:
       tags: [Audit and settings]
@@ -2422,6 +2479,56 @@ components:
         nat_evidence: { type: integer, description: Relays at distinct addresses that answered STUN recently }
         port_mapping: { type: string, enum: [none, pending, failed, pcp, nat_pmp, upnp, unknown] }
         public_family: { type: string, enum: [ipv4, ipv6] }
+        relay_rtt_us: { type: integer, description: Round trip to the relay in use over UDP }
+    PathHistory:
+      type: object
+      properties:
+        since: { type: integer }
+        direct_ratio: { type: [number, "null"] }
+        hours:
+          type: array
+          description: Hours in which a sample was taken, oldest first
+          items:
+            type: object
+            properties:
+              at: { type: integer, description: Start of the hour }
+              direct: { type: integer, description: Samples with a direct path }
+              relay: { type: integer, description: "Samples through the relay, or with the two sides disagreeing" }
+              rtt_us: { type: [integer, "null"], description: Average round trip }
+    ProbeTally:
+      type: object
+      properties:
+        sent: { type: integer }
+        answered: { type: integer }
+        rtt_us: { type: integer, description: Best round trip }
+    PathTestSide:
+      type: object
+      properties:
+        device: { type: string, format: uuid }
+        progress: { type: string, enum: [running, done, offline, unsupported, no_answer] }
+        result:
+          type: [object, "null"]
+          properties:
+            direct: { type: boolean }
+            relay_reason: { type: string }
+            relay: { $ref: "#/components/schemas/ProbeTally" }
+            addresses:
+              type: array
+              items:
+                type: object
+                properties:
+                  kind: { type: string, enum: [local, public, learned, unknown] }
+                  probes: { $ref: "#/components/schemas/ProbeTally" }
+    PathTest:
+      type: object
+      properties:
+        id: { type: string, format: uuid }
+        at: { type: integer }
+        running: { type: boolean }
+        policy: { $ref: "#/components/schemas/PathPolicy" }
+        verdict: { type: [string, "null"], enum: [direct, relay, no_path, unclear, null] }
+        a: { $ref: "#/components/schemas/PathTestSide" }
+        b: { $ref: "#/components/schemas/PathTestSide" }
     Role:
       type: string
       enum: [owner, network_admin, policy_admin, helpdesk, auditor]

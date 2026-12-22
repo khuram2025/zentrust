@@ -23,6 +23,9 @@ export const latency = (sides: (PathSide | undefined)[]) => {
   return r.length ? rtt(Math.min(...r)) : "";
 };
 
+/** The round trip on the path a pair uses; through the relay it is worked out from both ends, so it is about right. */
+export const pairLatency = (p: Paths["pairs"][number]) => latency([p.a_side, p.b_side]) || (p.relay_rtt_us != null ? "about " + rtt(p.relay_rtt_us) : "");
+
 /** Whether a device reports paths; an online device without reports runs a client that does not. */
 export function reportText(d: Paths["devices"][string] | undefined): string {
   if (!d) return "";
@@ -92,7 +95,7 @@ export function DevicePathsPanel({ id }: { id: string }) {
               <td><a href={"/devices?device=" + p.peer + "&tab=access"}>{p.name ?? p.peer}</a>{!p.online && <span className="muted"> · offline</span>}</td>
               <td><Badge kind={PATH_STATE[p.state]?.[0] ?? ""}>{PATH_STATE[p.state]?.[1] ?? p.state}</Badge></td>
               <td>{p.relay_reason ? RELAY_REASON[p.relay_reason] ?? p.relay_reason : ""}</td>
-              <td>{rtt(p.rtt_us)}</td>
+              <td>{rtt(p.rtt_us) || (p.relay_rtt_us != null && "about " + rtt(p.relay_rtt_us))}</td>
               <td>{PATH_POLICY[p.policy][0]}{p.reported_policy && p.reported_policy !== p.policy && <span className="muted small"> · device enforces {PATH_POLICY[p.reported_policy][0].toLowerCase()}</span>}</td>
             </tr>
           ))}</tbody>

@@ -21,6 +21,8 @@ const SOURCES: &[(&str, &str)] = &[
     ("route_path", include_str!("../src/route_path.rs")),
     ("health_api", include_str!("../src/health_api.rs")),
     ("paths", include_str!("../src/paths.rs")),
+    ("path_history", include_str!("../src/path_history.rs")),
+    ("path_tests", include_str!("../src/path_tests.rs")),
     ("events", include_str!("../src/events.rs")),
     ("firewall_api", include_str!("../src/firewall_api.rs")),
     ("local_access", include_str!("../src/local_access.rs")),

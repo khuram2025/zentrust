@@ -108,6 +108,13 @@ pub async fn add_rule(app: &crate::App, src: &[&str], dst: &[&str], ports: &[&st
     id
 }
 
+/// Records the present state of every connected pair in the path history.
+pub async fn sample_paths(app: &crate::App, at: i64) {
+    crate::path_history::sample(app, at)
+        .await
+        .expect("a path history sample");
+}
+
 /// Sets a device's state directly and recomputes maps.
 pub async fn set_device_state(app: &crate::App, id: uuid::Uuid, state: &str) {
     sqlx::query("UPDATE devices SET state = $2 WHERE id = $1")

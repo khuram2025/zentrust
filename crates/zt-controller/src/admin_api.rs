@@ -300,6 +300,8 @@ pub fn router(app: Arc<App>) -> Router {
         .merge(crate::route_path::routes())
         .merge(crate::health_api::routes())
         .merge(crate::paths::routes())
+        .merge(crate::path_history::routes())
+        .merge(crate::path_tests::routes())
         .merge(crate::events::routes())
         .merge(crate::firewall_api::routes())
         .merge(crate::local_access::routes())

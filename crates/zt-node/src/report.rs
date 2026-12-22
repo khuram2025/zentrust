@@ -14,6 +14,24 @@ pub fn state_text(s: MeshState) -> &'static str {
     }
 }
 
+/// Why traffic to a peer goes through the relay, in words.
+pub fn relay_reason(r: zt_wire::control::RelayReason) -> &'static str {
+    use zt_wire::control::RelayReason::*;
+    match r {
+        PolicyRelayOnly => "the network allows the relay only",
+        LocalRelayOnly => "this device is set to relay only",
+        UdpBlocked => "this network blocks UDP",
+        NoCandidates => "the peer has no address to try",
+        Probing => "still looking for a direct path",
+        DirectLost => "the direct path was lost",
+        NoResponse => "the peer does not answer directly",
+        SymmetricNatSuspected => "the router here changes ports",
+        PeerOffline => "the peer is offline",
+        SymmetricNatBoth => "the routers on both sides change ports",
+        Unknown => "reason unknown",
+    }
+}
+
 /// `1.5 KiB`, `12 B`, `3.2 GiB`.
 pub fn bytes(n: usize) -> String {
     const UNITS: [&str; 5] = ["B", "KiB", "MiB", "GiB", "TiB"];
@@ -58,7 +76,10 @@ pub fn peers(list: &[PeerStatus]) -> String {
         rows.push([
             p.name.clone(),
             p.overlay_ip.to_string(),
-            p.path.clone(),
+            match p.relay_reason {
+                Some(r) => format!("{}: {}", p.path, relay_reason(r)),
+                None => p.path.clone(),
+            },
             p.handshake_age_secs
                 .map_or_else(|| "never".into(), |s| format!("{} ago", duration(s))),
             bytes(p.tx_bytes),
@@ -154,6 +175,7 @@ mod tests {
             tx_bytes: 1536,
             rx_bytes: 92,
             post_quantum: true,
+            relay_reason: None,
         }
     }
 

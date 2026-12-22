@@ -143,6 +143,13 @@ async fn wait_path(n: &TestNode, peer: &str, prefix: &str) {
     .unwrap_or_else(|_| panic!("{peer} never via {prefix}: {:?}", n.h.status.borrow()));
 }
 
+fn unix_now() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs() as i64
+}
+
 async fn eventually(what: &str, mut f: impl AsyncFnMut() -> Option<String>) {
     let deadline = std::time::Instant::now() + Duration::from_secs(25);
     let mut last = None;
@@ -341,8 +348,16 @@ async fn path_reports_reach_the_controller() {
         // loopback: STUN sees the socket's own address; no port mapping
         let want_net =
             json!({"nat":"no_nat","nat_evidence":1,"port_mapping":"none","public_family":"ipv4"});
-        if oa["net"] != want_net || oc["net"] != want_net {
-            return Some(format!("net {} / {}", oa["net"], oc["net"]));
+        for net in [&oa["net"], &oc["net"]] {
+            let mut net = net.clone();
+            // the round trip to the relay is measured, and small here
+            let rtt = net
+                .as_object_mut()
+                .and_then(|n| n.remove("relay_rtt_us"))
+                .and_then(|v| v.as_u64());
+            if net != want_net || rtt.is_none_or(|v| v > 1_000_000) {
+                return Some(format!("net {net}, relay {rtt:?}"));
+            }
         }
         let ab = link(&oa, idb);
         if ab["direct"] != json!(true)
@@ -394,8 +409,11 @@ async fn path_reports_reach_the_controller() {
             return Some(format!("a-b {ab}"));
         }
         let bc = pair(idb, idc);
-        if bc["state"] != json!("relay") {
+        if bc["state"] != json!("relay") || bc["relay_rtt_us"].as_u64().is_none() {
             return Some(format!("b-c {bc}"));
+        }
+        if ab.get("relay_rtt_us").is_some() {
+            return Some(format!("a-b is direct {ab}"));
         }
         if mesh["devices"][ida.to_string()]["net"]["nat"] != json!("no_nat") {
             return Some(format!("devices {}", mesh["devices"]));
@@ -447,6 +465,76 @@ async fn path_reports_reach_the_controller() {
         401,
         "a session is required"
     );
+    // the history adds up what was seen, per pair and in total
+    let at = unix_now();
+    testing::sample_paths(&ctl.app, at).await;
+    testing::sample_paths(&ctl.app, at).await;
+    let get = async |p: String| testing::admin_call(&ctl, "GET", &p, Some(&cookie), None).await;
+    let (s, h) = get(format!("/api/paths/history/{idb}/{ida}")).await;
+    assert_eq!(s, 200, "{h}");
+    let hour = &h["hours"][0];
+    assert_eq!((&hour["direct"], &hour["relay"]), (&json!(2), &json!(0)));
+    assert!(hour["rtt_us"].as_u64().is_some(), "{h}");
+    let (_, h) = get(format!("/api/paths/history/{ida}/{idc}?hours=336")).await;
+    assert_eq!(h["direct_ratio"], json!(0.0), "{h}");
+    let (_, h) = get("/api/paths/history".into()).await;
+    assert_eq!(h["direct_ratio"], json!(2.0 / 6.0), "{h}");
+    assert_eq!(get("/api/paths/history?hours=999".into()).await.0, 400);
+    // two weeks later it is gone
+    testing::sample_paths(&ctl.app, at + 15 * 86_400).await;
+    let (_, h) = get("/api/paths/history".into()).await;
+    assert_eq!(h["hours"], json!([]), "{h}");
+
+    // a connection test from the console: both devices probe each other
+    let test = async |x: uuid::Uuid, y: uuid::Uuid| {
+        let body = Some(json!({ "a": x, "b": y }));
+        testing::admin_call(&ctl, "POST", "/api/paths/tests", Some(&cookie), body).await
+    };
+    let (s, ab) = test(ida, idb).await;
+    assert_eq!((s, &ab["running"]), (200, &json!(true)), "{ab}");
+    assert_eq!(test(idb, ida).await.0, 409, "already being tested");
+    let (s, ac) = test(ida, idc).await;
+    assert_eq!(s, 200, "{ac}");
+    let finished = async |t: &Value| {
+        let path = format!("/api/paths/tests/{}", t["id"].as_str().unwrap());
+        for _ in 0..60 {
+            let (s, r) = get(path.clone()).await;
+            assert_eq!(s, 200, "{r}");
+            if r["running"] == json!(false) {
+                return r;
+            }
+            sleep(Duration::from_millis(500)).await;
+        }
+        panic!("the test never finished");
+    };
+    let r = finished(&ab).await;
+    assert_eq!(r["verdict"], json!("direct"), "{r}");
+    for side in ["a", "b"] {
+        let t = &r[side]["result"];
+        assert_eq!(r[side]["progress"], json!("done"), "{r}");
+        // the relay answers too, although traffic goes directly
+        assert!(t["relay"]["answered"].as_u64().unwrap() >= 3, "{r}");
+        assert_eq!(t["addresses"][0]["kind"], json!("local"), "{r}");
+        assert!(
+            t["addresses"][0]["probes"]["rtt_us"].as_u64().is_some(),
+            "{r}"
+        );
+    }
+    let shown = r.to_string();
+    assert!(!shown.contains("127.0.0.1"), "no address is shown: {shown}");
+    let r = finished(&ac).await;
+    assert_eq!(r["verdict"], json!("relay"), "{r}");
+    let (ta, tc) = (&r["a"]["result"], &r["b"]["result"]);
+    assert!(ta["relay"]["answered"].as_u64().unwrap() >= 3, "{r}");
+    assert_eq!(ta["addresses"][0]["probes"]["answered"], json!(0), "{r}");
+    assert_eq!(tc["relay_reason"], json!("local_relay_only"), "{r}");
+    assert_eq!(tc["addresses"], json!([]), "{r}");
+    // the test changed nothing about the paths
+    wait_path(&a, "b", "direct").await;
+    wait_path(&a, "c", "relay").await;
+    assert_eq!(test(ida, ida).await.0, 400);
+    assert_eq!(test(ida, uuid::Uuid::new_v4()).await.0, 404);
+
     // c goes away: a and b see it as offline at the controller
     c.control.abort();
     c.h.abort();
@@ -461,6 +549,16 @@ async fn path_reports_reach_the_controller() {
             || pc["state"] != json!("offline")
             || pc["relay_reason"] != json!("peer_offline"))
         .then(|| format!("{pc}"))
+    })
+    .await;
+    // one end is enough for a test, none is not
+    let (s, r) = test(ida, idc).await;
+    assert_eq!((s, &r["b"]["progress"]), (200, &json!("offline")), "{r}");
+    a.control.abort();
+    b.control.abort();
+    eventually("nobody left to test", async || {
+        let (s, r) = test(ida, idb).await;
+        (s != 409 || !r.to_string().contains("Neither device")).then(|| format!("{s} {r}"))
     })
     .await;
     ctl.abort();
