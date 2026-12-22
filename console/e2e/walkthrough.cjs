@@ -77,6 +77,9 @@ let failing; // the page to capture when a step fails
   await p.click('button:has-text("Confirm")');
   await p.waitForSelector('nav.rail > a.nav:has-text("Policy")');
 
+  await require('./local-access.cjs')(p, new URL(CONSOLE).origin);
+  console.log('local access walkthrough passed');
+  await p.goto(CONSOLE);
   // Check the URL, selection and history against the controller's SPA fallback.
   const expectRoute = async path => {
     await p.waitForURL(url => url.pathname === path);
