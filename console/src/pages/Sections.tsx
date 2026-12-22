@@ -18,6 +18,7 @@ import { ApplianceTab, General } from "./Settings";
 import { UpdateSummary, type UpdateFeed } from "./Updates";
 import SetupKeys from "./SetupKeys";
 import Connections from "./Connections";
+import LocalAccess from "./LocalAccess";
 import { HealthProfiles } from "./Health";
 import { Explain, FlowLog } from "./Firewall";
 
@@ -144,6 +145,7 @@ export function System({ me }: { me: Me }) {
   return <Section path="/system" title="System" description="The appliance and the controller: health, network ports, settings, sign-in, connectivity, updates and keys."
     tabs={[
       { id: "appliance", label: "Appliance", render: () => <Appliance owner={owner} /> },
+      { id: "access", label: "Local access", show: owner, render: () => <LocalAccess /> },
       { id: "general", label: "General", render: () => <General canEdit={owner} canRule={can(me, "rules")} part="general" /> },
       { id: "signin", label: "Sign-in", render: () => <General canEdit={owner} part="signin" /> },
       service("cloud", "Cloud connectivity"),

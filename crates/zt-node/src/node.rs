@@ -25,7 +25,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tokio::net::UdpSocket;
 use tokio::sync::{mpsc, watch};
@@ -44,6 +44,9 @@ use zt_wire::{Datagram, Key32, classify, frame_kind, relay};
 /// plus the relay header (37 bytes) inside a 1500-byte path, and is the IPv6
 /// minimum.
 pub const OVERLAY_MTU: u16 = 1280;
+/// Starts the name of every network's virtual adapter; 12 hexadecimal digits
+/// of the network id follow.
+pub const ADAPTER_PREFIX: &str = "zt-";
 const TICK: Duration = Duration::from_millis(200);
 const STUN_EVERY: Duration = Duration::from_secs(10);
 // Keep a warm second path when the signed map supplies multiple relays.
@@ -53,6 +56,10 @@ const STATUS_EVERY: Duration = Duration::from_secs(1);
 /// How often the node looks for changed local interface addresses (a new
 /// Wi-Fi network, a cable plugged in, a VPN or DHCP renewal).
 const LOCAL_CHECK_EVERY: Duration = Duration::from_secs(3);
+/// A tick this late means something held up the packet loop: worth a line in
+/// the log, at most this often.
+const HELD_UP: Duration = Duration::from_millis(250);
+const HELD_UP_LOG_EVERY: Duration = Duration::from_secs(10);
 /// No STUN answer from the edge for this long means UDP to it is blocked:
 /// relay over the controller's TLS listener instead (see [`StreamEvent`]).
 const UDP_SILENT: Duration = Duration::from_secs(25);
@@ -225,6 +232,9 @@ pub struct NodeHandle {
     /// Networks outside the overlay that peers route for this device. The
     /// binary points operating system routes at the tunnel for these.
     pub routes: watch::Receiver<Vec<Ipv4Net>>,
+    /// The virtual adapters the latest map grants: network id, address and
+    /// network. The binary opens and closes them.
+    pub adapters: watch::Receiver<std::collections::BTreeMap<String, crate::deliver::Lease>>,
     /// Mesh DNS domain while the map has one.
     pub dns_domain: watch::Receiver<Option<String>>,
     /// Lockdown the administrator requires, from the latest map: `None`
@@ -349,6 +359,7 @@ struct Runtime {
     cand_tx: watch::Sender<Vec<SocketAddr>>,
     status_tx: watch::Sender<Status>,
     routes_tx: watch::Sender<Vec<Ipv4Net>>,
+    adapters_tx: watch::Sender<std::collections::BTreeMap<String, crate::deliver::Lease>>,
     dns_tx: watch::Sender<Option<String>>,
     lockdown_tx: watch::Sender<Option<zt_wire::control::Lockdown>>,
     lockdown_in_force: watch::Receiver<Vec<String>>,
@@ -363,6 +374,9 @@ struct Runtime {
     udp_heard: Instant,
     /// Local interface candidates as last published.
     local_cands: Vec<SocketAddr>,
+    /// The same as the system lists them now.
+    local_rx: Option<watch::Receiver<Vec<SocketAddr>>>,
+    status_file: Option<StatusFile>,
     /// Last `bypass` generation applied to the socket.
     bypass_seen: u64,
     /// Connections for the controller's flow log, while its map asks.
@@ -401,7 +415,8 @@ pub async fn spawn_gateway(cfg: NodeConfig, routed: crate::routed::Routes) -> Re
     }
     let local_addr = sock.local_addr()?;
 
-    let first_local = local_candidates(&cfg, local_addr);
+    let first_local = local_candidates(cfg.advertise_local, local_addr);
+    let local_rx = watch_local_candidates(cfg.advertise_local, local_addr, first_local.clone());
     let (links_tx, links) = watch::channel(zt_wire::control::LinkReport::default());
     let (cand_tx, cand_rx) = watch::channel(first_local.clone());
     let (map_tx, map_rx) = watch::channel(None);
@@ -421,6 +436,7 @@ pub async fn spawn_gateway(cfg: NodeConfig, routed: crate::routed::Routes) -> Re
     let (to_os_tx, to_os_rx) = mpsc::channel(1024);
     let (ctl_tx, ctl_rx) = mpsc::channel(16);
     let (routes_tx, routes_rx) = watch::channel(Vec::new());
+    let (adapters_tx, adapters_rx) = watch::channel(Default::default());
     let (dns_tx, dns_rx) = watch::channel(None);
     let (lockdown_tx, lockdown_rx) = watch::channel(None);
     let (in_force_tx, in_force_rx) = watch::channel(cfg.lockdown.clone());
@@ -432,6 +448,7 @@ pub async fn spawn_gateway(cfg: NodeConfig, routed: crate::routed::Routes) -> Re
     let rt = Runtime {
         rate_limiter: Arc::new(RateLimiter::new(&PublicKey::from(wg_public.0), 100)),
         index_table: IndexTable::from_os_rng(),
+        status_file: cfg.status_file.clone().map(StatusFile::new),
         cfg,
         routed,
         returns: HashMap::new(),
@@ -464,6 +481,7 @@ pub async fn spawn_gateway(cfg: NodeConfig, routed: crate::routed::Routes) -> Re
         cand_tx,
         status_tx,
         routes_tx,
+        adapters_tx,
         dns_tx,
         lockdown_tx,
         lockdown_in_force: in_force_rx,
@@ -473,6 +491,7 @@ pub async fn spawn_gateway(cfg: NodeConfig, routed: crate::routed::Routes) -> Re
         want_stream: want_stream_tx,
         udp_heard: Instant::now(),
         local_cands: first_local,
+        local_rx,
         bypass_seen: 0,
         flows: flows.clone(),
     };
@@ -487,6 +506,7 @@ pub async fn spawn_gateway(cfg: NodeConfig, routed: crate::routed::Routes) -> Re
         candidates: cand_rx,
         control: ctl_tx,
         routes: routes_rx,
+        adapters: adapters_rx,
         dns_domain: dns_rx,
         map_lockdown: lockdown_rx,
         lockdown_in_force: in_force_tx,
@@ -515,10 +535,9 @@ impl Drop for AbortOnDrop {
     }
 }
 
-/// Waits for a new port mapping; never returns without one.
-async fn mapping_changed(
-    rx: &mut Option<watch::Receiver<Option<crate::portmap::Mapping>>>,
-) -> Option<Option<crate::portmap::Mapping>> {
+/// Waits for a new value; never returns without a receiver. `None` once the
+/// sender is gone.
+async fn next_value<T: Clone>(rx: &mut Option<watch::Receiver<T>>) -> Option<T> {
     match rx {
         Some(r) => match r.changed().await {
             Ok(()) => Some(r.borrow_and_update().clone()),
@@ -528,22 +547,60 @@ async fn mapping_changed(
     }
 }
 
-fn local_candidates(cfg: &NodeConfig, local: SocketAddr) -> Vec<SocketAddr> {
-    if !cfg.advertise_local {
+fn local_candidates(advertise: bool, local: SocketAddr) -> Vec<SocketAddr> {
+    if !advertise {
         return Vec::new();
     }
     if !local.ip().is_unspecified() {
         return vec![local];
     }
-    let mut out = Vec::new();
-    for iface in if_addrs::get_if_addrs().unwrap_or_default() {
-        let ip = iface.ip();
-        if ip.is_loopback() || !ip.is_ipv4() || is_overlay(ip) {
-            continue;
-        }
-        out.push(SocketAddr::new(ip, local.port()));
+    if_addrs::get_if_addrs()
+        .unwrap_or_default()
+        .iter()
+        .filter(|i| carries_peers(&i.name, i.ip()))
+        .map(|i| SocketAddr::new(i.ip(), local.port()))
+        .collect()
+}
+
+/// Keeps the local candidates current without holding up the packet loop:
+/// listing the interfaces takes the system a while, on Windows most of all.
+/// `None` when they cannot change.
+fn watch_local_candidates(
+    advertise: bool,
+    local: SocketAddr,
+    first: Vec<SocketAddr>,
+) -> Option<watch::Receiver<Vec<SocketAddr>>> {
+    if !advertise || !local.ip().is_unspecified() {
+        return None;
     }
-    out
+    let (tx, rx) = watch::channel(first);
+    tokio::spawn(async move {
+        loop {
+            tokio::select! {
+                _ = tx.closed() => return,
+                _ = tokio::time::sleep(LOCAL_CHECK_EVERY) => {}
+            }
+            let listed = tokio::task::spawn_blocking(move || local_candidates(true, local)).await;
+            if let Ok(now) = listed {
+                tx.send_if_modified(|v| {
+                    let changed = *v != now;
+                    *v = now;
+                    changed
+                });
+            }
+        }
+    });
+    Some(rx)
+}
+
+/// Whether peers may be offered this interface address. Never one of a
+/// ZenTrust adapter, this node's or that of another ZenTrust client on the
+/// computer: a path to it would run inside a tunnel, and look direct.
+fn carries_peers(interface: &str, ip: IpAddr) -> bool {
+    let virtual_adapter = interface
+        .strip_prefix(ADAPTER_PREFIX)
+        .is_some_and(|id| id.len() == 12 && id.bytes().all(|b| b.is_ascii_hexdigit()));
+    ip.is_ipv4() && !ip.is_loopback() && !is_overlay(ip) && !virtual_adapter
 }
 
 /// 100.64.0.0/10, the overlay range. Never advertised as an underlay path.
@@ -579,11 +636,12 @@ impl Runtime {
         let mut last_stun = start - STUN_EVERY;
         let mut last_register = start - RELAY_REGISTER_EVERY;
         let mut last_status = start - STATUS_EVERY;
-        let mut last_local = start;
+        let mut last_held_up: Option<Instant> = None;
         let mut mapped_rx = self.mapped_rx.take();
+        let mut local_rx = self.local_rx.take();
         loop {
             tokio::select! {
-                m = mapping_changed(&mut mapped_rx) => match m {
+                m = next_value(&mut mapped_rx) => match m {
                     Some(m) => {
                         self.portmap_answered = true;
                         if self.mapped != m {
@@ -592,6 +650,10 @@ impl Runtime {
                         }
                     }
                     None => mapped_rx = None,
+                },
+                l = next_value(&mut local_rx) => match l {
+                    Some(l) => self.on_local_addresses(l),
+                    None => local_rx = None,
                 },
                 r = self.sock.recv_from(&mut buf) => {
                     match r {
@@ -606,14 +668,15 @@ impl Runtime {
                 Some(pkt) = from_os.recv() => self.on_os_packet(pkt).await,
                 Some(u) = ctl.recv() => self.on_update(u),
                 Some(ev) = stream.recv() => self.on_stream(ev).await,
-                _ = tick.tick() => {
+                due = tick.tick() => {
                     let now = Instant::now();
+                    let late = due.elapsed();
+                    if late >= HELD_UP && last_held_up.is_none_or(|t| now.duration_since(t) >= HELD_UP_LOG_EVERY) {
+                        last_held_up = Some(now);
+                        warn!(ms = late.as_millis() as u64, "the packet loop was held up");
+                    }
                     crate::bypass::refresh(socket2::SockRef::from(&*self.sock), &mut self.bypass_seen);
                     self.check_expiry();
-                    if now.duration_since(last_local) >= LOCAL_CHECK_EVERY {
-                        last_local = now;
-                        self.check_local_addresses();
-                    }
                     if let Some(edge) = self.edge() {
                         if self.stun_soon || now.duration_since(last_stun) >= self.probe_interval() {
                             self.stun_soon = false;
@@ -1267,7 +1330,12 @@ impl Runtime {
                     let Some(key) = self.by_id.get(&ep.id) else {
                         continue;
                     };
-                    let usable = usable(&ep.candidates, &self.sock);
+                    let pools = self
+                        .map
+                        .iter()
+                        .flat_map(|m| m.adapters.values())
+                        .map(|(_, n)| *n);
+                    let usable = usable(&ep.candidates, &self.sock, pools);
                     if let Some(p) = self.peers.get_mut(key) {
                         p.path.set_advertised(&usable);
                     }
@@ -1286,6 +1354,9 @@ impl Runtime {
                 // the process exits right after this; publish now so the
                 // status file and `zt-node status` do not show stale peers
                 self.publish_status(Instant::now());
+                if let Some(file) = &self.status_file {
+                    file.finish();
+                }
             }
         }
     }
@@ -1513,13 +1584,10 @@ impl Runtime {
     /// candidates at once and asks STUN again, since the public address
     /// usually changes with the network. Peers then probe the new
     /// addresses; paths over the old ones expire on their own.
-    fn check_local_addresses(&mut self) {
-        let Ok(local) = self.sock.local_addr() else {
-            return;
-        };
-        let now_local = local_candidates(&self.cfg, local);
+    fn on_local_addresses(&mut self, now_local: Vec<SocketAddr>) {
         if now_local != self.local_cands {
             info!(old = ?self.local_cands, new = ?now_local, "local addresses changed");
+            self.local_cands = now_local;
             self.refresh_candidates();
             self.stun_soon = true;
             self.register_soon = true;
@@ -1527,11 +1595,7 @@ impl Runtime {
     }
 
     fn refresh_candidates(&mut self) {
-        let local = self.sock.local_addr().ok();
-        let mut c = local
-            .map(|l| local_candidates(&self.cfg, l))
-            .unwrap_or_default();
-        self.local_cands = c.clone();
+        let mut c = self.local_cands.clone();
         if let Some(r) = self.reflexive
             && !c.contains(&r)
         {
@@ -1705,19 +1769,31 @@ impl Runtime {
                 .map(|m| m.health.clone())
                 .unwrap_or_default(),
         };
-        if let Some(path) = &self.cfg.status_file {
-            write_status_file(path, &status);
+        self.adapters_tx.send_if_modified(|a| {
+            let changed = *a != status.adapters;
+            a.clone_from(&status.adapters);
+            changed
+        });
+        if let Some(file) = &self.status_file {
+            file.save(status.clone());
         }
         self.status_tx.send_replace(status);
     }
 }
 
-/// Candidates the local socket can reach (same address family).
-fn usable(cands: &[SocketAddr], sock: &UdpSocket) -> Vec<SocketAddr> {
+/// Candidates the local socket can reach: of its address family, and not
+/// inside the mesh, where an older peer still offers its virtual adapters.
+fn usable(
+    cands: &[SocketAddr],
+    sock: &UdpSocket,
+    pools: impl Iterator<Item = Ipv4Net>,
+) -> Vec<SocketAddr> {
     let v4 = sock.local_addr().map(|a| a.is_ipv4()).unwrap_or(true);
+    let pools: Vec<Ipv4Net> = pools.collect();
     cands
         .iter()
         .filter(|a| a.is_ipv4() == v4)
+        .filter(|a| !matches!(a.ip(), IpAddr::V4(ip) if pools.iter().any(|n| n.contains(ip))))
         .copied()
         .collect()
 }
@@ -1741,13 +1817,58 @@ fn write_private(path: &std::path::Path, bytes: &[u8]) -> std::io::Result<()> {
     std::fs::rename(tmp, path)
 }
 
-fn write_status_file(path: &std::path::Path, status: &Status) {
-    let tmp = path.with_extension("json.tmp");
-    let Ok(json) = serde_json::to_vec_pretty(status) else {
-        return;
-    };
-    if std::fs::write(&tmp, json).is_ok() {
-        let _ = std::fs::rename(&tmp, path);
+/// The status file, written beside the packet loop: a disk that is slow, or a
+/// virus scanner looking at the file, must not hold up traffic.
+struct StatusFile {
+    path: Arc<PathBuf>,
+    /// The status to write next. A newer one replaces it.
+    next: Arc<Mutex<Option<Status>>>,
+    writing: Arc<Mutex<()>>,
+}
+
+impl StatusFile {
+    fn new(path: PathBuf) -> Self {
+        Self {
+            path: Arc::new(path),
+            next: Arc::default(),
+            writing: Arc::default(),
+        }
+    }
+
+    /// Has `status` written soon.
+    fn save(&self, status: Status) {
+        *lock(&self.next) = Some(status);
+        let (path, next, writing) = (self.path.clone(), self.next.clone(), self.writing.clone());
+        tokio::task::spawn_blocking(move || {
+            // whoever writes now takes this status too, or the next save does
+            if let Ok(_turn) = writing.try_lock() {
+                write_next(&path, &next);
+            }
+        });
+    }
+
+    /// Waits until the last saved status is in the file.
+    fn finish(&self) {
+        let _turn = lock(&self.writing);
+        write_next(&self.path, &self.next);
+    }
+}
+
+fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+fn write_next(path: &std::path::Path, next: &Mutex<Option<Status>>) {
+    loop {
+        let Some(status) = lock(next).take() else {
+            return;
+        };
+        let tmp = path.with_extension("json.tmp");
+        if let Ok(json) = serde_json::to_vec_pretty(&status)
+            && std::fs::write(&tmp, json).is_ok()
+        {
+            let _ = std::fs::rename(&tmp, path);
+        }
     }
 }
 
@@ -1780,6 +1901,79 @@ mod tests {
         assert!(is_overlay("100.127.255.254".parse().unwrap()));
         assert!(!is_overlay("100.128.0.1".parse().unwrap()));
         assert!(!is_overlay("10.0.0.1".parse().unwrap()));
+    }
+
+    #[test]
+    fn addresses_inside_a_tunnel_are_never_offered_to_peers() {
+        let ip = |s: &str| s.parse::<IpAddr>().unwrap();
+        assert!(carries_peers("Ethernet 2", ip("192.168.50.20")));
+        assert!(
+            carries_peers("zt-lab", ip("192.168.50.20")),
+            "someone's own name"
+        );
+        // the adapter of a network, of this client or of another one here
+        assert!(!carries_peers("zt-0123456789ab", ip("10.20.0.5")));
+        assert!(!carries_peers("zt0", ip("100.64.0.5")));
+        assert!(!carries_peers("lo", ip("127.0.0.1")));
+        assert!(!carries_peers("Ethernet 2", ip("fe80::1")));
+    }
+
+    #[tokio::test]
+    async fn addresses_inside_a_network_pool_are_never_tried() {
+        let sock = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let a = |s: &str| s.parse::<SocketAddr>().unwrap();
+        let all = [
+            a("192.168.50.20:41641"),
+            a("10.20.0.5:41641"),
+            a("[fd00::1]:41641"),
+        ];
+        let pool: Ipv4Net = "10.20.0.0/24".parse().unwrap();
+        assert_eq!(usable(&all, &sock, [pool].into_iter()), [all[0]]);
+        assert_eq!(usable(&all, &sock, std::iter::empty()), all[..2]);
+    }
+
+    /// The disk or a virus scanner may hold the file for long; saving must
+    /// return at once, and the newest status must win in the end.
+    #[tokio::test]
+    async fn a_slow_status_file_holds_up_nothing() {
+        let dir = std::env::temp_dir().join(format!("zt-status-{}", Uuid::new_v4()));
+        std::fs::create_dir(&dir).unwrap();
+        let path = dir.join("status.json");
+        let file = StatusFile::new(path.clone());
+        let status = |n: u64| Status {
+            filtered_packets: n,
+            ..Status::default()
+        };
+        let slow = lock(&file.writing);
+        let begun = Instant::now();
+        for n in 0..100 {
+            file.save(status(n));
+        }
+        assert!(
+            begun.elapsed() < Duration::from_millis(500),
+            "{:?}",
+            begun.elapsed()
+        );
+        assert!(!path.exists());
+        drop(slow);
+        file.finish();
+        let saved: Status = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        assert_eq!(saved.filtered_packets, 99);
+        file.save(status(100));
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                let now: Option<Status> = std::fs::read(&path)
+                    .ok()
+                    .and_then(|b| serde_json::from_slice(&b).ok());
+                if now.is_some_and(|s| s.filtered_packets == 100) {
+                    return;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("the status was never written");
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

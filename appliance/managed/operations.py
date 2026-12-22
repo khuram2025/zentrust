@@ -407,7 +407,24 @@ def rollback(*, frontend_locked=False):
     report("rolled-back")
 
 
+def access():
+    # This file runs isolated (python3 -I), without its folder on the path.
+    if str(HERE) not in sys.path:
+        sys.path.insert(0, str(HERE))
+    import local_access
+    return local_access
+
+
+def no_trial():
+    try:
+        trial = access().pending()
+    except access().Invalid as exc:
+        raise SystemExit(str(exc)) from None
+    require(not trial, "A local access change is being tested. Confirm or revert it in the console, or wait 90 seconds")
+
+
 def apply():
+    no_trial()
     m, deb = verified()
     old = STATE/"current.deb"
     require(output("dpkg-deb", "-f", old, "Version") == output("dpkg-query", "-W", "-f=${Version}", "zentrust-controller"),
@@ -457,10 +474,20 @@ def network(op):
     unit = "zt-network-revert"
     if op == "network stage":
         import re
+        no_trial()
         cidr = ipaddress.IPv4Network(input("Management network (CIDR) > "))
         require(cidr.prefixlen > 0, "Unrestricted management is prohibited")
-        new, count = re.subn(r"(?m)^define MGMT_NET = .*", "define MGMT_NET = "+str(cidr), FIREWALL.read_text())
-        require(count == 1, "Unexpected firewall")
+        new = FIREWALL.read_text()
+        if access().START in new:
+            # The console manages these rules: open the console and SSH for this network
+            # as well, on every interface, and leave the other rules as they are.
+            try:
+                new = access().admit(new, str(cidr))
+            except access().Invalid as exc:
+                raise SystemExit(str(exc)) from None
+        else:
+            new, count = re.subn(r"(?m)^define MGMT_NET = .*", "define MGMT_NET = "+str(cidr), new)
+            require(count == 1, "Unexpected firewall")
         require(not ok("systemctl", "is-active", "--quiet", unit+".timer"), "Trial already active")
         atomic(trial, new.encode())
         run("nft", "-c", "-f", trial)

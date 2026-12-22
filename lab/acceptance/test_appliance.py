@@ -24,6 +24,7 @@ class TestAppliance(unittest.TestCase):
         for name in ("ETC", "STAGE", "STATE"):
             self.enterContext(patch.object(ops, name, folder))
         self.folder = folder
+        self.enterContext(patch.object(ops, "access", return_value=SimpleNamespace(pending=lambda: None, Invalid=ValueError)))
         self.package_lock = self.enterContext(patch.object(ops, "package_lock"))
         for name in ("release.pub", "release.sig", "controller.deb"):
             (folder/name).write_bytes(b"fixture")

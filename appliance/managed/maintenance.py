@@ -27,6 +27,12 @@ def save(s, state, message):
     op.atomic(STATUS, json.dumps(s).encode(), 0o644)
 
 
+def waiting():
+    """Whether the HA coordinator still has to act on a queued change."""
+    return any(f.is_file() and json.loads(f.read_bytes())["until"] >= time.time()
+               for f in (op.STATE / "routing-request.json", QUEUE))
+
+
 def receive(product, name, folder, limit):
     client = op.edge()
     cfg = client.config()
@@ -174,6 +180,12 @@ def perform(req, s, tmp):
     if action in ("prepare-managed", "enroll-managed", "start-tunnel", "stop-tunnel", "leave-managed", "static-trial", "static-confirm", "static-cancel"):
         import standalone
         op.require(not s["ha"], "Standalone setup only")
+        if action == "static-trial":
+            import local_access
+
+            if local_access.pending():
+                save(s, "failed", "A local access change is being tested. Confirm or revert it first.")
+                return
         message = standalone.perform(action, req.get("profile"))
         if action in ("leave-managed", "enroll-managed"):
             for name in ("core", "os", "last_core_sequence", "last_os_sequence"):
@@ -197,6 +209,17 @@ def perform(req, s, tmp):
         message = directory.perform(action, req.get("activation"))
         save(s, "ready", message)
         return
+    if action in ("install-core", "install-os", "configure-gateway"):
+        import local_access
+
+        try:
+            trial = local_access.pending()
+        except local_access.Invalid as exc:
+            save(s, "failed", str(exc))
+            return
+        if trial:
+            save(s, "failed", "A local access change is being tested. Confirm or revert it first.")
+            return
     if action == "configure-gateway":
         import gateway
 
@@ -333,6 +356,7 @@ def main():
                 "backup",
                 "install-os",
                 "install-core",
+                "local-access",
                 "configure-gateway",
                 "configure-routing",
                 "register-controller",
@@ -353,8 +377,16 @@ def main():
                 break
             except BlockingIOError:
                 if time.monotonic() >= deadline:
+                    if req["action"] == "local-access":
+                        conn.sendall(b'{"error":"The appliance is busy with other maintenance. Try again shortly."}')
                     return
                 time.sleep(0.1)
+        if req["action"] == "local-access":
+            import local_access
+
+            os.dup2(2, 1)
+            local_access.serve(conn, req, "Finish the pending routing change or update first." if waiting() else None)
+            return
         s = json.loads(op.read(STATUS, "{}"))
         if (op.STATE / "routing-request.json").is_file() and req["action"] != "check":
             op.require(

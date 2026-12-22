@@ -125,6 +125,7 @@ class MaintenanceTests(unittest.TestCase):
 
     def test_no_live_ha_os_install(self):
         with (
+            patch.dict(sys.modules, {"local_access": SimpleNamespace(pending=lambda: None)}),
             patch.object(jobs.op, "replication", return_value={"role": "Primary"}),
             patch.object(jobs.op, "backup", return_value=source),
             patch.object(jobs.op, "digest", return_value="b" * 64),

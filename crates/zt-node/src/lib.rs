@@ -3,6 +3,8 @@
 //! - [`control`]: enrolment and the control channel to the controller.
 //! - [`node`]: the runtime that owns the shared UDP socket, the WireGuard
 //!   sessions, discovery, STUN, the relay client and the packet filter.
+//! - [`deliver`]: hands decrypted packets to the mesh interface and to the
+//!   virtual adapter of each network.
 //! - [`path`]: sans-IO path selection per peer (direct or relay).
 //! - [`keys`]: device key storage, optionally sealed to a TPM.
 //! - [`posture`]: posture checks the controller asks for.
@@ -17,6 +19,7 @@
 
 pub mod bypass;
 pub mod control;
+pub mod deliver;
 pub mod dns;
 pub mod flows;
 pub mod ipc;

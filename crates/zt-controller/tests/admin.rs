@@ -1916,3 +1916,216 @@ async fn console_mfa_can_be_switched_off_and_on() {
             .is_err()
     );
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn local_access_is_for_owners_in_a_console_session() {
+    const PATH: &str = "/api/v1/appliance/local-access";
+    let Some(db) = testing::fresh_database().await else {
+        return;
+    };
+    let ctl = testing::controller(db.clone()).await;
+    let password = "correct horse 123";
+    for (name, role) in [
+        ("owner", "owner"),
+        ("net", "network_admin"),
+        ("rules", "policy_admin"),
+        ("help", "helpdesk"),
+        ("aud", "auditor"),
+    ] {
+        zt_controller::create_user(&db, name, password, Some(role))
+            .await
+            .unwrap();
+    }
+    let rule = json!({ "source": "192.168.50.0/24", "port": "", "https": true, "ssh": false, "ping": true, "enabled": true });
+    let stage = json!({ "action": "stage", "revision": "a".repeat(64), "rules": [rule] });
+    let revert = json!({ "action": "revert", "revision": "a".repeat(64) });
+
+    let mut nobody = Client::new(&ctl);
+    assert_eq!(nobody.get(PATH).await.0, 401);
+    assert_eq!(nobody.post(PATH, stage.clone()).await.0, 401);
+    for user in ["net", "rules", "help", "aud"] {
+        let (mut c, _) = sign_in_with_new_totp(&ctl, user, password).await;
+        assert_eq!(c.get(PATH).await.0, 403, "{user}");
+        assert_eq!(c.post(PATH, stage.clone()).await.0, 403, "{user}");
+        assert_eq!(c.post(PATH, revert.clone()).await.0, 403, "{user}");
+    }
+    let (mut owner, _) = sign_in_with_new_totp(&ctl, "owner", password).await;
+    let (_, t) = owner
+        .post(
+            "/api/tokens",
+            json!({ "name": "bot", "role": "owner", "expires_in_days": 1 }),
+        )
+        .await;
+    let mut bot = Client::with_token(&ctl, t["token"].as_str().unwrap());
+    assert_eq!(bot.get(PATH).await.0, 403, "a token is not a session");
+    assert_eq!(bot.post(PATH, stage.clone()).await.0, 403);
+    assert_eq!(
+        owner.call("POST", PATH, Some(stage.clone()), false).await.0,
+        403,
+        "needs the CSRF header"
+    );
+
+    // malformed requests stop here and never reach the appliance service
+    let with = |key: &str, value: Value| {
+        let mut r = rule.clone();
+        r[key] = value;
+        json!({ "action": "stage", "revision": "a".repeat(64), "rules": [r] })
+    };
+    for bad in [
+        json!({ "action": "stage", "revision": "a".repeat(64) }),
+        json!({ "action": "stage", "revision": "short", "rules": [rule] }),
+        json!({ "action": "stage", "revision": "a".repeat(64), "rules": vec![rule.clone(); 49] }),
+        json!({ "action": "confirm", "revision": "a".repeat(64), "rules": [rule] }),
+        json!({ "action": "flush", "revision": "a".repeat(64) }),
+        json!({ "action": "revert", "revision": "a".repeat(64), "command": "x" }),
+        with("source", json!("1".repeat(33))),
+        with("port", json!("a-name-that-is-too-long")),
+        with("https", json!("yes")),
+        with("note", json!("x")),
+    ] {
+        let (status, answer) = owner.post(PATH, bad.clone()).await;
+        assert!(matches!(status, 400 | 422), "{status} {bad} {answer}");
+    }
+
+    // there is no appliance here: refused, and both the request and its outcome are audited
+    assert_eq!(owner.get(PATH).await.0, 409);
+    let (status, answer) = owner.post(PATH, stage).await;
+    assert_eq!(status, 409, "{answer}");
+    let (_, log) = owner.get("/api/audit?limit=50").await;
+    let mine: Vec<_> = log
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|e| {
+            e["action"]
+                .as_str()
+                .unwrap()
+                .starts_with("appliance.access")
+        })
+        .collect();
+    assert_eq!(mine.len(), 2, "{mine:?}");
+    let request = mine
+        .iter()
+        .find(|e| e["action"] == "appliance.access.request")
+        .unwrap();
+    assert_eq!(request["actor"], "user:owner");
+    assert_eq!(
+        request["detail"]["request"]["rules"][0]["source"],
+        "192.168.50.0/24"
+    );
+    assert_eq!(request["detail"]["request"]["from"], "127.0.0.1");
+    let refused = mine
+        .iter()
+        .find(|e| e["action"] == "appliance.access.refused")
+        .unwrap();
+    assert_eq!(refused["detail"]["reason"], answer["error"]);
+}
+
+/// A handler can end the connection its request came in on. What the
+/// connection carries is finished first, over HTTP/2 as over HTTP/1.1.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_connection_can_be_retired() {
+    use axum::{Extension, Router, routing::get};
+    use zt_controller::server::{Connection, serve};
+    let (cert, key) = zt_tls::controller_identity(vec!["localhost".into()]).unwrap();
+    use rustls::pki_types::{CertificateDer, PrivateKeyDer, pem::PemObject};
+    let chain = vec![CertificateDer::from_pem_slice(cert.as_bytes()).unwrap()];
+    let pin = zt_tls::pin_of(&chain[0]).unwrap();
+    let tls = zt_tls::admin_server_config(
+        chain,
+        PrivateKeyDer::from_pem_slice(key.as_bytes()).unwrap(),
+    )
+    .unwrap();
+    let router = Router::new()
+        .route(
+            "/age",
+            get(async |Extension(c): Extension<Connection>| c.age().as_millis().to_string()),
+        )
+        .route(
+            "/retire",
+            get(async |Extension(c): Extension<Connection>| {
+                c.retire();
+                "bye"
+            }),
+        )
+        .route(
+            "/slow",
+            get(async || {
+                tokio::time::sleep(std::time::Duration::from_millis(400)).await;
+                "done"
+            }),
+        );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(serve(listener, Arc::new(tls), router));
+
+    let connect = async |protocol: &str| {
+        let mut cfg = rustls::ClientConfig::builder_with_provider(zt_tls::provider())
+            .with_protocol_versions(&[&rustls::version::TLS13])
+            .unwrap()
+            .dangerous()
+            .with_custom_certificate_verifier(zt_tls::PinnedServer::new(pin.clone()))
+            .with_no_client_auth();
+        cfg.alpn_protocols = vec![protocol.as_bytes().to_vec()];
+        let tcp = tokio::net::TcpStream::connect(addr).await.unwrap();
+        let tls = tokio_rustls::TlsConnector::from(Arc::new(cfg))
+            .connect("localhost".try_into().unwrap(), tcp)
+            .await
+            .unwrap();
+        TokioIo::new(tls)
+    };
+    let request = |path: &str| {
+        hyper::Request::builder()
+            .uri(format!("https://localhost{path}"))
+            .header("host", "localhost")
+            .body(Full::new(Bytes::new()))
+            .unwrap()
+    };
+    let text = async |res: hyper::Response<hyper::body::Incoming>| {
+        String::from_utf8(res.into_body().collect().await.unwrap().to_bytes().to_vec()).unwrap()
+    };
+    let soon = std::time::Duration::from_secs(5);
+
+    // what browsers use: one connection for everything
+    let (mut tx, conn) = hyper::client::conn::http2::handshake(
+        hyper_util::rt::TokioExecutor::new(),
+        connect("h2").await,
+    )
+    .await
+    .unwrap();
+    let conn = tokio::spawn(conn);
+    tokio::time::sleep(std::time::Duration::from_millis(60)).await;
+    let age: u64 = text(tx.send_request(request("/age")).await.unwrap())
+        .await
+        .parse()
+        .unwrap();
+    assert!((60..5000).contains(&age), "{age}");
+    let mut other = tx.clone();
+    let slow = tokio::spawn(other.send_request(request("/slow")));
+    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    assert_eq!(
+        text(tx.send_request(request("/retire")).await.unwrap()).await,
+        "bye"
+    );
+    assert_eq!(text(slow.await.unwrap().unwrap()).await, "done");
+    tokio::time::timeout(soon, conn)
+        .await
+        .expect("the connection ends")
+        .unwrap()
+        .unwrap();
+    assert!(tx.send_request(request("/age")).await.is_err());
+
+    let (mut tx, conn) = hyper::client::conn::http1::handshake(connect("http/1.1").await)
+        .await
+        .unwrap();
+    let conn = tokio::spawn(conn);
+    assert_eq!(
+        text(tx.send_request(request("/retire")).await.unwrap()).await,
+        "bye"
+    );
+    tokio::time::timeout(soon, conn)
+        .await
+        .expect("the connection ends")
+        .unwrap()
+        .unwrap();
+}
