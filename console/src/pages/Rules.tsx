@@ -1,9 +1,10 @@
 import { DraftPreview } from "./DraftPreview";
 import { RuleEnd } from "../attention";
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import { api, Day, DAYS, FirewallHits, minutesText, NetworkFirewall, PostureCheck, Rule, RuleAction, RuleBody, Window, when } from "../api";
 import { Search, Badge, confirmAction, Empty, Err, isPending, Page, PendingNote, splitList, Toolbar, useLoad } from "../ui";
 import { actionBadge, FirewallCaveat, hitText } from "./Firewall";
+import { useLive } from "../live";
 import { HEALTH } from "../words";
 
 import { Icon } from "../icons";
@@ -19,7 +20,6 @@ import {
   useObjects,
   validNet,
 } from "./PolicyObjects";
-import "./policy.css";
 
 type Draft = {
   name: string;
@@ -255,6 +255,9 @@ export default function Rules({ canEdit, network }: { canEdit: boolean; network?
     );
   });
   const back = () => navigate({}, true);
+  // the list follows changes made elsewhere and new hit counts; an open editor is left alone
+  useLive(["policy_changed", "network_changed", "health_changed"], () => { if (!initial) { rules.reload(); objects.refresh(); checks.reload(); } });
+  useEffect(() => { const t = window.setInterval(() => { if (!document.hidden) hits.reload(); }, 30000); return () => window.clearInterval(t); }, [hits.reload]);
   const create = () => navigate(scope ? { network: scope } : { new: "1" });
   const setDefault = async (on: boolean) => {
     if (!net) return;
@@ -363,7 +366,7 @@ export default function Rules({ canEdit, network }: { canEdit: boolean; network?
             }
           />
         ) : editing || copying ? (
-          <div className="pf-empty">
+          <div className="empty">
             {all.data ? "Rule unavailable." : "Loading rule…"}{" "}
             <button className="link" onClick={back}>
               All rules
@@ -410,11 +413,8 @@ export default function Rules({ canEdit, network }: { canEdit: boolean; network?
                       </option>
                     ))}
                   </select>
-                  <button className="ghost" onClick={() => { rules.reload(); objects.refresh(); checks.reload(); }}>
-                    Refresh
-                  </button>
                 </Toolbar>
-                <div className="pf-info">
+                <div className="line small muted">
                   <span>
                     {visible.length} of {rules.data?.length ?? 0} rules{scope ? " in " + netName(scope) : " for all networks"}
                   </span>
@@ -422,7 +422,7 @@ export default function Rules({ canEdit, network }: { canEdit: boolean; network?
                 </div>
                 <FirewallCaveat hits={hits.data} />
                 {!scope && hits.data && <p className="caveat">Connections no rule allowed: {hitText(hits.data.default_deny.hits, hits.data.default_deny.last_hit_at)} · <a href="/monitor?tab=flows&action=deny">See them in the flow log</a></p>}
-                <div className="pf-table pf-policies">
+                <div className="table-wrap policies">
                   <table>
                     <thead>
                       <tr>
@@ -443,7 +443,7 @@ export default function Rules({ canEdit, network }: { canEdit: boolean; network?
                   </table>
                 </div>
                 {!visible.length && (
-                  <div className="pf-empty">{rules.data ? (rules.data.length ? "No matching rules." : "No rules of its own yet.") : "Loading rules…"}</div>
+                  <div className="empty">{rules.data ? (rules.data.length ? "No matching rules." : "No rules of its own yet.") : "Loading rules…"}</div>
                 )}
               </>
             )}
@@ -553,7 +553,7 @@ function RuleForm(props: {
       }}
     >
       <div className="pf-left">
-        <section className="pf-section">
+        <section className="card flush">
           <header>
             <Icon name="rules" size={18} />
             <h2>Rule details</h2>
@@ -575,7 +575,7 @@ function RuleForm(props: {
           <div className="pf-row">
             <span>Action</span>
             <div>
-              <div className="pf-seg" role="group" aria-label="Rule action">
+              <div className="segment" role="group" aria-label="Rule action">
                 <button type="button" aria-pressed={allow} onClick={() => set({ action: "allow" })}>
                   <i className="pf-dot" />
                   Allow
@@ -626,7 +626,7 @@ function RuleForm(props: {
             </div>
           )}
         </section>
-        <section className="pf-section">
+        <section className="card flush">
           <header>
             <Icon name="topology" size={18} />
             <h2>Traffic path</h2>
@@ -639,7 +639,7 @@ function RuleForm(props: {
           <div className="pf-row">
             <span>Route via</span>
             <div>
-              <div className="pf-seg" role="group" aria-label="Route via">
+              <div className="segment" role="group" aria-label="Route via">
                 {["Mesh", "Subnet", "Internet exit"].map((p) => (
                   <button
                     type="button"
@@ -717,7 +717,7 @@ function RuleForm(props: {
                   <small>{routed.length ? "No matching gateway" : "Select a subnet to find gateways."}</small>
                 )}
                 {!!missing.length && (
-                  <div className="pf-note">
+                  <div className="note warn">
                     No ready gateway for {missing.join(", ")}. The rule can be saved in advance. Traffic requires an
                     approved route and a reachable gateway.
                   </div>
@@ -737,7 +737,7 @@ function RuleForm(props: {
             )}
           </div>
         </section>
-        <section className="pf-section pf-more">
+        <section className="card flush pf-more">
           <details open={times} onToggle={(e) => toggleTimes(e.currentTarget.open)}>
             <summary>
               Schedule <span>{summary}</span>
@@ -906,7 +906,7 @@ function RuleForm(props: {
         </section>
       </div>
       <aside className="pf-side" aria-label="Rule summary">
-        <section className="pf-section">
+        <section className="card flush">
           <header>
             <h2>Rule summary</h2>
             <span className={"badge " + (!d.enabled ? "" : allow ? "approved" : "revoked")}>
@@ -973,7 +973,7 @@ function RuleForm(props: {
               body.dst.includes("*") ||
               (!isolate && body.ports.includes("any")) ||
               (d.remediation && allow)) && (
-              <div className="pf-note">
+              <div className="note warn">
                 Review this broad rule before saving.{" "}
                 {d.remediation && allow ? "It also applies to quarantined devices." : ""}
               </div>

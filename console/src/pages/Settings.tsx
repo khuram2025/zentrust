@@ -1,11 +1,9 @@
 import CloudSettings from "./CloudSettings";
-import Gateway from "./Gateway";
 import { useEffect, useState } from "react";
 import { api, LdapConfig, OidcConfig, SamlConfig, Settings as S, SiemConfig } from "../api";
 import { LdapFields, LdapSync, newLdap } from "./Ldap";
-import { RoutingTable } from "./PolicyObjects";
-import { RouteList } from "./Routes";
-import { act, Err, InFrame, isPending, Page, PendingNote, splitList, useLoad } from "../ui";
+import { FlowSettings } from "./Firewall";
+import { act, Err, isPending, Page, PendingNote, splitList, useLoad } from "../ui";
 
 const newSiem: SiemConfig = { host: "", port: 6514, tls: true, ca_pem: null };
 
@@ -40,22 +38,13 @@ function newOidc(): OidcConfig {
   };
 }
 
-/** A System tab served by the appliance services: interfaces, controller setup, cloud, updates and license. */
+/** A System tab served by the appliance services: cloud, updates and license. */
 export function ApplianceTab({ tab, title }: { tab: string; title: string }) {
-  return <Page title={title}>{tab === "interfaces" ? <Gateway routes={false} /> : <CloudSettings tab={tab} />}</Page>;
-}
-
-/** The one home for routes: appliance and network routes, gateways and exit nodes, and the route lookup. */
-export function RoutingPage({ canRule, canKeys }: { canRule: boolean; canKeys: boolean }) {
-  return <Page title="Routing" description="Routes to subnets and the internet: which gateway carries them, their approval, and the rules that use them.">
-    <InFrame frame={{ embedded: true, tab: "Routing" }}><RouteList canEdit={canKeys} /></InFrame>
-    <Gateway routes />
-    <div className="pf"><RoutingTable canEdit={canRule} /></div>
-  </Page>;
+  return <Page title={title}><CloudSettings tab={tab} /></Page>;
 }
 
 /** The settings form; `part` picks the general settings or how people sign in. Saving sends the whole form. */
-export function General({ canEdit, part }: { canEdit: boolean; part: "general" | "signin" }) {
+export function General({ canEdit, canRule = false, part }: { canEdit: boolean; canRule?: boolean; part: "general" | "signin" }) {
   const title = part === "general" ? "General" : "Sign-in";
   const { data, error, reload } = useLoad(() => api.get<S>("/settings"));
   const [s, setS] = useState<S | null>(null);
@@ -313,6 +302,7 @@ export function General({ canEdit, part }: { canEdit: boolean; part: "general" |
         {canEdit && <button>Save settings</button>}
         {!canEdit && <p className="muted">Only owners change settings.</p>}
       </form>
+      {part === "general" && <FlowSettings canEdit={canRule} />}
       {part === "signin" && <LdapSync canRun={canEdit} settings={data} />}
     </Page>
   );

@@ -1,8 +1,7 @@
 import { useState } from "react";
-import { api, Device, Group, Rule, User } from "../api";
+import { api, Device, Group, User } from "../api";
 import { Icon } from "../icons";
-import { Search, useLoad } from "../ui";
-import "./policy.css";
+import { useLoad } from "../ui";
 
 type Item = { key: string; title: string; kind: string; detail: string; icon: string };
 type Network = { id: string; name: string };
@@ -101,7 +100,7 @@ export function coversRoute(request: string, advertised: string) {
 }
 // Keep destination lookup separate from rule compilation. A host can
 // use an exit for public traffic only if the client selects that exit.
-function lookupMatch(target: string, route: string) {
+export function lookupMatch(target: string, route: string) {
   if (coversRoute(target, route)) return true;
   const parsed = parse(target);
   if (route !== "0.0.0.0/0" || !parsed || parsed.size !== 1) return false;
@@ -358,158 +357,5 @@ export function Services({ values, change }: { values: string[]; change: (v: str
       )}
       {custom && port && !valid && <small role="alert">Use ports from 1 to 65535 in ascending order.</small>}
     </div>
-  );
-}
-
-/** Mesh peers and gateway routes with an address lookup; lives in Settings beside the appliance routes. */
-export function RoutingTable({ canEdit }: { canEdit: boolean }) {
-  const objects = useObjects();
-  const rules = useLoad(() => api.get<Rule[]>("/rules")).data ?? [];
-  const [q, query] = useState("");
-  const [ip, lookup] = useState("");
-  const target = ip.trim() + (ip.includes("/") ? "" : "/32");
-  const [kind, filter] = useState("");
-  const peers = objects.peers
-    .filter(
-      (d) => kind !== "gateways" && [d.ip, d.name, d.os].join(" ").toLowerCase().includes(q.trim().toLowerCase()),
-    )
-    .filter((d) => !ip.trim() || coversRoute(target, d.ip + "/32"));
-  const result = objects.routes
-    .filter(
-      (r) =>
-        kind !== "peers" &&
-        (!kind || kind === "gateways" || (kind === "exit" ? r.cidr === "0.0.0.0/0" : r.cidr !== "0.0.0.0/0")),
-    )
-    .filter(({ cidr, d, state }) => [cidr, d.name, state].join(" ").toLowerCase().includes(q.trim().toLowerCase()))
-    .filter((r) => !ip.trim() || lookupMatch(target, r.cidr))
-    .sort((a, b) => Number(b.cidr.split("/")[1]) - Number(a.cidr.split("/")[1]));
-  return (
-    <>
-      <h2>Devices and gateway routes</h2>
-      <div className="pf-tools">
-        <Search value={q} onChange={query} label="Search routes or gateways" />
-        <select value={kind} onChange={(e) => filter(e.target.value)} aria-label="Route type">
-          <option value="">All destinations</option>
-          <option value="peers">Mesh peers</option>
-          <option value="gateways">All gateways</option>
-          <option value="subnet">Routed subnets</option>
-          <option value="exit">Internet exits</option>
-        </select>
-        <input
-          value={ip}
-          onChange={(e) => lookup(e.target.value)}
-          aria-label="Route lookup"
-          placeholder="Look up IP or CIDR"
-        />
-        <button className="ghost" onClick={objects.refresh}>
-          Refresh
-        </button>
-      </div>
-      <div className="pf-info">
-        <span>
-          {peers.length} mesh peers · {result.length} gateway routes
-        </span>
-        <span>
-          Reachability depends on the firewall rules. <a href="/policy?tab=reach">Check effective access</a>
-        </span>
-      </div>
-      {ip.trim() && !validNet(target) && <div className="error">Enter a valid IPv4 address or aligned subnet.</div>}
-      <div className="pf-table pf-routes">
-        <table>
-          <thead>
-            <tr>
-              <th>Destination</th>
-              <th>Peer or gateway</th>
-              <th>Status</th>
-              <th>Forwarding</th>
-              <th />
-            </tr>
-          </thead>
-          <tbody>
-            {peers.map((d) => (
-              <tr key={d.id}>
-                <td>
-                  <b>{d.ip}/32</b>
-                  <small>Mesh peer</small>
-                </td>
-                <td>
-                  <a href={"/devices?device=" + d.id}>{d.name}</a>
-                  <small>{d.os}</small>
-                </td>
-                <td>
-                  <span className={"badge " + (d.quarantine ? "revoked" : d.online ? "approved" : "")}>
-                    {d.quarantine ? "Quarantined" : d.online ? "Online" : "Offline"}
-                  </span>
-                </td>
-                <td>
-                  Direct or relay<small>Client selects the path</small>
-                </td>
-                <td>{canEdit && <a href={"/policy?to=device:" + d.id}>Create rule</a>}</td>
-              </tr>
-            ))}
-            {result.map(({ d, cidr, state }) => (
-              <tr key={d.id + cidr}>
-                <td>
-                  <b>{cidr}</b>
-                  <small>{cidr === "0.0.0.0/0" ? "Exit gateway" : "Routed subnet"}</small>
-                </td>
-                <td>
-                  <a href={"/devices?device=" + d.id + "&tab=settings"}>{d.name}</a>
-                  <small>{d.ip}</small>
-                </td>
-                <td>
-                  <span className={"badge " + (state === "Ready" ? "approved" : "")}>{state}</span>
-                  {state === "Ready" && (
-                    <small>
-                      {objects.routes.find((r) => r.cidr === cidr && r.state === "Ready")?.d.id === d.id
-                        ? "Preferred candidate"
-                        : "Standby candidate"}
-                    </small>
-                  )}
-                </td>
-                <td>
-                  {cidr === "0.0.0.0/0" ? "Client selects exit" : "Gateway selection"}
-                  <small>
-                    {
-                      rules.filter(
-                        (r) => r.enabled && r.dst.some((v) => v.startsWith("net:") && coversRoute(v.slice(4), cidr)),
-                      ).length
-                    }{" "}
-                    enabled rules
-                  </small>
-                </td>
-                <td>
-                  {canEdit && (
-                    <a href={"/policy?route=" + encodeURIComponent(cidr)}>Create rule</a>
-                  )}
-                </td>
-              </tr>
-            ))}
-          </tbody>
-        </table>
-      </div>
-      {!result.length && !peers.length && !objects.busy && (
-        <div className="pf-empty">
-          <Icon name="topology" size={26} />
-          <h2>{objects.routes.length || ip || q ? "No matching routes" : "No gateway routes"}</h2>
-          <p>
-            {objects.routes.length
-              ? "Try a different search or destination."
-              : "Advertise a subnet from a gateway, then review it in device settings."}
-          </p>
-          <a href="/devices">View devices →</a>
-        </div>
-      )}
-      <div className="pf-guide">
-        <Icon name="topology" size={19} />
-        <div>
-          <strong>Routing through a gateway</strong>
-          <small>
-            Advertise a subnet on a Linux gateway, approve it in <a href="/devices">Devices</a>, then create a rule
-            for that subnet. For an internet exit, approve 0.0.0.0/0 and select the gateway on the client.
-          </small>
-        </div>
-      </div>
-    </>
   );
 }

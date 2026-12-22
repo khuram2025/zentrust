@@ -1,10 +1,10 @@
-import { compareVersions, newestKnown, requestUpdate, status, UpdateSummary, type Client, type UpdateFeed } from "./Updates";
-import { ReactNode, useState, useEffect, useRef } from "react";
+import { compareVersions, newestKnown, requestUpdate, status, type Client, type UpdateFeed } from "./Updates";
+import { useState } from "react";
 import { api, Device, when } from "../api";
-import { act, Badge, confirmAction, Err, FilterGroup, Page, Search, useLoad, Empty } from "../ui";
+import { act, Badge, confirmAction, Err, FilterGroup, Page, RowMenu, Search, useLoad, Empty } from "../ui";
 
 import DeviceDetail from "./DeviceDetail";
-import { useLocation } from "../nav";
+import { useParams } from "./security";
 import { useLive } from "../live";
 
 const STATUS: [string, string, (d: Device) => boolean][] = [
@@ -16,41 +16,20 @@ const STATE: [string, string, (d: Device) => boolean][] = [
   ["pending", "Awaiting approval", (d) => d.state === "pending"],
   ["revoked", "Revoked", (d) => d.state === "revoked"],
 ];
-const failing = (d: Device) => [...(d.posture ?? []), ...d.server_posture].some((r) => !r.ok);
+const failing = (d: Device) => results(d).some((r) => !r.ok);
+const results = (d: Device) => [...(d.posture ?? []), ...d.server_posture];
+/** Approved, in no quarantine, with health checks that all pass. */
+export const compliant = (d: Device) => d.state === "approved" && !d.quarantine && results(d).length > 0 && !failing(d);
 // cut off, limited by a check it fails, or waiting for approval; a check that only reports needs no one
-const attention = (d: Device) => d.state !== "revoked" && (!!d.quarantine || !!d.limited_by.length || d.state === "pending");
+export const attention = (d: Device) => d.state !== "revoked" && (!!d.quarantine || !!d.limited_by.length || d.state === "pending");
 const HEALTH: [string, string, (d: Device) => boolean][] = [
   ["attention", "Needs attention", attention],
+  ["compliant", "Passes every check", compliant],
   ["quarantined", "In quarantine", (d) => !!d.quarantine],
   ["limited", "Limited by a check", (d) => !!d.limited_by.length],
   ["failing", "Failing a check", failing],
   ["routes", "Routes waiting", (d) => d.advertised_routes.some((r) => !d.approved_routes.includes(r))],
 ];
-
-/** Rarely needed, consequential row actions, kept apart from everyday ones until asked for. */
-function RowMenu({ label, children }: { label: string; children: ReactNode }) {
-  const [open, setOpen] = useState(false);
-  const box = useRef<HTMLDivElement>(null);
-  useEffect(() => {
-    if (!open) return;
-    const away = (e: Event) => { if (!box.current?.contains(e.target as Node)) setOpen(false); };
-    const key = (e: KeyboardEvent) => { if (e.key === "Escape") setOpen(false); };
-    document.addEventListener("mousedown", away);
-    document.addEventListener("focusin", away);
-    document.addEventListener("keydown", key);
-    return () => {
-      document.removeEventListener("mousedown", away);
-      document.removeEventListener("focusin", away);
-      document.removeEventListener("keydown", key);
-    };
-  }, [open]);
-  return (
-    <div className="row-menu" ref={box}>
-      <button type="button" className="ghost" aria-label={label} title={label} aria-expanded={open} onClick={() => setOpen(!open)}>⋯</button>
-      {open && <div className="row-menu-list" onClick={() => setOpen(false)}>{children}</div>}
-    </div>
-  );
-}
 
 type Installer = { version: string; size: number; sha256: string; lab_only: boolean };
 
@@ -80,12 +59,11 @@ export default function Devices({ canEdit, canTag, canRule, canUpdate }: { canUp
   const { data, error, reload } = useLoad(() => api.get<Device[]>("/devices"));
   const [err, setErr] = useState<string | null>(null);
   const [filter, setFilter] = useState("");
-  const { params } = useLocation();
+  const { params, change } = useParams();
   const open = params.get("device");
-  // ?attention=1 opens the list filtered to the devices that need attention
-  const wanted = params.get("attention") === "1";
-  const [picked, setPicked] = useState<Record<string, string[]>>(() => (wanted ? { Health: ["attention"] } : {}) as Record<string, string[]>);
-  useEffect(() => { if (wanted) setPicked((p) => ({ ...p, Health: ["attention"] })); }, [wanted]);
+  // the ticked filters are in the address, such as ?health=quarantined; ?attention=1 is an earlier link
+  const ticked = (g: string) => (params.get(g.toLowerCase()) ?? (g === "Health" && params.get("attention") === "1" ? "attention" : "")).split(",").filter(Boolean);
+  const picked: Record<string, string[]> = { Status: ticked("Status"), State: ticked("State"), Health: ticked("Health") };
   const feed = useLoad(() => api.get<UpdateFeed>("/updates"));
   const [sending,send] = useState("");
   const [chosen,choose] = useState<string[]>([]);
@@ -169,7 +147,7 @@ export default function Devices({ canEdit, canTag, canRule, canUpdate }: { canUp
               title={g}
               options={opts.map(([id, label, is]) => ({ id, label, count: (data ?? []).filter(is).length }))}
               picked={picked[g] ?? []}
-              onChange={(p) => setPicked({ ...picked, [g]: p })}
+              onChange={(p) => change({ [g.toLowerCase()]: p.join(","), ...(g === "Health" ? { attention: "" } : {}) }, true)}
             />
           ))}
         </>
@@ -179,9 +157,9 @@ export default function Devices({ canEdit, canTag, canRule, canUpdate }: { canUp
       {canUpdate && <div className="row wrap device-bulk">
         <button disabled={!chosen.some(id => shown.some(d => d.id === id && updatable(d))) || !!sending} onClick={requestSelected}>
           {sending==="selected" ? "Sending…" : "Update selected" + (chosen.length ? " (" + chosen.length + ")" : "")}</button>
-        <span className="muted small">Select online Windows clients to update them from Zentryc together.</span>
+        <span className="muted small">Select online Windows clients to update them from Zentryc together. <a href="/devices?tab=updates">Versions in use</a></span>
       </div>}
-      {(!data || shown.length > 0) && <div className="sec-scroll"><table>
+      {(!data || shown.length > 0) && <div className="table-wrap"><table>
         <thead>
           <tr>{canUpdate && <th aria-label="Select for update" />}<th>Name</th><th>Version</th><th>Status</th><th>Owner or tags</th><th>Address</th><th>State</th><th>Last seen</th><th style={{textAlign:"right"}}>Actions</th></tr>
         </thead>
@@ -238,7 +216,6 @@ export default function Devices({ canEdit, canTag, canRule, canUpdate }: { canUp
       {data && shown.length === 0 && (
         (data.length ? <p className="empty">No devices match these filters.</p> : <Empty title="No devices yet" action={<a className="button" href="/devices?tab=keys">Create a setup key</a>}>Devices appear here once they enroll: install Windows Connect and sign in, or enroll a server with a setup key. New devices wait here for approval.</Empty>)
       )}
-      {feed.data && <UpdateSummary data={feed.data} canEdit={canUpdate} reload={feed.reload} />}
     </Page>
   );
 }

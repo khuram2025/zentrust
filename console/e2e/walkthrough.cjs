@@ -120,11 +120,11 @@ let failing; // the page to capture when a step fails
     ['/access-rules?network=0123456789abcdef&keep=1', '/policy?network=0123456789abcdef&keep=1'],
     ['/device-health?network=0123456789abcdef', '/policy?tab=health&network=0123456789abcdef'],
     ['/audit-trail?q=lab-laptop', '/monitor?tab=activity&q=lab-laptop', 'input[aria-label="Search activity"]'],
-    ['/firewall?mode=devices&src=device:a&dst=device:b', '/policy?tab=reach&mode=devices&src=device%3Aa&dst=device%3Ab', '.sec-segment button[aria-pressed="true"]:text-is("Devices")'],
+    ['/firewall?mode=devices&src=device:a&dst=device:b', '/policy?tab=reach&mode=devices&src=device%3Aa&dst=device%3Ab', '.segment button[aria-pressed="true"]:text-is("Devices")'],
     ['/simulator?device=x', '/policy?device=x'],
     ['/security-assistant?device=x', '/overview?device=x'],
     ['/recovery', '/devices?attention=1', 'label.check:has-text("Needs attention") input:checked'],
-    ['/client-updates?keep=1', '/devices?keep=1', 'h2:text-is("Client updates")'],
+    ['/client-updates?keep=1', '/devices?tab=updates&keep=1', 'h2:text-is("Client updates")'],
     // Phase 2 addresses
     ['/firewall-rules?network=' + N, '/policy?network=' + N, 'form.pf-form'],
     ['/firewall-rules?tab=reach&mode=devices', '/policy?tab=reach&mode=devices'],
@@ -132,13 +132,19 @@ let failing; // the page to capture when a step fails
     ['/access-requests?keep=1', '/policy?tab=requests&keep=1'],
     ['/pending-changes', '/policy?tab=changes'],
     ['/activity?q=lab-laptop&days=7', '/monitor?tab=activity&q=lab-laptop&days=7'],
-    ['/topology?scope=all', '/monitor?tab=topology&scope=all'],
+    ['/topology?scope=all', '/monitor?tab=connections&scope=all'],
+    // Phase 9: topology and paths are one view, and the appliance has one page
+    ['/monitor?tab=topology&device=x', '/monitor?tab=connections&device=x'],
+    ['/monitor?tab=paths&network=' + N, '/monitor?tab=connections&network=' + N, 'select[aria-label="Filter path"]'],
+    ['/system?tab=status', '/system', 'main [role=tab][aria-selected=true]:text-is("Appliance")'],
+    ['/system?tab=controller', '/system?section=controller'],
+    ['/system?tab=interfaces', '/system?section=interfaces'],
     ['/setup-keys', '/devices?tab=keys'],
     ['/api-tokens', '/system?tab=tokens'],
     ['/network-lock', '/system?tab=lock'],
     ['/settings', '/system?tab=general'],
     ['/settings?tab=cloud', '/system?tab=cloud'],
-    ['/settings?tab=interfaces&port=eth1', '/system?tab=interfaces&port=eth1'],
+    ['/settings?tab=interfaces&port=eth1', '/system?section=interfaces&port=eth1'],
     ['/settings?tab=routing&network=' + N, '/routing?network=' + N],
     // network tabs from before
     ['/networks?id=' + N + '&tab=ip', '/networks?id=' + N + '&tab=addressing'],
@@ -218,7 +224,7 @@ let failing; // the page to capture when a step fails
   await tab('Reach');
   await p.waitForURL((url) => url.searchParams.get('tab') === 'reach');
   await p.waitForSelector('table.zone-grid');
-  await p.click('.sec-segment button:text-is("Devices")');
+  await p.click('.segment button:text-is("Devices")');
   await p.waitForURL((url) => url.searchParams.get('mode') === 'devices');
   await tab('Firewall rules');
   await p.waitForURL((url) => !url.searchParams.has('tab') && !url.searchParams.has('mode'));
@@ -258,6 +264,7 @@ let failing; // the page to capture when a step fails
     await p.screenshot({ path: S('page-' + (MENU.indexOf(label) + 1) + '-' + label.toLowerCase()), fullPage: true });
     await p.setViewportSize({ width: 1280, height: 900 });
     await noSideScroll(label);
+    if (await p.locator('main button:text-is("Refresh")').count()) throw new Error(label + ' refreshes by itself but shows a Refresh button');
     for (const t of await p.$$eval('main [role=tablist]:not([aria-label="Device sections"]) [role=tab]', (xs) => xs.map((x) => x.textContent.trim()))) {
       await tab(t);
       await p.waitForSelector(`main [role=tab][aria-selected=true]:has-text("${t}")`);
@@ -403,7 +410,7 @@ let failing; // the page to capture when a step fails
   await p.click('summary:has-text("Security conditions")');
   await p.check('label.check:has-text("firewall-on") input');
   await p.click('button:has-text("Preview impact")');
-  await p.waitForSelector('.ops-impact');
+  await p.waitForSelector('.preview .figures');
   await p.screenshot({path:S('03-rule-editor'), fullPage: true});
   await savePolicy('Office-hours SSH');
   await newPolicy('Database on request', '*', 'tag:db', 'tcp:5432');
@@ -421,15 +428,15 @@ let failing; // the page to capture when a step fails
   await p.click('[aria-label="Rule action"] button:has-text("Isolate")');
   await savePolicy('Keep guests apart');
   // no "Order N" label on the list any more (display order is not evaluated)
-  if (await p.locator('.pf-policies small', { hasText: /Order \d/ }).count()) throw new Error('rule list still shows display order');
+  if (await p.locator('.policies small', { hasText: /Order \d/ }).count()) throw new Error('rule list still shows display order');
   await p.screenshot({path:S('04-rules'), fullPage: true});
 
   // the shared confirmation: it opens on a delete with focus on Cancel, Escape cancels, nothing is deleted
   await p.click('tr:has(td strong:text-is("Keep guests apart")) button:has-text("Delete")');
-  await p.waitForSelector('dialog.confirm[open] >> text=Delete rule');
+  await p.waitForSelector('dialog.modal[open] >> text=Delete rule');
   if ((await p.evaluate(() => document.activeElement?.textContent)) !== 'Cancel') throw new Error('confirmation does not start on Cancel');
   await p.keyboard.press('Escape');
-  await p.waitForSelector('dialog.confirm', { state: 'detached' });
+  await p.waitForSelector('dialog.modal', { state: 'detached' });
   await p.waitForTimeout(500);
   await p.waitForSelector('td strong:text-is("Keep guests apart")');
   console.log('confirmation dialog ok');
@@ -448,9 +455,9 @@ let failing; // the page to capture when a step fails
   await admin.locator('button:has-text("Save")').click();
   await admin.locator('button:has-text("Save")').waitFor({ state: 'detached' });
   await admin.locator('select[aria-label="Role of admin"]').selectOption('auditor');
-  await p.waitForSelector('dialog.confirm[open] >> text=Change admin');
+  await p.waitForSelector('dialog.modal[open] >> text=Change admin');
   await p.keyboard.press('Escape');
-  await p.waitForSelector('dialog.confirm', { state: 'detached' });
+  await p.waitForSelector('dialog.modal', { state: 'detached' });
   if (await admin.locator('select[aria-label="Role of admin"]').inputValue() !== 'owner') throw new Error('role changed without confirmation');
   await p.reload();
   await p.waitForSelector('input[aria-label="Groups of admin"]');
@@ -557,7 +564,7 @@ let failing; // the page to capture when a step fails
   await tab('Health');
   await p.waitForSelector('h2:has-text("Health checks")');
   await p.waitForSelector('tr:has(a:text-is("edr-report"))');
-  if (await p.locator('.dd-box table:has(th:text-is("Next action"))').count() !== 1) throw new Error('health tab should show one check table');
+  if (await p.locator('.card table:has(th:text-is("Next action"))').count() !== 1) throw new Error('health tab should show one check table');
   // the client exits after enrolling, so the recheck is offered but waits for an online client
   await p.waitForSelector('button:text-is("Recheck now")[disabled]');
   await p.waitForSelector('text=An immediate recheck needs an online client');
@@ -573,6 +580,15 @@ let failing; // the page to capture when a step fails
   const deviceId = new URL(p.url()).searchParams.get('device');
   await nav('Overview');
   await p.waitForSelector('section[aria-label="Needs attention"] li:has(.badge:text-is("1 quarantined")) a:text-is("lab-laptop")');
+  // the overview only counts; each number opens the list it counted
+  if (await p.locator('main table').count()) throw new Error('the overview repeats the device table');
+  await p.screenshot({ path: S('12-overview'), fullPage: true });
+  await p.click('.figures a:has-text("Quarantined"):has(strong:text-is("1"))');
+  await p.waitForURL((url) => url.pathname === '/devices' && url.searchParams.get('health') === 'quarantined');
+  await p.waitForSelector('label.check:has-text("In quarantine") input:checked');
+  await p.waitForSelector('main td a:text-is("lab-laptop")');
+  if (await p.locator('main tbody tr').count() !== 1) throw new Error('the quarantined filter shows other devices');
+  await nav('Overview');
   await p.screenshot({path:S('12-overview-attention'), fullPage: true});
   await moved('/devices?attention=1', '/devices?attention=1', 'main td a:text-is("lab-laptop")');
   await moved('/recovery?device=' + deviceId + '&from=old', '/devices?device=' + deviceId + '&tab=health&from=old', 'button:text-is("Recheck now")');
@@ -660,7 +676,7 @@ let failing; // the page to capture when a step fails
   // a profile a network requires is not deleted
   await section('Policy', 'Health checks');
   await profileRow.locator('button:text-is("Delete")').click();
-  await p.click('dialog.confirm button:has-text("Delete profile")');
+  await p.click('dialog.modal button:has-text("Delete profile")');
   await p.waitForSelector('main .error');
   await profileRow.waitFor();
   // the refusal (409) is logged by the browser; it is the expected answer
@@ -670,12 +686,12 @@ let failing; // the page to capture when a step fails
   errs.splice(refused, 1);
   await go('/networks?id=' + N + '&tab=health');
   await requirement.locator('button:text-is("Remove requirement")').click();
-  await p.click('dialog.confirm button:has-text("Remove requirement")');
+  await p.click('dialog.modal button:has-text("Remove requirement")');
   await p.waitForSelector('text=Health requirement saved.');
   await requirement.locator('button:text-is("Remove requirement")').waitFor({ state: 'detached' });
   await section('Policy', 'Health checks');
   await profileRow.locator('button:text-is("Delete")').click();
-  await p.click('dialog.confirm button:has-text("Delete profile")');
+  await p.click('dialog.modal button:has-text("Delete profile")');
   await p.waitForSelector('text=Profile deleted.');
   await p.waitForSelector('text=No health profiles yet');
   console.log('health profiles ok');
@@ -744,7 +760,7 @@ let failing; // the page to capture when a step fails
   // turning the default off asks first; then no rule allows the pair
   await go('/networks?id=' + N + '&tab=firewall');
   await p.click('input[aria-label="Members can reach each other"]');
-  await p.click('dialog.confirm button:has-text("Turn off")');
+  await p.click('dialog.modal button:has-text("Turn off")');
   await p.waitForSelector('text=Members no longer reach each other by default.');
   await p.waitForSelector('input[aria-label="Members can reach each other"]:not(:checked)');
   why = await explain(22);
@@ -775,6 +791,10 @@ let failing; // the page to capture when a step fails
   await p.locator('main .toolbar button:text-is("Clear filters")').click();
   await p.waitForURL((url) => !url.searchParams.has('action') && !url.searchParams.has('network'));
   await p.waitForSelector('text=No connections logged yet');
+  await p.screenshot({ path: S('28-flow-log'), fullPage: true });
+  // what devices report and how long it is kept is a setting, with the other settings
+  await p.click('main a:text-is("System, General")');
+  await p.waitForURL((url) => url.pathname === '/system' && url.searchParams.get('tab') === 'general');
   const flowSettings = p.locator('section[aria-label="Flow reporting settings"]');
   await flowSettings.locator('label:has-text("Keep the log (days)") input').fill('14');
   await flowSettings.locator('label.check:has-text("Also log connections no rule allowed") input').click();
@@ -782,7 +802,7 @@ let failing; // the page to capture when a step fails
   await flowSettings.locator('text=Saved.').waitFor();
   const kept = (await call('GET', '/firewall/settings')).body;
   if (kept.flow_log_days !== 14 || kept.log_default_denies !== true) throw new Error('flow settings not saved: ' + JSON.stringify(kept));
-  await p.screenshot({ path: S('28-flow-log'), fullPage: true });
+  await p.screenshot({ path: S('28-flow-settings'), fullPage: true });
   console.log('flow log ok');
 
   // paths: the network's path policy on Members, the pairs under Monitor, a device's own paths
@@ -801,10 +821,24 @@ let failing; // the page to capture when a step fails
   if ((await (await policyAgain).json()).policy !== 'relay_only') throw new Error('path policy not kept');
   await p.waitForFunction(() => document.querySelector('select[aria-label="Path policy"]')?.value === 'relay_only');
   await p.screenshot({ path: S('29-network-members'), fullPage: true });
-  await go('/monitor?tab=paths&network=' + N);
+  await go('/monitor?tab=connections&network=' + N);
   await p.waitForSelector('[aria-label="Path summary"]:has-text("Relay only")');
   await p.waitForSelector('[aria-label="Path summary"]:has-text("offline")');
-  await p.screenshot({ path: S('30-paths'), fullPage: true });
+  await p.screenshot({ path: S('30-connections'), fullPage: true });
+  // one device: its connections as a map, then what both ends of a pair measured
+  const talk = await call('POST', '/rules', { name: 'Lab pair', enabled: true, position: 91, src: ['device:' + laptop], dst: ['device:' + desktop], ports: ['tcp:22'],
+    action: 'allow', network: null, log: false, min_health: null, schedule: null, valid_from: null, valid_until: null,
+    require_posture: [], remediation: false, requestable: false, max_request_minutes: 60, mfa_max_age_minutes: null });
+  if (talk.status >= 300) throw new Error('create pair rule: ' + talk.status + ' ' + JSON.stringify(talk.body));
+  await go('/monitor?tab=connections');
+  await p.selectOption('select[aria-label="Filter device"]', laptop);
+  await p.waitForSelector('[aria-label="Connections of lab-laptop"] button:has-text("lab-desktop")');
+  await p.locator('main button:text-is("Details")').click();
+  await p.waitForURL((url) => url.searchParams.has('pair'));
+  await p.waitForSelector('[aria-label="Connection details"] th:text-is("Last handshake")');
+  await p.waitForSelector('[aria-label="Connection details"] td:text-is("Offline") >> nth=1');
+  await p.screenshot({ path: S('30-connections-device'), fullPage: true });
+  await call('DELETE', '/rules/' + (await call('GET', '/rules')).body.find((r) => r.name === 'Lab pair').id);
   await go('/devices?device=' + laptop + '&tab=access');
   await p.waitForSelector('h2:text-is("Paths")');
   await p.waitForSelector('h2:text-is("Routes")');
@@ -821,7 +855,7 @@ let failing; // the page to capture when a step fails
   await endingEntry.locator('.badge:has-text("Ends in")').waitFor();
   await p.screenshot({ path: S('31-rule-ending'), fullPage: true });
   await endingEntry.locator('button:text-is("Extend 7 days")').click();
-  await p.click('dialog.confirm button:has-text("Extend 7 days")');
+  await p.click('dialog.modal button:has-text("Extend 7 days")');
   await endingEntry.waitFor({ state: 'detached' });
   const extended = (await call('GET', '/rules')).body.find((r) => r.name === 'Contractor access');
   if (extended.valid_until < Date.now() / 1000 + 9 * 86400) throw new Error('rule not extended: ' + extended.valid_until);
@@ -872,17 +906,18 @@ let failing; // the page to capture when a step fails
   if (await row.locator('button:has-text("Revoke")').count()) throw new Error('revoke shown next to everyday actions');
   await row.locator('button[aria-label="More actions for lab-laptop"]').click();
   await row.locator('button:has-text("Revoke")').click();
-  await p.click('dialog.confirm button:has-text("Revoke")');
+  await p.click('dialog.modal button:has-text("Revoke")');
   await row.locator('.badge:has-text("revoked")').waitFor();
   await row.locator('button[aria-label="More actions for lab-laptop"]').click();
   await row.locator('button:has-text("Remove")').click();
-  await p.click('dialog.confirm button:has-text("Remove")');
+  await p.click('dialog.modal button:has-text("Remove")');
   await row.waitFor({ state: 'detached' });
   console.log('device row menu ok');
-  // client updates live on the devices page
+  // the versions in use have their own tab on the devices page; the list keeps the bulk update
+  await p.waitForSelector('button:has-text("Update selected")[disabled]');
+  await tab('Updates');
   await p.waitForSelector('h2:text-is("Client updates")');
   await p.waitForSelector('h3:text-is("What devices run")');
-  await p.waitForSelector('button:has-text("Update selected")[disabled]');
   await p.screenshot({path:S('14-updates'), fullPage: true});
   console.log('client updates on devices ok');
   await section('System', 'Network lock');

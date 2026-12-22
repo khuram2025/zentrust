@@ -1,7 +1,8 @@
 import { ReactNode, useEffect, useState } from "react";
 import { api, can, Me } from "../api";
+import { useLive } from "../live";
 import { navigate, useLocation } from "../nav";
-import { InFrame, Page, Tabs } from "../ui";
+import { Err, InFrame, Page, Tabs, useLoad } from "../ui";
 import ApiTokens from "./ApiTokens";
 import Appliance from "./Appliance";
 import Audit from "./Audit";
@@ -14,11 +15,11 @@ import Reach from "./Reach";
 import Requests from "./Requests";
 import Rules from "./Rules";
 import { ApplianceTab, General } from "./Settings";
+import { UpdateSummary, type UpdateFeed } from "./Updates";
 import SetupKeys from "./SetupKeys";
-import Topology from "./Topology";
+import Connections from "./Connections";
 import { HealthProfiles } from "./Health";
 import { Explain, FlowLog } from "./Firewall";
-import { PathsView } from "./Paths";
 
 type Tab = { id: string; label: string; show?: boolean; render: () => ReactNode };
 
@@ -39,7 +40,17 @@ function Section({ path, title, description, tabs }: { path: string; title: stri
 
 type DeviceRights = { canUpdate: boolean; canRule: boolean; canEdit: boolean; canTag: boolean; canKeys: boolean };
 
-/** Devices: the list with its filters and client updates, and the setup keys that enroll unattended devices. */
+/** Devices, Updates: the client versions devices run and the local release channel. */
+function ClientUpdates({ canEdit }: { canEdit: boolean }) {
+  const feed = useLoad(() => api.get<UpdateFeed>("/updates"));
+  useLive(["device_online", "device_offline"], feed.reload);
+  return <Page title="Updates" description="Which client versions your devices run, and how they get new ones.">
+    <Err msg={feed.error} />
+    {feed.data && <UpdateSummary data={feed.data} canEdit={canEdit} reload={feed.reload} />}
+  </Page>;
+}
+
+/** Devices: the list with its filters, the setup keys that enroll unattended devices, and client updates. */
 export function DevicesSection(props: DeviceRights) {
   const { params } = useLocation();
   const list = <Devices canUpdate={props.canUpdate} canRule={props.canRule} canEdit={props.canEdit} canTag={props.canTag} />;
@@ -49,6 +60,7 @@ export function DevicesSection(props: DeviceRights) {
     tabs={[
       { id: "list", label: "Devices", render: () => list },
       { id: "keys", label: "Setup keys", render: () => <SetupKeys canEdit={props.canKeys} /> },
+      { id: "updates", label: "Updates", render: () => <ClientUpdates canEdit={props.canUpdate} /> },
     ]} />;
 }
 
@@ -120,8 +132,7 @@ export function Monitor({ me }: { me: Me }) {
   return <Section path="/monitor" title="Monitor" description="What happened on the controller, and how devices reach each other right now."
     tabs={[
       { id: "activity", label: "Activity", render: () => <Audit /> },
-      { id: "topology", label: "Topology", render: () => <Topology /> },
-      { id: "paths", label: "Paths", render: () => <PathsView /> },
+      { id: "connections", label: "Connections", render: () => <Connections /> },
       { id: "flows", label: "Flow log", render: () => <FlowLog canEdit={can(me, "rules")} /> },
     ]} />;
 }
@@ -130,13 +141,11 @@ export function Monitor({ me }: { me: Me }) {
 export function System({ me }: { me: Me }) {
   const owner = can(me, "admins");
   const service = (id: string, label: string): Tab => ({ id, label, render: () => <ApplianceTab tab={id} title={label} /> });
-  return <Section path="/system" title="System" description="The appliance and the controller: status, settings, sign-in, connectivity, updates and keys."
+  return <Section path="/system" title="System" description="The appliance and the controller: health, network ports, settings, sign-in, connectivity, updates and keys."
     tabs={[
-      { id: "status", label: "Status", render: () => <Appliance /> },
-      { id: "general", label: "General", render: () => <General canEdit={owner} part="general" /> },
+      { id: "appliance", label: "Appliance", render: () => <Appliance owner={owner} /> },
+      { id: "general", label: "General", render: () => <General canEdit={owner} canRule={can(me, "rules")} part="general" /> },
       { id: "signin", label: "Sign-in", render: () => <General canEdit={owner} part="signin" /> },
-      service("controller", "Controller setup"),
-      service("interfaces", "Interfaces"),
       service("cloud", "Cloud connectivity"),
       service("updates", "Updates"),
       service("license", "License"),

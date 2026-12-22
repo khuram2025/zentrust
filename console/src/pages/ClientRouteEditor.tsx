@@ -113,11 +113,11 @@ export default function RouteEditor({edit,g,ports,networks,busy,locked,approved,
     const updated=original&&!offline?cfg.routes.map(r=>r.prefix===original.prefix?next:r):[...routes,next];
     submit({...cfg,ports:newPorts,routes:updated,...(offline?{drafts:rest}:{})},move+(original&&!offline?"Update ":"Publish ")+draft.prefix+" via "+port.name+" for "+target+" in "+(draft.mode==="nat"?"NAT":"routed")+" mode? "+sourceHint+" Check route approval and firewall rules after saving.",draft.network||"");
   }
-  return <dialog ref={el} className="gw-editor" aria-label={title} onCancel={e=>{e.preventDefault();if(!busy)close()}}>
+  return <dialog ref={el} className="drawer" aria-label={title} onCancel={e=>{e.preventDefault();if(!busy)close()}}>
     <form onSubmit={e=>{e.preventDefault();apply()}}>
       <header><div><small>Client routing</small><h2>{title}</h2></div>
-        <button type="button" className="ghost" aria-label="Close route editor" disabled={busy} onClick={close}>×</button></header>
-      <div className="gw-content">
+        <button type="button" className="x" aria-label="Close route editor" disabled={busy} onClick={close}>×</button></header>
+      <div className="dialog-body">
       {deleting?<><strong>{draft.prefix}</strong><p>{draft.interface} · {draft.via||"Directly connected"} · {target}</p>
         <p>{offline?"This draft has never been published. Live routing will stay unchanged.":"Removing this route stops publication to clients. Firewall rules stay saved and may apply again if this destination is republished."}</p></>:<>
         <label>Route scope<select value={draft.network||""} onChange={e=>patch({network:e.target.value||undefined})}>
@@ -132,13 +132,13 @@ export default function RouteEditor({edit,g,ports,networks,busy,locked,approved,
         }}>
           {!port&&<option value={draft.interface} disabled>Choose an enabled port</option>}
           {ports.map(n=><option key={n.mac} value={n.name}>{n.name} · {n.addresses[0]}{n.role==="Available"?" · Assign to gateway":""}</option>)}</select></label>
-        {adopt&&<p className="gw-assignment">Publishing assigns {port.name} to the isolated gateway and renews DHCP. Its existing system routes will be replaced.</p>}
+        {adopt&&<p className="note warn">Publishing assigns {port.name} to the isolated gateway and renews DHCP. Its existing system routes will be replaced.</p>}
         <label>Source address<select value={draft.mode} onChange={e=>patch({mode:e.target.value==="nat"?"nat":"routed"})}>
           <option value="routed">Routed · client IP (default)</option>
           <option value="nat">NAT · gateway IP</option>
         </select></label>
-        <p className="gw-notice">{sourceHint}</p>
-        <div className="gw-tabs" role="group" aria-label="Route type">
+        <p className="note">{sourceHint}</p>
+        <div className="segment fill" role="group" aria-label="Route type">
           <button type="button" className="ghost" aria-pressed={!remote} onClick={()=>{viaRouter(false);patch({prefix:connected(port),via:""})}}>Directly connected</button>
           <button type="button" className="ghost" aria-pressed={remote} onClick={()=>{if(!remote){viaRouter(true);patch({prefix:draft.prefix===connected(port)?"":draft.prefix})}}}>Via router</button>
         </div>
@@ -153,11 +153,11 @@ export default function RouteEditor({edit,g,ports,networks,busy,locked,approved,
         {dst&&dst.start!==dst.addr&&<button className="ghost" type="button" onClick={()=>patch({prefix:dst.prefix})}>Use {dst.prefix}</button>}
         {original&&!offline&&<p>Changes replace the selected route. Check the existing firewall rules before approving the updated destination.</p>}
       </>}
-      {needsWithdrawal&&<div className="gw-assignment"><p>Withdraw approval for {original.prefix} before {deleting?"deleting":"saving changes"}. This interrupts routed traffic.</p>
+      {needsWithdrawal&&<div className="note warn"><p>Withdraw approval for {original.prefix} before {deleting?"deleting":"saving changes"}. This interrupts routed traffic.</p>
         <button type="button" className="ghost" disabled={locked||changed} onClick={()=>withdraw(original.prefix)}>Withdraw approval</button></div>}
       {!deleting&&(!original||offline)&&<p>Drafts stay on this appliance and do not affect clients. A next hop is optional for a draft.</p>}
-      {issue&&(dirty||changed||!!draft.prefix||!port)&&<div className={issue.startsWith("To publish")?"gw-notice":"gw-invalid"} role="alert">{issue}</div>}
-      {(busy||message)&&<div role="status" className="gw-notice">{busy?"Applying changes…":message}</div>}
+      {issue&&(dirty||changed||!!draft.prefix||!port)&&<div className={issue.startsWith("To publish")?"note":"error"} role="alert">{issue}</div>}
+      {(busy||message)&&<div role="status" className="note">{busy?"Applying changes…":message}</div>}
       </div>
       <footer><button type="button" className="ghost" disabled={busy} onClick={close}>Cancel</button>
         {!deleting&&(!original||offline)&&<button type="button" className={issue&&!invalidDraft?"":"ghost"} disabled={locked||invalidDraft} onClick={storeDraft}>{offline?"Save draft":"Save as draft"}</button>}

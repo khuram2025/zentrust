@@ -1,0 +1,155 @@
+// Monitor, Connections: every pair of devices that may talk, how they connect now, and what each end of a pair
+// measured. Choosing a device also draws its connections as a map.
+import { Fragment } from "react";
+import { Paths, PairState, when } from "../api";
+import { Badge, Empty, Err, Page, Table, Toolbar } from "../ui";
+import { Icon } from "../icons";
+import { DeviceName, Node, useParams, useSecurity } from "./security";
+import { latency, reasons, reportText, usePaths } from "./Paths";
+import { ago, PATH_POLICY, PATH_STATE } from "../words";
+
+type Pair = Paths["pairs"][number];
+const pairId = (p: { a: string; b: string }) => p.a + ":" + p.b;
+
+function size(b: number) {
+  const unit = Math.min(4, Math.floor(Math.log2(Math.max(b, 1)) / 10));
+  return (b / 1024 ** unit).toFixed(unit ? 1 : 0) + " " + ["B", "KiB", "MiB", "GiB", "TiB"][unit];
+}
+
+/** What device `a` last measured on its connection to `b`; a report older than 20 seconds is not current. */
+function measured(a: Node, b: Node, now: number) {
+  const sample = a.observation?.links.find((s) => s.peer === b.id);
+  const fresh = !!sample && a.online && now - (a.observation?.at || 0) < 20;
+  const text = !a.online || !b.online ? "Offline" : !sample ? "No report" : !fresh ? "Report is old" : sample.direct ? "Direct" : "Relayed";
+  return { text, sample: fresh ? sample : null };
+}
+
+/** Both ends of one pair, as each device reports it. */
+function PairDetail({ a, b }: { a: string; b: string }) {
+  const { data, devices, error } = useSecurity(5000);
+  const x = devices.find((n) => n.id === a), y = devices.find((n) => n.id === b);
+  return (
+    <div className="pair-detail" aria-label="Connection details">
+      <Err msg={error} />
+      {!data ? !error && <p className="muted">Loading…</p> : !x || !y ? <p className="muted">One of these devices is no longer enrolled.</p> : <>
+        <Table>
+          <thead><tr><th>Reported by</th><th>Path</th><th>Round trip</th><th>Last handshake</th><th>Sent</th><th>Received</th></tr></thead>
+          <tbody>{[[x, y], [y, x]].map(([n, peer]) => {
+            const { text, sample } = measured(n, peer, data.at);
+            return (
+              <tr key={n.id}>
+                <td><DeviceName node={n} /></td><td>{text}</td>
+                <td>{sample?.direct && sample.rtt_us != null ? (sample.rtt_us / 1000).toFixed(2) + " ms" : "—"}</td>
+                <td>{sample?.handshake_secs != null ? sample.handshake_secs + " s ago" : "—"}</td>
+                <td>{sample ? size(sample.tx) : "—"}</td><td>{sample ? size(sample.rx) : "—"}</td>
+              </tr>
+            );
+          })}</tbody>
+        </Table>
+        <p className="caveat">Round trip is measured on direct paths only. <a href={"/policy?tab=reach&mode=devices&src=device:" + a + "&dst=device:" + b}>What the rules allow between these two</a></p>
+      </>}
+    </div>
+  );
+}
+
+/** One device in the middle of its connections. */
+function PathMap({ id, data, pairs, open, choose }: { id: string; data: Paths; pairs: Pair[]; open: string; choose: (p: Pair) => void }) {
+  const d = data.devices[id];
+  if (!d) return null;
+  return (
+    <div className="path-map" aria-label={"Connections of " + d.name}>
+      <div className="path-origin"><Icon name="devices" size={30} /><strong>{d.name}</strong><small>{d.online ? "Online" : "Offline"} · {reportText(d)}</small></div>
+      <div>
+        {pairs.map((p) => {
+          const peer = p.a === id ? p.b : p.a, ms = latency([p.a_side, p.b_side]);
+          return (
+            <div key={pairId(p)} className={"path-link " + (p.state === "direct" ? "direct" : "unknown")}>
+              <div><span>{PATH_STATE[p.state][1]}{ms && " · " + ms}</span></div>
+              <button className="ghost" aria-pressed={open === pairId(p)} onClick={() => choose(p)}><Icon name="devices" size={19} /><span>{data.devices[peer]?.name ?? peer}</span></button>
+            </div>
+          );
+        })}
+      </div>
+    </div>
+  );
+}
+
+export default function Connections() {
+  const paths = usePaths();
+  const { params, change } = useParams();
+  const network = params.get("network") ?? "", device = params.get("device") ?? "", state = params.get("state") ?? "";
+  const data = paths.data;
+  const name = (id: string) => data?.devices[id]?.name ?? id;
+  const net = data?.networks.find((n) => n.id === network);
+  const s = net?.summary ?? data?.summary;
+  const pairs = (data?.pairs ?? []).filter((p) => (!network || p.networks.includes(network)) && (!device || p.a === device || p.b === device) && (!state || p.state === state));
+  // the open pair is in the address; earlier links name it as a device and its peer
+  const peer = params.get("peer");
+  const linked = peer && data?.pairs.find((p) => (p.a === device && p.b === peer) || (p.b === device && p.a === peer));
+  const open = params.get("pair") ?? (linked ? pairId(linked) : "");
+  const choose = (p: Pair) => change({ pair: open === pairId(p) ? "" : pairId(p), peer: "" }, true);
+  const silent = Object.values(data?.devices ?? {}).filter((d) => d.online && !d.reported);
+  const devices = Object.entries(data?.devices ?? {}).sort((a, b) => a[1].name.localeCompare(b[1].name));
+  return (
+    <Page title="Connections" description="Whether each pair of devices that may talk connects directly or through the relay, and why.">
+      <Toolbar>
+        <select aria-label="Filter network" value={network} onChange={(e) => change({ network: e.target.value }, true)}>
+          <option value="">All networks</option>
+          {data?.networks.map((n) => <option key={n.id} value={n.id}>{n.name}</option>)}
+        </select>
+        <select aria-label="Filter device" value={device} onChange={(e) => change({ device: e.target.value, peer: "", pair: "" }, true)}>
+          <option value="">All devices</option>
+          {devices.map(([id, d]) => <option key={id} value={id}>{d.name}</option>)}
+        </select>
+        <select aria-label="Filter path" value={state} onChange={(e) => change({ state: e.target.value }, true)}>
+          <option value="">Every path</option>
+          {(Object.keys(PATH_STATE) as PairState[]).map((k) => <option key={k} value={k}>{PATH_STATE[k][1]}</option>)}
+        </select>
+        {(network || device || state) && <button className="ghost" onClick={() => change({ network: "", device: "", state: "", peer: "", pair: "" }, true)}>Clear filters</button>}
+      </Toolbar>
+      <Err msg={paths.error} />
+      {s && <div className="facts-line" aria-label="Path summary">
+        <span><strong>{s.pairs}</strong> {s.pairs === 1 ? "pair" : "pairs"}</span>
+        <span><strong>{s.direct}</strong> direct</span>
+        <span><strong>{s.relay}</strong> relayed</span>
+        <span><strong>{s.mixed}</strong> mixed</span>
+        <span><strong>{s.offline}</strong> offline</span>
+        <span><strong>{s.unknown}</strong> no report</span>
+        {s.direct_ratio != null && <span><strong>{Math.round(s.direct_ratio * 100)}%</strong> of connected pairs direct</span>}
+        {net && <span>Path policy: <strong>{PATH_POLICY[net.policy][0]}</strong></span>}
+        {data && <span>As of {when(data.at)}</span>}
+      </div>}
+      {silent.length > 0 && <p className="caveat" role="note">
+        Not reporting paths: {silent.map((d) => d.name + (d.agent ? " (client " + d.agent + ")" : "")).join(", ")}. Their pairs show as no report.
+      </p>}
+      {data && device && pairs.length > 0 && <PathMap id={device} data={data} pairs={pairs} open={open} choose={choose} />}
+      {data && (pairs.length ? (
+        <Table>
+          <thead><tr><th>Device</th><th>Peer</th><th>Path</th><th>Why relayed</th><th>Round trip</th><th>Policy</th><th>Last report</th><th /></tr></thead>
+          <tbody>{pairs.map((p) => {
+            const last = Math.max(data.devices[p.a]?.reported ?? 0, data.devices[p.b]?.reported ?? 0), shown = open === pairId(p);
+            return (
+              <Fragment key={pairId(p)}>
+                <tr className={shown ? "on" : undefined}>
+                  <td><a href={"/devices?device=" + p.a + "&tab=access"}>{name(p.a)}</a></td>
+                  <td><a href={"/devices?device=" + p.b + "&tab=access"}>{name(p.b)}</a></td>
+                  <td><Badge kind={PATH_STATE[p.state][0]}>{PATH_STATE[p.state][1]}</Badge></td>
+                  <td>{reasons([p.a_side, p.b_side]).join(", ")}</td>
+                  <td>{latency([p.a_side, p.b_side])}</td>
+                  <td>{PATH_POLICY[p.policy][0]}</td>
+                  <td>{last ? ago(last) : <span className="muted">{[p.a, p.b].map((id) => !data.devices[id]?.reported && name(id) + ": " + reportText(data.devices[id]).toLowerCase()).filter(Boolean).join("; ")}</span>}</td>
+                  <td className="row-actions"><button className="ghost" aria-expanded={shown} aria-label={"Details of " + name(p.a) + " and " + name(p.b)} onClick={() => choose(p)}>{shown ? "Hide" : "Details"}</button></td>
+                </tr>
+                {shown && <tr className="detail-row"><td colSpan={8}><PairDetail a={p.a} b={p.b} /></td></tr>}
+              </Fragment>
+            );
+          })}</tbody>
+        </Table>
+      ) : (
+        <Empty title={network || device || state ? "No pair matches" : "No device pairs yet"}>
+          A pair appears once rules let two approved devices talk. Each device reports its paths while it is online.
+        </Empty>
+      ))}
+    </Page>
+  );
+}

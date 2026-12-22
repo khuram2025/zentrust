@@ -12,7 +12,7 @@ import Users from "./pages/Users";
 import MyDevices from "./pages/MyDevices";
 import MyAccess from "./pages/MyAccess";
 import Account from "./pages/Account";
-import { RoutingPage } from "./pages/Settings";
+import { RoutesPage } from "./pages/Routes";
 import { DevicesSection, Monitor, Policy, System } from "./pages/Sections";
 
 type PageId = "overview" | "networks" | "devices" | "users" | "policy" | "routing" | "monitor" | "system" | "mine" | "access" | "account";
@@ -53,7 +53,7 @@ export const MOVED: Partial<Record<string, (q: URLSearchParams) => string>> = {
   "/access-requests": to("/policy?tab=requests"),
   "/pending-changes": to("/policy?tab=changes"),
   "/activity": to("/monitor?tab=activity"),
-  "/topology": to("/monitor?tab=topology"),
+  "/topology": to("/monitor?tab=connections"),
   "/setup-keys": to("/devices?tab=keys"),
   "/api-tokens": to("/system?tab=tokens"),
   "/network-lock": to("/system?tab=lock"),
@@ -71,7 +71,7 @@ export const MOVED: Partial<Record<string, (q: URLSearchParams) => string>> = {
   "/access-rules": to("/policy"),
   "/device-health": to("/policy?tab=health"),
   "/audit-trail": to("/monitor?tab=activity"),
-  "/client-updates": to("/devices"),
+  "/client-updates": to("/devices?tab=updates"),
   "/recovery": (q) => {
     // one device opens on its Health tab; otherwise the devices that need attention
     const device = q.get("device");
@@ -80,6 +80,23 @@ export const MOVED: Partial<Record<string, (q: URLSearchParams) => string>> = {
     return withQuery(device ? "/devices?" + new URLSearchParams({ device, tab: "health" }) : "/devices?attention=1", rest);
   },
 };
+
+// Tabs that became part of another tab, by page.
+const TABS: Partial<Record<string, Record<string, string>>> = {
+  "/monitor": { topology: "/monitor?tab=connections", paths: "/monitor?tab=connections" },
+  "/system": { status: "/system", controller: "/system?section=controller", interfaces: "/system?section=interfaces" },
+};
+
+/** Where an earlier address leads now; nothing for a current one. */
+function movedTo(path: string, q: URLSearchParams): string | undefined {
+  const page = MOVED[path];
+  if (page) return page(q);
+  const next = TABS[path]?.[q.get("tab") ?? ""];
+  if (!next) return undefined;
+  const rest = new URLSearchParams(q);
+  rest.delete("tab");
+  return withQuery(next, rest);
+}
 
 const WIDE = "zt-nav-wide";
 
@@ -126,7 +143,7 @@ export default function App() {
     return (
       <div className="center">
         {failures ? (
-          <div className="banner warn" role="status">
+          <div className="note warn" role="status">
             Controller unreachable, retrying… <button className="ghost" onClick={refresh}>Retry now</button>
           </div>
         ) : (
@@ -207,7 +224,7 @@ function Console({ me, logout, density }: { me: Me; logout: () => void; density:
   const [wide, setWide] = useState(() => localStorage.getItem(WIDE) !== "0");
   const [menu, setMenu] = useState(false);
   const { pathname: path, params } = useLocation();
-  const moved = MOVED[path.replace(/\/+$/, "")];
+  const moved = movedTo(path.replace(/\/+$/, ""), params);
   // the same rule as before: an administrative role sees the console's pages, everyone sees their own
   const admin = !!me.role;
   const visible = admin ? [...MAIN, ...PERSONAL] : PERSONAL;
@@ -227,12 +244,12 @@ function Console({ me, logout, density }: { me: Me; logout: () => void; density:
 
   useEffect(() => {
     // An old address goes to its new home, without adding a Back step.
-    if (moved) return navigate(moved(params), true);
+    if (moved) return navigate(moved, true);
     // Normalize the root, unknown paths and unavailable pages without adding a Back step.
     if (path !== active.path) navigate(active.path, true);
     document.title = active.label + " · ZenTrust";
     return () => { document.title = "ZenTrust"; };
-  }, [active, path, moved, params]);
+  }, [active, path, moved]);
 
   const toggle = () => {
     localStorage.setItem(WIDE, wide ? "0" : "1");
@@ -270,17 +287,12 @@ function Console({ me, logout, density }: { me: Me; logout: () => void; density:
         </div>
       </nav>
       <main>
-        {!me.mfa_required && me.role && (
-          <p className="banner warn" role="status">
-            Console sign-in does not require MFA. Anyone with a password can sign in with it alone. Turn MFA on in System, Sign-in before real use.
-          </p>
-        )}
         {page === "overview" && <Overview me={me} />}
         {page === "networks" && <Networks canKeys={can(me, "keys")} canEdit={can(me, "groups")} canRule={can(me, "rules")} />}
         {page === "devices" && <DevicesSection canUpdate={can(me, "admins")} canRule={can(me, "rules")} canEdit={can(me, "devices")} canTag={can(me, "keys")} canKeys={can(me, "keys")} />}
         {page === "users" && <Users me={me} />}
         {page === "policy" && <Policy me={me} />}
-        {page === "routing" && <RoutingPage canRule={can(me, "rules")} canKeys={can(me, "keys")} />}
+        {page === "routing" && <RoutesPage canEdit={can(me, "keys")} owner={can(me, "admins")} />}
         {page === "monitor" && <Monitor me={me} />}
         {page === "system" && <System me={me} />}
         {page === "mine" && <MyDevices />}

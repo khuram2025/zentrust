@@ -18,7 +18,7 @@ const route = "/v1/appliance/maintenance";
 export default function Maintenance({ refresh }: { refresh: () => void }) {
   const { data: me } = useLoad(() => api.get<Me>("/me"));
   return <>
-    <div className="zt-tools"><h2>Software updates</h2>
+    <div className="line"><h2>Software updates</h2>
       <a href="https://zentryc.com/ota/zentrust/manual/" target="_blank" rel="noreferrer">Installation &amp; HA guide ↗</a>
     </div>
     {me?.role === "owner" && (me.mfa_ok || (!me.mfa_required && !me.totp_enabled)) ?
@@ -62,8 +62,8 @@ function Updates({ refresh }: { refresh: () => void }) {
     } catch(e) { setProblem((e as Error).message); }
   }
 
-  return <div className="zt-maint">
-    <div className="zt-tools">
+  return <div className="stack">
+    <div className="line">
       {job?.directory && !job.managed?.enrolled ? <strong>{job.directory.cloud?"Check cloud connectivity and license to enable updates.":"Enable signed OTA in Managed services."}</strong> : <button disabled={busy} onClick={() => run("check")}>Check for updates</button>}
       <span role={job?.state === "failed" ? "alert" : "status"}>{job?.message || "Check Zentryc for signed releases."}</span>
     </div>
@@ -71,7 +71,7 @@ function Updates({ refresh }: { refresh: () => void }) {
     {job?.time && <p>Last action {new Date(job.time*1000).toLocaleString()}
       {job.last_core_sequence != null && <> · Core sequence {job.last_core_sequence} · OS sequence {job.last_os_sequence || "—"}</>}
     </p>}
-    <div className="zt-tools">
+    <div className="line">
       <button disabled={busy || queued} onClick={() => run("backup")}>Create encrypted backup</button>
       {fresh && <>
         <a href="/api/v1/appliance/backup" download>Download backup</a>
@@ -81,7 +81,7 @@ function Updates({ refresh }: { refresh: () => void }) {
     </div>
     <p>Before installing, save the backup off the appliance and select it for local verification within one hour. Keep the recovery passphrase separately.</p>
     {job?.ha && <p>HA requires an external coordinator. The primary stages a signed core release for the standby. Schedule OS maintenance separately.</p>}
-    <section aria-label="Release offers">
+    <section className="figures" aria-label="Release offers">
       {(["core","os"] as const).map(k => {
         const o = job?.[k];
         const allowed = fresh && verified === job?.backup && !busy && !queued && !error &&
@@ -97,7 +97,7 @@ function Updates({ refresh }: { refresh: () => void }) {
               {confirm === o.sha256 ? <div role="group" aria-label="Confirm update">
                 <p>{job?.ha ? "Queue a rolling update" : "Service may briefly restart"}. Proceed with {o.version}?</p>
                 <button disabled={!allowed} onClick={() => run("install-"+k, o.sha256)}>Confirm {o.version}</button>
-                <button onClick={() => setConfirm("")}>Cancel</button>
+                <button className="ghost" onClick={() => setConfirm("")}>Cancel</button>
               </div> : <button disabled={!allowed} onClick={() => setConfirm(o.sha256)}>
                 {job?.ha && k === "core" ? "Stage HA update" : k === "core" ? "Install core" : "Install OS package"}
               </button>}

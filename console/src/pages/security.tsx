@@ -1,8 +1,6 @@
 import { useEffect, useState } from "react";
 import { api, when } from "../api";
 import { navigate, useLocation } from "../nav";
-import "./security.css";
-import "./operations.css";
 
 export type Result = { name:string; source:string; required:boolean; enforced:boolean; ok:boolean|null; detail?:string };
 export type Grant = {net:string;ports:string[];until?:number};
@@ -50,9 +48,9 @@ export function State({value}:{value:string}){
  const tone=["Quarantined","Failing","Failed","Blocked"].includes(value)?"revoked": value==="Report only"?"pending": ["Passed","Compliant","Online","Allowed"].includes(value)?"approved":"";
  return <span className={"badge "+tone}>{value}</span>;
 }
-export function Refresh({time,reload}:{time?:number;reload:()=>void}){
- return <div className="row"><span className="small muted sec-time">{time && "Updated "+new Date(time*1000).toLocaleTimeString()}</span>
- <button className="ghost" onClick={reload}>Refresh</button></div>
+/** When the page last heard from the controller; pages that show it refresh by themselves. */
+export function Updated({time}:{time?:number}){
+ return <span className="small muted">{time && "Updated "+new Date(time*1000).toLocaleTimeString()}</span>;
 }
 export function DeviceName({node}:{node:Node}){
  return <div><span className={node.online?"dot on":"dot"} title={node.online?"Online":"Offline"}/>

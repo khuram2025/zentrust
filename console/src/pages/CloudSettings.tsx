@@ -2,7 +2,6 @@ import { useEffect, useState } from "react";
 import { api } from "../api";
 import { useLoad, Err, confirmAction } from "../ui";
 import Maintenance from "./Maintenance";
-import "./CloudSettings.css";
 
 const endpoint="/v1/appliance/maintenance";
 type Directory = {
@@ -36,22 +35,18 @@ export default function CloudSettings({tab}:{tab:string}){
     finally{setBusy(false)}
   }
   function rows(fields:Record<string,string|number>){
-    return <dl>{Object.entries(fields).map(([k,v])=><div key={k}><dt>{k}</dt><dd>{v}</dd></div>)}</dl>;
+    return <dl className="pairs">{Object.entries(fields).map(([k,v])=><div key={k}><dt>{k}</dt><dd>{v}</dd></div>)}</dl>;
   }
   if(tab==="updates")return <Maintenance refresh={reload}/>;
   if(!data)return <Err msg={error||"Loading appliance status…"}/>;
   const locked=busy||data.state==="busy";
-  return <section className="cloud-settings">
-    <header><h2>{tab==="license"?"License details":tab==="cloud"?"Cloud connectivity":"Controller setup"}</h2>
-      <span data-live={!!live}>{state}</span></header>
-    {!d?.cloud&&<p>This controller uses {data.ha?"high availability":"local or managed provisioning"}. Open <a href="/system">System status</a> for its configuration.</p>}
+  return <section className="card stack narrow">
+    <header><h2>{tab==="license"?"License details":tab==="cloud"?"Cloud connectivity":"Controller"}</h2>
+      <span className={"badge "+(live?"approved":"")}>{state}</span></header>
+    {!d?.cloud&&tab!=="controller"&&<p>This controller uses {data.ha?"high availability":"local or managed provisioning"}. Its registration is on the <a href="/system">Appliance page</a>.</p>}
     {tab==="controller"&&<>
-      {rows({"Management address":d?.address||location.hostname,"Deployment":data.ha?"High availability":"Standalone","Controller ID":d?.id||"Pending","Installed version":d?.version||"See Appliance","Last check-in":date(d?.seen)})}
-      <h3>Set up your first connection</h3>
-      <ol><li>Create a <a href="/networks">network</a> and choose its device subnet.</li>
-        <li>Enable discovery under Enrollment. Wait for the ID to appear under Cloud connectivity.</li>
-        <li>Enter the ID in ZenTrust Connect. Verify and approve the request in <a href="/devices">Devices</a> and approve the network membership.</li></ol>
-      <a href="/system?tab=interfaces">Management address and interfaces →</a> · <a href="/system">System status →</a></>}
+      {rows({"Management address":d?.address||location.hostname,"Deployment":data.ha?"High availability":"Standalone",...(d?.cloud?{"Controller ID":d.id||"Pending","Last check-in":date(d.seen)}:{})})}
+      {d?.cloud&&<a href="/system?tab=cloud">Cloud connectivity</a>}</>}
     {tab==="cloud"&&d?.cloud&&<>
       {rows({"Service":"zentryc.com · outbound TCP 443","Client tunnel":active&&d.ready?"Connected · WSS":d.paused?"Paused":"Waiting for lease",
         "Tunnel slots":live?d.ready||0:0,"Connected clients":live?d.clients||0:0,"Device API transfer":((d.traffic||0)/1048576).toFixed(2)+" MiB",
@@ -59,8 +54,8 @@ export default function CloudSettings({tab}:{tab:string}){
       <p>{d.networks?.map(id=><code key={id}>{id} </code>)}</p>
       {live && (d.networks?.length||0)<(d.requested||0)&&<p role="alert">Some IDs are unavailable. Check the license and verify ownership before sharing an ID.</p>}
       <p>Discovery carries the encrypted device API. The management console stays private. Peer traffic follows the firewall rules.</p>
-      <button disabled={locked} onClick={()=>command("refresh-registration")}>{d.paused?"Reconnect":"Check connection"}</button>{" "}
-      {!d.paused&&<button className="ghost" disabled={locked} onClick={()=>command("disconnect-controller")}>Disconnect</button>}
+      <div className="row"><button disabled={locked} onClick={()=>command("refresh-registration")}>{d.paused?"Reconnect":"Check connection"}</button>
+      {!d.paused&&<button className="ghost" disabled={locked} onClick={()=>command("disconnect-controller")}>Disconnect</button>}</div>
       <p role="status">{locked?"Checking registration…":data.message}</p>
       {(!live&&!d.paused)&&<p>Confirm DNS, clock and HTTPS access. The appliance retries every 30 seconds.</p>}
     </>}

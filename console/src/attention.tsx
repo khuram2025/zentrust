@@ -79,6 +79,8 @@ export function useAttention(me: Me) {
     entries.push({ id: "plan", tone: ends - now <= 3 * DAY ? "revoked" : "pending", tag: ends > now ? "Ends " + until(ends) : "Expired",
       body: <>{trial ? "The trial license" : "The license"} {ends > now ? "ends " + when(ends) : "ended " + when(ends)}. Cloud discovery, remote connections and update checks {ends > now ? "then pause" : "are paused"}; the console and local access keep working. <a href="/system?tab=license">License</a></> });
   }
+  if (!me.mfa_required && me.role) entries.push({ id: "mfa", tone: "pending", tag: "MFA is off",
+    body: <>Anyone who learns a console password can sign in with it alone. <a href="/system?tab=signin">Turn MFA on</a> before real use.</> });
   const quarantined = all.filter((d) => d.quarantine);
   if (quarantined.length) entries.push({ id: "quarantine", tone: "revoked", tag: quarantined.length + " quarantined",
     body: <>{deviceLinks(quarantined, "health")}{more(quarantined.length)}</> });
@@ -100,7 +102,7 @@ export function useAttention(me: Me) {
 export function Attention({ me }: { me: Me }) {
   const { entries, error } = useAttention(me);
   return (
-    <section className="sec-box" aria-label="Needs attention">
+    <section className="card" aria-label="Needs attention">
       <h2>Needs attention</h2>
       <Err msg={error} />
       {entries && (entries.length ? <ul className="attention">{entries.map((e) =>

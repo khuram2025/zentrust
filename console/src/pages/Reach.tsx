@@ -1,5 +1,5 @@
 import {Err} from "../ui";
-import {Node,DeviceName,Refresh,useSecurity,useParams} from "./security";
+import {Node,DeviceName,Updated,useSecurity,useParams} from "./security";
 
 type Zone={key:string;name:string;members:Node[]};
 function evaluatePair(src:Zone,dst:Zone){
@@ -30,19 +30,19 @@ export default function Reach({canEdit,networks}:{canEdit:boolean;networks:{id:s
  const first=Math.max(0,Math.min(Number(params.get("offset"))||0,Math.floor(Math.max(0,zones.length-1)/windowSize)*windowSize));
  const across=Math.max(0,Math.min(Number(params.get("col"))||0,Math.floor(Math.max(0,zones.length-1)/windowSize)*windowSize));
  const sources=zones.slice(first,first+windowSize), destinations=zones.slice(across,across+windowSize);
- return <div className="sec">
+ return <div className="stack">
    <Err msg={security.error}/>
-   <div className="sec-line"><div className="sec-segment">
+   <div className="line"><div className="segment">
      {["Networks","Devices"].map((title,i)=><button className="ghost" key={title} aria-pressed={deviceMode===!!i}
        onClick={()=>change({mode:i?"devices":"",src:"",dst:"",offset:"",col:""})}>{title}</button>)}
-    </div><Refresh time={security.data?.at} reload={security.reload}/></div>
-   <section className="sec-box">
-    <div className="sec-line"><h2>Source ↓ &nbsp; Destination →</h2><span className="small muted">Effective access · Approved devices</span></div>
+    </div><Updated time={security.data?.at}/></div>
+   <section className="card">
+    <div className="line"><h2>Source ↓ &nbsp; Destination →</h2><span className="small muted">Effective access · Approved devices</span></div>
     {zones.length>windowSize&&<div className="row wrap">{["offset","col"].map((key,i)=><label key={key}>{i?"Columns":"Rows"}
       <select value={i?across:first} onChange={e=>change({[key]:e.target.value})}>
        {zones.map((z,j)=>j%windowSize===0&&<option value={j} key={j}>{z.name} … {zones[Math.min(j+windowSize,zones.length)-1].name}</option>)}
       </select></label>)}</div>}
-    <div className="sec-scroll"><table className="zone-grid"><thead><tr>
+    <div className="table-wrap"><table className="zone-grid"><thead><tr>
       <th>{pair&&<button className="link" onClick={()=>change({src:"",dst:""})}>Clear selection</button>}</th>
       {destinations.map(z=><th key={z.key}>{z.name}</th>)}</tr></thead>
       <tbody>{sources.map(a=><tr key={a.key}><th>{a.name}<small>{a.members.length} {a.members.length===1?"device":"devices"}</small></th>
@@ -54,14 +54,14 @@ export default function Reach({canEdit,networks}:{canEdit:boolean;networks:{id:s
        })}</tr>)}</tbody>
     </table></div>
     {!zones.length&&<p className="empty">{security.data?"No approved devices yet.":"Loading devices…"}</p>}
-    <div className="sec-line small muted"><span>Self connections excluded · Mixed means access differs across device pairs.</span>
+    <div className="line small muted"><span>Self connections excluded · Mixed means access differs across device pairs.</span>
      <span>Rules only · Traffic volume is not measured here</span></div>
    </section>
-   {src&&dst&&pair&&<section className="sec-box">
-     <div className="sec-line"><h2>{src.name} → {dst.name}</h2>
+   {src&&dst&&pair&&<section className="card">
+     <div className="line"><h2>{src.name} → {dst.name}</h2>
       {canEdit&&src.key!=="ungrouped"&&dst.key!=="ungrouped"&&<a className="button" href={"/policy?"+new URLSearchParams({from:src.key,to:dst.key})}>Create rule</a>}
      </div>
-     <div className="sec-scroll"><table><thead><tr><th>Source</th><th>Destination</th><th>Effective access</th><th>Health checks</th></tr></thead>
+     <div className="table-wrap"><table><thead><tr><th>Source</th><th>Destination</th><th>Effective access</th><th>Health checks</th></tr></thead>
       <tbody>{pair.pairs.map(({from,to,grants})=><tr key={from.id+to.id}><td><DeviceName node={from}/></td><td><DeviceName node={to}/></td>
        <td>{grants.length?grants.map((g,i)=><div key={i}>{g.ports.join(", ")} · {g.net}{g.until?" until "+new Date(g.until*1000).toLocaleString():""}</div>):
         <span className="badge revoked">Blocked</span>}</td>

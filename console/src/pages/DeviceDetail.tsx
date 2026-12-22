@@ -5,10 +5,10 @@ import { DeviceHealthPanel } from "./Health";
 import { EffectiveRoutes } from "./Routes";
 import { DevicePathsPanel } from "./Paths";
 import { Icon } from "../icons";
+import { useLive } from "../live";
 import { navigate as go, useLocation } from "../nav";
 import { DraftPreview } from "./DraftPreview";
 import { useSecurity } from "./security";
-import "./device.css";
 
 interface Grant {
   net: string;
@@ -55,7 +55,7 @@ function Settings({ d, canEdit, canTag, onChange }: DeviceProps) {
   const [err, setErr] = useState<string | null>(null);
   const run = act(setErr, onChange);
   return (
-    <div className="dd-settings">
+    <div className="stack">
       {canEdit && (
         <div className="row wrap">
           <label>Name <input value={name} onChange={(e) => setName(e.target.value)} /></label>
@@ -94,7 +94,7 @@ function Connections({ d, data, canTag, onChange }: DeviceProps & { data: Access
   const [err, setErr] = useState<string | null>(null);
   const run = act(setErr, onChange);
   return (
-    <div className="dd-access">
+    <div className="stack">
       <Err msg={err} />
       <h3>Approved networks</h3>
       {!Object.keys(data.networks ?? {}).length && <p>No approved memberships.</p>}
@@ -182,16 +182,16 @@ function HealthChecks({ d, checks, networks, canEdit, canRule, reload, tools }: 
     finally { setBusy(false); }
   }
   return <>
-    <div className="dd-title"><h2>Health checks · {checks.filter((c) => c.ok).length} of {checks.length} passed</h2>
+    <div className="line"><h2>Health checks · {checks.filter((c) => c.ok).length} of {checks.length} passed</h2>
       <div className="row wrap">
         {canEdit && <button onClick={recheck} disabled={!available || busy || pending || cooldown}>{busy || pending ? "Checking…" : "Recheck now"}</button>}
         <a href="/policy?tab=health">Manage checks</a></div></div>
     <Err msg={error || security.error || specs.error} />
     <p className="muted" role="status">{pending ? "Waiting for the client to report." : request && completed?.[0] === request ? "Recheck complete · " + when(completed[1])
-      : request ? "No matching response yet. Refresh the result or retry after 90 seconds." : completed ? "Last recheck · " + when(completed[1]) : "Last client report · " + stamp(d.posture_at)}</p>
+      : request ? "No answer yet. Try again after 90 seconds." : completed ? "Last recheck · " + when(completed[1]) : "Last client report · " + stamp(d.posture_at)}</p>
     {n && !available && <p className="muted small">An immediate recheck needs an online client, version 0.0.29 or later, with checks that apply to it.</p>}
     {tools}
-    {!checks.length ? <p>No applicable checks reported.</p> : <div className="dd-scroll"><table>
+    {!checks.length ? <p>No applicable checks reported.</p> : <div className="table-wrap"><table>
       <thead><tr><th>Check</th><th>Result</th><th>Evidence</th><th>Next action</th>{canRule && <th />}</tr></thead>
       <tbody>{checks.map((c) => <tr key={c.name}>
         <td><a href={"/policy?tab=health&q=" + encodeURIComponent(c.name)}>{c.name}</a>
@@ -202,7 +202,7 @@ function HealthChecks({ d, checks, networks, canEdit, canRule, reload, tools }: 
         {canRule && <td><a href={"/policy?" + (c.network_id ? "network=" + c.network_id : "device=" + d.id) + "&check=" + encodeURIComponent(c.name)}>Create firewall rule</a></td>}
       </tr>)}</tbody></table></div>}
     <p className="muted small">Clients 0.0.29 and later retry failed checks within about a minute. A fresh pass restores eligible access once every requirement is met; a quarantine set by an administrator stays until it is released.
-      {" "}<a href={"/monitor?tab=activity&q=" + d.id}>Review activity</a> · <a href={"/monitor?tab=topology&device=" + d.id}>Check mesh paths</a></p>
+      {" "}<a href={"/monitor?tab=activity&q=" + d.id}>Review activity</a> · <a href={"/monitor?tab=connections&device=" + d.id}>See its connections</a></p>
   </>;
 }
 
@@ -286,11 +286,11 @@ function CheckDialog({ d, target, close, saved }: {
       setBusy(false);
     }
   }
-  return <dialog ref={dialog} className="dd-dialog" aria-labelledby="check-heading"
+  return <dialog ref={dialog} className="modal" aria-labelledby="check-heading"
     onCancel={e => { e.preventDefault(); if (!busy) close(); }}>
     <form onSubmit={e => { e.preventDefault(); void submit(); }}>
       <h2 id="check-heading">Create health check</h2>
-      <div className="dd-target"><Icon name="posture" size={24} />
+      <div className="note line"><Icon name="posture" size={24} />
         <div><strong>{target.name}</strong><div>{target.version || "Version unknown"} · {d.name} only</div></div>
       </div>
       <label>Check name<input required maxLength={64} pattern="[a-zA-Z0-9._\-]+" value={name}
@@ -302,7 +302,7 @@ function CheckDialog({ d, target, close, saved }: {
       {app && <div className="muted">Leave the version blank to check for installation only.</div>}
       <label className="check"><input type="checkbox" checked={required} onChange={e => setRequired(e.target.checked)} />
         Quarantine this device if the check fails</label>
-      <div className={required ? "dd-warning" : "muted"}>{required
+      <div className={required ? "error" : "muted"}>{required
         ? "Access may stop immediately until the client reports a pass."
         : "This check reports health. Add it to a firewall rule to restrict connections."}</div>
       <Err msg={error} />
@@ -316,7 +316,7 @@ function Meter({title, total, free}: {title: string; total?: number; free?: numb
   if (!total || free == null || free > total) return null;
   const used = total - free;
   const gb = (v: number) => (v / 1073741824).toFixed(1);
-  return <div className="dd-meter">
+  return <div className="meter">
     <div><strong>{title}</strong><span>{Math.round(100 * used / total)}%</span></div>
     <progress aria-label={title} max={total} value={used} />
     <div className="muted">{gb(used)} of {gb(total)} GiB used</div>
@@ -339,22 +339,22 @@ function SoftwareTable({apps, create}: {apps: Software[]; create?: (target: Targ
   const offset = Math.min(page, Math.max(0,Math.ceil(shown.length/size)-1)) * size;
   const cols: [keyof Software,string][] = [["name","Application"],["version","Version"],["publisher","Publisher"],["installed_on","Installed"]];
   return <>
-    <div className="dd-title"><h2>Software inventory</h2>
+    <div className="line"><h2>Software inventory</h2>
       <Search label="Search software" value={search} onChange={v => {setSearch(v); setPage(0);}} /></div>
     <p className="muted">{shown.length} of {apps.length} machine-wide Windows applications</p>
-    <div className="dd-scroll"><table><thead><tr>
+    <div className="table-wrap"><table><thead><tr>
       {cols.map(([key,title]) => <th key={key} aria-sort={order !== key ? "none" : desc ? "descending" : "ascending"}>
         <button className="link" onClick={() => {setOrder(key); setDesc(order === key && !desc); setPage(0);}}>
           {title}{order === key && (desc ? " ↓" : " ↑")}</button></th>)}
       {create && <th>Health check</th>}</tr></thead>
       <tbody>{shown.slice(offset,offset+size).map(a => <tr key={JSON.stringify([a.name,a.version])}>
-        <td><strong>{a.name}</strong></td><td className="dd-version">{a.version || "Unknown"}</td>
+        <td><strong>{a.name}</strong></td><td className="version">{a.version || "Unknown"}</td>
         <td>{a.publisher || "—"}</td><td>{a.installed_on || "—"}</td>
         {create && <td><button className="link" onClick={() => create({...a,kind:"software"})}>Create check</button></td>}
       </tr>)}</tbody>
     </table></div>
     {!shown.length && <p className="empty">{apps.length ? "No matching applications." : "No applications reported."}</p>}
-    {shown.length > size && <div className="dd-title">
+    {shown.length > size && <div className="line">
       <button className="ghost" disabled={!offset} onClick={() => setPage(offset/size-1)}>Previous</button>
       {offset+1}–{Math.min(offset+size,shown.length)} of {shown.length}
       <button className="ghost" disabled={offset+size >= shown.length} onClick={() => setPage(offset/size+1)}>Next</button>
@@ -418,6 +418,7 @@ export default function DeviceDetail(props: DeviceProps & {canRule: boolean; err
     }, tab === "health" ? 8000 : 60000);
     return () => window.clearInterval(id);
   }, [onChange,access.reload,inventory.reload,tab]);
+  useLive(["device_online", "device_offline", "approval_pending", "health_changed", "policy_changed"], refresh);
   const inv = inventory.data;
   const p = inv?.profile ?? {};
   const win = /windows/i.test(d.os);
@@ -434,20 +435,17 @@ export default function DeviceDetail(props: DeviceProps & {canRule: boolean; err
   const agentCheck = editable && <button className="link" onClick={() => setTarget({
     kind:"client_version",name:"ZenTrust client",version:d.client_version
   })}>Check client version</button>;
-  return <div className="view"><div ref={page} className="page device-detail"><div className="dd-wrap">
-    <header className="dd-title dd-top">
+  return <div className="view"><div ref={page} className="page device-detail">
+    <header className="line device-top">
       <div><a href="/devices">Devices</a><span aria-hidden="true"> / </span><strong>{d.name}</strong></div>
-      <button className="ghost" onClick={() => {refresh();setNotice("Refreshing device data…");window.setTimeout(() => setNotice(""),1600);}}>
-        <svg width="15" height="15" viewBox="0 0 20 20" fill="none" stroke="currentColor" strokeWidth="1.6" aria-hidden="true">
-          <path d="M17 9a7 7 0 1 0-.8 4M17 3v6h-6"/></svg>Refresh</button>
     </header>
     <Err msg={props.error || inventory.error || access.error} />
-    {d.quarantine && <p className="dd-warning">Quarantined · {d.quarantine}</p>}
-    <div className="dd-grid">
-      <aside className="dd-box dd-profile">
-        <div className="dd-identity"><Machine windows={win} />
+    {d.quarantine && <p className="error">Quarantined · {d.quarantine}</p>}
+    <div className="device-grid">
+      <aside className="card device-profile">
+        <div className="device-identity"><Machine windows={win} />
           <h1>{d.name}</h1><div>{os}</div>
-          <div className="dd-status"><span className={d.online ? "dot on":"dot"} />{d.online ? "Online" : "Offline"}
+          <div className="device-status"><span className={d.online ? "dot on":"dot"} />{d.online ? "Online" : "Offline"}
             <Badge kind={d.state}>{d.state}</Badge></div>
         </div>
         <Facts rows={[
@@ -461,62 +459,62 @@ export default function DeviceDetail(props: DeviceProps & {canRule: boolean; err
             catch {setCopied("Select the ID to copy");}
           }}>{copied || "Copy ID"}</button></details>
       </aside>
-      <section className="dd-body">
+      <section className="stack">
         <Tabs label="Device sections" current={tab} select={navigate} tabs={tabs.map(([id,label]) => [id, <>{label}
           {id === "software" && inv && <small className="count plain">{inv.software.length}</small>}
           {id === "health" && !!failures && <small className="count">{failures}</small>}</>])} />
         <PendingNote show={pending} />
-        {notice && <div role="status" className="dd-notice">{notice}</div>}
+        {notice && <div role="status" className="note">{notice}</div>}
         {tab === "overview" && <>
-          <div className="dd-box dd-summary">
+          <div className="card device-summary">
             {[
               ["health","Health checks",checks.length ? passed + " of " + checks.length + " passed" : "No checks","posture"],
               ["software","Applications",inv ? String(inv.software.length) : "No report","changes"],
               ["access","Allowed peers",String(access.data?.peers.length ?? "—"),"networks"]
             ].map(([id,title,value,icon]) => <button key={id} className="ghost" onClick={() => navigate(id)}>
-              <Icon name={icon} size={21}/><span>{title}<strong className={id === "health" && failures ? "dd-bad" : ""}>{value}</strong></span>
+              <Icon name={icon} size={21}/><span>{title}<strong className={id === "health" && failures ? "bad" : ""}>{value}</strong></span>
             </button>)}
           </div>
-          <div className="dd-box">
-            <div className="dd-title"><h2>Operating system</h2>{osCheck}</div>
+          <div className="card">
+            <div className="line"><h2>Operating system</h2>{osCheck}</div>
             <Facts rows={[
               ["Edition",os],["Host name",p.hostname],["Architecture",p.architecture],
               ...(win ? [["Windows build",build] as [string,ReactNode]] : []),
               ["Last boot",stamp(p.last_boot)],["ZenTrust client",<>{d.client_version || "Unknown"} {agentCheck}</>]
             ]} />
           </div>
-          {p.model || p.processor || p.memory_total || p.disk_total ? <div className="dd-box">
+          {p.model || p.processor || p.memory_total || p.disk_total ? <div className="card">
             <h2>Hardware</h2>
             <Facts rows={[["Manufacturer",p.manufacturer],["Model",p.model],["Processor",p.processor],["Logical processors",p.processors]]} />
-            <div className="dd-meters"><Meter title="Memory" total={p.memory_total} free={p.memory_free}/>
+            <div className="meters"><Meter title="Memory" total={p.memory_total} free={p.memory_free}/>
               <Meter title="System drive" total={p.disk_total} free={p.disk_free}/></div>
-          </div> : <div className="dd-box">Hardware details require a Windows client running 0.0.26 or later.</div>}
+          </div> : <div className="card">Hardware details require a Windows client running 0.0.26 or later.</div>}
         </>}
-        {tab === "software" && <div className="dd-box">
+        {tab === "software" && <div className="card">
           {inv ? <SoftwareTable apps={inv.software} create={editable && win ? setTarget : undefined}/> :
             <><h2>Software inventory</h2><p>{win ? "No inventory reported yet. The Windows client reports at startup and hourly." :
               "Application inventory is currently available on Windows."}</p></>}
         </div>}
-        {(tab === "overview" || tab === "software") && inv && <div className="dd-caption">
+        {(tab === "overview" || tab === "software") && inv && <div className="caveat">
           Inventory reported {stamp(inv.collected_at)} · Updated hourly
-          {Date.now()/1000 - inv.collected_at > 7200 && <strong className="dd-bad"> · Report overdue</strong>}
+          {Date.now()/1000 - inv.collected_at > 7200 && <strong className="bad"> · Report overdue</strong>}
         </div>}
-        {tab === "health" && <div className="dd-box"><DeviceHealthPanel id={d.id} /></div>}
-        {tab === "health" && <div className="dd-box">
+        {tab === "health" && <div className="card"><DeviceHealthPanel id={d.id} /></div>}
+        {tab === "health" && <div className="card">
           <HealthChecks d={d} checks={checks} networks={access.data?.networks ?? {}} canEdit={props.canEdit} canRule={editable}
             reload={refresh} tools={editable && <div className="row wrap">{osCheck}{agentCheck}
               {win && <button className="link" onClick={() => navigate("software")}>Check installed software</button>}</div>} />
           <Signals d={d}/>
         </div>}
-        {tab === "access" && access.data && <div className="dd-box dd-scroll"><Connections {...props} data={access.data}/></div>}
-        {tab === "access" && <div className="dd-box dd-scroll"><DevicePathsPanel id={d.id} /></div>}
-        {tab === "access" && <div className="dd-box dd-scroll"><EffectiveRoutes id={d.id} /></div>}
-        {tab === "settings" && <div className="dd-box"><h2>Device settings</h2><Settings {...props}/></div>}
+        {tab === "access" && access.data && <div className="card table-wrap"><Connections {...props} data={access.data}/></div>}
+        {tab === "access" && <div className="card table-wrap"><DevicePathsPanel id={d.id} /></div>}
+        {tab === "access" && <div className="card table-wrap"><EffectiveRoutes id={d.id} /></div>}
+        {tab === "settings" && <div className="card"><h2>Device settings</h2><Settings {...props}/></div>}
       </section>
     </div>
     {target && <CheckDialog d={d} target={target} close={() => setTarget(null)} saved={isPending => {
       setTarget(null);setPending(isPending);setNotice(isPending ? "" : "Check saved. Results refresh automatically.");
       navigate("health");refresh();
     }}/>}
-  </div></div></div>;
+  </div></div>;
 }

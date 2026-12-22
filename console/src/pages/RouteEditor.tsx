@@ -93,24 +93,24 @@ function Editor(){
     }catch(e){setIssue((e as Error).message);setWaiting(false)}
   }
   return <>
-    <div className="rt-toolbar">
+    <div className="line">
       <span className={online?"badge approved":"badge pending"}>{online?"HA monitor online":"HA monitor unavailable"}</span>
       {current?.pending?<span role="status">Applying to both nodes…</span>:current?.result==="applied"?<span>Configuration synchronized</span>:null}
       <button onClick={open} disabled={!online||waiting||current?.pending||status?.state==="queued"||status?.state==="busy"}>Configure routing</button>
     </div>
-    <dialog ref={dialog} className="rt-editor" aria-labelledby="rt-title" onClose={()=>{setEditing(null);setWaiting(false)}} onCancel={e=>{if(waiting)e.preventDefault()}}>
+    <dialog ref={dialog} className="modal" aria-labelledby="rt-title" onClose={()=>{setEditing(null);setWaiting(false)}} onCancel={e=>{if(waiting)e.preventDefault()}}>
       {editing && <form onSubmit={e=>{e.preventDefault();try{setIssue("");setDraft(parse(e.currentTarget,modes))}catch(ex){setIssue((ex as Error).message)}}}>
         <header><div><small>Appliance / Routing</small><h2 id="rt-title">{draft?"Review changes":"Configure routing"}</h2></div>
-          <button type="button" disabled={waiting} aria-label="Close editor" onClick={()=>dialog.current?.close()}>×</button></header>
-        <div className="rt-body" hidden={!!draft}>
+          <button type="button" className="x" disabled={waiting} aria-label="Close editor" onClick={()=>dialog.current?.close()}>×</button></header>
+        <div className="dialog-body" hidden={!!draft}>
           <p>Both appliances use this route. Only the active node forwards traffic.</p>
           {sides.map(side=>{
             const p=editing.config.ports[side],mode=modes[side];
             return <fieldset key={side}><legend>{side}</legend>
-              <div className="rt-grid">
+              <div className="grid2">
                 <label>Protocol<select aria-label={side+" protocol"} name={side+"mode"} value={mode} onChange={e=>setModes({...modes,[side]:e.target.value})}>
                   <option value="static">Static only</option><option value="ospf">OSPFv2 · Area 0</option><option value="bgp">External BGP</option></select></label>
-                <div className="rt-key">Authentication<b>{mode==="bgp"?"TCP MD5":mode==="ospf"?"HMAC-SHA-256":"No adjacency"}</b></div>
+                <div>Authentication<b>{mode==="bgp"?"TCP MD5":mode==="ospf"?"HMAC-SHA-256":"No adjacency"}</b></div>
                 <label>Interface IPv4 /30<input name={side+"address"} defaultValue={p.address}/></label>
                 <label>Peer IPv4<input name={side+"peer"} defaultValue={p.peer}/></label>
                 {mode==="bgp"&&<><label>Local AS<input name={side+"local_as"} defaultValue={p.local_as}/></label><label>Peer AS<input name={side+"remote_as"} defaultValue={p.remote_as}/></label></>}
@@ -120,20 +120,20 @@ function Editor(){
             </fieldset>
           })}
           <p>Separate prefixes with commas. Only the listed networks are exported to the opposite peer. Operators provision peer keys separately.</p>
-          <fieldset><legend>Transit services</legend><div className="rt-grid">
+          <fieldset><legend>Transit services</legend><div className="grid2">
             <label>TCP ports<input name="tcp" defaultValue={editing.config.tcp.join(", ")}/></label>
             <label>UDP ports<input name="udp" defaultValue={editing.config.udp.join(", ")}/></label>
-          </div><label className="rt-check"><input type="checkbox" name="icmp" defaultChecked={editing.config.icmp}/> Allow ICMP echo</label>
+          </div><label className="check"><input type="checkbox" name="icmp" defaultChecked={editing.config.icmp}/> Allow ICMP echo</label>
           <p>Applies in both directions. Other new flows are denied.</p></fieldset>
         </div>
-        {draft && <div className="rt-body"><h3>Active and standby</h3>
+        {draft && <div className="dialog-body"><h3>Active and standby</h3>
           {changes.length?<ul>{changes.map(c=><li key={c}>{c}</li>)}</ul>:<p>No changes to apply.</p>}
           <p>Changing peer settings restarts routing. Connections may pause while the sessions recover.</p></div>}
-        {issue&&<p className="rt-error" role="alert">{issue}</p>}
-        {current?.revision!==editing.revision&&!waiting&&<p className="rt-error" role="alert">Settings changed. Close and reopen the editor.</p>}
+        {issue&&<p className="error" role="alert">{issue}</p>}
+        {current?.revision!==editing.revision&&!waiting&&<p className="error" role="alert">Settings changed. Close and reopen the editor.</p>}
         <footer>{waiting&&<span role="status">Checking both nodes…</span>}
-          {draft?<><button type="button" disabled={waiting} onClick={()=>{setDraft(null);setIssue("")}}>Back</button>
-          <button className="rt-save" type="button" disabled={waiting||!online||current?.revision!==editing.revision||!changes.length} onClick={apply}>Apply to pair</button></>:<button className="rt-save" type="submit">Review changes</button>}</footer>
+          {draft?<><button type="button" className="ghost" disabled={waiting} onClick={()=>{setDraft(null);setIssue("")}}>Back</button>
+          <button type="button" disabled={waiting||!online||current?.revision!==editing.revision||!changes.length} onClick={apply}>Apply to pair</button></>:<button type="submit">Review changes</button>}</footer>
       </form>}
     </dialog>
   </>;

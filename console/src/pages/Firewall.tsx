@@ -111,7 +111,7 @@ export function Explain() {
       </form>
       <Err msg={err || devices.error} />
       {result && (
-        <div className="sec-box" aria-label="Explanation">
+        <div className="card" aria-label="Explanation">
           <div className="verdict">
             <Badge kind={result.allowed ? "approved" : "revoked"}>{result.allowed ? "Allowed" : "Blocked"}</Badge>
             <span>{decider ? decider.name : DECIDED_BY[result.decided_by] ?? result.decided_by}</span>
@@ -193,7 +193,7 @@ export function FlowLog({ canEdit }: { canEdit: boolean }) {
       </Toolbar>
       <FirewallCaveat hits={hits.data} />
       <Err msg={flows.error || hits.error || err} />
-      {f.action === "deny" && settings.data && !settings.data.log_default_denies && <p className="banner warn" role="status">
+      {f.action === "deny" && settings.data && !settings.data.log_default_denies && <p className="note warn" role="status">
         Connections that no rule allowed are counted but not logged, so they are missing here.{" "}
         {canEdit && <button className="ghost" onClick={() => act(setErr, settings.reload)(() => api.put("/firewall/settings", { ...settings.data!, log_default_denies: true }))}>Log them from now on</button>}
       </p>}
@@ -221,26 +221,26 @@ export function FlowLog({ canEdit }: { canEdit: boolean }) {
       </> : (
         <Empty title={filtered ? "No connections match these filters" : "No connections logged yet"}
           action={filtered && <button className="ghost" onClick={() => filter({ network: "", device: "", action: "", since: "" })}>Clear filters</button>}>
-          The flow log holds connections decided by rules with Log on{" "}and, when set below, connections no rule allowed.
+          The flow log holds connections decided by rules with Log on{" "}and, when set in System, General, connections no rule allowed.
           It fills as devices report.
         </Empty>
       ))}
-      <FlowSettings canEdit={canEdit} settings={settings} saved={hits.reload} />
+      <p className="caveat">What devices report and how long it is kept: <a href="/system?tab=general">System, General</a>.</p>
     </Page>
   );
 }
 
-function FlowSettings({ canEdit, settings: { data, error, reload }, saved }: {
-  canEdit: boolean; settings: ReturnType<typeof useLoad<FirewallSettings>>; saved: () => void;
-}) {
+/** System, General: what devices report about their connections and how much of it is kept. */
+export function FlowSettings({ canEdit }: { canEdit: boolean }) {
+  const { data, error, reload } = useLoad(() => api.get<FirewallSettings>("/firewall/settings"));
   const [s, set] = useState<FirewallSettings | null>(null);
   const [err, setErr] = useState<string | null>(null);
   const [ok, say] = useState(false);
   const v = s ?? data;
   const num = (k: keyof FirewallSettings) => (e: { target: { value: string } }) => { say(false); set({ ...v!, [k]: Number(e.target.value) }); };
-  const run = act(setErr, () => { say(true); set(null); reload(); saved(); });
+  const run = act(setErr, () => { say(true); set(null); reload(); });
   return (
-    <section className="sec-box" aria-label="Flow reporting settings">
+    <section className="card" aria-label="Flow reporting settings">
       <h2>Flow reporting settings</h2>
       <Err msg={error || err} />
       {v && <form className="settings" onSubmit={(e) => { e.preventDefault(); if (s) run(() => api.put("/firewall/settings", s)); }}>

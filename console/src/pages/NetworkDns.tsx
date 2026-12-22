@@ -14,7 +14,7 @@ export default function NetworkDns({path,rules,canEdit,reload}:Props) {
   function edit(i:number,patch:Partial<Rule>){
     setRows(rows.map((r,n)=>n===i?{...r,...patch}:r));
   }
-  return <form className="sec-box" onSubmit={async e=>{
+  return <form className="card" onSubmit={async e=>{
     e.preventDefault();
     if(!dirty || busy || !canEdit)return;
     setBusy(true);setError(null);

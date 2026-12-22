@@ -1,9 +1,0 @@
-.net-config { display:flex; flex-direction:column; gap:14px; line-height:1.55; min-width:0 }
-.net-config .row:has(input) {align-items:flex-end}
-.net-config p { max-width:84ch }
-.net-config progress { width:min(100%,480px); height:8px; accent-color:var(--blue) }
-.net-id { background:#f4f8fc; border-radius:8px; display:flex; flex-wrap:wrap; gap:14px; align-items:center; padding:10px 14px; width:fit-content }
-.net-id code { font-size:15px; letter-spacing:.8px }
-.sec .network-overview {margin:0}
-.sec .network-stats { flex-wrap:wrap }
-.sec .network-heading {margin-top:0}

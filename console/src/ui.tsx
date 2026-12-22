@@ -44,7 +44,7 @@ export function Page({ title, description, actions, filters, panel, children }: 
   if (frame?.embedded)
     return (
       <div className="embedded">
-        {(sub || actions) && <header className="sub-head">{sub ? <h2>{title}</h2> : <span />}<div className="actions">{actions}</div></header>}
+        {(sub || actions) && <header className="line">{sub ? <h2>{title}</h2> : <span />}<div className="actions">{actions}</div></header>}
         {filters && <div className="embedded-filters">{filters}</div>}
         {children}
         {panel}
@@ -112,6 +112,31 @@ export function Toolbar({ children }: { children: ReactNode }) {
 /** The one table: rows sized by the density setting; a wide table scrolls inside its own box, never the page. */
 export function Table({ children, className }: { children: ReactNode; className?: string }) {
   return <div className="table-wrap"><table className={className}>{children}</table></div>;
+}
+
+/** Rarely needed, consequential row actions, kept apart from everyday ones until asked for. */
+export function RowMenu({ label, children }: { label: string; children: ReactNode }) {
+  const [open, setOpen] = useState(false);
+  const box = useRef<HTMLDivElement>(null);
+  useEffect(() => {
+    if (!open) return;
+    const away = (e: Event) => { if (!box.current?.contains(e.target as Node)) setOpen(false); };
+    const key = (e: KeyboardEvent) => { if (e.key === "Escape") setOpen(false); };
+    document.addEventListener("mousedown", away);
+    document.addEventListener("focusin", away);
+    document.addEventListener("keydown", key);
+    return () => {
+      document.removeEventListener("mousedown", away);
+      document.removeEventListener("focusin", away);
+      document.removeEventListener("keydown", key);
+    };
+  }, [open]);
+  return (
+    <div className="row-menu" ref={box}>
+      <button type="button" className="ghost" aria-label={label} title={label} aria-expanded={open} onClick={() => setOpen(!open)}>⋯</button>
+      {open && <div className="row-menu-list" onClick={() => setOpen(false)}>{children}</div>}
+    </div>
+  );
 }
 
 /** Row density, kept per browser: compact unless the person chose comfortable. */
@@ -269,7 +294,7 @@ export function ConfirmHost() {
   };
   if (!q) return null;
   return (
-    <dialog ref={box} className="confirm" aria-labelledby="confirm-title" aria-describedby="confirm-body"
+    <dialog ref={box} className="modal" aria-labelledby="confirm-title" aria-describedby="confirm-body"
       onKeyDown={key} onCancel={(e) => { e.preventDefault(); finish(false); }}>
       <h2 id="confirm-title">{q.title}</h2>
       <div id="confirm-body">{q.body}</div>

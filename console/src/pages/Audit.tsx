@@ -124,7 +124,6 @@ export default function Audit({scope}:{scope?:string}){
  const [error,setError]=useState<string|null>(null);
  const [verified,setVerified]=useState("");
  const [entry,setEntry]=useState<AuditEntry|null>(null);
- const [rev,setRev]=useState(0);
  const [busy,setBusy]=useState(false);
  const [pages,setPages]=useState<number[]>([]);
  const before=pages[pages.length-1];
@@ -146,7 +145,7 @@ export default function Audit({scope}:{scope?:string}){
    };
    const t=setTimeout(load,180),timer=setInterval(()=>{if(!before&&!document.hidden)void load()},10000);
    return ()=>{live=false;clearTimeout(t);clearInterval(timer)};
- },[q,category,days,before,rev,scope]);
+ },[q,category,days,before,scope]);
  useEffect(()=>{setPages([])},[q,category,days]);
  async function verify(){
   try{
@@ -163,12 +162,12 @@ export default function Audit({scope}:{scope?:string}){
      {entry.detail!=null&&typeof entry.detail==="object"&&Object.entries(entry.detail as Record<string,unknown>).map(([k,v])=>
       <Fragment key={k}><dt>{words(k)}</dt><dd>{value(v,names,k)}</dd></Fragment>)}
     </dl>
-    <details><summary>Raw record</summary><pre className="sec-json">{JSON.stringify(entry.detail,null,2)}</pre></details>
+    <details><summary>Raw record</summary><pre className="code-block">{JSON.stringify(entry.detail,null,2)}</pre></details>
     {entry.action.startsWith("access.")&&<a href={"/devices?device="+entry.target+"&tab=health"}>Health checks</a>}
   </Panel>}>
   <Err msg={error}/>
   {verified&&<p className={verified.startsWith("Intact")?"ok":"error"}>{verified}</p>}
-  <div className="sec">
+  <div className="stack">
    <Toolbar>
      <input type="search" aria-label="Search activity" placeholder="Device, rule, actor or detail" value={q} onChange={e=>change({q:e.target.value},true)}/>
      <select aria-label="Activity category" value={category} onChange={e=>change({category:e.target.value})}>{groups.map(([id,title])=><option key={id} value={id}>{title}</option>)}</select>
@@ -176,7 +175,6 @@ export default function Audit({scope}:{scope?:string}){
       <option value="0">All time</option><option value="1">24 hours</option><option value="7">7 days</option><option value="30">30 days</option>
      </select>
      <button className="link" onClick={()=>change({category:"",days:"",q:""})}>Clear</button>
-     <button className="ghost" onClick={()=>setRev(rev+1)}>Refresh</button>
    </Toolbar>
    <div className="small muted">Controller events and changes to effective permissions · Select an event for the full record.</div>
    <Table><thead><tr><th>When</th><th>Event</th><th>Actor</th><th>Target</th><th>Details</th></tr></thead>
@@ -187,7 +185,7 @@ export default function Audit({scope}:{scope?:string}){
     <td title={e.target}>{subject(e,names)}</td>
     <td>{clip(details(e,names))}</td></tr>)}</tbody></Table>
     {!events.length&&(busy?<p className="empty">Loading events…</p>:q||category||days?<p className="empty">No events match these filters.</p>:<Empty title="No activity yet">Sign-ins, device enrollment, rule changes and access decisions appear here as they happen.</Empty>)}
-    <div className="sec-line">
+    <div className="line">
      <button className="ghost" disabled={busy||!pages.length} onClick={()=>setPages(pages.slice(0,-1))}>Newer</button>
      <span>Page {pages.length+1}</span>
      <button className="ghost" disabled={busy||events.length<=50} onClick={()=>setPages([...pages,events[49].seq])}>Older</button>

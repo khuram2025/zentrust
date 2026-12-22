@@ -254,9 +254,9 @@ export function CheckList({ canEdit, fixedNetwork, checks }: {
   return (
     <Page title="Health checks" actions={canEdit && !draft && <button onClick={() => {setEditing(null);setInventoryFor("");setDraft({...empty,network_id:network||undefined});}}>New check</button>}>
       <Err msg={error||err||fleet.error||networks.error}/>
-      {!draft&&<div className="sec">
+      {!draft&&<div className="stack">
        <Toolbar>
-        <div className="sec-segment">{["All","Required","Reporting"].map(mode=><button key={mode} className="ghost" aria-pressed={(params.get("mode")||"All")===mode} onClick={()=>change({mode})}>{mode}</button>)}</div>
+        <div className="segment">{["All","Required","Reporting"].map(mode=><button key={mode} className="ghost" aria-pressed={(params.get("mode")||"All")===mode} onClick={()=>change({mode})}>{mode}</button>)}</div>
          <input type="search" aria-label="Search checks" placeholder="Search checks" value={params.get("q")||""} onChange={e=>change({q:e.target.value},true)}/>
          {!fixedNetwork&&<select aria-label="Network scope" value={network} onChange={e=>change({network:e.target.value})}><option value="">All scopes</option>
           {networks.data?.map(n=><option key={n.id} value={n.id}>{n.name}</option>)}</select>}
@@ -266,7 +266,7 @@ export function CheckList({ canEdit, fixedNetwork, checks }: {
       <PendingNote show={pending} />
       {draft && (
         <form className="card rule-editor" onSubmit={(e) => { e.preventDefault(); run(() => (editing ? api.put(`/posture-checks/${editing}`, body(draft)) : api.post("/posture-checks", body(draft)))); }}>
-          <div className="sec-line"><h2>{editing?"Edit health check":"New health check"}</h2>
+          <div className="line"><h2>{editing?"Edit health check":"New health check"}</h2>
            <label>Applies to <select aria-label="Applies to" disabled={!!editing}
              value={draft.device_id?"device:"+draft.device_id:draft.network_id?"network:"+draft.network_id:""}
              onChange={e=>{const [kind,id]=e.target.value.split(":");setDraft({...draft,device_id:kind==="device"?id:undefined,network_id:kind==="network"?id:undefined})}}>
@@ -397,11 +397,11 @@ export function CheckList({ canEdit, fixedNetwork, checks }: {
             ))}
             <span className="muted small">{ONLY_ON[draft.kind] ? "(pick at least one)" : "(none ticked: all)"}</span>
           </div>
-          <div className="sec-preview">
+          <div className="note">
            <strong>Eligible now · {eligible.length}</strong>
            <div>{eligible.map(n=>n.name).join(", ")||"No matching approved devices"}</div>
            {draft.network_id&&<small>Membership changes update this scope automatically.</small>}
-           {draft.required&&<p className="sec-caution">A missing or failed result can remove all normal mesh access immediately. Only rules kept open for quarantined devices remain available until the device passes.</p>}
+           {draft.required&&<p className="note warn">A missing or failed result can remove all normal mesh access immediately. Only rules kept open for quarantined devices remain available until the device passes.</p>}
           </div>
           <label className="check">
             <input type="checkbox" checked={draft.required} onChange={(e) => setDraft({ ...draft, required: e.target.checked })} /> Required:
@@ -430,7 +430,7 @@ export function CheckList({ canEdit, fixedNetwork, checks }: {
           <td>{describe(c.spec)}<div className="muted small">{c.platforms.join(", ")||"All platforms"}</div></td>
           <td>{scope(c)}<div className="muted small">{c.network_id?"Network":c.device_id?"Device":"Global"}</div></td>
           <td><button className="link" onClick={()=>setOpen(open===c.name?"":c.name)}>{results.length?count+" / "+results.length+" passed":"No targets"}</button>
-           {open===c.name&&results.map(({n,r})=><div className="sec-result" key={n.id}>
+           {open===c.name&&results.map(({n,r})=><div className="result" key={n.id}>
              <a href={"/devices?device="+n.id+"&tab=health"}>{n.name}</a> <State value={r.ok==null?"Waiting":r.ok?"Passed":"Failed"}/><div>{r.detail}</div>
            </div>)}
            {open===c.name&&<a href={"/monitor?tab=activity&q="+encodeURIComponent(c.name)}>View history</a>}

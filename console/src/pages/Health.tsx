@@ -230,7 +230,7 @@ export function DeviceHealthPanel({ id }: { id: string }) {
   const h = health.data;
   return (
     <>
-      <div className="dd-title"><h2>Health by network</h2>{h?.worst && <Badge kind={HEALTH[h.worst][0]}>{HEALTH[h.worst][1]}</Badge>}</div>
+      <div className="line"><h2>Health by network</h2>{h?.worst && <Badge kind={HEALTH[h.worst][0]}>{HEALTH[h.worst][1]}</Badge>}</div>
       <Err msg={health.error || timeline.error} />
       {h && (h.networks.length ? (
         <Table>

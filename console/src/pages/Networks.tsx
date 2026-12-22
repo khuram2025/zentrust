@@ -134,7 +134,7 @@ function Detail({id, canEdit, canRule, canKeys}: Permissions & {id: string}) {
   const checks = useLoad(() => api.get<PostureCheck[]>("/posture-checks"));
   const paths = usePaths();
   // members coming online, asking to join or changing health show without a refresh
-  useLive(["device_online", "device_offline", "approval_pending", "health_changed", "network_changed"], () => { reload(); devices.reload(); });
+  useLive(["device_online", "device_offline", "approval_pending", "health_changed", "network_changed", "policy_changed"], () => { reload(); devices.reload(); rules.reload(); checks.reload(); });
   const [editing, edit] = useState(false);
   const [err, setErr] = useState<string | null>(null);
   const [copied, setCopied] = useState(false);
@@ -155,7 +155,6 @@ function Detail({id, canEdit, canRule, canKeys}: Permissions & {id: string}) {
   const label = TABS.find(([t]) => t === tab)![1];
   return <Page title={data?.network.name ?? "Network"} description={data && <>Network <code>{id}</code>{data.network.description ? " · " + data.network.description : ""}</>} actions={<>
     <a href="/networks">All networks</a>
-    <button className="ghost" onClick={() => {reload(); devices.reload(); rules.reload(); fabric.reload(); checks.reload();}}>Refresh</button>
     {canEdit && data && <button onClick={() => edit(true)}>Edit network</button>}
   </>}>
     <Err msg={error ?? devices.error ?? rules.error ?? fabric.error ?? err} />
@@ -163,20 +162,20 @@ function Detail({id, canEdit, canRule, canKeys}: Permissions & {id: string}) {
       {editing && <Editor network={data.network} cancel={() => edit(false)} saved={() => {edit(false); reload();}} />}
       <Tabs label="Network sections" tabs={TABS.map(([t, text]) => [t, t === "members" && waiting.length ? <>{text} <small className="count">{waiting.length}</small></> : text])}
         current={tab} select={t => navigate("/networks?id=" + id + (t === "overview" ? "" : "&tab=" + t))} />
-      <div className="sec" aria-label={label}>
+      <div className="stack" aria-label={label}>
       {tab === "overview" && <>
-        <div className="stat-row">
-          <button className="ghost stat" onClick={() => change({tab: "members"})}><strong>{approved.length}</strong>Members</button>
-          <button className="ghost stat" onClick={() => change({tab: "members"})}><strong>{approved.filter(m => online.has(m.device_id)).length}</strong>Online</button>
-          <button className="ghost stat" onClick={() => change({tab: "members"})}><strong>{waiting.length}</strong>Waiting to join</button>
-          <button className="ghost stat" onClick={() => change({tab: "firewall"})}><strong>{related?.filter(r => r.enabled).length ?? 0}</strong>Active rules</button>
-          <button className="ghost stat" onClick={() => change({tab: "health"})}><strong>{ownChecks?.length ?? 0}</strong>Health checks</button>
-          <button className="ghost stat" onClick={() => change({tab: "addressing"})}><strong>{fabric.data?.pool || "Shared"}</strong>Address pool</button>
+        <div className="figures">
+          <button className="ghost" onClick={() => change({tab: "members"})}><strong>{approved.length}</strong>Members</button>
+          <button className="ghost" onClick={() => change({tab: "members"})}><strong>{approved.filter(m => online.has(m.device_id)).length}</strong>Online</button>
+          <button className="ghost" onClick={() => change({tab: "members"})}><strong>{waiting.length}</strong>Waiting to join</button>
+          <button className="ghost" onClick={() => change({tab: "firewall"})}><strong>{related?.filter(r => r.enabled).length ?? 0}</strong>Active rules</button>
+          <button className="ghost" onClick={() => change({tab: "health"})}><strong>{ownChecks?.length ?? 0}</strong>Health checks</button>
+          <button className="ghost" onClick={() => change({tab: "addressing"})}><strong>{fabric.data?.pool || "Shared"}</strong>Address pool</button>
         </div>
         <p className="facts-line members-reach">{MEMBERS_REACH.title}: <Reach on={data.network.members_can_reach} />
           <span>{data.network.members_can_reach ? MEMBERS_REACH.onHelp : MEMBERS_REACH.offHelp}</span>
           <a href={"/networks?id=" + id + "&tab=firewall"}>Change on the Firewall tab</a></p>
-        <section className="sec-box">
+        <section className="card">
           <h2>Needs attention</h2>
           {waiting.length || quarantined.length || failing.length ? <ul className="attention">
             {!!waiting.length && <li><Badge kind="pending">{waiting.length} waiting</Badge> {waiting.length === 1 ? "A device asks" : "Devices ask"} to join. <button className="link" onClick={() => change({tab: "members"})}>Review members</button></li>}
@@ -184,7 +183,7 @@ function Detail({id, canEdit, canRule, canKeys}: Permissions & {id: string}) {
             {!!failing.length && <li><Badge kind="revoked">{failing.length} limited by a check</Badge> {failing.map(d => <a key={d.id} href={"/devices?device=" + d.id + "&tab=health"}>{d.name} </a>)}</li>}
           </ul> : <p className="muted">Nothing needs attention.</p>}
         </section>
-        <section className="sec-box">
+        <section className="card">
           <h2>Shortcuts</h2>
           <div className="row wrap">
             <button className="ghost" onClick={async () => {
@@ -202,7 +201,7 @@ function Detail({id, canEdit, canRule, canKeys}: Permissions & {id: string}) {
           .then(async (ok) => ok && act(setErr, () => navigate("/networks"))(() => api.del(path)))}>Delete network</button></div>}
       </>}
       {tab === "members" && <PathPolicyForm id={id} canEdit={canEdit && canRule} saved={paths.reload} />}
-      {tab === "members" && <section className="sec-box">
+      {tab === "members" && <section className="card">
         <h2>Members · {approved.length} approved</h2>
         {canEdit && !!available?.length && <div className="row wrap">
           <select aria-label="Device to add" value={choice} onChange={e => choose(e.target.value)}>

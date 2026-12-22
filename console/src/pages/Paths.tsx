@@ -1,10 +1,9 @@
 // How devices reach each other: directly or through the relay, why relayed, the round trip, and the path
 // policy each network sets. Devices on older clients do not report paths; the pages say so.
 import { useState } from "react";
-import { api, DevicePaths, PathPolicy, Paths, PathSide, when } from "../api";
-import { act, Badge, Empty, Err, Page, Table, Toolbar, useLoad } from "../ui";
+import { api, DevicePaths, PathPolicy, Paths, PathSide } from "../api";
+import { act, Badge, Err, Table, useLoad } from "../ui";
 import { useLive } from "../live";
-import { useParams } from "./security";
 import { ago, PATH_POLICY, PATH_STATE, RELAY_REASON, rtt } from "../words";
 
 /** The shared live read of every pair's path. */
@@ -14,10 +13,12 @@ export function usePaths() {
   return paths;
 }
 
-const reasons = (sides: (PathSide | undefined)[]) =>
+/** Why a pair is relayed, from both ends. */
+export const reasons = (sides: (PathSide | undefined)[]) =>
   [...new Set(sides.filter((s) => s && !s.direct && s.relay_reason && s.relay_reason !== "peer_offline").map((s) => RELAY_REASON[s!.relay_reason!] ?? s!.relay_reason!))];
 
-const latency = (sides: (PathSide | undefined)[]) => {
+/** The best round trip either end measured. */
+export const latency = (sides: (PathSide | undefined)[]) => {
   const r = sides.map((s) => s?.rtt_us).filter((x): x is number => x != null);
   return r.length ? rtt(Math.min(...r)) : "";
 };
@@ -98,72 +99,5 @@ export function DevicePathsPanel({ id }: { id: string }) {
         </Table>
       ) : <p className="muted">No peer this device may reach.</p>)}
     </>
-  );
-}
-
-/** Monitor, Paths: every pair of devices that may talk, and how they connect now. */
-export function PathsView() {
-  const paths = usePaths();
-  const { params, change } = useParams();
-  const network = params.get("network") ?? "";
-  const [state, filter] = useState("");
-  const data = paths.data;
-  const name = (id: string) => data?.devices[id]?.name ?? id;
-  const net = data?.networks.find((n) => n.id === network);
-  const s = net?.summary ?? data?.summary;
-  const pairs = (data?.pairs ?? []).filter((p) => (!network || p.networks.includes(network)) && (!state || p.state === state));
-  const silent = Object.entries(data?.devices ?? {}).map(([, d]) => d).filter((d) => d.online && !d.reported);
-  return (
-    <Page title="Paths" description="Whether each pair of devices that may talk connects directly or through the relay, and why."
-      actions={<button className="ghost" onClick={paths.reload}>Refresh</button>}>
-      <Toolbar>
-        <select aria-label="Filter network" value={network} onChange={(e) => change({ network: e.target.value }, true)}>
-          <option value="">All networks</option>
-          {data?.networks.map((n) => <option key={n.id} value={n.id}>{n.name}</option>)}
-        </select>
-        <select aria-label="Filter path" value={state} onChange={(e) => filter(e.target.value)}>
-          <option value="">Every path</option>
-          {(Object.keys(PATH_STATE) as (keyof typeof PATH_STATE)[]).map((k) => <option key={k} value={k}>{PATH_STATE[k][1]}</option>)}
-        </select>
-      </Toolbar>
-      <Err msg={paths.error} />
-      {s && <div className="facts-line" aria-label="Path summary">
-        <span><strong>{s.pairs}</strong> pairs</span>
-        <span><strong>{s.direct}</strong> direct</span>
-        <span><strong>{s.relay}</strong> relayed</span>
-        <span><strong>{s.mixed}</strong> mixed</span>
-        <span><strong>{s.offline}</strong> offline</span>
-        <span><strong>{s.unknown}</strong> no report</span>
-        {s.direct_ratio != null && <span><strong>{Math.round(s.direct_ratio * 100)}%</strong> of connected pairs direct</span>}
-        {net && <span>Path policy: <strong>{PATH_POLICY[net.policy][0]}</strong></span>}
-        {data && <span>As of {when(data.at)}</span>}
-      </div>}
-      {silent.length > 0 && <p className="caveat" role="note">
-        Not reporting paths: {silent.map((d) => d.name + (d.agent ? " (client " + d.agent + ")" : "")).join(", ")}. Their pairs show as no report.
-      </p>}
-      {data && (pairs.length ? (
-        <Table>
-          <thead><tr><th>Device</th><th>Peer</th><th>Path</th><th>Why relayed</th><th>Round trip</th><th>Policy</th><th>Last report</th></tr></thead>
-          <tbody>{pairs.map((p) => {
-            const last = Math.max(data.devices[p.a]?.reported ?? 0, data.devices[p.b]?.reported ?? 0);
-            return (
-              <tr key={p.a + p.b}>
-                <td><a href={"/devices?device=" + p.a + "&tab=access"}>{name(p.a)}</a></td>
-                <td><a href={"/devices?device=" + p.b + "&tab=access"}>{name(p.b)}</a></td>
-                <td><Badge kind={PATH_STATE[p.state][0]}>{PATH_STATE[p.state][1]}</Badge></td>
-                <td>{reasons([p.a_side, p.b_side]).join(", ")}</td>
-                <td>{latency([p.a_side, p.b_side])}</td>
-                <td>{PATH_POLICY[p.policy][0]}</td>
-                <td>{last ? ago(last) : <span className="muted">{[p.a, p.b].map((id) => !data.devices[id]?.reported && name(id) + ": " + reportText(data.devices[id]).toLowerCase()).filter(Boolean).join("; ")}</span>}</td>
-              </tr>
-            );
-          })}</tbody>
-        </Table>
-      ) : (
-        <Empty title={network || state ? "No pair matches" : "No device pairs yet"}>
-          A pair appears once rules let two approved devices talk. Each device reports its paths while it is online.
-        </Empty>
-      ))}
-    </Page>
   );
 }

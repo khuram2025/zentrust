@@ -1,5 +1,4 @@
 import { useState } from "react";
-import "./Routing.css";
 import RouteEditor from "./RouteEditor";
 
 export interface NetworkReport {
@@ -21,20 +20,20 @@ export default function Routing({net,primary}:{net:NetworkReport; primary:boolea
     ["Protocol","Peer address","Interface","Authentication","Session"],
     ["Destination","Next hop","Interface","Source"]
   ];
-  return <div className="zt-routing">
-    <div className="zt-tools">
+  return <div className="stack">
+    <div className="line">
       <h2>Interfaces &amp; routing</h2>
       {net.configured && <span className={primary === net.active && (!primary || ready) ? "badge approved" : "badge pending"}>
         {primary ? (ready ? "Routing active" : "Check routing") : net.active ? "Unexpected forwarding" : "Standby fenced"}
       </span>}
     </div>
     {net.configured && primary && <RouteEditor/>}
-    <div role="group" aria-label="Network data" className="zt-switch">
+    <div role="group" aria-label="Network data" className="segment">
       {views.map((label,i) => <button key={label} aria-pressed={view === i} onClick={() => setView(i)}>
         {label} <span>{[net.interfaces.length, net.peers.length,net.routes.length][i]}</span>
       </button>)}
     </div>
-    <div className="zt-route-list" tabIndex={0} role="region" aria-label={views[view]}>
+    <div className="table-wrap" tabIndex={0} role="region" aria-label={views[view]}>
       <table><thead><tr>{cols[view].map(col=><th key={col}>{col}</th>)}</tr></thead><tbody>
         {view === 0 && net.interfaces.map(n=><tr key={n.name}><td data-label="Interface"><b>{n.name}</b></td><td data-label="Role">{n.role}</td>
           <td data-label="IPv4 address">{n.addresses.join(", ") || "Unassigned"}</td><td data-label="MTU">{n.mtu}</td>
