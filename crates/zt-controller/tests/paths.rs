@@ -87,7 +87,7 @@ async fn security_snapshot_is_compiled_once_per_change() {
         DEVICES * (DEVICES - 1) / 2
     );
     assert_eq!(
-        mesh["summary"]["unknown"],
+        mesh["summary"]["offline"],
         json!(DEVICES * (DEVICES - 1) / 2)
     );
     assert_eq!(hub.generation(), generation, "nothing changed");

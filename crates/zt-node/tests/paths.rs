@@ -353,7 +353,7 @@ async fn path_reports_reach_the_controller() {
             return Some(format!("status {s}"));
         }
         let want =
-            json!({"pairs":3,"direct":1,"relay":2,"mixed":0,"unknown":0,"direct_ratio":1.0/3.0});
+            json!({"pairs":3,"direct":1,"relay":2,"mixed":0,"offline":0,"unknown":0,"direct_ratio":1.0/3.0});
         if mesh["summary"] != want {
             return Some(format!("summary {}", mesh["summary"]));
         }
@@ -437,8 +437,10 @@ async fn path_reports_reach_the_controller() {
             .as_array()
             .and_then(|p| p.iter().find(|p| p["peer"] == json!(idc)).cloned())
             .unwrap_or(Value::Null);
-        (pc["online"] != json!(false) || pc["relay_reason"] != json!("peer_offline"))
-            .then(|| format!("{pc}"))
+        (pc["online"] != json!(false)
+            || pc["state"] != json!("offline")
+            || pc["relay_reason"] != json!("peer_offline"))
+        .then(|| format!("{pc}"))
     })
     .await;
     ctl.abort();

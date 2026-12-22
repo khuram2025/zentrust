@@ -10,9 +10,8 @@ function evaluatePair(src:Zone,dst:Zone){
  }));
  const allowed=pairs.filter(p=>p.grants.length);
  const mixed=allowed.length!==pairs.length || new Set(allowed.map(p=>p.ports)).size>1;
- const routed=allowed.some(p=>p.grants.some(g=>g.net!==p.to.ip+"/32"));
- const label=!pairs.length?"—":!allowed.length?"Blocked":mixed?"Mixed":routed?"Routed":allowed[0].ports==="icmp"?"ICMP only":allowed[0].ports || "Allowed";
- return {pairs,allowed,label,tone:!pairs.length?"":!allowed.length?"deny":mixed||routed?"mixed":"allow"};
+ const label=!pairs.length?"—":!allowed.length?"Blocked":mixed?"Mixed":allowed[0].ports==="icmp"?"ICMP only":allowed[0].ports || "Allowed";
+ return {pairs,allowed,label,tone:!pairs.length?"":!allowed.length?"deny":mixed?"mixed":"allow"};
 }
 
 /** Who can reach whom: the effective result of every firewall rule, by network or by device. */

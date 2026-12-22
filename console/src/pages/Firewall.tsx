@@ -161,6 +161,8 @@ export function FlowLog({ canEdit }: { canEdit: boolean }) {
   if (before) query.set("before", String(before));
   const flows = useLoad(() => api.get<{ flows: Flow[]; next: number | null }>("/firewall/flows?" + query), [query.toString()]);
   const hits = useLoad(() => api.get<FirewallHits>("/firewall/hits"));
+  const settings = useLoad(() => api.get<FirewallSettings>("/firewall/settings"));
+  const [err, setErr] = useState<string | null>(null);
   const devices = useLoad(() => api.get<Device[]>("/devices"));
   const nets = useLoad(() => api.get<Net[]>("/networks"));
   const rules = useLoad(() => api.get<Rule[]>("/rules"));
@@ -190,7 +192,11 @@ export function FlowLog({ canEdit }: { canEdit: boolean }) {
         {filtered && <button className="ghost" onClick={() => filter({ network: "", device: "", action: "", since: "" })}>Clear filters</button>}
       </Toolbar>
       <FirewallCaveat hits={hits.data} />
-      <Err msg={flows.error || hits.error} />
+      <Err msg={flows.error || hits.error || err} />
+      {f.action === "deny" && settings.data && !settings.data.log_default_denies && <p className="banner warn" role="status">
+        Connections that no rule allowed are counted but not logged, so they are missing here.{" "}
+        {canEdit && <button className="ghost" onClick={() => act(setErr, settings.reload)(() => api.put("/firewall/settings", { ...settings.data!, log_default_denies: true }))}>Log them from now on</button>}
+      </p>}
       {flows.data && (flows.data.flows.length ? <>
         <Table>
           <thead><tr><th>When</th><th>From</th><th>To</th><th>Service</th><th>Action</th><th>Decided by</th><th>Network</th><th className="num">Count</th></tr></thead>
@@ -219,13 +225,14 @@ export function FlowLog({ canEdit }: { canEdit: boolean }) {
           It fills as devices report.
         </Empty>
       ))}
-      <FlowSettings canEdit={canEdit} saved={hits.reload} />
+      <FlowSettings canEdit={canEdit} settings={settings} saved={hits.reload} />
     </Page>
   );
 }
 
-function FlowSettings({ canEdit, saved }: { canEdit: boolean; saved: () => void }) {
-  const { data, error, reload } = useLoad(() => api.get<FirewallSettings>("/firewall/settings"));
+function FlowSettings({ canEdit, settings: { data, error, reload }, saved }: {
+  canEdit: boolean; settings: ReturnType<typeof useLoad<FirewallSettings>>; saved: () => void;
+}) {
   const [s, set] = useState<FirewallSettings | null>(null);
   const [err, setErr] = useState<string | null>(null);
   const [ok, say] = useState(false);

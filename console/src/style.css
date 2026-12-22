@@ -277,6 +277,9 @@ label.day { gap: 4px; text-transform: capitalize; }
 .tabs [role="tab"][aria-selected="true"] { color: var(--blue); font-weight: 500; box-shadow: inset 0 -2px var(--blue); }
 .tabs [role="tab"]:focus-visible { outline-offset: -2px; }
 .tabs .count { margin-left: 4px; padding: 0 6px; border-radius: 9px; background: #fff6d6; color: #7a5300; font-size: 11px; line-height: 17px; }
+/* a number to know, not one to act on */
+.tabs .count.plain { background: #eef1f5; color: var(--muted); }
+.rule-end { display: inline-flex; align-items: center; gap: 8px; }
 
 /* the one empty state, toolbar and table box */
 .empty-state { border: 1px dashed #d9dde2; border-radius: 6px; padding: 26px 24px; margin: 10px 0; text-align: center; color: var(--muted); }
@@ -296,6 +299,7 @@ button.stat { flex-direction: column; align-items: flex-start; gap: 0; height: a
 button.stat strong { font-size: 18px; line-height: 24px; color: var(--ink); overflow-wrap: anywhere; }
 .attention { list-style: none; padding: 0; margin: 0; display: flex; flex-direction: column; gap: 6px; }
 .sec-box > h2:first-child { margin-top: 0; }
+.sec-box + .sec { margin-top: 15px; }
 
 /* the account menu at the foot of the rail */
 .rail-foot { margin-top: auto; display: flex; flex-direction: column; gap: 2px; padding-top: 8px; border-top: 1px solid var(--line); }

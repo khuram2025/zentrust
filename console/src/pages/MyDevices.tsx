@@ -1,5 +1,7 @@
 import { useState } from "react";
 import { api, Device, when } from "../api";
+import { WindowsDownload } from "./Devices";
+import { cameFrom } from "../words";
 import { act, Badge, Err, Page, useLoad } from "../ui";
 
 interface Pending {
@@ -48,9 +50,13 @@ export default function MyDevices() {
     <Page title="My devices">
       <div className="card">
         <h3>Add a device</h3>
+        <ol>
+          <li>On a Windows PC, install Windows Connect. <WindowsDownload /></li>
+          <li>Open it and enter the network ID or invitation from your administrator. The device then waits for approval.</li>
+        </ol>
         <p className="muted">
-          Install the ZenTrust client and run <code>zt-node enrol</code> with the controller address and pin your administrator gave
-          you. It shows a code like <code>ABCD-EFGH</code>. Enter it here.
+          On Linux, run <code>zt-node enrol</code> with the controller address and pin your administrator gave you. It shows a
+          code like <code>ABCD-EFGH</code>. Enter that code here:
         </p>
         <form className="row" onSubmit={(e) => { e.preventDefault(); look(); }}>
           <input aria-label="code from the device" placeholder="ABCD-EFGH" value={code} onChange={(e) => setCode(e.target.value.toUpperCase())} />
@@ -59,7 +65,7 @@ export default function MyDevices() {
         {pending && (
           <div className="confirm">
             <p>
-              Add <strong>{pending.name}</strong> ({pending.os}) to your devices? It asked from <code>{pending.from}</code> at{" "}
+              Add <strong>{pending.name}</strong> ({pending.os}) to your devices? It asked from {cameFrom(pending.from)} at{" "}
               {when(pending.created_at)}. Only say yes if this is the device in front of you.
             </p>
             <div className="row">

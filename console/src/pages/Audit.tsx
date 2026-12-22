@@ -2,6 +2,7 @@ import {Fragment,useEffect,useState} from "react";
 import {api,AuditEntry,Device,Rule,User,when} from "../api";
 import {Empty,Err,Page,Panel,Table,Toolbar} from "../ui";
 import {useParams} from "./security";
+import {cameFrom} from "../words";
 
 const groups=[
  ["","All activity"],["access","Access decisions"],["rule,posture,network,change","Rule and check changes"],
@@ -24,7 +25,13 @@ const LABELS:Record<string,string>={
  "network.approve":"Network member approved","network.auto_approve":"Network member approved automatically",
  "network.configure":"Network settings changed","network.create":"Network created","network.delete":"Network deleted",
  "network.detach":"Device left network","network.dns":"Network DNS changed","network.invite":"Network invitation created",
- "network.invites_revoked":"Network invitations cancelled","network.update":"Network updated","node.log":"Client log entry",
+ "network.invites_revoked":"Network invitations cancelled","network.path_policy":"Path policy changed","network.request":"Device asked to join a network",
+ "network.update":"Network updated","firewall.network_default":"Access between members changed","firewall.settings":"Flow log settings changed",
+ "health.changed":"Health status changed","health.network_clear":"Network health requirement removed","health.network_set":"Network health requirement set",
+ "health.profile_create":"Health profile created","health.profile_delete":"Health profile deleted","health.profile_update":"Health profile changed",
+ "route.approve":"Route approved","route.reject":"Route declined","route.settings":"Route settings changed",
+ "ldap.group.members":"Group members synced","ldap.group.update":"Group synced","ldap.user.update":"User synced",
+ "webauthn.create":"Passkey registration checked","webauthn.get":"Passkey sign-in checked","node.log":"Client log entry",
  "posture.create":"Health check created","posture.delete":"Health check deleted","posture.update":"Health check changed",
  "rule.create":"Firewall rule created","rule.delete":"Firewall rule deleted","rule.update":"Firewall rule changed",
  "scim.group.create":"Group created by SCIM","scim.group.delete":"Group deleted by SCIM","scim.group.replace":"Group replaced by SCIM",
@@ -34,11 +41,18 @@ const LABELS:Record<string,string>={
  "settings.min_password_length":"Minimum password length changed","settings.update":"Settings changed",
  "setup_key.create":"Setup key created","setup_key.revoke":"Setup key revoked","token.create":"API token created","token.revoke":"API token revoked",
  "update.add":"Client update added","update.offer":"Client update offered","update.portal.request":"Device update requested",
- "update.portal.result":"Device update result","user.create":"User created","user.delete":"User deleted","user.locked":"User locked out",
+ "update.portal.result":"Device update result","update.withdraw":"Client update withdrawn","user.create":"User created","user.delete":"User deleted","user.locked":"User locked out",
  "user.passkey_added":"Passkey added","user.passkey_removed":"Passkey removed","user.password_changed":"Password changed",
  "user.password_set":"Password set","user.reset_mfa":"Authenticator reset","user.reset_password":"Password reset",
  "user.sso_linked":"Single sign-on linked","user.totp_enabled":"Authenticator enabled","user.update":"User changed",
 };
+/** What an event is about: its target's name, or the name the event itself gives something since removed. */
+function subject(e:AuditEntry,names:Names){
+ const d=(e.detail??{}) as {device?:unknown;name?:unknown};
+ if(typeof d.device==="string"&&d.device)return names(d.device);
+ const target=names(e.target||"—");
+ return target.endsWith("…")&&typeof d.name==="string"&&d.name?d.name:target;
+}
 const label=(code:string)=>LABELS[code]??(code.charAt(0).toUpperCase()+code.slice(1)).replace(/[._]/g," ");
 const clip=(s:string)=>s.length>160?s.slice(0,159)+"…":s;
 const words=(key:string)=>(key.charAt(0).toUpperCase()+key.slice(1)).replace(/_/g," ");
@@ -51,30 +65,43 @@ function useNames():Names{
    let live=true;
    // a role without access to one list still gets names from the others
    const list=<T,>(path:string)=>api.get<T[]>(path).catch(()=>[] as T[]);
-   Promise.all([list<Device>("/devices"),list<User>("/users"),list<{id:string;name:string}>("/networks"),list<Rule>("/rules")])
-     .then(([devices,users,networks,rules])=>{
+   type Named={id:string;name:string};
+   Promise.all([list<Device>("/devices"),list<User>("/users"),list<Named>("/networks"),list<Rule>("/rules"),
+     list<Named>("/health-profiles"),list<Named>("/setup-keys"),list<Named>("/tokens")])
+     .then(([devices,users,networks,rules,...others])=>{
        if(!live)return;
        setKnown(new Map<string,string>([
          ...devices.map(d=>[d.id,d.name] as [string,string]),...users.map(u=>[u.id,u.display_name||u.username] as [string,string]),
          ...networks.map(n=>[n.id,n.name] as [string,string]),...rules.map(r=>[r.id,r.name] as [string,string]),
+         ...others.flat().map(x=>[x.id,x.name] as [string,string]),
        ]));
      });
    return ()=>{live=false};
  },[]);
  return (id:string)=>{
-   const [kind,rest]=id.includes(":")?[id.slice(0,id.indexOf(":")),id.slice(id.indexOf(":")+1)]:["",id];
-   const name=known.get(rest);
+   const at=id.indexOf(":"),kind=id.slice(0,Math.max(0,at));
    if(id==="system")return "System";
-   if(kind==="user")return name??rest;
-   if(name)return kind==="device"?name+" (device)":name;
-   return id;
+   if(id==="*")return "All devices";
+   // the parts of a selector or of "gateway:destination"; other text with a colon stays as it is
+   if(["user","device","network","group","tag","net","token"].includes(kind)){
+     const rest=id.slice(at+1),name=known.get(rest)??short(rest);
+     return kind==="net"&&rest==="0.0.0.0/0"?"Internet exit":["device","group","tag"].includes(kind)?name+" ("+kind+")":name;
+   }
+   if(known.has(kind))return known.get(kind)+": "+id.slice(at+1);
+   return known.get(id)??short(id);
  };
 }
-function value(v:unknown,names:Names):string{
+/** An id or hash nothing here names (often of something removed since): its first characters are enough to tell it apart. */
+const short=(s:string)=>/^[0-9a-f]{8}-[0-9a-f-]{27}$/i.test(s)||/^[0-9a-f]{40,}$/i.test(s)?s.slice(0,8)+"…":s;
+/** Fields that hold a moment, by name. */
+const MOMENT=/(_at|_from|_until|^until|^expires)$/;
+function value(v:unknown,names:Names,key=""):string{
  if(v==null||v==="")return "—";
  if(Array.isArray(v))return v.length?v.map(x=>value(x,names)).join(", "):"none";
- if(typeof v==="object")return Object.entries(v as Record<string,unknown>).map(([k,x])=>words(k)+": "+value(x,names)).join("; ");
+ if(typeof v==="object")return Object.entries(v as Record<string,unknown>).map(([k,x])=>words(k)+": "+value(x,names,k)).join("; ");
  if(typeof v==="boolean")return v?"yes":"no";
+ if(typeof v==="number"&&v>1e9&&MOMENT.test(key))return when(v);
+ if(key==="from"&&typeof v==="string")return names(cameFrom(v));
  return typeof v==="string"?names(v):String(v);
 }
 function details(e:AuditEntry,names:Names){
@@ -87,7 +114,7 @@ function details(e:AuditEntry,names:Names){
  if(e.action==="device.posture"&&Array.isArray(d.failed))return d.failed.length?"Failed · "+d.failed.join(", "):"No reported failures";
  if(d.description)return String(d.description);
  const rows=Object.entries(d);
- return rows.length?rows.map(([k,v])=>words(k)+": "+value(v,names)).join(" · "):"—";
+ return rows.length?rows.map(([k,v])=>words(k)+": "+value(v,names,k)).join(" · "):"—";
 }
 export default function Audit({scope}:{scope?:string}){
  const {params,change}=useParams();
@@ -132,9 +159,9 @@ export default function Audit({scope}:{scope?:string}){
     <h3>{label(entry.action)}</h3><p className="small muted"><code>{entry.action}</code></p>
     <dl className="facts">
      <dt>Actor</dt><dd title={entry.actor}>{names(entry.actor)}</dd>
-     <dt>Target</dt><dd title={entry.target}>{entry.target?names(entry.target):"—"}</dd>
+     <dt>Target</dt><dd title={entry.target}>{subject(entry,names)}</dd>
      {entry.detail!=null&&typeof entry.detail==="object"&&Object.entries(entry.detail as Record<string,unknown>).map(([k,v])=>
-      <Fragment key={k}><dt>{words(k)}</dt><dd>{value(v,names)}</dd></Fragment>)}
+      <Fragment key={k}><dt>{words(k)}</dt><dd>{value(v,names,k)}</dd></Fragment>)}
     </dl>
     <details><summary>Raw record</summary><pre className="sec-json">{JSON.stringify(entry.detail,null,2)}</pre></details>
     {entry.action.startsWith("access.")&&<a href={"/devices?device="+entry.target+"&tab=health"}>Health checks</a>}
@@ -157,7 +184,7 @@ export default function Audit({scope}:{scope?:string}){
     <td>{when(e.at)}</td><td><button className="link" title={e.action} onClick={()=>setEntry(e)}>{label(e.action)}</button>
      <div className="small muted"><code>{e.action}</code></div></td>
     <td title={e.actor}>{names(e.actor)}</td>
-    <td title={String((e.detail as {device?:string})?.device||e.target||"")}>{names(String((e.detail as {device?:string})?.device||e.target||"—"))}</td>
+    <td title={e.target}>{subject(e,names)}</td>
     <td>{clip(details(e,names))}</td></tr>)}</tbody></Table>
     {!events.length&&(busy?<p className="empty">Loading events…</p>:q||category||days?<p className="empty">No events match these filters.</p>:<Empty title="No activity yet">Sign-ins, device enrollment, rule changes and access decisions appear here as they happen.</Empty>)}
     <div className="sec-line">

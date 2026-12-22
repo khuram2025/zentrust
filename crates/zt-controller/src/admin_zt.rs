@@ -800,7 +800,9 @@ async fn device_access(
         "networks": snap.networks.get(&id),
         "health": snap.devices.get(&id).map(|d| {
             let t = now();
-            crate::security::health(&snap,d,settings.posture_interval_secs,t)
+            let selectors = crate::security::selectors(&inputs);
+            crate::security::health(&snap,d,crate::security::slice(&inputs.health,id),
+                crate::security::slice(&selectors,id),settings.posture_interval_secs,t)
         }),
         "posture_checks": snap.devices.get(&id).map(|d| policy::checks_for(&snap, d)),
     })))

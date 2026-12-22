@@ -2,7 +2,6 @@
 
 import hashlib
 import json
-import os
 import sys
 import tempfile
 import time
@@ -48,10 +47,7 @@ def snapshot(result=None, watch=False):
         "pending": QUEUE.exists(),
     }
     if data != old:
-        op.atomic(DISPLAY, encode(data), 0o640)
-    import grp
-
-    os.chown(DISPLAY, 0, grp.getgrnam("zentrust").gr_gid)
+        op.atomic(DISPLAY, encode(data), 0o640, "zentrust")
     return data
 
 

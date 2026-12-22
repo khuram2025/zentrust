@@ -22,6 +22,7 @@ export const PATH_STATE: Record<PairState, [badge: string, text: string]> = {
   direct: ["approved", "Direct"],
   relay: ["pending", "Relayed"],
   mixed: ["pending", "Mixed"],
+  offline: ["", "Offline"],
   unknown: ["", "No report"],
 };
 
@@ -64,7 +65,6 @@ export const ROUTE_APPROVAL: Record<RouteView["approval"], string> = {
   draft: "Draft",
 };
 
-/** What decided a connection, in the flow log and in explanations. */
 /**
  * A network's default ("Members can reach each other"), as a short state: open between members on every
  * port, or only where a rule allows it.
@@ -83,6 +83,7 @@ export const ROUTE_MODE: Record<"nat" | "routed", [text: string, help: string]> 
   routed: ["Routed", "Traffic keeps its overlay address; the destination network needs a route back."],
 };
 
+/** What decided a connection, in the flow log and in explanations. */
 export const DECIDED_BY: Record<string, string> = {
   rule: "Rule",
   network_default: "Members can reach each other",
@@ -98,6 +99,9 @@ export function rtt(us: number | null | undefined): string {
   if (us == null) return "";
   return us < 1000 ? "<1 ms" : Math.round(us / 1000) + " ms";
 }
+
+/** Where a device or person came from. Behind the cloud tunnel every connection arrives from this machine. */
+export const cameFrom = (ip: string) => (/^(127\.|::1$|::ffff:127\.)/.test(ip) ? "the Zentryc cloud connection" : ip);
 
 /** "2 min ago" for recent times, else the date and time. */
 export function ago(t: number | null | undefined, now = Date.now() / 1000): string {

@@ -1,4 +1,5 @@
 import { DraftPreview } from "./DraftPreview";
+import { RuleEnd } from "../attention";
 import { useState } from "react";
 import { api, Day, DAYS, FirewallHits, minutesText, NetworkFirewall, PostureCheck, Rule, RuleAction, RuleBody, Window, when } from "../api";
 import { Search, Badge, confirmAction, Empty, Err, isPending, Page, PendingNote, splitList, Toolbar, useLoad } from "../ui";
@@ -274,11 +275,14 @@ export default function Rules({ canEdit, network }: { canEdit: boolean; network?
       </td>
       <td><Chips values={r.src} objects={objects} /></td>
       <td><Chips values={r.dst} objects={objects} /></td>
-      <td>{r.ports.map((k) => <div title={k} key={k}>{serviceName(k)}</div>)}</td>
+      <td>{r.ports.map((k) => k === "any" && r.action === "allow" && !builtin
+        ? <span key={k} title="Every port and protocol is open. Name the services this rule needs."><Badge kind="pending">All services</Badge></span>
+        : <div title={k} key={k}>{serviceName(k)}</div>)}</td>
       <td>
         {r.schedule ? describeSchedule(r) : r.valid_from || r.valid_until ? "Fixed dates" : "Always"}
         {r.valid_from && <small>From {when(r.valid_from)}</small>}
         {r.valid_until && <small>Until {when(r.valid_until)}</small>}
+        <RuleEnd rule={r} canExtend={canEdit && !saving} run={(f) => run(f, "Rule extended.")} />
         {!!r.require_posture.length && <small>Requires {r.require_posture.join(", ")}</small>}
         {r.min_health && <small>Source must be {r.min_health === "healthy" ? HEALTH.healthy[1].toLowerCase() : "healthy or at risk"}</small>}
         {r.remediation && <small>Open while quarantined</small>}
@@ -417,7 +421,7 @@ export default function Rules({ canEdit, network }: { canEdit: boolean; network?
                   <span>{net ? (net.members_can_reach ? "Members can reach each other, then default deny" : "Default deny") : "Default deny, except where a network lets its members reach each other"} · Deny and isolation take precedence over allow · Listed in saved order, which does not affect access</span>
                 </div>
                 <FirewallCaveat hits={hits.data} />
-                {!scope && hits.data && <p className="caveat">Connections no rule allowed: {hitText(hits.data.default_deny.hits, hits.data.default_deny.last_hit_at)}</p>}
+                {!scope && hits.data && <p className="caveat">Connections no rule allowed: {hitText(hits.data.default_deny.hits, hits.data.default_deny.last_hit_at)} · <a href="/monitor?tab=flows&action=deny">See them in the flow log</a></p>}
                 <div className="pf-table pf-policies">
                   <table>
                     <thead>

@@ -18,6 +18,9 @@ function ranked<T extends RouteView>(routes: T[]): T[] {
 
 function State({ r }: { r: RouteView }) {
   const [kind, text] = ROUTE_LIVE[r.live] ?? ["", r.live];
+  // a route that forwards but that no rule names carries nothing
+  if (!r.ruled && (r.live === "active" || r.live === "standby"))
+    return <><Badge kind="pending">No rule allows it</Badge><div className="muted small">{text} gateway, ready. <a href={"/policy?route=" + encodeURIComponent(r.destination)}>Create a rule</a></div></>;
   return <><Badge kind={kind}>{text}</Badge>{r.reason && <div className="muted small">{r.reason}</div>}</>;
 }
 

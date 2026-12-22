@@ -1,7 +1,6 @@
 """Owner-managed standalone enrollment. Never install credentials supplied by a browser."""
 import base64
 import fcntl
-import grp
 import hashlib
 import ipaddress
 import json
@@ -28,8 +27,7 @@ READY = Path("/run/zt-outbound/lease")
 
 
 def publish(data):
-    op.atomic(VIEW, json.dumps(data).encode(), 0o640)
-    os.chown(VIEW, 0, grp.getgrnam("zentrust").gr_gid)
+    op.atomic(VIEW, json.dumps(data).encode(), 0o640, "zentrust")
 
 
 def refresh():

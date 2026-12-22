@@ -347,6 +347,9 @@ pub(crate) struct RouteView {
     pub managed_in: &'static str,
     /// The gateway offers it now.
     pub advertised: bool,
+    /// An enabled allow rule names this destination. Without one the route
+    /// is ready but carries nothing.
+    pub ruled: bool,
 }
 
 struct Ctx<'a> {
@@ -401,6 +404,12 @@ fn kind_of(prefix: &str, appliance: bool) -> &'static str {
 
 fn build_list(cx: &Ctx) -> Vec<RouteView> {
     let snap = cx.snap;
+    let ruled = |prefix: &str| {
+        prefix.parse::<Ipv4Net>().is_ok_and(|net| {
+            let mut rules = cx.inputs.rules.iter();
+            rules.any(|r| r.enabled && r.action == Action::Allow && names_route(r, net))
+        })
+    };
     let appliance_id = cx.appliance_device();
     let mut out = Vec::new();
     for d in snap.devices.values() {
@@ -468,6 +477,7 @@ fn build_list(cx: &Ctx) -> Vec<RouteView> {
                 reason,
                 managed_in: if appliance { "appliance" } else { "device" },
                 advertised,
+                ruled: ruled(p),
             });
         }
     }
@@ -505,6 +515,7 @@ fn build_list(cx: &Ctx) -> Vec<RouteView> {
                 reason: Some("drafts never reach the forwarding table or clients".into()),
                 managed_in: "appliance",
                 advertised: false,
+                ruled: ruled(p),
             });
         }
     }
@@ -1546,7 +1557,9 @@ mod tests {
             ("subnet", "device", Some("nat"))
         );
         assert_eq!(find(GW_A, "10.1.0.0/16").live, "standby");
+        assert!(b.ruled, "a rule names part of the route");
         let pending = find(GW_A, "192.0.2.0/24");
+        assert!(!pending.ruled);
         assert_eq!(
             (pending.approval, pending.live),
             ("pending", "not_approved")

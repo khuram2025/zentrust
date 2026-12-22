@@ -1,6 +1,7 @@
 import {useState} from "react";
 import {api,when} from "../api";
 import {Err} from "../ui";
+import {serviceName} from "./PolicyObjects";
 import {Grant} from "./security";
 import "./security.css";
 import "./operations.css";
@@ -10,7 +11,7 @@ type Impact={
  changes:{from:string;to:string;before:Grant[]|null;after:Grant[]|null}[];
  quarantine:{name:string;before:string|null;after:string|null}[];
 };
-const format=(g:Grant[]|null)=>g?.map(x=>x.net+" · "+x.ports.join(", ")+(x.until?" until "+when(x.until):"")).join(" / ")||"Blocked";
+const format=(g:Grant[]|null)=>g?.map(x=>x.net+" · "+x.ports.map(serviceName).join(", ")+(x.until?" until "+when(x.until):"")).join(" / ")||"Blocked";
 
 /** Read-only "what would change" for a rule draft, a quarantine or a newly required check. Nothing is saved. */
 export function DraftPreview({scenario,disabled=false}:{scenario:object;disabled?:boolean}){

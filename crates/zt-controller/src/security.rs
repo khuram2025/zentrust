@@ -6,6 +6,7 @@ use crate::{
     audit::{self, Actor},
     db,
     error::ApiResult,
+    health::{Consequence, NetworkHealth, Severity},
     policy,
     util::now,
 };
@@ -17,18 +18,92 @@ use std::{
 };
 use uuid::Uuid;
 
-pub(crate) fn health(snap: &db::Snapshot, d: &db::DeviceRow, interval: u64, t: i64) -> Vec<Value> {
+/// The selectors a rule may name each device by.
+pub(crate) fn selectors(input: &policy::Inputs) -> BTreeMap<Uuid, Vec<String>> {
+    input
+        .devices
+        .iter()
+        .map(|d| {
+            let mut selectors = vec!["*".to_string(), format!("device:{}", d.id)];
+            if let Some(id) = d.user {
+                selectors.push(format!("user:{id}"));
+            }
+            selectors.extend(d.groups.iter().map(|g| format!("group:{g}")));
+            selectors.extend(d.tags.iter().map(|t| {
+                if t.starts_with("network:") {
+                    t.clone()
+                } else {
+                    format!("tag:{t}")
+                }
+            }));
+            (d.id, selectors)
+        })
+        .collect()
+}
+
+/// Whether failing `check` takes access away from the device: it is required
+/// for everything, one of the device's networks does more than report when it
+/// fails, or an enabled rule for the device asks for it. A check that does
+/// none of this is report only.
+fn enforced(
+    snap: &db::Snapshot,
+    d: &db::DeviceRow,
+    nets: &[NetworkHealth],
+    selectors: &[String],
+    check: &db::PostureRow,
+) -> bool {
+    let member = |id: &String| snap.networks.get(&d.id).is_some_and(|n| n.contains_key(id));
+    check.required
+        || nets.iter().any(|n| {
+            n.checks.iter().any(|c| {
+                let consequence = match c.severity {
+                    Severity::Critical => n.on_unhealthy,
+                    Severity::Warning => n.on_at_risk,
+                };
+                c.name == check.name && consequence != Consequence::Warn
+            })
+        })
+        || snap.rules.iter().any(|r| {
+            r.enabled
+                && r.require_posture.contains(&check.name)
+                && r.network_id.as_ref().is_none_or(member)
+                && r.src.iter().any(|s| selectors.contains(s))
+        })
+}
+
+/// The names of the checks that fail and limit access, of what [`health`] says.
+pub(crate) fn limiting(checks: &[Value]) -> Vec<&str> {
+    checks
+        .iter()
+        .filter(|c| c["ok"] == json!(false) && c["enforced"] == json!(true))
+        .filter_map(|c| c["name"].as_str())
+        .collect()
+}
+
+pub(crate) fn health(
+    snap: &db::Snapshot,
+    d: &db::DeviceRow,
+    nets: &[NetworkHealth],
+    selectors: &[String],
+    interval: u64,
+    t: i64,
+) -> Vec<Value> {
     let client = policy::fresh_results(d, interval, t);
     let server = policy::server_results(snap, d, t);
     snap.posture.iter().filter(|c| policy::applies(snap,c,d)).map(|c| {
                 let remote = server.iter().find(|r| r.name == c.name);
                 let result = remote.or_else(|| client.iter().find(|r| r.name == c.name));
                 let why = policy::cannot_run(c,d);
-                json!({"name":c.name,"required":c.required,"scoped":c.device_id.is_some(),"network_id":c.network_id,
+                json!({"name":c.name,"required":c.required,"enforced":enforced(snap,d,nets,selectors,c),"scoped":c.device_id.is_some(),"network_id":c.network_id,
                     "source": if remote.is_some() { "Controller" } else { "Agent" },
                     "ok": if why.is_some() { Some(false) } else { result.map(|r| r.ok) },
                     "detail":why.as_deref().or_else(||result.map(|r| r.detail.as_str()))})
             }).collect::<Vec<_>>()
+}
+
+/// What `map` holds for a device, or nothing.
+pub(crate) fn slice<T>(map: &BTreeMap<Uuid, Vec<T>>, id: Uuid) -> &[T] {
+    map.get(&id).map(Vec::as_slice).unwrap_or_default()
 }
 
 /// How long a compiled snapshot may be served without a change event. Only
@@ -105,25 +180,7 @@ async fn compile(app: &App, generation: u64, t: i64) -> sqlx::Result<Compiled> {
     let online: BTreeSet<Uuid> = app.hub.connected().await.into_iter().collect();
     let input = policy::build(&snap, interval, &online, t);
     let views = crate::fabric::views(&snap, &input);
-    let matches: BTreeMap<_, _> = input
-        .devices
-        .iter()
-        .map(|d| {
-            let mut selectors = vec!["*".to_string(), format!("device:{}", d.id)];
-            if let Some(id) = d.user {
-                selectors.push(format!("user:{id}"));
-            }
-            selectors.extend(d.groups.iter().map(|g| format!("group:{g}")));
-            selectors.extend(d.tags.iter().map(|t| {
-                if t.starts_with("network:") {
-                    t.clone()
-                } else {
-                    format!("tag:{t}")
-                }
-            }));
-            (d.id, selectors)
-        })
-        .collect();
+    let matches = selectors(&input);
     let devices = snap
         .devices
         .values()
@@ -132,7 +189,7 @@ async fn compile(app: &App, generation: u64, t: i64) -> sqlx::Result<Compiled> {
                 "id":d.id,"name":d.name,"routes":d.approved_routes,"advertised":d.advertised_routes,"ip":d.ip().to_string(),"os":d.os,"state":d.state,
                 "online":online.contains(&d.id),"agent":d.client_version,"tags":d.tags,
                 "selectors":matches.get(&d.id),"networks":snap.networks.get(&d.id),"quarantine":input.quarantine.get(&d.id),
-                "health":health(&snap,d,interval,t),"reported":d.posture_at,
+                "health":health(&snap,d,slice(&input.health,d.id),slice(&matches,d.id),interval,t),"reported":d.posture_at,
                 "peers":views.get(&d.id).map(|v|&v.peers)
             }))
         })
@@ -255,4 +312,137 @@ pub(crate) async fn record(
     }
     tx.commit().await?;
     Ok(changes)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn device(id: Uuid) -> db::DeviceRow {
+        db::DeviceRow {
+            id,
+            name: "laptop".into(),
+            user_id: None,
+            os: "Windows 11".into(),
+            wg_key: vec![1; 32],
+            disco_key: vec![2; 32],
+            identity_key: vec![3; 32],
+            overlay_ip: 0x6440_0001,
+            tags: vec!["staff".into()],
+            state: "approved".into(),
+            setup_key_id: None,
+            created_at: 0,
+            approved_at: Some(0),
+            last_seen: Some(0),
+            quarantined: false,
+            quarantine_reason: String::new(),
+            posture: json!([{ "name": "disk", "ok": false, "detail": "off" }]),
+            posture_at: Some(1000),
+            client_version: "0.0.54".into(),
+            advertised_routes: vec![],
+            approved_routes: vec![],
+            platform: String::new(),
+            lock_sig: None,
+            last_addr: None,
+        }
+    }
+
+    /// Whether the failing `disk` check limits the device's access.
+    fn limits(snap: &db::Snapshot, id: Uuid) -> bool {
+        let input = policy::build(snap, 300, &BTreeSet::new(), 1000);
+        let selectors = selectors(&input);
+        let d = &snap.devices[&id];
+        let checks = health(
+            snap,
+            d,
+            slice(&input.health, id),
+            slice(&selectors, id),
+            300,
+            1000,
+        );
+        assert_eq!(checks[0]["ok"], json!(false));
+        limiting(&checks) == ["disk"]
+    }
+
+    #[test]
+    fn only_checks_that_take_access_away_are_enforced() {
+        const NET: &str = "00000000000000aa";
+        let id = Uuid::from_u128(1);
+        let mut snap = db::Snapshot::default();
+        snap.devices.insert(id, device(id));
+        snap.networks
+            .insert(id, [(NET.to_string(), "Lab".to_string())].into());
+        snap.posture.push(db::PostureRow {
+            network_id: None,
+            device_id: None,
+            name: "disk".into(),
+            description: String::new(),
+            platforms: vec![],
+            spec: json!({ "kind": "disk_encryption" }),
+            required: false,
+        });
+        assert!(!limits(&snap, id), "nothing asks for the check");
+
+        // a network that only warns reports; one that blocks takes access away
+        let profile = Uuid::from_u128(9);
+        snap.health.profiles.insert(
+            profile,
+            crate::health::Profile {
+                id: profile,
+                name: "Laptops".into(),
+                members: vec![crate::health::Member {
+                    check: "disk".into(),
+                    severity: Severity::Critical,
+                    grace_secs: 0,
+                }],
+            },
+        );
+        let bind = |on_unhealthy| crate::health::Binding {
+            network_id: NET.into(),
+            network: "Lab".into(),
+            profile_id: profile,
+            on_unhealthy,
+            on_at_risk: Consequence::Quarantine,
+        };
+        snap.health
+            .networks
+            .insert(NET.into(), bind(Consequence::Warn));
+        assert!(!limits(&snap, id), "warn only");
+        snap.health
+            .networks
+            .insert(NET.into(), bind(Consequence::BlockNetwork));
+        assert!(limits(&snap, id));
+        snap.health.networks.clear();
+
+        // a rule counts only when it is for the device
+        let rule = |src: &str| db::RuleRow {
+            id: Uuid::from_u128(5),
+            name: "files".into(),
+            enabled: true,
+            position: 0,
+            src: vec![src.into()],
+            dst: vec!["*".into()],
+            ports: vec!["tcp:445".into()],
+            action: "allow".into(),
+            schedule: None,
+            valid_from: None,
+            valid_until: None,
+            require_posture: vec!["disk".into()],
+            remediation: false,
+            requestable: false,
+            max_request_minutes: 60,
+            mfa_max_age_minutes: None,
+            network_id: None,
+            log: false,
+            min_health: None,
+        };
+        snap.rules = vec![rule("tag:servers")];
+        assert!(!limits(&snap, id));
+        snap.rules = vec![rule("tag:staff")];
+        assert!(limits(&snap, id));
+        snap.rules.clear();
+
+        snap.posture[0].required = true;
+        assert!(limits(&snap, id));
+    }
 }

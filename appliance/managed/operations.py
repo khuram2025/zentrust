@@ -1,5 +1,6 @@
 """Fixed, local maintenance operations for a dedicated ZenTrust appliance."""
 import fcntl
+import grp
 import hashlib
 import ipaddress
 import json
@@ -36,11 +37,15 @@ def ok(*argv):
     return sp.call(argv, stdout=sp.DEVNULL, stderr=sp.DEVNULL) == 0
 
 
-def atomic(path, data, mode=0o600):
+def atomic(path, data, mode=0o600, group=None):
+    """Replace a file in one step. `group` is set before the new file takes the
+    name, so a reader in that group never meets a version it cannot open."""
     with tempfile.NamedTemporaryFile(dir=path.parent, delete=False) as f:
         f.write(data)
         f.flush()
         os.fsync(f.fileno())
+        if group:
+            os.fchown(f.fileno(), 0, grp.getgrnam(group).gr_gid)
         os.fchmod(f.fileno(), mode)
     os.replace(f.name, path)
 

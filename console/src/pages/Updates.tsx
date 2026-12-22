@@ -52,6 +52,20 @@ export function status(client: Client) {
   return last.status ? messages[last.status] ?? "Unknown" : "Request sent";
 }
 
+/** Compares dotted versions number by number; a build suffix after "-" is ignored. */
+export function compareVersions(a: string, b: string): number {
+  const parts = (v: string) => v.split("-")[0].split(".").map((x) => Number(x) || 0);
+  const [x, y] = [parts(a), parts(b)];
+  for (let i = 0; i < Math.max(x.length, y.length); i++) if ((x[i] ?? 0) !== (y[i] ?? 0)) return (x[i] ?? 0) - (y[i] ?? 0);
+  return 0;
+}
+
+/** The newest Windows client version anything here has shown: a running client or a stored release. */
+export function newestKnown(feed: UpdateFeed | null): string {
+  const seen = [...(feed?.clients ?? []).map((c) => c.version), ...(feed?.updates ?? []).filter((u) => /windows/i.test(u.platform)).map((u) => u.version)];
+  return seen.filter(Boolean).sort(compareVersions).pop() ?? "";
+}
+
 /** Asks one Windows client to update from the release portal, as the per-row and bulk actions do. */
 export const requestUpdate = (id: string) => api.post("/updates/portal/" + id);
 

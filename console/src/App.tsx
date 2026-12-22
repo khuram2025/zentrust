@@ -275,7 +275,7 @@ function Console({ me, logout, density }: { me: Me; logout: () => void; density:
             Console sign-in does not require MFA. Anyone with a password can sign in with it alone. Turn MFA on in System, Sign-in before real use.
           </p>
         )}
-        {page === "overview" && <Overview />}
+        {page === "overview" && <Overview me={me} />}
         {page === "networks" && <Networks canKeys={can(me, "keys")} canEdit={can(me, "groups")} canRule={can(me, "rules")} />}
         {page === "devices" && <DevicesSection canUpdate={can(me, "admins")} canRule={can(me, "rules")} canEdit={can(me, "devices")} canTag={can(me, "keys")} canKeys={can(me, "keys")} />}
         {page === "users" && <Users me={me} />}

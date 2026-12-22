@@ -571,6 +571,9 @@ let failing; // the page to capture when a step fails
   await p.screenshot({path:S('12-device-quarantined'), fullPage: true});
   // a quarantined device needs attention; the old remediation link for it opens its Health tab
   const deviceId = new URL(p.url()).searchParams.get('device');
+  await nav('Overview');
+  await p.waitForSelector('section[aria-label="Needs attention"] li:has(.badge:text-is("1 quarantined")) a:text-is("lab-laptop")');
+  await p.screenshot({path:S('12-overview-attention'), fullPage: true});
   await moved('/devices?attention=1', '/devices?attention=1', 'main td a:text-is("lab-laptop")');
   await moved('/recovery?device=' + deviceId + '&from=old', '/devices?device=' + deviceId + '&tab=health&from=old', 'button:text-is("Recheck now")');
   await tab('Settings');
@@ -800,12 +803,38 @@ let failing; // the page to capture when a step fails
   await p.screenshot({ path: S('29-network-members'), fullPage: true });
   await go('/monitor?tab=paths&network=' + N);
   await p.waitForSelector('[aria-label="Path summary"]:has-text("Relay only")');
+  await p.waitForSelector('[aria-label="Path summary"]:has-text("offline")');
   await p.screenshot({ path: S('30-paths'), fullPage: true });
   await go('/devices?device=' + laptop + '&tab=access');
   await p.waitForSelector('h2:text-is("Paths")');
   await p.waitForSelector('h2:text-is("Routes")');
   await p.screenshot({ path: S('31-device-access'), fullPage: true });
   console.log('paths ok');
+
+  // a rule about to end is announced on the overview and can be given another week there
+  const ending = await call('POST', '/rules', { name: 'Contractor access', enabled: true, position: 90, src: ['tag:guest'], dst: ['tag:servers'], ports: ['tcp:22'],
+    action: 'allow', network: null, log: false, min_health: null, schedule: null, valid_from: null, valid_until: Math.floor(Date.now() / 1000) + 3 * 86400,
+    require_posture: [], remediation: false, requestable: false, max_request_minutes: 60, mfa_max_age_minutes: null });
+  if (ending.status >= 300) throw new Error('create ending rule: ' + ending.status + ' ' + JSON.stringify(ending.body));
+  await go('/overview');
+  const endingEntry = p.locator('section[aria-label="Needs attention"] li', { has: p.locator('a:text-is("Contractor access")') });
+  await endingEntry.locator('.badge:has-text("Ends in")').waitFor();
+  await p.screenshot({ path: S('31-rule-ending'), fullPage: true });
+  await endingEntry.locator('button:text-is("Extend 7 days")').click();
+  await p.click('dialog.confirm button:has-text("Extend 7 days")');
+  await endingEntry.waitFor({ state: 'detached' });
+  const extended = (await call('GET', '/rules')).body.find((r) => r.name === 'Contractor access');
+  if (extended.valid_until < Date.now() / 1000 + 9 * 86400) throw new Error('rule not extended: ' + extended.valid_until);
+  await call('DELETE', '/rules/' + extended.id);
+  console.log('ending rule ok');
+
+  // the activity list names what it is about: no raw identifiers in its rows
+  await go('/monitor?tab=activity');
+  await p.waitForSelector('main tbody tr td:has-text("lab-laptop")');
+  const rawIds = await p.$$eval('main tbody tr', (rows) => rows.map((r) => r.textContent).filter((t) => /[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}/i.test(t)));
+  if (rawIds.length) throw new Error('activity shows raw identifiers: ' + rawIds.slice(0, 3).join(' | '));
+  await p.screenshot({ path: S('31-activity'), fullPage: true });
+  console.log('activity names ok');
 
   // a network created or deleted elsewhere shows in the list by its live event, without a reload
   await nav('Networks');

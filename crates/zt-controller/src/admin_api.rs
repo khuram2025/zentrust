@@ -650,6 +650,9 @@ pub(crate) struct DeviceView {
     /// Checks the controller judges itself (source network, outside
     /// systems' reports), with their results now.
     server_posture: Vec<zt_wire::control::PostureResult>,
+    /// Failing checks that limit what the device may reach. Other failures
+    /// are report only.
+    limited_by: Vec<String>,
     /// What outside systems last reported about the device.
     signals: Vec<crate::signals::Signal>,
     advertised_routes: Vec<String>,
@@ -671,10 +674,19 @@ pub(crate) async fn device_views(app: &App, rows: Vec<DeviceRow>) -> ApiResult<V
     let settings = db::settings(&app.db).await?;
     let inputs = crate::policy::build(&snap, settings.posture_interval_secs, &online, now());
     let labels = crate::policy::dns_labels(&snap.devices);
+    let selectors = crate::security::selectors(&inputs);
     Ok(rows
         .into_iter()
         .map(|d| DeviceView {
             server_posture: crate::policy::server_results(&snap, &d, now()),
+            limited_by: {
+                let nets = crate::security::slice(&inputs.health, d.id);
+                let named = crate::security::slice(&selectors, d.id);
+                let interval = settings.posture_interval_secs;
+                let checks = crate::security::health(&snap, &d, nets, named, interval, now());
+                let names = crate::security::limiting(&checks).into_iter();
+                names.map(str::to_string).collect()
+            },
             signals: snap.signals.get(&d.id).cloned().unwrap_or_default(),
             ip: d.ip().to_string(),
             quarantine: inputs.quarantine.get(&d.id).cloned(),

@@ -147,7 +147,7 @@ function Detail({id, canEdit, canRule, canKeys}: Permissions & {id: string}) {
   const online = new Set(devices.data?.filter(d => d.online).map(d => d.id));
   const memberDevices = approved.map(m => devices.data?.find(d => d.id === m.device_id)).filter((d): d is Device => !!d);
   const quarantined = memberDevices.filter(d => d.quarantine);
-  const failing = memberDevices.filter(d => !d.quarantine && d.posture?.some(p => !p.ok));
+  const failing = memberDevices.filter(d => !d.quarantine && d.limited_by.length);
   const related = rules.data?.filter(r => r.network === id || r.src.includes(selector) || r.dst.includes(selector));
   const ownChecks = checks.data?.filter(c => c.network_id === id || (!c.network_id && !c.device_id));
   // a tab's content is part of this page: create and edit stay here and come back to the tab
@@ -181,7 +181,7 @@ function Detail({id, canEdit, canRule, canKeys}: Permissions & {id: string}) {
           {waiting.length || quarantined.length || failing.length ? <ul className="attention">
             {!!waiting.length && <li><Badge kind="pending">{waiting.length} waiting</Badge> {waiting.length === 1 ? "A device asks" : "Devices ask"} to join. <button className="link" onClick={() => change({tab: "members"})}>Review members</button></li>}
             {!!quarantined.length && <li><Badge kind="revoked">{quarantined.length} quarantined</Badge> {quarantined.map(d => <a key={d.id} href={"/devices?device=" + d.id + "&tab=health"}>{d.name} </a>)}</li>}
-            {!!failing.length && <li><Badge kind="pending">{failing.length} failing a check</Badge> {failing.map(d => <a key={d.id} href={"/devices?device=" + d.id + "&tab=health"}>{d.name} </a>)}</li>}
+            {!!failing.length && <li><Badge kind="revoked">{failing.length} limited by a check</Badge> {failing.map(d => <a key={d.id} href={"/devices?device=" + d.id + "&tab=health"}>{d.name} </a>)}</li>}
           </ul> : <p className="muted">Nothing needs attention.</p>}
         </section>
         <section className="sec-box">

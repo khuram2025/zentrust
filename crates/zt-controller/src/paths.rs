@@ -228,7 +228,8 @@ pub(crate) struct Side {
     pub policy: Option<PathPolicy>,
 }
 
-/// `direct`, `relay`, `mixed` (the two sides disagree) or `unknown` (no
+/// `direct`, `relay`, `mixed` (the two sides disagree), `offline` (at least
+/// one of the two is not connected, so there is no path) or `unknown` (no
 /// fresh report from either side).
 #[derive(Clone, Copy, Debug, Serialize, PartialEq, Eq, PartialOrd, Ord)]
 #[serde(rename_all = "snake_case")]
@@ -236,10 +237,14 @@ pub(crate) enum PairState {
     Direct,
     Relay,
     Mixed,
+    Offline,
     Unknown,
 }
 
-pub(crate) fn pair_state(a: Option<&Side>, b: Option<&Side>) -> PairState {
+pub(crate) fn pair_state(both_online: bool, a: Option<&Side>, b: Option<&Side>) -> PairState {
+    if !both_online {
+        return PairState::Offline;
+    }
     match (a.map(|s| s.direct), b.map(|s| s.direct)) {
         (None, None) => PairState::Unknown,
         (Some(x), Some(y)) if x != y => PairState::Mixed,
@@ -254,6 +259,8 @@ pub(crate) struct Summary {
     pub direct: usize,
     pub relay: usize,
     pub mixed: usize,
+    /// Pairs with a device that is not connected: neither direct nor relayed.
+    pub offline: usize,
     pub unknown: usize,
     /// Direct pairs over pairs with a known state (mixed counts as not
     /// direct); absent when no pair has one.
@@ -268,6 +275,7 @@ impl Summary {
             PairState::Direct => self.direct += 1,
             PairState::Relay => self.relay += 1,
             PairState::Mixed => self.mixed += 1,
+            PairState::Offline => self.offline += 1,
             PairState::Unknown => self.unknown += 1,
         }
         let known = self.direct + self.relay + self.mixed;
@@ -355,7 +363,11 @@ pub(crate) fn pairs(c: &Compiled, live: &Live) -> Vec<Pair> {
             Pair {
                 a,
                 b,
-                state: pair_state(a_side.as_ref(), b_side.as_ref()),
+                state: pair_state(
+                    c.online.contains(&a) && c.online.contains(&b),
+                    a_side.as_ref(),
+                    b_side.as_ref(),
+                ),
                 a_side,
                 b_side,
                 networks: shared_networks(&c.memberships, a, b),
@@ -445,6 +457,7 @@ pub(crate) fn device_view(c: &Compiled, live: &Live, id: Uuid) -> Option<Value> 
                 "name": c.meta.get(&p).map(|m| m.name.as_str()),
                 "online": c.online.contains(&p),
                 "state": match &side {
+                    _ if !(c.online.contains(&id) && c.online.contains(&p)) => "offline",
                     None => "unknown",
                     Some(s) if s.direct => "direct",
                     Some(_) => "relay",
@@ -521,12 +534,15 @@ mod tests {
     #[test]
     fn pair_state_merges_both_sides() {
         let (d, r) = (side(true), side(false));
-        assert_eq!(pair_state(None, None), PairState::Unknown);
-        assert_eq!(pair_state(Some(&d), None), PairState::Direct);
-        assert_eq!(pair_state(None, Some(&r)), PairState::Relay);
-        assert_eq!(pair_state(Some(&d), Some(&d)), PairState::Direct);
-        assert_eq!(pair_state(Some(&r), Some(&r)), PairState::Relay);
-        assert_eq!(pair_state(Some(&d), Some(&r)), PairState::Mixed);
+        assert_eq!(pair_state(true, None, None), PairState::Unknown);
+        assert_eq!(pair_state(true, Some(&d), None), PairState::Direct);
+        assert_eq!(pair_state(true, None, Some(&r)), PairState::Relay);
+        assert_eq!(pair_state(true, Some(&d), Some(&d)), PairState::Direct);
+        assert_eq!(pair_state(true, Some(&r), Some(&r)), PairState::Relay);
+        assert_eq!(pair_state(true, Some(&d), Some(&r)), PairState::Mixed);
+        // a peer that is not connected has no path, whatever the other says
+        assert_eq!(pair_state(false, Some(&r), None), PairState::Offline);
+        assert_eq!(pair_state(false, None, None), PairState::Offline);
         let mut s = Summary::default();
         assert_eq!(s.direct_ratio, None);
         for st in [
@@ -534,14 +550,16 @@ mod tests {
             PairState::Direct,
             PairState::Relay,
             PairState::Mixed,
+            PairState::Offline,
             PairState::Unknown,
         ] {
             s.add(st);
         }
         assert_eq!(
-            (s.pairs, s.direct, s.relay, s.mixed, s.unknown),
-            (5, 2, 1, 1, 1)
+            (s.pairs, s.direct, s.relay, s.mixed, s.offline, s.unknown),
+            (6, 2, 1, 1, 1, 1)
         );
+        // offline and unreported pairs do not count against the ratio
         assert_eq!(s.direct_ratio, Some(0.5));
     }
 

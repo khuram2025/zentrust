@@ -64,6 +64,8 @@ export interface Device {
   posture: PostureResult[] | null;
   posture_at: number | null;
   server_posture: PostureResult[];
+  /** Failing checks that take access away; other failures are report only. */
+  limited_by: string[];
   signals: Signal[];
   advertised_routes: string[];
   approved_routes: string[];
@@ -387,6 +389,8 @@ export interface RouteView {
   reason: string | null;
   managed_in: "appliance" | "device";
   advertised: boolean;
+  /** A firewall rule that applies now names the destination. */
+  ruled: boolean;
 }
 
 export interface NetworkRoute extends RouteView {
@@ -425,7 +429,7 @@ export interface EffectiveRoute {
 // ---- paths -------------------------------------------------------------------
 
 export type PathPolicy = "automatic" | "direct_preferred" | "relay_only";
-export type PairState = "direct" | "relay" | "mixed" | "unknown";
+export type PairState = "direct" | "relay" | "mixed" | "offline" | "unknown";
 
 export interface PathSide {
   direct: boolean;
@@ -439,6 +443,7 @@ export interface PathSummary {
   direct: number;
   relay: number;
   mixed: number;
+  offline: number;
   unknown: number;
   direct_ratio?: number;
 }

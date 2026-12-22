@@ -15,7 +15,7 @@ export function usePaths() {
 }
 
 const reasons = (sides: (PathSide | undefined)[]) =>
-  [...new Set(sides.filter((s) => s && !s.direct && s.relay_reason).map((s) => RELAY_REASON[s!.relay_reason!] ?? s!.relay_reason!))];
+  [...new Set(sides.filter((s) => s && !s.direct && s.relay_reason && s.relay_reason !== "peer_offline").map((s) => RELAY_REASON[s!.relay_reason!] ?? s!.relay_reason!))];
 
 const latency = (sides: (PathSide | undefined)[]) => {
   const r = sides.map((s) => s?.rtt_us).filter((x): x is number => x != null);
@@ -39,7 +39,7 @@ export function MemberPath({ paths, network, device }: { paths: Paths | null; ne
   if (!mine.length) return <span className="muted">{d && !d.reported && d.online ? reportText(d) : "No peer in this network"}</span>;
   return (
     <span title={reportText(d)}>
-      {(["direct", "relay", "mixed", "unknown"] as const).filter((s) => count(s)).map((s) => (
+      {(["direct", "relay", "mixed", "offline", "unknown"] as const).filter((s) => count(s)).map((s) => (
         <Badge key={s} kind={PATH_STATE[s][0]}>{count(s)} {PATH_STATE[s][1].toLowerCase()}</Badge>
       ))}
       {why.length > 0 && <div className="muted small">{why.join(", ")}</div>}
@@ -132,8 +132,9 @@ export function PathsView() {
         <span><strong>{s.direct}</strong> direct</span>
         <span><strong>{s.relay}</strong> relayed</span>
         <span><strong>{s.mixed}</strong> mixed</span>
+        <span><strong>{s.offline}</strong> offline</span>
         <span><strong>{s.unknown}</strong> no report</span>
-        {s.direct_ratio != null && <span><strong>{Math.round(s.direct_ratio * 100)}%</strong> of reported pairs direct</span>}
+        {s.direct_ratio != null && <span><strong>{Math.round(s.direct_ratio * 100)}%</strong> of connected pairs direct</span>}
         {net && <span>Path policy: <strong>{PATH_POLICY[net.policy][0]}</strong></span>}
         {data && <span>As of {when(data.at)}</span>}
       </div>}

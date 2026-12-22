@@ -1,7 +1,6 @@
 """Fixed-origin check-in for owner-enrolled standalone evaluation appliances."""
 
 import fcntl
-import grp
 import hashlib
 import http.client
 import json
@@ -23,8 +22,7 @@ TARGET = Path("/var/lib/zentrust/installers")
 
 
 def publish(view):
-    op.atomic(VIEW, json.dumps(view).encode(), 0o640)
-    os.chown(VIEW, 0, grp.getgrnam("zentrust").gr_gid)
+    op.atomic(VIEW, json.dumps(view).encode(), 0o640, "zentrust")
 
 
 def contact(doc, package=False):

@@ -1,7 +1,8 @@
 import { useEffect } from "react";
 import { DeviceName, Issues, Refresh, State, status, useParams, useSecurity } from "./security";
 import { Icon } from "../icons";
-import { api } from "../api";
+import { api, Me } from "../api";
+import { Attention } from "../attention";
 import { Err, Page, useLoad } from "../ui";
 
 interface Ov {
@@ -17,15 +18,15 @@ interface Ov {
   overlay_net: string;
 }
 
-export default function Overview() {
+export default function Overview({ me }: { me: Me }) {
   const { data, error } = useLoad(() => api.get<Ov>("/overview"));
   const security=useSecurity();
   const {params,change}=useParams();
   const devices=security.devices.filter(d=>d.state!=="revoked");
   const approved=devices.filter(n=>n.state==="approved");
   const online=approved.filter(n=>n.online);
-  // Being offline alone is normal for laptops and needs no action; a check counts once it has failed.
-  const alerts=devices.filter(n=>!!n.quarantine || n.state==="pending" || n.health.some(c=>c.ok===false));
+  // Being offline alone is normal for laptops and needs no action; nor does a failed check that only reports.
+  const alerts=devices.filter(n=>!!n.quarantine || n.state==="pending" || n.health.some(c=>c.ok===false&&c.enforced));
   const networks=[...new Set(approved.flatMap(n=>Object.keys(n.networks||{})))];
   // with no checks applying to any device, "0 compliant" would read as a failure
   const unchecked=approved.every(n=>!n.health.length);
@@ -41,6 +42,7 @@ export default function Overview() {
   useEffect(()=>{document.title="Security dashboard · ZenTrust"},[]);
   return <Page title="Overview" description="Devices across all networks: who is compliant, who is online, and what needs attention." actions={<Refresh time={security.data?.at} reload={security.reload}/>}>
     <Err msg={error || security.error}/>
+    <Attention me={me}/>
     {security.data && <div className="sec">
       <div className="sec-cards">{categories.map(c=><button key={c.title} className="ghost" aria-pressed={c===selected}
         onClick={()=>change({show:c.title,q:""})}><div><Icon name={c.icon} size={18}/>{c.title}</div>
@@ -74,14 +76,14 @@ export default function Overview() {
       </table></div>
       {!visible.length&&<p className="empty">No matching devices.</p>}
     </div>}
-    {data && <details className="sec-box"><summary>Controller and enrollment · {data.version} · {data.users} users · {data.rules} active rules</summary>
+    {data && <details className="sec-box"><summary>Controller and enrollment · {data.version} · {data.users} {data.users===1?"user":"users"} · {data.rules} active {data.rules===1?"rule":"rules"}</summary>
           <h2>Enrolling devices</h2>
-          <p className="muted">Devices need the controller address and its key pin. Give both to whoever installs the client.</p>
+          <p className="muted">On Windows, install Windows Connect and enter a network ID or invitation; the <a href="/my-devices">My devices</a> page has the download. Linux devices need the controller address and its key pin:</p>
           <dl className="facts">
             <dt>Controller</dt><dd><code>{data.device_url}</code></dd>
             <dt>Pin</dt><dd><code className="copy">{data.pin}</code></dd>
-            <dt>Server</dt><dd><code>zt-node enrol --controller {data.device_url} --pin {data.pin} --setup-key KEY</code></dd>
-            <dt>Laptop</dt><dd><code>zt-node enrol --controller {data.device_url} --pin {data.pin} --user USERNAME</code></dd>
+            <dt>Linux server</dt><dd><code>zt-node enrol --controller {data.device_url} --pin {data.pin} --setup-key KEY</code></dd>
+            <dt>Linux laptop</dt><dd><code>zt-node enrol --controller {data.device_url} --pin {data.pin} --user USERNAME</code></dd>
           </dl>
           <h2>Controller</h2>
           <dl className="facts">

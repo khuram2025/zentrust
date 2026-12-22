@@ -1,7 +1,6 @@
 """Socket-activated appliance jobs. Never take a command, path or URL from a requester."""
 
 import fcntl
-import grp
 import json
 import os
 import platform
@@ -224,8 +223,7 @@ def perform(req, s, tmp):
     if action == "backup":
         b = op.backup(True)
         op.require(b.stat().st_size <= 64 * 1024**2, "Use offline backup")
-        op.atomic(EXPORT, b.read_bytes(), 0o640)
-        os.chown(EXPORT, 0, grp.getgrnam("zentrust").gr_gid)
+        op.atomic(EXPORT, b.read_bytes(), 0o640, "zentrust")
         s.update(backup=op.digest(EXPORT), backup_time=int(b.stat().st_mtime))
         save(s, "ready", "Backup verified. Save a copy outside the appliance.")
         return

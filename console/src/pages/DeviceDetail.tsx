@@ -22,6 +22,8 @@ interface Health {
   network_id?: string;
   source: string;
   required: boolean;
+  /** Failing it takes access away; otherwise it only reports. */
+  enforced: boolean;
   ok: boolean | null;
   detail?: string;
 }
@@ -193,8 +195,8 @@ function HealthChecks({ d, checks, networks, canEdit, canRule, reload, tools }: 
       <thead><tr><th>Check</th><th>Result</th><th>Evidence</th><th>Next action</th>{canRule && <th />}</tr></thead>
       <tbody>{checks.map((c) => <tr key={c.name}>
         <td><a href={"/policy?tab=health&q=" + encodeURIComponent(c.name)}>{c.name}</a>
-          <div className="muted small">{c.required ? "Required" : "Reporting"} · {c.source} · {c.scoped ? "This device" : c.network_id ? (networks[c.network_id] || "Network") : "Shared"}</div></td>
-        <td><Badge kind={c.ok == null ? "pending" : c.ok ? "approved" : "revoked"}>{c.ok == null ? "Awaiting report" : c.ok ? "Passed" : "Failed"}</Badge></td>
+          <div className="muted small">{c.required ? "Required" : c.enforced ? "Limits access" : "Report only"} · {c.source} · {c.scoped ? "This device" : c.network_id ? (networks[c.network_id] || "Network") : "Shared"}</div></td>
+        <td><Badge kind={c.ok == null ? "pending" : c.ok ? "approved" : c.enforced ? "revoked" : "pending"}>{c.ok == null ? "Awaiting report" : c.ok ? "Passed" : "Failed"}</Badge></td>
         <td>{c.detail || "No fresh evidence"}</td>
         <td>{c.ok ? "None" : advice(specs.data?.find((s) => s.name === c.name))}</td>
         {canRule && <td><a href={"/policy?" + (c.network_id ? "network=" + c.network_id : "device=" + d.id) + "&check=" + encodeURIComponent(c.name)}>Create firewall rule</a></td>}
@@ -421,7 +423,7 @@ export default function DeviceDetail(props: DeviceProps & {canRule: boolean; err
   const win = /windows/i.test(d.os);
   const checks = access.data?.health ?? [];
   const passed = checks.filter(c => c.ok).length;
-  const failures = checks.filter(c => c.ok === false).length;
+  const failures = checks.filter(c => c.ok === false && c.enforced).length;
   const networks = Object.values(access.data?.networks ?? {});
   const editable = canRule && d.state === "approved";
   const build = p.build ? [p.build,p.revision].filter(v => v != null).join(".") : undefined;
@@ -461,7 +463,7 @@ export default function DeviceDetail(props: DeviceProps & {canRule: boolean; err
       </aside>
       <section className="dd-body">
         <Tabs label="Device sections" current={tab} select={navigate} tabs={tabs.map(([id,label]) => [id, <>{label}
-          {id === "software" && inv && <small className="count">{inv.software.length}</small>}
+          {id === "software" && inv && <small className="count plain">{inv.software.length}</small>}
           {id === "health" && !!failures && <small className="count">{failures}</small>}</>])} />
         <PendingNote show={pending} />
         {notice && <div role="status" className="dd-notice">{notice}</div>}
