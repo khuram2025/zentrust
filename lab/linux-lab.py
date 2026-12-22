@@ -81,7 +81,7 @@ class Release:
     """The programs of one version, unpacked from its packages."""
 
     def __init__(self, folder, work):
-        self.dir = Path(work) / f"release-{Path(folder).resolve().parent.name}"
+        self.dir = Path(work) / ("release" + str(Path(folder).resolve()).replace("/", "-"))
         for kind in ("controller", "node"):
             found = sorted(Path(folder).glob(f"zentrust-{kind}_*_amd64.deb"))
             need(len(found) == 1, f"one {kind} package in {folder}, found {len(found)}")
