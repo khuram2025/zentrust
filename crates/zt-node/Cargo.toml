@@ -62,6 +62,7 @@ zt-tls.workspace = true
 zt-wire.workspace = true
 
 [dev-dependencies]
+tokio = { workspace = true, features = ["test-util"] }
 zt-controller = { path = "../zt-controller" }
 zt-edge.workspace = true
 ed25519-dalek.workspace = true
