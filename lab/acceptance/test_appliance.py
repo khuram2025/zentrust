@@ -24,6 +24,7 @@ class TestAppliance(unittest.TestCase):
         for name in ("ETC", "STAGE", "STATE"):
             self.enterContext(patch.object(ops, name, folder))
         self.folder = folder
+        self.package_lock = self.enterContext(patch.object(ops, "package_lock"))
         for name in ("release.pub", "release.sig", "controller.deb"):
             (folder/name).write_bytes(b"fixture")
         (folder/"channel").write_text("lab")
@@ -126,6 +127,16 @@ class TestAppliance(unittest.TestCase):
             self.enterContext(patch.object(ops, name, side_effect=value))
         self.run_calls = self.enterContext(patch.object(ops, "run", side_effect=run))
         ops.apply()
+
+    def test_ubuntu_busy_keeps_sequence_and_rollback_cache(self):
+        self.package_lock.side_effect = SystemExit("Ubuntu package manager busy")
+        saved = self.folder / "previous.deb"
+        saved.write_bytes(b"unchanged")
+        with self.assertRaisesRegex(SystemExit, "busy"):
+            self.install(17)
+        self.run_calls.assert_not_called()
+        self.assertEqual((self.folder / "sequence").read_text(), "2")
+        self.assertEqual(saved.read_bytes(), b"unchanged")
 
     def test_plain_release_keeps_the_database(self):
         self.install(17)

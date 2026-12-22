@@ -1,4 +1,5 @@
 """Fixed, local maintenance operations for a dedicated ZenTrust appliance."""
+from contextlib import contextmanager
 import fcntl
 import grp
 import hashlib
@@ -370,14 +371,36 @@ def installed_health(standby):
         restart()
 
 
-def rollback():
+@contextmanager
+def package_lock():
+    """Act as dpkg's frontend before reserving a release sequence.
+
+    Use the same POSIX locks as apt. A running unattended update must leave
+    the retry counter and rollback cache untouched. Never unlink lock files.
+    """
+    with open("/var/lib/dpkg/lock-frontend", "a") as frontend:
+        try:
+            fcntl.lockf(frontend, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            # Check for a standalone dpkg already running. dpkg itself takes
+            # this inner lock again for each installation.
+            with open("/var/lib/dpkg/lock", "a") as inner:
+                fcntl.lockf(inner, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except (BlockingIOError, PermissionError):
+            raise SystemExit("Ubuntu package manager busy. Wait for it to finish and retry.") from None
+        yield
+
+
+def rollback(*, frontend_locked=False):
     old = STATE/"previous.deb"
     standby = passive()
     require(standby or not (ETC/"ha-address").exists() or Path("/run/zt-ha-active").exists(),
             "Uncertain HA role")
     require(digest(old) == read(STATE/"previous.sha256"), "Previous package damaged")
     require(schema() == int(read(STATE/"previous.schema")), "Changed schema needs supervised database recovery")
-    run("dpkg", "-i", old)
+    if frontend_locked:
+        run("dpkg", "-i", old, env=dict(os.environ, DPKG_FRONTEND_LOCKED="true"))
+    else:
+        run("dpkg", "-i", old)
     installed_health(standby)
     shutil.copyfile(old, STATE/"current.deb")
     atomic(STATE/"release", b"rolled back")
@@ -401,6 +424,11 @@ def apply():
     if not standby:
         require(ok("systemctl", "is-active", "zentrust-controller"), "Controller must be healthy before upgrade")
         audit()
+    with package_lock():
+        _install(m, deb, old, before, standby)
+
+
+def _install(m, deb, old, before, standby):
     shutil.copyfile(old, STATE/"previous.deb")
     atomic(STATE/"previous.sha256", digest(old).encode())
     # The version the previous package runs on. Rollback refuses once the
@@ -408,14 +436,14 @@ def apply():
     atomic(STATE/"previous.schema", str(before).encode())
     atomic(STATE/"sequence", str(m["sequence"]).encode())
     try:
-        run("dpkg", "-i", deb)
+        run("dpkg", "-i", deb, env=dict(os.environ, DPKG_FRONTEND_LOCKED="true"))
         installed_health(standby)
         require(output("dpkg-query", "-W", "-f=${Version}", "zentrust-controller") == m["version"],
                 "Installed version mismatch")
         require(schema() == m["schema"], "Unexpected migration")
     except (SystemExit, sp.CalledProcessError):
         report("failed")
-        rollback()
+        rollback(frontend_locked=True)
         raise
     shutil.copyfile(deb, old)
     atomic(STATE/"release", f"release {m['sequence']}".encode())
