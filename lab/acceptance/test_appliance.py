@@ -12,7 +12,7 @@ spec = importlib.util.spec_from_file_location("operations", source)
 ops = importlib.util.module_from_spec(spec)
 # The command entry point uses an advisory lock on Linux. The pure release
 # checks below can run on Windows without that module.
-with patch.dict("sys.modules", {"fcntl": SimpleNamespace()}):
+with patch.dict("sys.modules", {"fcntl": SimpleNamespace(), "grp": SimpleNamespace()}):
     spec.loader.exec_module(ops)
 
 

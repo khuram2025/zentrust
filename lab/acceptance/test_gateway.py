@@ -6,7 +6,7 @@ import unittest
 from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]/"appliance"/"managed"))
-with patch.dict(sys.modules, {"fcntl": object()} if sys.platform == "win32" else {}):
+with patch.dict(sys.modules, {"fcntl": object(), "grp": object()} if sys.platform == "win32" else {}):
     import gateway as gw
 
 
