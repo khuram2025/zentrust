@@ -448,6 +448,54 @@ paths:
         '202': {description: Accepted for processing. Poll the maintenance snapshot for completion.}
         '400': {description: Invalid request}
         '403': {description: MFA owner session required}
+  /api/v1/appliance/local-access:
+    get:
+      summary: Read which computers reach the console, SSH and ping on this appliance, with an interactive owner session
+      description: >-
+        While a change is being tested, the answer also ends the connection it was sent on if that connection is older
+        than the test, so that the next request shows whether the tested rules let this computer in.
+      x-zentrust-permission: admins
+      responses:
+        '200': {description: "Rules, interfaces, this computer's address, and the test in progress if there is one"}
+        '403': {description: Interactive owner session required}
+        '409': {description: Not a managed appliance, or its service is busy}
+    post:
+      summary: Test new rules for 90 seconds, then confirm or revert them
+      description: >-
+        `stage` applies the rules without saving them. They are saved by `confirm`, from the same computer over a
+        connection opened after the test began. Without it the saved rules return after 90 seconds, or after a restart.
+      x-zentrust-permission: admins
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [action, revision]
+              properties:
+                action: {type: string, enum: [stage, confirm, revert]}
+                revision: {type: string, pattern: '^[a-f0-9]{64}$', description: The revision last read}
+                rules:
+                  type: array
+                  maxItems: 48
+                  description: The complete list, only with `stage`
+                  items:
+                    type: object
+                    additionalProperties: false
+                    required: [source, port, https, ssh, ping, enabled]
+                    properties:
+                      source: {type: string, description: An IPv4 address or subnet, example: 192.168.50.0/24}
+                      port: {type: string, description: An interface name, or empty for every interface}
+                      https: {type: boolean, description: The console on port 9443}
+                      ssh: {type: boolean, description: SSH on port 22}
+                      ping: {type: boolean}
+                      enabled: {type: boolean}
+      responses:
+        '200': {description: The rules now in use}
+        '400': {description: Invalid request}
+        '403': {description: Interactive owner session required}
+        '409': {description: "Refused, with the reason"}
   /api/v1/appliance/backup:
     get:
       summary: Download the latest verified encrypted backup with an interactive MFA session

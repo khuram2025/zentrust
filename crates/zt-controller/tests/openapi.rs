@@ -21,6 +21,7 @@ const SOURCES: &[(&str, &str)] = &[
     ("paths", include_str!("../src/paths.rs")),
     ("events", include_str!("../src/events.rs")),
     ("firewall_api", include_str!("../src/firewall_api.rs")),
+    ("local_access", include_str!("../src/local_access.rs")),
 ];
 
 const METHODS: &[&str] = &["get", "post", "put", "patch", "delete"];

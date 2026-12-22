@@ -300,6 +300,7 @@ pub fn router(app: Arc<App>) -> Router {
         .merge(crate::paths::routes())
         .merge(crate::events::routes())
         .merge(crate::firewall_api::routes())
+        .merge(crate::local_access::routes())
         .layer(middleware::from_fn(guard))
         .with_state(app);
     Router::new().nest("/api", api)
@@ -1405,7 +1406,7 @@ async fn revoke_setup_key(
 
 // A root-owned timer publishes a bounded, non-sensitive snapshot. The
 // controller has no sudo capability and cannot choose a command or path.
-fn maintenance_owner(s: &Session) -> ApiResult<()> {
+pub(crate) fn maintenance_owner(s: &Session) -> ApiResult<()> {
     s.require(Perm::Admins)?;
     // Session extraction already enforces the console MFA policy and enrolled factors.
     if s.token.is_some() {

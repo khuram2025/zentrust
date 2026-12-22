@@ -31,6 +31,7 @@ pub mod hub;
 mod installer;
 pub mod keys;
 pub mod ldap;
+mod local_access;
 pub mod lock;
 pub mod metrics;
 pub mod networks;
