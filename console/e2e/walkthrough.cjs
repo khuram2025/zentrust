@@ -22,7 +22,16 @@ let failing; // the page to capture when a step fails
   const b = await chromium.launch({ channel: process.env.ZT_E2E_CHANNEL || undefined, args: ['--ignore-certificate-errors'] });
   const ctx = await b.newContext({ ignoreHTTPSErrors: true, viewport:{width:1360,height:900}, deviceScaleFactor: 1 });
   const p = failing = await ctx.newPage();
-  const errs=[]; p.on('console', m=>{ if(m.type()==='error') errs.push(m.text()); }); p.on('pageerror', e=>errs.push(String(e)));
+  p.on('response', r => { if (r.status() >= 400 && r.request().isNavigationRequest()) console.log('navigation error', r.status(), new URL(r.url()).pathname); });
+  const simulated = [];
+  const errs=[]; p.on('console', m=>{
+    if (m.type() !== 'error') return;
+    if (m.location().url === new URL('/api/v1/appliance/local-access', CONSOLE).href) {
+      const i = simulated.findIndex(reason => m.text().includes(reason));
+      if (i !== -1) { simulated.splice(i, 1); return; }
+    }
+    errs.push(m.text());
+  }); p.on('pageerror', e=>errs.push(String(e)));
   // confirmations are in the page now; a native browser dialog is a regression
   p.on('dialog', d => { errs.push('native dialog: ' + d.message()); d.dismiss(); });
   const cdp = await ctx.newCDPSession(p);
@@ -77,7 +86,20 @@ let failing; // the page to capture when a step fails
   await p.click('button:has-text("Confirm")');
   await p.waitForSelector('nav.rail > a.nav:has-text("Policy")');
 
-  await require('./local-access.cjs')(p, new URL(CONSOLE).origin);
+  await require('./local-access.cjs')(p, new URL(CONSOLE).origin, undefined, reason => simulated.push(reason));
+  simulated.length = 0;
+  // The loopback Windows controller has no Linux maintenance socket. Verify
+  // the specific read-only refusal when visiting the actual system tab.
+  const standaloneReads = [];
+  if (process.platform === 'win32') {
+    p.on('response', r => {
+      if (r.url() === new URL('/api/v1/appliance/local-access', CONSOLE).href &&
+          r.request().method() === 'GET' && r.status() === 409) {
+        simulated.push('status of 409');
+        standaloneReads.push(r.json());
+      }
+    });
+  }
   console.log('local access walkthrough passed');
   await p.goto(CONSOLE);
   // Check the URL, selection and history against the controller's SPA fallback.
@@ -1157,6 +1179,9 @@ let failing; // the page to capture when a step fails
   if (!shutdown.states.some((s) => /reconnecting/.test(s))) throw new Error('a shutdown end did not show reconnecting: ' + shutdown.states.join(', '));
   console.log('live planned end ok');
 
+  for (const message of await Promise.all(standaloneReads)) {
+    if (message.error !== 'Local access needs a ZenTrust appliance') throw new Error('Unexpected non-appliance response');
+  }
   // the only expected error is the 401 from /api/me before signing in
   const unexpected = errs.filter((e) => !e.includes('status of 401'));
   if (unexpected.length) throw new Error('console errors: ' + JSON.stringify(unexpected));

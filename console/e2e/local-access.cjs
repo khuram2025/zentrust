@@ -3,7 +3,7 @@
 const assert = require('assert');
 const crypto = require('crypto');
 
-module.exports = async function localAccess(p, base, shot = async () => {}) {
+module.exports = async function localAccess(p, base, shot = async () => {}, expectError = () => {}) {
   const hash = (rules) => crypto.createHash('sha256').update(JSON.stringify(rules)).digest('hex');
   const rule = (source, o = {}) => ({ source, port: '', https: false, ssh: false, ping: false, enabled: true, ...o });
   const box = { saved: [rule('192.168.50.0/24', { https: true, ssh: true }), rule('0.0.0.0/0', { ping: true })], ssh: true, test: null, last: null, seconds: 90, blocked: false, problem: null, asked: [] };
@@ -14,11 +14,11 @@ module.exports = async function localAccess(p, base, shot = async () => {}) {
   let reads = 0;
   const handler = async (r) => {
     if (box.test && Date.now() > box.test.ends) end('expired');
-    if (box.test && box.blocked) return r.abort('timedout');
+    if (box.test && box.blocked) { expectError('net::ERR_TIMED_OUT'); return r.abort('timedout'); }
     if (r.request().method() === 'GET') return r.fulfill({ json: view(!!box.test && ++reads > 2) });
     const q = r.request().postDataJSON();
     box.asked.push(q);
-    const refuse = (error) => r.fulfill({ status: 409, json: { error } });
+    const refuse = (error) => { expectError('status of 409'); return r.fulfill({ status: 409, json: { error } }); };
     if (q.revision !== view().revision) return refuse('The rules changed since this page was loaded. Refresh and try again.');
     if (q.action === 'stage') {
       if (!q.rules.some((x) => x.enabled && x.https && x.source.startsWith('192.168.50.'))) return refuse('Keep the console open for 192.168.50.20, the address you are using now.');

@@ -418,7 +418,12 @@ mod tests {
         settle(60_000).await;
         assert!(drain(&b.log).is_empty(), "an open adapter is left alone");
         b.stop.store(true, std::sync::atomic::Ordering::Relaxed);
-        settle(1_200).await;
+        for _ in 0..100 {
+            if !b.log.lock().unwrap().is_empty() {
+                break;
+            }
+            settle(20).await;
+        }
         b.stop.store(false, std::sync::atomic::Ordering::Relaxed);
         settle(1_000).await;
         assert_eq!(drain(&b.log), ["10.1.1.2 closed", "10.1.1.2 opening"]);
