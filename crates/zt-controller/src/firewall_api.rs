@@ -29,7 +29,6 @@ use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use uuid::Uuid;
 use zt_policy::Proto;
-use zt_policy::{Action, Selector};
 
 pub fn routes() -> Router<Arc<App>> {
     Router::new()
@@ -167,35 +166,13 @@ fn default_view(network: &str, on: bool, hits: &BTreeMap<Uuid, (i64, i64)>) -> V
 /// its default do not switch them off.
 async fn inherited(app: &App, network: &str) -> ApiResult<Vec<Uuid>> {
     let snap = db::snapshot(&app.db).await?;
-    let interval = db::settings(&app.db).await?.posture_interval_secs;
-    let inputs = policy::build(&snap, interval, &Default::default(), now());
-    let tag = format!("network:{network}");
-    let members: Vec<&zt_policy::Device> = inputs
-        .devices
-        .iter()
-        .filter(|d| d.active && d.tags.contains(&tag))
-        .collect();
-    let names = |list: &[Selector], d: &zt_policy::Device| list.iter().any(|s| s.matches(d));
-    let applies = |rule: &zt_policy::Rule| {
-        if rule.action == Action::Isolate {
-            return members
-                .iter()
-                .any(|d| names(&rule.src, d) || names(&rule.dst, d));
-        }
-        let subnet = rule.dst.iter().any(|s| matches!(s, Selector::Net(_)));
-        members.iter().filter(|d| names(&rule.src, d)).any(|from| {
-            subnet
-                || members
-                    .iter()
-                    .any(|to| to.id != from.id && names(&rule.dst, to))
-        })
-    };
-    Ok(snap
+    let global: Vec<_> = snap
         .rules
         .iter()
-        .filter(|r| r.enabled && r.network_id.is_none() && applies(&r.to_policy()))
-        .map(|r| r.id)
-        .collect())
+        .filter(|r| r.network_id.is_none())
+        .cloned()
+        .collect();
+    Ok(crate::rule_sets::inherited(network, &global, &snap))
 }
 
 async fn network(

@@ -301,6 +301,9 @@ pub fn router(app: Arc<App>) -> Router {
         .merge(crate::events::routes())
         .merge(crate::firewall_api::routes())
         .merge(crate::local_access::routes())
+        .merge(crate::objects::routes())
+        .merge(crate::rule_sets::routes())
+        .merge(crate::access_tests::routes())
         .layer(middleware::from_fn(guard))
         .with_state(app);
     Router::new().nest("/api", api)
@@ -661,6 +664,15 @@ pub(crate) struct DeviceView {
     #[serde(skip_serializing_if = "Option::is_none")]
     appliance_routes: Option<BTreeMap<String, String>>,
     dns_name: Option<String>,
+}
+
+impl DeviceView {
+    /// Whether an approved device is online and whether it needs someone: in
+    /// quarantine, or limited by a check it fails.
+    pub(crate) fn member_state(&self) -> Option<(Uuid, (bool, bool))> {
+        let attention = self.quarantine.is_some() || !self.limited_by.is_empty();
+        (self.state == "approved").then_some((self.id, (self.online, attention)))
+    }
 }
 
 pub(crate) async fn device_views(app: &App, rows: Vec<DeviceRow>) -> ApiResult<Vec<DeviceView>> {
@@ -1311,6 +1323,8 @@ struct SetupKeyView {
     expires_at: i64,
     revoked: bool,
     created_at: i64,
+    /// The network devices enrolled with the key join.
+    network_id: Option<String>,
 }
 
 async fn list_setup_keys(
@@ -1319,7 +1333,7 @@ async fn list_setup_keys(
 ) -> ApiResult<Json<Vec<SetupKeyView>>> {
     s.require(Perm::View)?;
     Ok(Json(
-        sqlx::query_as("SELECT id, name, tags, reusable, uses, expires_at, revoked, created_at FROM setup_keys ORDER BY created_at DESC")
+        sqlx::query_as("SELECT id, name, tags, reusable, uses, expires_at, revoked, created_at, network_id FROM setup_keys ORDER BY created_at DESC")
             .fetch_all(&app.db)
             .await?,
     ))
@@ -1334,6 +1348,9 @@ struct NewSetupKey {
     reusable: bool,
     /// Lifetime; at most 90 days.
     expires_in_hours: u32,
+    /// Devices enrolled with the key join this network as approved members.
+    #[serde(default)]
+    network_id: Option<String>,
 }
 
 async fn create_setup_key(
@@ -1349,11 +1366,22 @@ async fn create_setup_key(
     if k.expires_in_hours == 0 || k.expires_in_hours > 90 * 24 {
         return Err(ApiError::bad("setup keys last between 1 hour and 90 days"));
     }
+    if let Some(net) = &k.network_id {
+        // such a key approves members, which takes the right to do so
+        s.require(Perm::Groups)?;
+        if !sqlx::query_scalar::<_, bool>("SELECT EXISTS(SELECT 1 FROM mesh_networks WHERE id=$1)")
+            .bind(net)
+            .fetch_one(&app.db)
+            .await?
+        {
+            return Err(ApiError::bad("Choose an existing network."));
+        }
+    }
     let id = Uuid::new_v4();
     let secret = random::<32>();
     let t = now();
     sqlx::query(
-        "INSERT INTO setup_keys (id, name, secret_hash, tags, reusable, expires_at, created_by, created_at) VALUES ($1, $2, $3, $4, $5, $6, $7, $8)",
+        "INSERT INTO setup_keys (id, name, secret_hash, tags, reusable, expires_at, created_by, created_at, network_id) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)",
     )
     .bind(id)
     .bind(&k.name)
@@ -1363,14 +1391,19 @@ async fn create_setup_key(
     .bind(t + i64::from(k.expires_in_hours) * 3600)
     .bind(s.user.id)
     .bind(t)
+    .bind(&k.network_id)
     .execute(&app.db)
     .await?;
+    let mut detail = json!({ "name": k.name, "tags": k.tags, "reusable": k.reusable });
+    if let Some(net) = &k.network_id {
+        detail["network"] = json!(net);
+    }
     audit::record(
         &app.db,
         &s.actor(),
         "setup_key.create",
         &id.to_string(),
-        json!({ "name": k.name, "tags": k.tags, "reusable": k.reusable }),
+        detail,
     )
     .await?;
     let key = format!("ztsk_{}_{}", id.simple(), URL_SAFE_NO_PAD.encode(secret));

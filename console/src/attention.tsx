@@ -4,6 +4,8 @@ import { ReactNode, useEffect, useState } from "react";
 import { api, can, Device, Me, Rule, when } from "./api";
 import { act, Badge, confirmAction, Err, useLoad } from "./ui";
 import { useLive } from "./live";
+import { usePending } from "./pending";
+import { ruleBody } from "./pages/Conditions";
 
 const DAY = 86400;
 /** Rules are announced a week before they end, the trial two weeks. */
@@ -25,13 +27,7 @@ export const endsSoon = (r: Rule, now = Date.now() / 1000) =>
 
 /** Moves a rule's end a week further, leaving the rest of it as it is. */
 export const extendRule = (r: Rule) =>
-  api.put("/rules/" + r.id, {
-    name: r.name, enabled: r.enabled, position: r.position, src: r.src, dst: r.dst, ports: r.ports, action: r.action,
-    network: r.network ?? null, log: !!r.log, min_health: r.min_health ?? null, schedule: r.schedule,
-    valid_from: r.valid_from, valid_until: (r.valid_until ?? Date.now() / 1000) + 7 * DAY,
-    require_posture: r.require_posture, remediation: r.remediation, requestable: r.requestable,
-    max_request_minutes: r.max_request_minutes, mfa_max_age_minutes: r.mfa_max_age_minutes,
-  });
+  api.put("/rules/" + r.id, { ...ruleBody(r), valid_until: (r.valid_until ?? Date.now() / 1000) + 7 * DAY });
 
 /** When a rule ends, how soon, and a button to give it another week. */
 export function RuleEnd({ rule, canExtend, run }: { rule: Rule; canExtend: boolean; run: (f: () => Promise<unknown>) => void }) {
@@ -50,7 +46,7 @@ export function RuleEnd({ rule, canExtend, run }: { rule: Rule; canExtend: boole
 }
 
 type Entry = { id: string; tone: "revoked" | "pending"; tag: string; body: ReactNode };
-type Plan = { directory?: { plan?: string; until?: number } };
+type Plan = { directory?: { plan?: string; until?: number }; core?: { available: boolean; version: string } };
 
 const deviceLinks = (list: Device[], tab: string) =>
   list.slice(0, 6).map((d, i) => <span key={d.id}>{i > 0 && ", "}<a href={"/devices?device=" + d.id + "&tab=" + tab}>{d.name}</a></span>);
@@ -62,7 +58,8 @@ export function useAttention(me: Me) {
   const rules = useLoad(() => api.get<Rule[]>("/rules"));
   // the appliance's plan is for owners only; elsewhere there is simply no plan to warn about
   const plan = useLoad(() => (can(me, "admins") ? api.get<Plan>("/v1/appliance/maintenance").catch(() => ({}) as Plan) : Promise.resolve({} as Plan)));
-  const reload = () => { devices.reload(); rules.reload(); plan.reload(); };
+  const { counts, reload: recount } = usePending();
+  const reload = () => { devices.reload(); rules.reload(); plan.reload(); recount(); };
   useLive(["device_online", "device_offline", "approval_pending", "health_changed", "policy_changed"], reload);
   // time alone brings a rule or the trial closer to its end
   const [, tick] = useState(0);
@@ -77,10 +74,10 @@ export function useAttention(me: Me) {
   if (ends && ends - now <= PLAN_NOTICE) {
     const trial = plan.data?.directory?.plan === "Trial";
     entries.push({ id: "plan", tone: ends - now <= 3 * DAY ? "revoked" : "pending", tag: ends > now ? "Ends " + until(ends) : "Expired",
-      body: <>{trial ? "The trial license" : "The license"} {ends > now ? "ends " + when(ends) : "ended " + when(ends)}. Cloud discovery, remote connections and update checks {ends > now ? "then pause" : "are paused"}; the console and local access keep working. <a href="/system?tab=license">License</a></> });
+      body: <>{trial ? "The trial license" : "The license"} {ends > now ? "ends " + when(ends) : "ended " + when(ends)}. Cloud discovery, remote connections and update checks {ends > now ? "then pause" : "are paused"}; the console and local access keep working. <a href="/system?tab=cloud&section=license">License</a></> });
   }
   if (!me.mfa_required && me.role) entries.push({ id: "mfa", tone: "pending", tag: "MFA is off",
-    body: <>Anyone who learns a console password can sign in with it alone. <a href="/system?tab=signin">Turn MFA on</a> before real use.</> });
+    body: <>Anyone who learns a console password can sign in with it alone. <a href="/system?tab=signin&section=console-signin">Turn MFA on</a> before real use.</> });
   const quarantined = all.filter((d) => d.quarantine);
   if (quarantined.length) entries.push({ id: "quarantine", tone: "revoked", tag: quarantined.length + " quarantined",
     body: <>{deviceLinks(quarantined, "health")}{more(quarantined.length)}</> });
@@ -89,10 +86,19 @@ export function useAttention(me: Me) {
     body: <>{deviceLinks(limited, "health")}{more(limited.length)}: failing {[...new Set(limited.flatMap((d) => d.limited_by))].join(", ")}</> });
   const pending = all.filter((d) => d.state === "pending");
   if (pending.length) entries.push({ id: "pending", tone: "pending", tag: pending.length + " waiting for approval",
-    body: <>{deviceLinks(pending, "overview")}{more(pending.length)}</> });
+    body: <>{deviceLinks(pending, "overview")}{more(pending.length)}. <a href="/devices?tab=approvals">Review</a></> });
   const routes = all.filter((d) => d.state === "approved" && d.advertised_routes.some((r) => !d.approved_routes.includes(r)));
   if (routes.length) entries.push({ id: "routes", tone: "pending", tag: "Routes waiting",
-    body: <>{deviceLinks(routes, "access")}{more(routes.length)}. <a href="/routing">Review routes</a></> });
+    body: <>{deviceLinks(routes, "access")}{more(routes.length)}. <a href="/devices?tab=approvals">Review</a></> });
+  const waits: [string, number, string, string, string][] = [
+    ["members", counts?.members ?? 0, "waiting to join", counts?.members === 1 ? "A device asks to join a network." : "Devices ask to join a network.", "/devices?tab=approvals"],
+    ["requests", counts?.requests ?? 0, "access " + (counts?.requests === 1 ? "request" : "requests"), "Someone asks for time-limited access.", "/users?tab=requests"],
+    ["changes", counts?.changes ?? 0, "pending " + (counts?.changes === 1 ? "change" : "changes"), "A second administrator has to approve before it applies.", "/policy?tab=changes"],
+  ];
+  for (const [id, n, tag, text, href] of waits)
+    if (n) entries.push({ id, tone: "pending", tag: n + " " + tag, body: <>{text} <a href={href}>Review</a></> });
+  if (plan.data?.core?.available) entries.push({ id: "update", tone: "pending", tag: "Update ready",
+    body: <>ZenTrust {plan.data.core.version} is available for this controller. <a href="/system?tab=updates">Updates</a></> });
   for (const r of (rules.data ?? []).filter((r) => endsSoon(r)).sort((a, b) => a.valid_until! - b.valid_until!))
     entries.push({ id: r.id, tone: "pending", tag: "Rule",
       body: <><a href={can(me, "rules") ? "/policy?edit=" + r.id : "/policy"}>{r.name}</a> <RuleEnd rule={r} canExtend={can(me, "rules")} run={run} /></> });

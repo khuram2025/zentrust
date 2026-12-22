@@ -1,11 +1,14 @@
 //! Read-only policy previews, local question routing and targeted posture refresh.
 use crate::{
-    App,
+    App, access_tests,
     admin_api::{Perm, Session},
-    admin_zt::{RuleBody, check_rule},
+    admin_zt::{RuleBody, check_rule, rule_row},
     audit, db,
     error::{ApiError, ApiResult},
+    firewall::Compiled,
+    objects::{self, ObjectBody},
     policy,
+    rule_sets::{self, DraftRule},
     util::now,
 };
 use axum::{
@@ -19,6 +22,7 @@ use std::{
     sync::Arc,
 };
 use uuid::Uuid;
+use zt_policy::{Action, Device, Unmet};
 
 pub(crate) async fn recheck(
     State(app): State<Arc<App>>,
@@ -56,12 +60,23 @@ pub(crate) async fn recheck(
     Ok(Json(body))
 }
 
+/// A rule as it would be saved; without an id, a new one.
+#[derive(Deserialize)]
+pub(crate) struct RuleDraft {
+    id: Option<Uuid>,
+    rule: Box<RuleBody>,
+}
+
+/// Most drafts one preview takes.
+pub(crate) const MAX_DRAFTS: usize = 64;
+
 #[derive(Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub(crate) enum Scenario {
-    Rule {
-        id: Option<Uuid>,
-        rule: Box<RuleBody>,
+    Rule(RuleDraft),
+    /// Several rules saved together.
+    Rules {
+        rules: Vec<RuleDraft>,
     },
     Toggle {
         id: Uuid,
@@ -72,19 +87,156 @@ pub(crate) enum Scenario {
     Require {
         name: String,
     },
+    /// A whole rule set, with the rule being edited in `focus`.
+    Set {
+        network: Option<String>,
+        #[serde(default)]
+        members_can_reach: Option<bool>,
+        rules: Vec<DraftRule>,
+        #[serde(default)]
+        focus: Option<usize>,
+    },
+    /// A reusable object as it would be saved.
+    Object {
+        id: Uuid,
+        object: ObjectBody,
+    },
+}
+
+/// One moment to compile policy for, so that what is compared differs in
+/// nothing else.
+pub(crate) struct Moment {
+    pub at: i64,
+    interval: u64,
+    online: BTreeSet<Uuid>,
+}
+
+/// A policy as it compiles at a moment.
+pub(crate) struct World {
+    pub inputs: policy::Inputs,
+    pub compiled: Compiled,
+}
+
+impl Moment {
+    pub async fn now(app: &App) -> ApiResult<Self> {
+        Ok(Self {
+            at: now(),
+            interval: db::settings(&app.db).await?.posture_interval_secs,
+            online: app.hub.connected().await.into_iter().collect(),
+        })
+    }
+
+    pub fn world(&self, snap: &db::Snapshot) -> World {
+        let inputs = policy::build(snap, self.interval, &self.online, self.at);
+        let views = crate::fabric::views(snap, &inputs);
+        let compiled = Compiled::new(snap, &inputs.rules, &inputs.devices, &views);
+        World { inputs, compiled }
+    }
 }
 
 type Directions = BTreeMap<(Uuid, Uuid), Vec<zt_policy::Grant>>;
-fn directions(snap: &db::Snapshot, inputs: &policy::Inputs) -> Directions {
+fn directions(w: &World) -> Directions {
     let mut out = BTreeMap::new();
-    for (from, v) in crate::fabric::views(snap, inputs) {
-        for (to, a) in v.peers {
+    for (from, v) in &w.compiled.views {
+        for (to, a) in &v.peers {
             if !a.outbound.is_empty() {
-                out.insert((from, to), a.outbound);
+                out.insert((*from, *to), a.outbound.clone());
             }
         }
     }
     out
+}
+
+/// What differs for devices between two policies.
+pub(crate) fn impact(snap: &db::Snapshot, before: &World, after: &World) -> Value {
+    let (a, b) = (directions(before), directions(after));
+    let mut affected = BTreeSet::new();
+    let mut changes = Vec::new();
+    // devices that can open connections to more, or to fewer, others
+    let mut gain = BTreeSet::new();
+    let mut lose = BTreeSet::new();
+    let name = |id: &Uuid| {
+        snap.devices
+            .get(id)
+            .map(|d| d.name.as_str())
+            .unwrap_or("Unknown")
+    };
+    for key in a.keys().chain(b.keys()).collect::<BTreeSet<_>>() {
+        if a.get(key) != b.get(key) {
+            affected.extend([key.0, key.1]);
+            if !a.contains_key(key) {
+                gain.insert(key.0);
+            }
+            if !b.contains_key(key) {
+                lose.insert(key.0);
+            }
+            changes.push(json!({"from":name(&key.0),"to":name(&key.1),"before":a.get(key),"after":b.get(key)}));
+        }
+    }
+    let mut quarantine = Vec::new();
+    let (was, is) = (&before.inputs.quarantine, &after.inputs.quarantine);
+    for id in snap.devices.keys() {
+        if was.get(id) != is.get(id) {
+            affected.insert(*id);
+            quarantine.push(json!({"name":name(id),"before":was.get(id),"after":is.get(id)}));
+        }
+    }
+    let names = |ids: &BTreeSet<Uuid>| ids.iter().map(name).collect::<Vec<_>>();
+    json!({"changes":changes,"quarantine":quarantine,
+        "affected":names(&affected),"gain":names(&gain),"lose":names(&lose),
+        "before":a.len(),"after":b.len()})
+}
+
+/// Puts a draft in the snapshot in place of what it changes. Returns its
+/// row as written, with the objects it names.
+pub(crate) async fn put_draft(
+    app: &App,
+    snap: &mut db::Snapshot,
+    RuleDraft { id, mut rule }: RuleDraft,
+) -> ApiResult<db::RuleRow> {
+    check_rule(&app.db, &mut rule).await?;
+    let row = rule_row(id.unwrap_or_else(Uuid::new_v4), &rule)?;
+    let mut full = row.clone();
+    snap.objects.apply(&mut full);
+    match id {
+        Some(id) => {
+            *snap
+                .rules
+                .iter_mut()
+                .find(|r| r.id == id)
+                .ok_or_else(ApiError::not_found)? = full;
+        }
+        None => snap.rules.push(full),
+    }
+    Ok(row)
+}
+
+/// The devices one side of an allow rule names, and which of them do not
+/// meet its conditions now. Its schedule, requests and MFA are left out:
+/// they say when, not who.
+fn side(devices: &[Device], name: impl Fn(&Uuid) -> String, check: Check<'_>) -> Value {
+    let mut named = 0;
+    let mut short = Vec::new();
+    for d in devices.iter().filter(|d| d.active) {
+        match check(d) {
+            None => {}
+            Some(Ok(())) => named += 1,
+            Some(Err(Unmet::NotMember { .. })) => {}
+            Some(Err(unmet)) => {
+                named += 1;
+                short.push(json!({ "device": d.id, "name": name(&d.id), "unmet": unmet }));
+            }
+        }
+    }
+    json!({ "named": named, "meet": named - short.len(), "short": short })
+}
+
+type Check<'a> = &'a dyn Fn(&Device) -> Option<Result<(), Unmet>>;
+
+/// The allow rule in the snapshot whose sides a preview shows.
+fn drafted(snap: &db::Snapshot, id: Uuid) -> Option<zt_policy::Rule> {
+    let r = snap.rules.iter().find(|r| r.id == id)?.to_policy();
+    (r.action == Action::Allow).then_some(r)
 }
 
 pub(crate) async fn simulate(
@@ -95,30 +247,28 @@ pub(crate) async fn simulate(
     s.require(Perm::View)?;
     let mut snap = db::snapshot(&app.db).await?;
     crate::routing::overlay(&app, &mut snap);
-    let interval = db::settings(&app.db).await?.posture_interval_secs;
-    let online = app.hub.connected().await.into_iter().collect();
-    let t = now();
-    let before = policy::build(&snap, interval, &online, t);
-    let a = directions(&snap, &before);
+    let moment = Moment::now(&app).await?;
+    let before = moment.world(&snap);
+    let tests = access_tests::load(&app.db).await?;
+    let held = access_tests::run(&tests, &snap, &before);
+    let mut draft = None;
     let label = match scenario {
-        Scenario::Rule { id, mut rule } => {
+        Scenario::Rule(d) => {
             s.require(Perm::Rules)?;
-            check_rule(&app.db, &mut rule).await?;
-            let mut body = json!(rule);
-            body["id"] = json!(id.unwrap_or_else(Uuid::new_v4));
-            let row: db::RuleRow =
-                serde_json::from_value(body).map_err(|_| ApiError::bad("Invalid draft"))?;
-            let name = row.name.clone();
-            if let Some(id) = id {
-                *snap
-                    .rules
-                    .iter_mut()
-                    .find(|r| r.id == id)
-                    .ok_or_else(ApiError::not_found)? = row;
-            } else {
-                snap.rules.push(row);
+            let row = put_draft(&app, &mut snap, d).await?;
+            draft = drafted(&snap, row.id);
+            format!("Draft · {}", row.name)
+        }
+        Scenario::Rules { rules } => {
+            s.require(Perm::Rules)?;
+            if rules.is_empty() || rules.len() > MAX_DRAFTS {
+                return Err(ApiError::bad("preview 1 to 64 rules at a time"));
             }
-            format!("Draft · {name}")
+            let n = rules.len();
+            for d in rules {
+                put_draft(&app, &mut snap, d).await?;
+            }
+            format!("{n} changed {}", if n == 1 { "rule" } else { "rules" })
         }
         Scenario::Toggle { id } => {
             let row = snap
@@ -151,34 +301,63 @@ pub(crate) async fn simulate(
             c.required = true;
             format!("Require {name}")
         }
-    };
-    let after = policy::build(&snap, interval, &online, t);
-    let b = directions(&snap, &after);
-    let mut affected = BTreeSet::new();
-    let mut changes = Vec::new();
-    let name = |id: &Uuid| {
-        snap.devices
-            .get(id)
-            .map(|d| d.name.as_str())
-            .unwrap_or("Unknown")
-    };
-    for key in a.keys().chain(b.keys()).collect::<BTreeSet<_>>() {
-        if a.get(key) != b.get(key) {
-            affected.extend([key.0, key.1]);
-            changes.push(json!({"from":name(&key.0),"to":name(&key.1),"before":a.get(key),"after":b.get(key)}));
+        Scenario::Set {
+            network,
+            members_can_reach,
+            rules,
+            focus,
+        } => {
+            s.require(Perm::Rules)?;
+            let network = network.as_deref();
+            let mut content = rule_sets::Content {
+                members_can_reach,
+                rules: rule_sets::with_ids(network, rules)?,
+            };
+            rule_sets::check(&app, network, &mut content).await?;
+            rule_sets::put_set(&mut snap, network, &content)?;
+            let edited = focus.and_then(|i| content.rules.get(i));
+            draft = edited.and_then(|r| drafted(&snap, r.id));
+            match edited {
+                Some(r) => format!("Draft · {}", r.rule.name),
+                None => "Draft rule set".into(),
+            }
         }
-    }
-    let mut quarantine = Vec::new();
-    for id in snap.devices.keys() {
-        if before.quarantine.get(id) != after.quarantine.get(id) {
-            affected.insert(*id);
-            quarantine.push(json!({"name":name(id),"before":before.quarantine.get(id),"after":after.quarantine.get(id)}));
+        Scenario::Object { id, mut object } => {
+            s.require(Perm::Rules)?;
+            snap.objects = objects::with_draft(&app, id, &mut object).await?;
+            snap.rules = db::rules(&app.db).await?;
+            for r in &mut snap.rules {
+                snap.objects.apply(r);
+            }
+            format!("Draft · {}", object.name)
         }
-    }
-    Ok(Json(
-        json!({"at":t,"label":label,"changes":changes,"quarantine":quarantine,
-        "affected":affected.iter().map(name).collect::<Vec<_>>(),"before":a.len(),"after":b.len()}),
-    ))
+    };
+    let after = moment.world(&snap);
+    // saved tests that this would break
+    let broken: Vec<_> = access_tests::run(&tests, &snap, &after)
+        .into_iter()
+        .zip(held)
+        .filter(|(is, was)| is.status == "fail" && was.status != "fail")
+        .map(|(is, _)| is)
+        .collect();
+    let sides = draft.map(|r| {
+        let owned = |id: &Uuid| {
+            snap.devices
+                .get(id)
+                .map_or_else(|| "Unknown".to_string(), |d| d.name.clone())
+        };
+        let devices = &after.inputs.devices;
+        json!({
+            "source": side(devices, owned, &|d| r.source_check(d)),
+            "destination": side(devices, owned, &|d| r.destination_check(d)),
+        })
+    });
+    let mut out = impact(&snap, &before, &after);
+    out["at"] = json!(moment.at);
+    out["label"] = json!(label);
+    out["sides"] = json!(sides);
+    out["broken_tests"] = json!(broken);
+    Ok(Json(out))
 }
 
 #[derive(Deserialize)]

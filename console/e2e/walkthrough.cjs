@@ -49,18 +49,19 @@ let failing; // the page to capture when a step fails
   };
   const own = async (label, page = p) => { await account(page); await page.click(`.account-menu a.nav:has(span:text-is("${label}"))`); };
   const signOut = async (page = p) => { await account(page); await page.click('.account-menu button:text-is("Sign out")'); };
-  const menuLabels = (page = p) => page.$$eval('nav.rail > a.nav', (as) => as.map((a) => a.textContent.trim()));
-  const tabLabels = (name, page = p) => page.$$eval(`[role=tablist][aria-label="${name}"] > *`, (xs) => xs.map((x) => (x.getAttribute('role') === 'tab' && x.tagName === 'BUTTON' ? '' : 'NOT A TAB ') + x.textContent.trim()));
+  // a menu item or tab may carry a count of what waits; its name is the rest
+  const menuLabels = (page = p) => page.$$eval('nav.rail > a.nav', (as) => as.map((a) => a.querySelector('span').textContent.trim()));
+  const tabLabels = (name, page = p) => page.$$eval(`[role=tablist][aria-label="${name}"] > *`, (xs) => xs.map((x) => (x.getAttribute('role') === 'tab' && x.tagName === 'BUTTON' ? '' : 'NOT A TAB ') + x.textContent.replace(x.querySelector('.count')?.textContent ?? '', '').trim()));
   const selected = (name, label, page = p) => page.waitForSelector(`[role=tablist][aria-label="${name}"] [role=tab][aria-selected=true]:has-text("${label}")`);
-  // Opens Policy and says whether it offers a Pending changes tab, only once the console has the two answers that
-  // decide it (settings and the change list) and has drawn them: never on the state before those answers.
+  // Opens Policy and says whether it offers a Pending changes tab, only once the console has the counts that
+  // decide it and has drawn them: never on the state before that answer.
   const policyShowsChanges = async (page = p) => {
     const answer = (path) => page.waitForResponse((r) => new URL(r.url()).pathname === path && r.request().method() === 'GET', { timeout: 15000 });
-    const both = Promise.all([answer('/api/settings'), answer('/api/changes')]);
+    const counts = answer('/api/pending');
     await nav('Policy', page);
-    await both;
+    await counts;
     await page.evaluate(() => new Promise((done) => requestAnimationFrame(() => requestAnimationFrame(() => setTimeout(done, 50)))));
-    return page.evaluate(() => [...document.querySelectorAll('[role=tab]')].some((t) => t.textContent.trim() === 'Pending changes'));
+    return page.evaluate(() => [...document.querySelectorAll('[role=tab]')].some((t) => t.textContent.trim().startsWith('Pending changes')));
   };
   // no page scrolls sideways: wide tables scroll inside their own box
   const noSideScroll = async (what) => {
@@ -129,7 +130,7 @@ let failing; // the page to capture when a step fails
   await nav('Overview');
   if (await policyShowsChanges()) throw new Error('Policy shows Pending changes with nothing to approve');
   const policyTabs = await tabLabels('Policy');
-  if (policyTabs.join() !== 'Firewall rules,Reach,Health checks,Access requests') throw new Error('policy tabs: ' + policyTabs.join(', '));
+  if (policyTabs.join() !== 'Global rules,Objects,Health checks,Test access') throw new Error('policy tabs: ' + policyTabs.join(', '));
 
   // every earlier address lands on its new home with its query string, on a full page load and on a link in the console
   const net = await p.evaluate(async () => {
@@ -145,16 +146,16 @@ let failing; // the page to capture when a step fails
     ['/access-rules?network=0123456789abcdef&keep=1', '/policy?network=0123456789abcdef&keep=1'],
     ['/device-health?network=0123456789abcdef', '/policy?tab=health&network=0123456789abcdef'],
     ['/audit-trail?q=lab-laptop', '/monitor?tab=activity&q=lab-laptop', 'input[aria-label="Search activity"]'],
-    ['/firewall?mode=devices&src=device:a&dst=device:b', '/policy?tab=reach&mode=devices&src=device%3Aa&dst=device%3Ab', '.segment button[aria-pressed="true"]:text-is("Devices")'],
+    ['/firewall?mode=devices&src=device:a&dst=device:b', '/policy?tab=test&mode=devices&src=device%3Aa&dst=device%3Ab', '.segment button[aria-pressed="true"]:text-is("Devices")'],
     ['/simulator?device=x', '/policy?device=x'],
     ['/security-assistant?device=x', '/overview?device=x'],
     ['/recovery', '/devices?attention=1', 'label.check:has-text("Needs attention") input:checked'],
     ['/client-updates?keep=1', '/devices?tab=updates&keep=1', 'h2:text-is("Client updates")'],
     // Phase 2 addresses
     ['/firewall-rules?network=' + N, '/policy?network=' + N, 'form.pf-form'],
-    ['/firewall-rules?tab=reach&mode=devices', '/policy?tab=reach&mode=devices'],
+    ['/firewall-rules?tab=reach&mode=devices', '/policy?tab=test&mode=devices'],
     ['/health-checks?q=edr', '/policy?tab=health&q=edr'],
-    ['/access-requests?keep=1', '/policy?tab=requests&keep=1'],
+    ['/access-requests?keep=1', '/users?tab=requests&keep=1'],
     ['/pending-changes', '/policy?tab=changes'],
     ['/activity?q=lab-laptop&days=7', '/monitor?tab=activity&q=lab-laptop&days=7'],
     ['/topology?scope=all', '/monitor?tab=connections&scope=all'],
@@ -165,16 +166,24 @@ let failing; // the page to capture when a step fails
     ['/system?tab=controller', '/system?section=controller'],
     ['/system?tab=interfaces', '/system?section=interfaces'],
     ['/setup-keys', '/devices?tab=keys'],
-    ['/api-tokens', '/system?tab=tokens'],
-    ['/network-lock', '/system?tab=lock'],
-    ['/settings', '/system?tab=general'],
+    ['/api-tokens', '/system?tab=integrations&section=tokens'],
+    ['/network-lock', '/system?tab=advanced&section=lock'],
+    ['/settings', '/system?tab=advanced'],
     ['/settings?tab=cloud', '/system?tab=cloud'],
     ['/settings?tab=interfaces&port=eth1', '/system?section=interfaces&port=eth1'],
     ['/settings?tab=routing&network=' + N, '/routing?network=' + N],
+    // Phase 10: requests with the people who ask, one Advanced tab, tokens with the integrations
+    ['/policy?tab=reach', '/policy?tab=test'],
+    ['/policy?tab=requests', '/users?tab=requests'],
+    ['/system?tab=general', '/system?tab=advanced'],
+    ['/system?tab=tokens', '/system?tab=integrations&section=tokens'],
+    ['/system?tab=lock', '/system?tab=advanced&section=lock'],
+    ['/system?tab=license', '/system?tab=cloud&section=license'],
     // network tabs from before
-    ['/networks?id=' + N + '&tab=ip', '/networks?id=' + N + '&tab=addressing'],
-    ['/networks?id=' + N + '&tab=dns', '/networks?id=' + N + '&tab=addressing'],
-    ['/networks?id=' + N + '&tab=access', '/networks?id=' + N + '&tab=firewall'],
+    ['/networks?id=' + N + '&tab=ip', '/networks?id=' + N + '&tab=settings'],
+    ['/networks?id=' + N + '&tab=addressing', '/networks?id=' + N + '&tab=settings'],
+    ['/networks?id=' + N + '&tab=enrollment', '/networks?id=' + N + '&tab=access'],
+    ['/networks?id=' + N + '&tab=activity', '/monitor?tab=activity&q=' + N],
   ];
   const landed = async (from, to, check) => {
     await p.waitForURL((url) => url.pathname + url.search === to, { timeout: 10000 })
@@ -207,8 +216,8 @@ let failing; // the page to capture when a step fails
   console.log('old addresses redirect ok:', MOVED.length, 'addresses, by page load and by link');
 
   // the network page: eight tabs, each by address, kept on reload, in place when chosen
-  const NET_TABS = ['Overview', 'Members', 'Addressing and DNS', 'Routing', 'Firewall', 'Health', 'Enrollment', 'Activity'];
-  const NET_IDS = ['overview', 'members', 'addressing', 'routing', 'firewall', 'health', 'enrollment', 'activity'];
+  const NET_TABS = ['Overview', 'Members', 'Access', 'Firewall', 'Health', 'Routing', 'DNS', 'Settings'];
+  const NET_IDS = ['overview', 'members', 'access', 'firewall', 'health', 'routing', 'dns', 'settings'];
   await p.setViewportSize({ width: 1440, height: 900 });
   for (let i = 0; i < NET_IDS.length; i++) {
     const url = '/networks?id=' + N + (i ? '&tab=' + NET_IDS[i] : '');
@@ -228,6 +237,24 @@ let failing; // the page to capture when a step fails
   if (await p.locator('main table').count()) throw new Error('network overview repeats a table');
   await p.waitForSelector('h2:text-is("Needs attention")');
   await p.waitForSelector('.members-reach:has-text("Open") a[href$="tab=firewall"]');
+  // a network without devices says what comes next, step by step; members may already reach each other
+  const setup = p.locator('section[aria-label="Set up this network"]');
+  await setup.locator('.badge:text-is("2 of 4 done")').waitFor();
+  await setup.locator('li[data-done="false"] strong:text-is("2 · Let a device in")').waitFor();
+  await p.screenshot({ path: S('net-setup'), fullPage: true });
+  // a setup key made here puts its device in this network
+  await setup.locator('button:text-is("Create a setup key")').click();
+  await selected('Network sections', 'Access');
+  await p.fill('form[aria-label="New setup key"] label:has-text("Name") input', 'Lab servers');
+  await p.click('form[aria-label="New setup key"] button:text-is("Create key")');
+  await p.waitForSelector('code.copy');
+  await p.click('button:has-text("Done")');
+  await p.waitForSelector('td:has-text("Lab servers")');
+  await p.goto(new URL('/devices?tab=keys', CONSOLE).href);
+  await p.waitForSelector('tr:has-text("Lab servers") a:text-is("Lab")');
+  await p.goto(new URL('/networks?id=' + N, CONSOLE).href);
+  await selected('Network sections', 'Overview');
+  console.log('guided network setup and network setup key ok');
   // Back and Forward move between tabs
   await tab('Members');
   await selected('Network sections', 'Members');
@@ -246,12 +273,12 @@ let failing; // the page to capture when a step fails
 
   // in-page tab bars hold only tabs
   await nav('Policy');
-  await tab('Reach');
-  await p.waitForURL((url) => url.searchParams.get('tab') === 'reach');
+  await tab('Test access');
+  await p.waitForURL((url) => url.searchParams.get('tab') === 'test');
   await p.waitForSelector('table.zone-grid');
   await p.click('.segment button:text-is("Devices")');
   await p.waitForURL((url) => url.searchParams.get('mode') === 'devices');
-  await tab('Firewall rules');
+  await tab('Global rules');
   await p.waitForURL((url) => !url.searchParams.has('tab') && !url.searchParams.has('mode'));
   for (const name of ['Policy', 'Network sections']) {
     if (name === 'Network sections') await p.goto(new URL('/networks?id=' + N, CONSOLE).href);
@@ -278,7 +305,7 @@ let failing; // the page to capture when a step fails
   const sameDocument = async (what) => {
     if (!(await p.evaluate(() => window.__ztSameDocument === true))) throw new Error('full page reload after ' + what);
   };
-  const rail = await p.$$eval('nav.rail > a.nav', (as) => as.map((a) => [a.getAttribute('href'), a.textContent.trim()]));
+  const rail = await p.$$eval('nav.rail > a.nav', (as) => as.map((a) => [a.getAttribute('href'), a.querySelector('span').textContent.trim()]));
   let followed = 0, tabs = 0;
   for (const [path, label] of rail) {
     await p.setViewportSize({ width: 1440, height: 900 });
@@ -290,7 +317,7 @@ let failing; // the page to capture when a step fails
     await p.setViewportSize({ width: 1280, height: 900 });
     await noSideScroll(label);
     if (await p.locator('main button:text-is("Refresh")').count()) throw new Error(label + ' refreshes by itself but shows a Refresh button');
-    for (const t of await p.$$eval('main [role=tablist]:not([aria-label="Device sections"]) [role=tab]', (xs) => xs.map((x) => x.textContent.trim()))) {
+    for (const t of await p.$$eval('main [role=tablist]:not([aria-label="Device sections"]) [role=tab]', (xs) => xs.map((x) => x.firstChild.textContent.trim()))) {
       await tab(t);
       await p.waitForSelector(`main [role=tab][aria-selected=true]:has-text("${t}")`);
       await sameDocument(label + ' tab ' + t);
@@ -432,19 +459,33 @@ let failing; // the page to capture when a step fails
   await p.click('summary:has-text("Schedule")');
   await p.check('label:has-text("Only during set hours") input');
   await p.fill('label:has-text("Time zone") input','Asia/Riyadh');
-  await p.click('summary:has-text("Security conditions")');
-  await p.check('label.check:has-text("firewall-on") input');
-  await p.click('button:has-text("Preview impact")');
+  // what the devices must meet: a check, and one of two others; the impact follows the draft without a button
+  await p.selectOption('select[aria-label="Add source condition"]', 'posture');
+  await p.selectOption('select[aria-label="Check to pass"]', 'firewall-on');
+  await p.selectOption('select[aria-label="Add source condition"]', 'group');
+  const anyOf = p.locator('[aria-label="Group of conditions"]');
+  await anyOf.locator('select[aria-label="Add to this group"]').selectOption('os');
+  await p.selectOption('select[aria-label="Add destination condition"]', 'client');
+  await p.fill('input[aria-label="Oldest client version"]', 'latest');
+  await p.waitForSelector('form.pf-form >> text=Enter a client version, such as 0.0.54.');
+  await p.fill('input[aria-label="Oldest client version"]', '0.0.50');
   await p.waitForSelector('.preview .figures');
   await p.screenshot({path:S('03-rule-editor'), fullPage: true});
   await savePolicy('Office-hours SSH');
+  await p.waitForSelector('td small:has-text("Source: passes firewall-on and (healthy or runs Windows)")');
+  await p.waitForSelector('td small:has-text("Destination: client 0.0.50 or later")');
+  // the conditions come back as they were saved
+  await p.click('tr:has(td strong:text-is("Office-hours SSH")) button:has-text("Edit")');
+  await anyOf.waitFor();
+  if ((await p.inputValue('input[aria-label="Oldest client version"]')) !== '0.0.50') throw new Error('rule conditions are not kept');
+  await p.click('form.pf-form button:has-text("Cancel")');
   await newPolicy('Database on request', '*', 'tag:db', 'tcp:5432');
-  await p.click('summary:has-text("Security conditions")');
+  await p.click('summary:has-text("MFA, requests and quarantine")');
   await p.check('label:has-text("time-limited access request") input');
   await p.fill('label:has-text("Longest request") input','120');
   await savePolicy('Database on request');
   await newPolicy('Admin consoles with recent MFA', '*', 'tag:admin', 'tcp:443');
-  await p.click('summary:has-text("Security conditions")');
+  await p.click('summary:has-text("MFA, requests and quarantine")');
   await p.check('label:has-text("Require recent MFA") input');
   await p.fill('label:has-text("MFA within (hours)") input','2');
   await savePolicy('Admin consoles with recent MFA');
@@ -466,14 +507,16 @@ let failing; // the page to capture when a step fails
   await p.waitForSelector('td strong:text-is("Keep guests apart")');
   console.log('confirmation dialog ok');
 
-  // users: group membership waits for Save, a role change asks first
-  await nav('Users');
+  // users: a row opens the person beside the list; group membership waits for Save, a role change asks first
+  await section('Users', 'Groups');
   for (const g of ['eng', 'ops']) {
-    await p.fill('input[placeholder="group name"]', g);
+    await p.fill('input[aria-label="Group name"]', g);
     await p.click('button:has-text("Add group")');
-    await p.waitForSelector(`.badge:text-is("group:${g}")`);
+    await p.waitForSelector(`tr:has(b:text-is("${g}"))`);
   }
-  const admin = p.locator('tr', { has: p.locator('b:text-is("admin")') });
+  await tab('Users');
+  await p.click('tr:has(b:text-is("admin")) td:nth-child(2)');
+  const admin = p.locator('aside.panel[aria-label="admin"]');
   await admin.locator('input[aria-label="Groups of admin"]').fill('ops,  eng');
   await admin.locator('input[aria-label="Groups of admin"]').blur();
   await admin.locator('button:has-text("Save")').waitFor();
@@ -483,11 +526,19 @@ let failing; // the page to capture when a step fails
   await p.waitForSelector('dialog.modal[open] >> text=Change admin');
   await p.keyboard.press('Escape');
   await p.waitForSelector('dialog.modal', { state: 'detached' });
+  // Escape answered the question; the panel under it stays
   if (await admin.locator('select[aria-label="Role of admin"]').inputValue() !== 'owner') throw new Error('role changed without confirmation');
+  await p.screenshot({ path: S('04-user-panel') });
   await p.reload();
   await p.waitForSelector('input[aria-label="Groups of admin"]');
   const saved = (await p.inputValue('input[aria-label="Groups of admin"]')).split(/,\s*/).sort().join(',');
   if (saved !== 'eng,ops') throw new Error('groups not saved: ' + saved);
+  // the group shows who is in it
+  await p.keyboard.press('Escape');
+  await admin.waitFor({ state: 'detached' });
+  await tab('Groups');
+  await p.click('tr:has(b:text-is("eng")) td:nth-child(2)');
+  await p.waitForSelector('aside.panel[aria-label="eng"] td a:text-is("admin")');
   console.log('users save and role confirmation ok');
 
   // recent MFA: open after sign-in, and a fresh code renews it
@@ -505,21 +556,31 @@ let failing; // the page to capture when a step fails
   await p.click('button:has-text("Send request")');
   await p.waitForSelector('text=Request sent');
   await p.screenshot({path:S('05-request-access'), fullPage: true});
-  await section('Policy', 'Access requests');
+  await section('Users', 'Access requests');
   await p.waitForSelector('td:has-text("INC-1234")');
   await p.screenshot({path:S('06-requests')});
 
-  // settings: System, General and System, Sign-in; one "Settings" heading
-  await section('System', 'General');
-  await selected('System', 'General');
+  // the request waits in the menu too, until someone decides
+  await p.waitForSelector('nav.rail > a.nav[href="/users"] .count:text-is("1")');
+
+  // settings: each group on System is saved on its own; one "System" heading
+  const group = (title) => p.locator(`form.settings[aria-label="${title}"]`);
+  const saveGroup = async (title) => {
+    await group(title).locator('button:text-is("Save")').click();
+    await group(title).locator('.ok, .error').waitFor();
+    const said = await group(title).locator('.ok, .error').textContent();
+    if (said !== 'Saved.') throw new Error(title + ': ' + said);
+  };
+  await section('System', 'Integrations');
+  await selected('System', 'Integrations');
   if (await p.locator('main h1').count() !== 1 || await p.textContent('main h1') !== 'System') throw new Error('System page headings: ' + await p.locator('main h1').allTextContents());
+  await group('SIEM forwarding').waitFor();
+  if (!(await group('SIEM forwarding').locator('button:text-is("Save")').isDisabled())) throw new Error('Save offered with nothing to save');
   await p.check('label:has-text("Send the activity log") input');
   await p.fill('label:has-text("Collector host") input','127.0.0.1');
   await p.uncheck('label:has-text("Use TLS") input');
   await p.fill('label:has-text("Port") input','601');
-  await p.click('button:has-text("Save settings")');
-  await p.waitForSelector('.ok, .error');
-  console.log('general settings result:', await p.textContent('.ok, .error'));
+  await saveGroup('SIEM forwarding');
   await tab('Sign-in');
   await p.waitForSelector('legend:text-is("Single sign-on (OpenID Connect)")');
   if (await p.locator('legend:has-text("SAML")').count() || await p.locator('legend:has-text("LDAP")').count())
@@ -528,10 +589,16 @@ let failing; // the page to capture when a step fails
   await p.fill('label:has-text("Issuer URL") input','https://login.example.com/realms/corp');
   await p.fill('label:has-text("Client ID") input','zentrust-console');
   await p.fill('label:has-text("Client secret") input','s3cret-value');
-  await p.click('button:has-text("Save settings")');
-  await p.waitForSelector('.ok, .error');
+  // a change left unsaved in another group is not sent along
+  await group('Enrolling devices').locator('label:has-text("wait for an administrator") input').click();
+  await saveGroup('Single sign-on (OpenID Connect)');
   await p.screenshot({path:S('07-settings'), fullPage: true});
-  console.log('sign-in settings result:', await p.textContent('.ok, .error'));
+  const stored = await p.evaluate(async () => (await fetch('/api/settings')).json());
+  if (stored.oidc?.client_id !== 'zentrust-console' || stored.siem?.host !== '127.0.0.1') throw new Error('settings not saved by group');
+  if (stored.require_device_approval) throw new Error('saving one group saved another');
+  await group('Enrolling devices').locator('button:text-is("Undo")').click();
+  if (await group('Enrolling devices').locator('label:has-text("wait for an administrator") input').isChecked()) throw new Error('Undo kept a change');
+  console.log('settings by group ok');
   // a SAML set-up made elsewhere is never hidden: configure it through the API, then it shows
   const samlSaved = await p.evaluate(async (cert) => {
     const s = await (await fetch('/api/settings')).json();
@@ -656,6 +723,10 @@ let failing; // the page to capture when a step fails
     return { status: r.status, body: await r.json().catch(() => null) };
   }, [method, path, body ?? null]);
   const go = (path) => p.goto(new URL(path, CONSOLE).href);
+  // from here on, new devices wait for approval
+  await section('System', 'Sign-in');
+  await p.check('label:has-text("wait for an administrator") input');
+  await saveGroup('Enrolling devices');
   // a second device, so two members of Lab can be explained
   const STATE2 = NODE_STATE + '-2';
   require('fs').mkdirSync(STATE2, { recursive: true });
@@ -669,6 +740,15 @@ let failing; // the page to capture when a step fails
   await p.click('button:has-text("Yes, add it")');
   await p.waitForSelector('.ok');
   await new Promise(r => node2.exitCode !== null ? r() : node2.on('exit', r));
+  // device approval is on, so it waits: counted in the menu, listed under Approvals, approved there
+  await p.waitForSelector('nav.rail > a.nav[href="/devices"] .count');
+  await section('Devices', 'Approvals');
+  const waits = p.locator('main tr', { has: p.locator('a:text-is("lab-desktop")') });
+  await waits.locator('button:text-is("Approve")').waitFor();
+  await p.screenshot({ path: S('13-approvals'), fullPage: true });
+  await waits.locator('button:text-is("Approve")').click();
+  await waits.waitFor({ state: 'detached' });
+  console.log('approvals ok');
   const devs = (await call('GET', '/devices')).body;
   const laptop = devs.find((d) => d.name === 'lab-laptop').id, desktop = devs.find((d) => d.name === 'lab-desktop').id;
   for (const d of [laptop, desktop]) {
@@ -720,7 +800,37 @@ let failing; // the page to capture when a step fails
   await p.waitForSelector('.facts-line:has-text("Judged")');
   p.off('request', watchHealth);
   if (perDevice.length) throw new Error('network health tab asked per device: ' + perDevice.length);
+  // access by health: healthy members to servers, at-risk ones only to the help desk, seen before saving
+  const tiers = p.locator('section[aria-label="Access by health"]');
+  await tiers.locator('.note:has-text("Members can reach each other")').waitFor();
+  const tier = async (least, dst, key, name) => {
+    await tiers.locator('button:text-is("Add access")').click();
+    const f = tiers.locator('form[aria-label="Add access by health"]');
+    await f.locator('label:has-text("Who may connect") select').selectOption({ label: least });
+    await f.locator('button[aria-label="Select destination"]').click();
+    await f.locator('input[aria-label="Search destination"]').fill(dst);
+    await f.locator('input[aria-label="Search destination"]').press('Enter');
+    await f.locator('button[aria-label="Select destination"]').click();
+    await f.locator(`.pf-services button[title="${key}"]`).click();
+    await f.locator('label:has-text("Rule name") input').fill(name);
+    await f.locator('button:text-is("Add to the view")').click();
+  };
+  await tier('Healthy only', 'tag:servers', 'tcp:22', 'Healthy to servers');
+  await tier('Healthy or at risk', 'tag:helpdesk', 'tcp:443', 'Help desk');
+  const cells = (name) => tiers.locator('tr', { has: p.locator(`strong:text-is("${name}")`) }).locator('td .badge:text-matches("^(Allowed|Blocked|With conditions)$")').allTextContents();
+  await tiers.locator('tr.changed strong:text-is("Help desk")').waitFor();
+  if ((await cells('Healthy to servers')).join() !== 'Allowed,Blocked,Blocked') throw new Error('healthy tier: ' + await cells('Healthy to servers'));
+  if ((await cells('Help desk')).join() !== 'Allowed,Allowed,Blocked') throw new Error('help desk tier: ' + await cells('Help desk'));
+  await tiers.locator('.preview .figures').waitFor();
   await p.screenshot({ path: S('21-network-health'), fullPage: true });
+  await tiers.locator('button:text-is("Save 2 changes")').click();
+  await tiers.locator('text=Access by health saved.').waitFor();
+  // an existing row is changed in place, and undone before saving
+  await tiers.locator('select[aria-label="Who may use Help desk"]').selectOption('healthy');
+  await tiers.locator('tr.changed strong:text-is("Help desk")').waitFor();
+  await tiers.locator('button:text-is("Undo changes")').click();
+  await tiers.locator('tr.changed').waitFor({ state: 'detached' });
+  if ((await tiers.locator('select[aria-label="Who may use Help desk"]').inputValue()) !== 'at_risk') throw new Error('an undone change stayed');
   await go('/devices?device=' + laptop + '&tab=health');
   await p.waitForSelector('h2:text-is("Health by network")');
   await p.waitForSelector('table:has(th:text-is("Profile")) tr:has(a:text-is("Lab")) td:text-is("Baseline")');
@@ -776,7 +886,7 @@ let failing; // the page to capture when a step fails
   await p.screenshot({ path: S('24-rule-set'), fullPage: true });
   // explain: by the network default, by the Deny rule, by no rule once the default is off
   const explain = async (port) => {
-    await go('/policy?tab=reach');
+    await go('/policy?tab=test');
     const f = p.locator('form[aria-label="Explain a connection"]');
     await f.locator('select[aria-label="From device"]').selectOption(laptop);
     await f.locator('select[aria-label="To device"]').selectOption(desktop);
@@ -832,6 +942,58 @@ let failing; // the page to capture when a step fails
   if (await p.locator('main input[aria-label="Members can reach each other"]').count()) throw new Error('a second switch on the overview');
   console.log('network firewall and explain ok');
 
+  // what was explained is kept as a test; a draft that breaks it is stopped, published anyway, and undone
+  await explain(22);
+  await p.click('[aria-label="Explanation"] button:text-is("Save as test")');
+  await p.fill('#test-name', 'Laptop stays out');
+  await p.click('form[aria-label="Access test"] button:text-is("Save test")');
+  const kept22 = p.locator('section[aria-label="Saved access tests"] tr', { has: p.locator('strong:text-is("Laptop stays out")') });
+  await kept22.locator('.badge:text-is("Pass")').waitFor();
+  await p.screenshot({ path: S('36-access-tests'), fullPage: true });
+  await section('Policy', 'Objects');
+  await p.waitForSelector('text=No objects yet');
+  await p.click('main button:text-is("+ New object")');
+  await p.fill('#object-name', 'Lab machines');
+  await pick('members', 'lab-desktop');
+  await p.click('form[aria-label="Object"] button:text-is("Create object")');
+  await p.waitForSelector('td strong:text-is("Lab machines")');
+  await go('/networks?id=' + N + '&tab=firewall');
+  await p.click('main button:text-is("From template")');
+  await p.click('.template-cards button:has-text("Servers only")');
+  await pick('servers', 'Lab machines');
+  await service('tcp:22');
+  await p.click('main button:text-is("Add to draft")');
+  const made2 = p.locator('tr', { has: p.locator('td strong:text-is("Clients to servers")') });
+  await made2.locator('.badge:text-is("New")').waitFor();
+  await p.screenshot({ path: S('37-rule-draft'), fullPage: true });
+  await noSideScroll('the draft');
+  if ((await explain(22))[0] !== 'Blocked') throw new Error('a draft applied before it was published');
+  await go('/networks?id=' + N + '&tab=firewall&view=review');
+  const review = p.locator('[aria-label="Review"]');
+  await review.locator('.test-list li:has(strong:text-is("Laptop stays out")) .badge:text-is("Fail")').waitFor();
+  await p.screenshot({ path: S('38-draft-review'), fullPage: true });
+  if (await review.locator('button:text-is("Publish")').isEnabled()) throw new Error('a failing test does not stop a publish');
+  await review.locator('label.check:has-text("Publish although a test fails") input').check();
+  await review.locator('button:text-is("Publish")').click();
+  await p.waitForSelector('[role="status"]:has-text("Draft published.")');
+  await made2.waitFor();
+  const opened = (await call('GET', '/access-tests')).body.find((x) => x.name === 'Laptop stays out');
+  if (opened.result.status !== 'fail') throw new Error('the published rule does not apply: ' + JSON.stringify(opened));
+  await p.click('[role="status"] button:text-is("Undo")');
+  await p.waitForSelector('[role="status"]:has-text("Undone")');
+  await made2.waitFor({ state: 'detached' });
+  await denyRow.waitFor();
+  why = await explain(22);
+  if (why.join() !== 'Blocked,No rule allows it') throw new Error('undo did not put the rules back: ' + why);
+  await go('/networks?id=' + N + '&tab=firewall&view=history');
+  await p.waitForSelector('tr:has-text("Went back") .badge:text-is("applies now")');
+  await p.screenshot({ path: S('39-rule-history'), fullPage: true });
+  await section('Policy', 'Objects');
+  await p.click('tr:has(strong:text-is("Lab machines")) button:text-is("Delete")');
+  await p.click('dialog.modal button:text-is("Delete object")');
+  await p.waitForSelector('text=No objects yet');
+  console.log('objects, tests, drafts and undo ok');
+
   // flow log: no device reports connections here, so only empty results can be checked
   await go('/monitor?tab=flows');
   await p.waitForSelector('text=No connections logged yet');
@@ -846,8 +1008,8 @@ let failing; // the page to capture when a step fails
   await p.waitForSelector('text=No connections logged yet');
   await p.screenshot({ path: S('28-flow-log'), fullPage: true });
   // what devices report and how long it is kept is a setting, with the other settings
-  await p.click('main a:text-is("System, General")');
-  await p.waitForURL((url) => url.pathname === '/system' && url.searchParams.get('tab') === 'general');
+  await p.click('main a:text-is("System, Advanced")');
+  await p.waitForURL((url) => url.pathname === '/system' && url.searchParams.get('tab') === 'advanced');
   const flowSettings = p.locator('section[aria-label="Flow reporting settings"]');
   await flowSettings.locator('label:has-text("Keep the log (days)") input').fill('14');
   await flowSettings.locator('label.check:has-text("Also log connections no rule allowed") input').click();
@@ -858,11 +1020,10 @@ let failing; // the page to capture when a step fails
   await p.screenshot({ path: S('28-flow-settings'), fullPage: true });
   console.log('flow log ok');
 
-  // paths: the network's path policy on Members, the pairs under Monitor, a device's own paths
+  // paths: the network's path policy on Settings, the pairs under Monitor, a device's own paths
   const policyRead = p.waitForResponse((r) => new URL(r.url()).pathname === '/api/networks/' + N + '/path-policy' && r.request().method() === 'GET', { timeout: 15000 });
-  await go('/networks?id=' + N + '&tab=members');
+  await go('/networks?id=' + N + '&tab=settings');
   if ((await (await policyRead).json()).policy !== 'automatic') throw new Error('path policy read');
-  await p.waitForSelector('th:text-is("Paths")');
   const pathPolicy = p.locator('form[aria-label="Path policy"]');
   await pathPolicy.locator('select[aria-label="Path policy"]').selectOption('relay_only');
   await pathPolicy.locator('button:text-is("Save path policy")').click();
@@ -873,6 +1034,10 @@ let failing; // the page to capture when a step fails
   await p.reload();
   if ((await (await policyAgain).json()).policy !== 'relay_only') throw new Error('path policy not kept');
   await p.waitForFunction(() => document.querySelector('select[aria-label="Path policy"]')?.value === 'relay_only');
+  await p.screenshot({ path: S('29-network-settings'), fullPage: true });
+  await go('/networks?id=' + N + '&tab=members');
+  await p.waitForSelector('th:text-is("Paths")');
+  await p.waitForSelector('tr:has(a:text-is("lab-desktop")) .badge:text-is("Approved")');
   await p.screenshot({ path: S('29-network-members'), fullPage: true });
   await go('/monitor?tab=connections&network=' + N);
   await p.waitForSelector('[aria-label="Path summary"]:has-text("Relay only")');
@@ -962,7 +1127,54 @@ let failing; // the page to capture when a step fails
   await p.screenshot({ path: S('32-routing'), fullPage: true });
   await go('/networks?id=' + N + '&tab=routing');
   await p.waitForSelector('text=No routes for this network');
+  await section('Routing', 'Gateways');
+  await p.waitForSelector('text=No gateways yet');
+  await tab('Exit nodes');
+  await p.waitForSelector('text=No exit nodes yet');
   console.log('routes ok (empty: no gateway in this setup)');
+
+  // the device list: sorted and with the columns someone picks, kept across a reload; a row opens beside it
+  await nav('Devices');
+  await p.click('th button.sort:has-text("Name")');
+  await p.waitForSelector('th[aria-sort="ascending"]:has-text("Name")');
+  await p.click('button[aria-label="Columns of devices"]');
+  await p.check('.dropdown-list label:has-text("System") input');
+  await p.keyboard.press('Escape');
+  await p.reload();
+  await p.waitForSelector('th[aria-sort="ascending"]:has-text("Name")');
+  await p.waitForSelector('th:has-text("System")');
+  const names = await p.$$eval('main tbody tr td a[href^="/devices?device="]', (as) => as.map((a) => a.textContent));
+  if (names.join() !== 'lab-desktop,lab-laptop') throw new Error('devices sorted by name: ' + names);
+  await p.click('tr:has(a:text-is("lab-laptop")) td:has(.dot)');
+  const beside = p.locator('aside.panel[aria-label="lab-laptop"]');
+  await beside.locator('a:text-is("Open device")').waitFor();
+  await p.waitForURL((url) => url.searchParams.get('peek') === laptop);
+  await p.screenshot({ path: S('32-device-panel') });
+  await p.keyboard.press('Escape');
+  await beside.waitFor({ state: 'detached' });
+  console.log('list columns, sorting and side panel ok');
+
+  // search: any device, page or setting by name, from anywhere, by keyboard alone
+  const find = async (words) => {
+    await p.keyboard.press('Control+k');
+    await p.waitForSelector('dialog.finder[open] input:focus');
+    await p.keyboard.type(words);
+  };
+  await find('lab-lap');
+  await p.waitForSelector('dialog.finder [role=option][aria-selected=true]:has-text("lab-laptop")');
+  await p.screenshot({ path: S('32-search') });
+  await p.keyboard.press('Enter');
+  await p.waitForURL((url) => url.searchParams.get('device') === laptop);
+  await find('two-person');
+  await p.waitForSelector('dialog.finder [role=option]:has-text("Two-person approval")');
+  await p.click('dialog.finder [role=option]:has-text("Two-person approval")');
+  await p.waitForURL((url) => url.pathname === '/system' && url.searchParams.get('section') === 'changes');
+  await p.waitForFunction(() => { const r = document.querySelector('#changes')?.getBoundingClientRect(); return r && r.top >= 0 && r.top < innerHeight; });
+  await find('no such thing at all');
+  await p.waitForSelector('dialog.finder .empty');
+  await p.keyboard.press('Escape');
+  await p.waitForSelector('dialog.finder', { state: 'detached' });
+  console.log('search ok');
   await go('/devices?device=' + laptop + '&tab=settings');
   await p.waitForSelector('button:has-text("Quarantine")');
 
@@ -987,13 +1199,13 @@ let failing; // the page to capture when a step fails
   await p.waitForSelector('h3:text-is("What devices run")');
   await p.screenshot({path:S('14-updates'), fullPage: true});
   console.log('client updates on devices ok');
-  await section('System', 'Network lock');
+  await go('/system?tab=advanced&section=lock');
   await p.waitForSelector('text=never set up');
   await p.waitForSelector('text=Download lock file');
   await p.screenshot({path:S('15-network-lock'), fullPage: true});
-  await section('System', 'API tokens');
-  await p.fill('input[placeholder^="name, e.g. terraform"]','terraform');
-  await p.selectOption('label:has-text("role") select','policy_admin');
+  await section('System', 'Integrations');
+  await p.fill('input[placeholder="terraform"]','terraform');
+  await p.selectOption('#tokens label:has-text("Role") select','policy_admin');
   await p.click('button:has-text("Create token")');
   try { await p.waitForSelector('code.copy:has-text("ztk_")', {timeout: 5000}); }
   catch (e) { await p.screenshot({path:S('16-api-tokens-failed'), fullPage: true}); throw e; }
@@ -1024,10 +1236,9 @@ let failing; // the page to capture when a step fails
   if ((await menuLabels(q)).join() !== MENU.join()) throw new Error('policy admin menu: ' + (await menuLabels(q)).join(', '));
   if (await policyShowsChanges(q)) throw new Error('pending changes shown with nothing to approve');
 
-  await section('System', 'General');
+  await section('System', 'Advanced');
   await p.check('label:has-text("Two-person approval") input');
-  await p.click('button:has-text("Save settings")');
-  await p.waitForSelector('text=Saved.');
+  await saveGroup('Change approval');
   await nav('Policy');
   await newPolicy('Printers for everyone', '*', 'tag:printer', 'tcp:631');
   await p.click('form.pf-form button:has-text("Create rule")');
@@ -1058,6 +1269,7 @@ let failing; // the page to capture when a step fails
   await p.waitForSelector('.members-reach:has-text("Rules only")');
   const guests = (await call('GET', '/networks/' + new URL(p.url()).searchParams.get('id'))).body;
   if (guests.network.members_can_reach !== false) throw new Error('a network created under two-person approval is open');
+  await p.waitForSelector('section[aria-label="Set up this network"] .badge:text-is("1 of 4 done")');
   await p.screenshot({ path: S('33-network-closed-under-approval'), fullPage: true });
   console.log('new network default under two-person approval ok');
 
@@ -1108,8 +1320,7 @@ let failing; // the page to capture when a step fails
     await p.fill('label:has-text("Users: base DN") input', 'ou=people,dc=corp,dc=example');
     await p.fill('label:has-text("Groups: base DN") input', 'ou=groups,dc=corp,dc=example');
     await p.fill('label:has-text("CA certificate of the directory") textarea', require('fs').readFileSync(process.env.ZT_TEST_LDAP_CA, 'utf8'));
-    await p.click('button:has-text("Save settings")');
-    await p.waitForSelector('text=Saved.');
+    await saveGroup('Directory sync (LDAP or Active Directory)');
     await p.click('button:has-text("Preview")');
     await p.waitForSelector('text=Preview at');
     await p.screenshot({path:S('18-ldap-preview'), fullPage: true});

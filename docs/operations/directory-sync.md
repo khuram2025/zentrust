@@ -113,7 +113,7 @@ directory and never sets admin roles.
 
 1. Create a service account that can read the user and group subtrees and
    nothing else.
-2. In the console open **Settings**, tick **Take users and groups from LDAP
+2. In the console open **System → Sign-in**, tick **Take users and groups from LDAP
    or Active Directory** and pick the **Active Directory** or **OpenLDAP**
    preset.
 3. Server URL: `ldaps://dc1.corp.example.com` (port 636), or

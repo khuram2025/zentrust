@@ -72,14 +72,63 @@ impl Input {
     }
 }
 
-async fn list(State(app): State<Arc<App>>, s: Session) -> ApiResult<Json<Vec<Network>>> {
+/// A network in the list, with what its members come to now.
+#[derive(Serialize)]
+struct Listed {
+    #[serde(flatten)]
+    net: Network,
+    /// Approved members that are approved devices.
+    members: usize,
+    online: usize,
+    /// Devices asking to join.
+    waiting: usize,
+    /// Members in quarantine or limited by a failing health check.
+    attention: usize,
+}
+
+async fn list(State(app): State<Arc<App>>, s: Session) -> ApiResult<Json<Vec<Listed>>> {
     s.require(Perm::View)?;
+    let nets: Vec<Network> = sqlx::query_as(
+        "SELECT id,name,description,created_at,pool,members_reach AS members_can_reach FROM mesh_networks ORDER BY lower(name),id",
+    )
+    .fetch_all(&app.db)
+    .await?;
+    let rows: Vec<(String, Uuid, bool)> =
+        sqlx::query_as("SELECT network_id,device_id,approved FROM mesh_members")
+            .fetch_all(&app.db)
+            .await?;
+    // (online, needs attention) of every approved device
+    let devices: std::collections::BTreeMap<Uuid, (bool, bool)> = if rows.is_empty() {
+        Default::default()
+    } else {
+        crate::admin_api::device_views(&app, db::devices(&app.db).await?)
+            .await?
+            .iter()
+            .filter_map(|d| d.member_state())
+            .collect()
+    };
     Ok(Json(
-        sqlx::query_as(
-            "SELECT id,name,description,created_at,pool,members_reach AS members_can_reach FROM mesh_networks ORDER BY lower(name),id",
-        )
-        .fetch_all(&app.db)
-        .await?,
+        nets.into_iter()
+            .map(|net| {
+                let mut l = Listed {
+                    net,
+                    members: 0,
+                    online: 0,
+                    waiting: 0,
+                    attention: 0,
+                };
+                for (_, device, approved) in rows.iter().filter(|(n, _, _)| *n == l.net.id) {
+                    if !approved {
+                        l.waiting += 1;
+                    } else if let Some((online, attention)) = devices.get(device) {
+                        l.members += 1;
+                        l.online += usize::from(*online);
+                        l.attention += usize::from(*attention);
+                    }
+                }
+                l
+            })
+            .collect(),
     ))
 }
 
@@ -351,6 +400,17 @@ async fn remove(
         ));
     }
     if sqlx::query_scalar::<_, bool>(
+        "SELECT EXISTS (SELECT 1 FROM policy_objects WHERE $1 = ANY(members))",
+    )
+    .bind(format!("network:{id}"))
+    .fetch_one(&mut *tx)
+    .await?
+    {
+        return Err(ApiError::conflict(
+            "Remove this network from its reusable objects first.",
+        ));
+    }
+    if sqlx::query_scalar::<_, bool>(
         "SELECT EXISTS(SELECT 1 FROM posture_checks WHERE network_id=$1)",
     )
     .bind(&id)
@@ -362,6 +422,11 @@ async fn remove(
         ));
     }
     crate::fabric::ensure_unbound(&mut tx, &id).await?;
+    // a key for this network must not go on enrolling devices into no network
+    sqlx::query("UPDATE setup_keys SET revoked=TRUE WHERE network_id=$1")
+        .bind(&id)
+        .execute(&mut *tx)
+        .await?;
     if sqlx::query("DELETE FROM mesh_networks WHERE id=$1")
         .bind(&id)
         .execute(&mut *tx)
@@ -415,6 +480,26 @@ async fn approve_member(db: &sqlx::PgPool, actor: &Actor, id: String, dev: Uuid)
     )
     .await?;
     tx.commit().await?;
+    Ok(())
+}
+
+/// Puts a device that enrolled with a network's setup key into that network.
+/// The device stays enrolled when it cannot be admitted, such as with a full
+/// address pool: it then waits in the network's join requests.
+pub(crate) async fn join_by_key(db: &sqlx::PgPool, network: &str, dev: Uuid) -> ApiResult<()> {
+    let Err(e) = approve_member(db, &Actor::Device(dev), network.to_string(), dev).await else {
+        return Ok(());
+    };
+    tracing::warn!(device = %dev, network, error = %e.message, "setup key: not admitted to its network");
+    sqlx::query(
+        "INSERT INTO mesh_members(network_id,device_id,approved,requested_at)
+         SELECT id,$2,false,$3 FROM mesh_networks WHERE id=$1 ON CONFLICT DO NOTHING",
+    )
+    .bind(network)
+    .bind(dev)
+    .bind(now())
+    .execute(db)
+    .await?;
     Ok(())
 }
 

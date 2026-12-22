@@ -5,7 +5,7 @@ import {useParams} from "./security";
 import {cameFrom} from "../words";
 
 const groups=[
- ["","All activity"],["access","Access decisions"],["rule,posture,network,change","Rule and check changes"],
+ ["","All activity"],["access","Access decisions"],["rule,rule_set,object,access_test,posture,network,change","Rule and check changes"],
  ["device","Device events"],["access,device,posture","Health & access"],["user,auth,session","Identity"]
 ];
 // plain words for the controller's event codes; the code itself stays visible as secondary text
@@ -37,6 +37,8 @@ const LABELS:Record<string,string>={
  "webauthn.create":"Passkey registration checked","webauthn.get":"Passkey sign-in checked","node.log":"Client log entry",
  "posture.create":"Health check created","posture.delete":"Health check deleted","posture.update":"Health check changed",
  "rule.create":"Firewall rule created","rule.delete":"Firewall rule deleted","rule.update":"Firewall rule changed",
+ "rule_set.publish":"Rule set published","rule_set.restore":"Rule set put back","object.save":"Object saved","object.delete":"Object deleted",
+ "access_test.save":"Access test saved","access_test.delete":"Access test deleted",
  "scim.group.create":"Group created by SCIM","scim.group.delete":"Group deleted by SCIM","scim.group.replace":"Group replaced by SCIM",
  "scim.group.update":"Group changed by SCIM","scim.user.create":"User created by SCIM","scim.user.delete":"User deleted by SCIM",
  "scim.user.update":"User changed by SCIM","session.mfa":"Second factor verified","session.passkey_refused":"Passkey sign-in refused",
@@ -70,7 +72,8 @@ function useNames():Names{
    const list=<T,>(path:string)=>api.get<T[]>(path).catch(()=>[] as T[]);
    type Named={id:string;name:string};
    Promise.all([list<Device>("/devices"),list<User>("/users"),list<Named>("/networks"),list<Rule>("/rules"),
-     list<Named>("/health-profiles"),list<Named>("/setup-keys"),list<Named>("/tokens")])
+     list<Named>("/health-profiles"),list<Named>("/setup-keys"),list<Named>("/tokens"),
+     list<Named>("/policy-objects"),list<Named>("/access-tests")])
      .then(([devices,users,networks,rules,...others])=>{
        if(!live)return;
        setKnown(new Map<string,string>([
@@ -85,10 +88,11 @@ function useNames():Names{
    const at=id.indexOf(":"),kind=id.slice(0,Math.max(0,at));
    if(id==="system")return "System";
    if(id==="*")return "All devices";
+   if(id==="global")return "Global rules";
    // the parts of a selector or of "gateway:destination"; other text with a colon stays as it is
-   if(["user","device","network","group","tag","net","token"].includes(kind)){
+   if(["user","device","network","group","tag","net","token","object"].includes(kind)){
      const rest=id.slice(at+1),name=known.get(rest)??short(rest);
-     return kind==="net"&&rest==="0.0.0.0/0"?"Internet exit":["device","group","tag"].includes(kind)?name+" ("+kind+")":name;
+     return kind==="net"&&rest==="0.0.0.0/0"?"Internet exit":["device","group","tag","object"].includes(kind)?name+" ("+kind+")":name;
    }
    if(known.has(kind))return known.get(kind)+": "+id.slice(at+1);
    return known.get(id)??short(id);
@@ -115,6 +119,11 @@ function details(e:AuditEntry,names:Names){
    return [d.reason, ...changes, d.peer_count!=null&&String(d.peer_count)+" peers"].filter(Boolean).join(" · ");
  }
  if(e.action==="device.posture"&&Array.isArray(d.failed))return d.failed.length?"Failed · "+d.failed.join(", "):"No reported failures";
+ if(e.action.startsWith("rule_set.")&&Array.isArray(d.changes)){
+   const changes=(d.changes as {name:string;kind:string}[]).map(c=>c.name+" "+c.kind);
+   const failing=Array.isArray(d.failing_tests)&&d.failing_tests.length?"although these tests fail: "+d.failing_tests.join(", "):"";
+   return [d.note,changes.join(", ")||"no rule differs",failing].filter(Boolean).join(" · ");
+ }
  if(d.description)return String(d.description);
  const rows=Object.entries(d);
  return rows.length?rows.map(([k,v])=>words(k)+": "+value(v,names,k)).join(" · "):"—";

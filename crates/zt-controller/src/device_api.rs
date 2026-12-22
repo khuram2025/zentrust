@@ -55,6 +55,8 @@ pub(crate) struct Enrollee {
     pub user: Option<Uuid>,
     pub tags: Vec<String>,
     pub setup_key: Option<Uuid>,
+    /// The network a setup key puts its devices in.
+    pub network: Option<String>,
     pub approved: bool,
     pub actor: Actor,
 }
@@ -71,9 +73,10 @@ async fn check_setup_key(app: &App, key: &str) -> ApiResult<Enrollee> {
         uses: i32,
         expires_at: i64,
         revoked: bool,
+        network_id: Option<String>,
     }
     let row: Option<Row> = sqlx::query_as(
-        "SELECT secret_hash, tags, reusable, uses, expires_at, revoked FROM setup_keys WHERE id = $1 FOR UPDATE",
+        "SELECT secret_hash, tags, reusable, uses, expires_at, revoked, network_id FROM setup_keys WHERE id = $1 FOR UPDATE",
     )
     .bind(id)
     .fetch_optional(&mut *tx)
@@ -85,6 +88,7 @@ async fn check_setup_key(app: &App, key: &str) -> ApiResult<Enrollee> {
         uses,
         expires_at,
         revoked,
+        network_id,
     }) = row
     else {
         return Err(refuse());
@@ -105,6 +109,7 @@ async fn check_setup_key(app: &App, key: &str) -> ApiResult<Enrollee> {
         user: None,
         tags,
         setup_key: Some(id),
+        network: network_id,
         approved: true,
         actor: Actor::System,
     })
@@ -272,6 +277,7 @@ async fn enrol(
                 user: None,
                 tags: vec![],
                 setup_key: None,
+                network: None,
                 approved: false,
                 actor: Actor::System,
             }
@@ -302,11 +308,13 @@ async fn enrol(
                 user: Some(user.id),
                 tags: vec![],
                 setup_key: None,
+                network: None,
                 approved: !settings.require_device_approval,
                 actor: Actor::User(user.username),
             }
         }
     };
+    let network = who.network.clone();
     let r = create_device(
         &app,
         &identity,
@@ -320,6 +328,10 @@ async fn enrol(
         &remote.ip().to_string(),
     )
     .await?;
+    if let Some(network) = network {
+        crate::networks::join_by_key(&app.db, &network, r.device_id).await?;
+        app.hub.mark_dirty();
+    }
     if let EnrolMethod::Network {
         network_id,
         invitation,

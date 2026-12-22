@@ -65,11 +65,11 @@ function Guide(){
      <label>Activation code<input autoComplete="off" spellCheck={false} type="password" value={code} placeholder="32 characters" onChange={e=>setCode(e.target.value)}/></label>
      <button disabled={busy||!/^[0-9a-f]{32}$/i.test(code.trim())} onClick={()=>act("register-controller")}>Register controller</button></>}
     </li>
-    <li data-done={steps[1][1]}><strong>{steps[1][1]?"✓ ":"2 · "}{steps[1][0]}</strong>{d.cloud?<><p>Create a <a href="/networks">network</a>, turn on discovery on its Enrollment tab, then enter the network ID in ZenTrust Connect. Approve the device in <a href="/devices?state=pending">Devices</a>.</p></>:<><p>Device API <code>{d.address}:8443</code>. Devices need a route to this address. Directory registration does not open a tunnel.</p>
+    <li data-done={steps[1][1]}><strong>{steps[1][1]?"✓ ":"2 · "}{steps[1][0]}</strong>{d.cloud?<><p>Create a <a href="/networks">network</a>, turn on discovery on its Access tab, then enter the network ID in ZenTrust Connect. Approve the device under <a href="/devices?tab=approvals">Approvals</a>.</p></>:<><p>Device API <code>{d.address}:8443</code>. Devices need a route to this address. Directory registration does not open a tunnel.</p>
      {d.installed?<a className="button" href="/devices">Open devices</a>:d.agent&&fresh?<button disabled={busy} onClick={async()=>{if(await confirmAction({title:"Enable the Windows download?",body:"The approved lab MSI is installed into the download catalog. The controller will restart briefly.",action:"Enable download"}))act("fetch-agent")}}>Enable Windows download</button>:<a href="https://zentryc.com/zentrust/downloads/windows/" target="_blank" rel="noreferrer">Request Windows Connect</a>}
-     <p>Create a <a href="/devices?tab=keys">setup key</a> and approve the device in <a href="/devices">Devices</a>.</p></>}</li>
+     <p>Create a <a href="/devices?tab=keys">setup key</a> and approve the device under <a href="/devices?tab=approvals">Approvals</a>.</p></>}</li>
     <li data-done={steps[2][1]}><strong>{steps[2][1]?"✓ ":"3 · "}{steps[2][0]}</strong><p>Assign approved devices to a <a href="/networks">network</a>. Set required software in <a href="/policy?tab=health">Health checks</a>.</p>
-     <a href="/policy">Create firewall rules</a><p>Use Preview impact in the rule editor before enforcing a change.</p></li>
+     <a href="/policy">Create firewall rules</a><p>The rule editor shows who gains and loses access before you save.</p></li>
    </ol>
    {status}
   </section>:loaded&&<p className="small"><button className="link" onClick={()=>reopen(true)}>Show first steps</button>{complete?" · All steps done":""}</p>}

@@ -1336,6 +1336,70 @@ async fn browser_enrolment_by_code() {
     ctl.abort();
 }
 
+/// A device that enrolls with a network's setup key is a member at once; with
+/// the network's addresses used up it is enrolled and waits to be let in.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_networks_setup_key_joins_its_network() {
+    let Some(db) = testing::fresh_database().await else {
+        return;
+    };
+    let ctl = testing::controller(db.clone()).await;
+    let owner = zt_controller::create_user(&db, "owner", "correct horse 123", Some("owner"))
+        .await
+        .unwrap();
+    let cookie = testing::session_cookie(&ctl.app, owner).await;
+    // a /29 holds six devices
+    let (s, net) = testing::admin_call(
+        &ctl,
+        "POST",
+        "/api/networks",
+        Some(&cookie),
+        Some(serde_json::json!({ "name": "Kiosks", "pool": "10.61.7.0/29" })),
+    )
+    .await;
+    assert_eq!(s, 200, "{net}");
+    let net = net["id"].as_str().unwrap();
+    let (s, k) = testing::admin_call(
+        &ctl,
+        "POST",
+        "/api/setup-keys",
+        Some(&cookie),
+        Some(serde_json::json!({ "name": "kiosks", "reusable": true, "expires_in_hours": 1, "network_id": net })),
+    )
+    .await;
+    assert_eq!(s, 200, "{k}");
+    let url = format!("https://localhost:{}", ctl.device_addr.port());
+    let mut enrolled = Vec::new();
+    for n in 0..7 {
+        let key = k["key"].as_str().unwrap().to_string();
+        let r = control::enrol(
+            &url,
+            &ctl.app.keys.pin,
+            &DeviceKeys::generate(),
+            &format!("kiosk-{n}"),
+            "test",
+            EnrolMethod::SetupKey { key },
+            |_| {},
+        )
+        .await
+        .expect("enrolment");
+        enrolled.push(r.device_id);
+    }
+    let rows: Vec<(uuid::Uuid, bool, Option<String>)> = sqlx::query_as(
+        "SELECT device_id, approved, address FROM mesh_members WHERE network_id = $1",
+    )
+    .bind(net)
+    .fetch_all(&ctl.app.db)
+    .await
+    .unwrap();
+    assert_eq!(rows.len(), 7);
+    for (device, approved, address) in rows {
+        let last = device == enrolled[6];
+        assert_eq!((approved, address.is_some()), (!last, !last));
+    }
+    ctl.abort();
+}
+
 // A child process isolates the managed service flag from the other tests.
 #[cfg(windows)]
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

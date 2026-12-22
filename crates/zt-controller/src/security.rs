@@ -67,10 +67,18 @@ fn rules_of<'a>(snap: &'a db::Snapshot, d: &db::DeviceRow) -> Rules<'a> {
         .collect()
 }
 
-/// Whether a rule of `network` stops applying to a source whose health there
-/// falls to `status`.
-fn lost_by_health(rule: &zt_policy::Rule, network: &str, status: HealthStatus) -> bool {
-    rule.network.as_deref() == Some(network) && rule.min_health.is_some_and(|least| status > least)
+/// Whether a source and a destination in `network` lose the rule when their
+/// health there falls to `status`.
+fn lost_by_health(rule: &zt_policy::Rule, network: &str, status: HealthStatus) -> (bool, bool) {
+    let section = rule.network.as_deref();
+    let lost = |w: &Option<zt_policy::When>| {
+        w.as_ref().is_some_and(|w| {
+            w.by_health(network, status, section) == Some(false)
+                && w.by_health(network, HealthStatus::Healthy, section) != Some(false)
+        })
+    };
+    let least = section == Some(network) && rule.min_health.is_some_and(|least| status > least);
+    (least || lost(&rule.src_when), lost(&rule.dst_when))
 }
 
 /// Whether failing `check` takes access away from the device: it is required
@@ -86,9 +94,10 @@ fn limit(
 ) -> Limit {
     let about = |side: &[String]| side.iter().any(|s| selectors.contains(s));
     let asked = check.required
-        || rules
-            .iter()
-            .any(|(r, _)| r.require_posture.contains(&check.name) && about(&r.src));
+        || rules.iter().any(|(r, _)| {
+            let (src, dst) = r.posture_needed();
+            src.contains(&check.name) && about(&r.src) || dst.contains(&check.name) && about(&r.dst)
+        });
     if asked {
         return Limit::AtOnce;
     }
@@ -100,9 +109,10 @@ fn limit(
                 Severity::Warning => (n.on_at_risk, HealthStatus::AtRisk),
             };
             let limits = consequence != Consequence::Warn
-                || rules
-                    .iter()
-                    .any(|(r, rule)| lost_by_health(rule, &n.network_id, status) && about(&r.src));
+                || rules.iter().any(|(r, rule)| {
+                    let (src, dst) = lost_by_health(rule, &n.network_id, status);
+                    src && about(&r.src) || dst && about(&r.dst)
+                });
             if !limits {
                 continue;
             }
@@ -511,6 +521,8 @@ mod tests {
             network_id: None,
             log: false,
             min_health: None,
+            src_when: None,
+            dst_when: None,
         };
         snap.rules = vec![rule("tag:servers")];
         assert!(!limits(&snap, id));
@@ -518,18 +530,26 @@ mod tests {
         assert!(limits(&snap, id));
 
         // a rule that wants a healthy device, where the network only reports
+        let healthy = json!({ "health": { "least": "healthy" } });
         snap.health
             .networks
             .insert(NET.into(), bind(Consequence::Warn));
-        let by_health = |least: Option<&str>| {
+        let by_health = |least: Option<&str>, src: Option<&Value>, dst: Option<&Value>| {
             let mut r = rule("tag:staff");
             (r.require_posture, r.network_id) = (vec![], Some(NET.into()));
+            r.dst = vec!["tag:staff".into()];
             r.min_health = least.map(str::to_string);
+            (r.src_when, r.dst_when) = (src.cloned(), dst.cloned());
             vec![r]
         };
-        for (least, expected) in [(None, false), (Some("healthy"), true)] {
-            snap.rules = by_health(least);
-            assert_eq!(limits(&snap, id), expected, "{least:?}");
+        for (least, src, dst, expected) in [
+            (None, None, None, false),
+            (Some("healthy"), None, None, true),
+            (None, Some(&healthy), None, true),
+            (None, None, Some(&healthy), true),
+        ] {
+            snap.rules = by_health(least, src, dst);
+            assert_eq!(limits(&snap, id), expected, "{least:?} {src:?} {dst:?}");
         }
         // which also waits for the grace period
         snap.health.failing_since.clear();

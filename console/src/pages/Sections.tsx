@@ -1,28 +1,33 @@
-import { ReactNode, useEffect, useState } from "react";
+import { ReactNode, useState } from "react";
 import { api, can, Me } from "../api";
 import { useLive } from "../live";
 import { navigate, useLocation } from "../nav";
+import { approvals, Count, usePending } from "../pending";
 import { Err, InFrame, Page, Tabs, useLoad } from "../ui";
-import ApiTokens from "./ApiTokens";
+import { AccessTests, TestDraft } from "./AccessTests";
 import Appliance from "./Appliance";
+import Approvals from "./Approvals";
 import Audit from "./Audit";
 import Changes from "./Changes";
 import Devices from "./Devices";
-import NetworkLock from "./NetworkLock";
+import PolicyObjects from "./Objects";
 import { useObjects } from "./PolicyObjects";
 import { CheckList, usePostureChecks } from "./Posture";
 import Reach from "./Reach";
 import Requests from "./Requests";
+import { Gateways, RoutesPage } from "./Routes";
 import Rules from "./Rules";
-import { ApplianceTab, General } from "./Settings";
+import { Advanced, ApplianceTab, Integrations, SignIn } from "./Settings";
 import { UpdateSummary, type UpdateFeed } from "./Updates";
 import SetupKeys from "./SetupKeys";
 import Connections from "./Connections";
 import LocalAccess from "./LocalAccess";
 import { HealthProfiles } from "./Health";
 import { Explain, FlowLog } from "./Firewall";
+import { GroupsPage, UsersPage } from "./Users";
 
-type Tab = { id: string; label: string; show?: boolean; render: () => ReactNode };
+/** `count`: how much waits on the tab for someone to act. */
+type Tab = { id: string; label: string; show?: boolean; count?: number; render: () => ReactNode };
 
 /**
  * A main menu page with tabs. The tab is in the address (`?tab=`, left out for the first one), so reload,
@@ -33,13 +38,11 @@ function Section({ path, title, description, tabs }: { path: string; title: stri
   const shown = tabs.filter((t) => t.show !== false);
   const current = shown.find((t) => t.id === params.get("tab")) ?? shown[0];
   const bar = (
-    <Tabs label={title} tabs={shown.map((t) => [t.id, t.label])} current={current.id}
+    <Tabs label={title} tabs={shown.map((t) => [t.id, t.count ? <>{t.label} <Count n={t.count} /></> : t.label])} current={current.id}
       select={(id) => navigate(id === shown[0].id ? path : path + "?tab=" + id)} />
   );
   return <InFrame key={current.id} frame={{ title, description, tabs: bar, tab: current.label }}>{current.render()}</InFrame>;
 }
-
-type DeviceRights = { canUpdate: boolean; canRule: boolean; canEdit: boolean; canTag: boolean; canKeys: boolean };
 
 /** Devices, Updates: the client versions devices run and the local release channel. */
 function ClientUpdates({ canEdit }: { canEdit: boolean }) {
@@ -51,52 +54,42 @@ function ClientUpdates({ canEdit }: { canEdit: boolean }) {
   </Page>;
 }
 
-/** Devices: the list with its filters, the setup keys that enroll unattended devices, and client updates. */
-export function DevicesSection(props: DeviceRights) {
+/** Devices: the list with its filters, what waits for approval, and client updates. */
+export function DevicesSection({ me }: { me: Me }) {
   const { params } = useLocation();
-  const list = <Devices canUpdate={props.canUpdate} canRule={props.canRule} canEdit={props.canEdit} canTag={props.canTag} />;
+  const { counts } = usePending();
+  const devices = can(me, "devices"), keys = can(me, "keys");
+  const list = <Devices canUpdate={can(me, "admins")} canRule={can(me, "rules")} canEdit={devices} canTag={keys} />;
   // one device opens on its own page, without the section's tabs
   if (params.get("device")) return list;
-  return <Section path="/devices" title="Devices" description="Every enrolled device, its health, client version and access. Setup keys enroll servers and other unattended devices."
+  return <Section path="/devices" title="Devices" description="Every enrolled device, its health, client version and access."
     tabs={[
       { id: "list", label: "Devices", render: () => list },
-      { id: "keys", label: "Setup keys", render: () => <SetupKeys canEdit={props.canKeys} /> },
-      { id: "updates", label: "Updates", render: () => <ClientUpdates canEdit={props.canUpdate} /> },
+      { id: "approvals", label: "Approvals", count: approvals(counts), render: () => <Approvals canDevices={devices} canRoutes={keys} canMembers={can(me, "groups")} /> },
+      { id: "updates", label: "Updates", render: () => <ClientUpdates canEdit={can(me, "admins")} /> },
+      // keys for one network are on its Access tab; every key is here, opened from the list
+      { id: "keys", label: "Setup keys", show: params.get("tab") === "keys", render: () => <SetupKeys canEdit={keys} canNetwork={can(me, "groups")} /> },
     ]} />;
 }
 
-const QUIET = "zt-changes-quiet";
-
-/**
- * Whether nothing waits for a second administrator and two-person approval is off: null until known.
- * A failed check counts as not quiet, so the tab shows rather than hides.
- */
-function useQuiet(me: Me) {
-  // start from what this browser saw last, so the tab neither flashes in nor out; unknown on a first visit
-  const [quiet, setKnown] = useState<boolean | null>(() => {
-    const seen = localStorage.getItem(QUIET);
-    return seen === null ? null : seen === "1";
-  });
-  const setQuiet = (q: boolean) => { localStorage.setItem(QUIET, q ? "1" : "0"); setKnown(q); };
-  const { pathname } = useLocation();
-  useEffect(() => {
-    if (!me.role) return;
-    let live = true;
-    const check = () =>
-      Promise.all([api.get<{ two_person_approval: boolean }>("/settings"), api.get<{ state: string }[]>("/changes")])
-        .then(([s, c]) => live && setQuiet(!s.two_person_approval && !c.some((x) => x.state === "pending")))
-        .catch(() => live && setQuiet(false));
-    check();
-    const timer = window.setInterval(check, 30000);
-    return () => { live = false; window.clearInterval(timer); };
-  }, [pathname, me.role]);
-  return quiet;
+/** Users: people, the groups rules name, and the access people ask for. */
+export function UsersSection({ me }: { me: Me }) {
+  const { counts } = usePending();
+  return <Section path="/users" title="Users" description="People who sign in, their roles and groups, and the access they ask for."
+    tabs={[
+      { id: "users", label: "Users", render: () => <UsersPage me={me} /> },
+      { id: "groups", label: "Groups", render: () => <GroupsPage me={me} /> },
+      { id: "requests", label: "Access requests", count: counts?.requests, render: () => <Requests me={me} canDecide={can(me, "rules")} /> },
+    ]} />;
 }
 
-function ReachTab({ canEdit }: { canEdit: boolean }) {
+/** Whether one connection is allowed and why, then who can reach whom overall. */
+function TestAccess({ canEdit }: { canEdit: boolean }) {
   const objects = useObjects();
-  return <Page title="Reach" description="Who can reach whom right now, after every rule, schedule and health check.">
-    <InFrame frame={{ embedded: true, tab: "Reach" }}><Explain /></InFrame>
+  const [test, write] = useState<TestDraft | null>(null);
+  return <Page title="Test access" description="Whether one device can reach another and why, and who can reach whom right now.">
+    <InFrame frame={{ embedded: true, tab: "Test access" }}><Explain save={canEdit ? write : undefined} /></InFrame>
+    <AccessTests canEdit={canEdit} objects={objects} draft={test} setDraft={write} />
     <Reach canEdit={canEdit} networks={objects.networks} />
   </Page>;
 }
@@ -112,19 +105,30 @@ function HealthTab({ canEdit }: { canEdit: boolean }) {
   </Page>;
 }
 
-/** Policy: firewall rules, what they add up to, health checks, access requests and changes waiting for approval. */
+/** Policy: the rules for every network, the objects they name, health checks, testing what they add up to, and changes waiting for approval. */
 export function Policy({ me }: { me: Me }) {
-  const quiet = useQuiet(me);
+  const { counts } = usePending();
   const asked = useLocation().params.get("tab");
   const rule = can(me, "rules");
   return <Section path="/policy" title="Policy" description="Who may reach what, under which conditions, and how devices are checked."
     tabs={[
-      { id: "rules", label: "Firewall rules", render: () => <Rules canEdit={rule} /> },
-      { id: "reach", label: "Reach", render: () => <ReachTab canEdit={rule} /> },
+      { id: "rules", label: "Global rules", render: () => <Rules canEdit={rule} /> },
+      { id: "objects", label: "Objects", render: () => <PolicyObjects canEdit={rule} /> },
       { id: "health", label: "Health checks", render: () => <HealthTab canEdit={rule} /> },
-      { id: "requests", label: "Access requests", render: () => <Requests me={me} canDecide={rule} /> },
+      { id: "test", label: "Test access", render: () => <TestAccess canEdit={rule} /> },
       // only while two-person approval is on or something waits; its address always works
-      { id: "changes", label: "Pending changes", show: quiet === false || asked === "changes", render: () => <Changes me={me} canDecide={rule} /> },
+      { id: "changes", label: "Pending changes", count: counts?.changes ?? 0, show: counts?.changes != null || asked === "changes", render: () => <Changes me={me} canDecide={rule} /> },
+    ]} />;
+}
+
+/** Routing: subnets, the devices that carry them, and ways out to the internet. */
+export function Routing({ me }: { me: Me }) {
+  const rights = { canEdit: can(me, "keys"), owner: can(me, "admins") };
+  return <Section path="/routing" title="Routing" description="Subnets and the internet through your gateways: which carries each route, and which stand by."
+    tabs={[
+      { id: "routes", label: "Routes", render: () => <RoutesPage {...rights} /> },
+      { id: "gateways", label: "Gateways", render: () => <Gateways /> },
+      { id: "exit", label: "Exit nodes", render: () => <RoutesPage {...rights} exits /> },
     ]} />;
 }
 
@@ -141,17 +145,14 @@ export function Monitor({ me }: { me: Me }) {
 /** System: the appliance and the controller's own settings, in one place. */
 export function System({ me }: { me: Me }) {
   const owner = can(me, "admins");
-  const service = (id: string, label: string): Tab => ({ id, label, render: () => <ApplianceTab tab={id} title={label} /> });
-  return <Section path="/system" title="System" description="The appliance and the controller: health, network ports, settings, sign-in, connectivity, updates and keys."
+  return <Section path="/system" title="System" description="The appliance and the controller: health, sign-in, connectivity, updates and settings."
     tabs={[
       { id: "appliance", label: "Appliance", render: () => <Appliance owner={owner} /> },
       { id: "access", label: "Local access", show: owner, render: () => <LocalAccess /> },
-      { id: "general", label: "General", render: () => <General canEdit={owner} canRule={can(me, "rules")} part="general" /> },
-      { id: "signin", label: "Sign-in", render: () => <General canEdit={owner} part="signin" /> },
-      service("cloud", "Cloud connectivity"),
-      service("updates", "Updates"),
-      service("license", "License"),
-      { id: "tokens", label: "API tokens", render: () => <ApiTokens canEdit={owner} /> },
-      { id: "lock", label: "Network lock", render: () => <NetworkLock canEdit={owner} /> },
+      { id: "signin", label: "Sign-in", render: () => <SignIn canEdit={owner} /> },
+      { id: "cloud", label: "Cloud and license", render: () => <ApplianceTab tab="cloud" title="Cloud and license" /> },
+      { id: "updates", label: "Updates", render: () => <ApplianceTab tab="updates" title="Updates" /> },
+      { id: "integrations", label: "Integrations", render: () => <Integrations canEdit={owner} /> },
+      { id: "advanced", label: "Advanced", render: () => <Advanced canEdit={owner} canRule={can(me, "rules")} /> },
     ]} />;
 }

@@ -11,6 +11,7 @@
 //! PostgreSQL holds all state. The controller's own keys live in its state
 //! directory (see [`keys`]).
 
+mod access_tests;
 pub mod admin_api;
 pub mod admin_zt;
 pub mod audit;
@@ -35,12 +36,14 @@ mod local_access;
 pub mod lock;
 pub mod metrics;
 pub mod networks;
+pub mod objects;
 pub mod oidc;
 mod operations;
 mod paths;
 pub mod policy;
 pub mod ratelimit;
 pub mod routing;
+pub mod rule_sets;
 pub mod saml;
 pub mod schedule;
 pub mod scim;
@@ -49,6 +52,7 @@ pub mod server;
 pub mod siem;
 pub mod signals;
 pub mod testing;
+pub mod tiers;
 pub mod tokens;
 pub mod updates;
 pub mod util;

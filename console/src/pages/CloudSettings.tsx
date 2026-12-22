@@ -1,6 +1,6 @@
 import { useEffect, useState } from "react";
 import { api } from "../api";
-import { useLoad, Err, confirmAction } from "../ui";
+import { useLoad, Err, confirmAction, useSection } from "../ui";
 import Maintenance from "./Maintenance";
 
 const endpoint="/v1/appliance/maintenance";
@@ -20,6 +20,7 @@ export default function CloudSettings({tab}:{tab:string}){
   const [busy,setBusy]=useState(false);
   const [problem,setProblem]=useState("");
   useEffect(()=>{const t=setInterval(reload,data?.state==="busy"?1800:12000);return ()=>clearInterval(t)},[reload,data?.state]);
+  useSection(data);
   const d=data?.directory;
   const now=Date.now()/1000;
   const live=d?.connected && (d.seen||0)>now-130;
@@ -40,7 +41,7 @@ export default function CloudSettings({tab}:{tab:string}){
   if(tab==="updates")return <Maintenance refresh={reload}/>;
   if(!data)return <Err msg={error||"Loading appliance status…"}/>;
   const locked=busy||data.state==="busy";
-  return <section className="card stack narrow">
+  const part=(tab:string)=><section key={tab} id={tab==="controller"?undefined:tab} className="card stack narrow">
     <header><h2>{tab==="license"?"License details":tab==="cloud"?"Cloud connectivity":"Controller"}</h2>
       <span className={"badge "+(live?"approved":"")}>{state}</span></header>
     {!d?.cloud&&tab!=="controller"&&<p>This controller uses {data.ha?"high availability":"local or managed provisioning"}. Its registration is on the <a href="/system">Appliance page</a>.</p>}
@@ -65,6 +66,8 @@ export default function CloudSettings({tab}:{tab:string}){
       {d.plan==="Trial"&&<progress max={15*86400} value={Math.min(remaining,15*86400)} aria-label="Trial time remaining"/>}
       <p>Trial time starts at first successful registration. At expiry cloud discovery, remote connections and cloud update checks pause. Local administration and backups remain available.</p>
       <a href="https://zentryc.com/contact/" rel="noreferrer" target="_blank">Contact Zentryc about licensing ↗</a></>}
-    <Err msg={problem||error}/>
+    {tab!=="license"&&<Err msg={problem||error}/>}
   </section>;
+  // the license is part of the connection to Zentryc; without one there is only the note above
+  return <>{part(tab)}{tab==="cloud"&&d?.cloud&&part("license")}</>;
 }

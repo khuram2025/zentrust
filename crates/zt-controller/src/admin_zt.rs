@@ -8,6 +8,7 @@ use crate::audit::{self, Actor};
 use crate::changes::{self, Change};
 use crate::db::{self, PostureRow, RuleRow};
 use crate::error::{ApiError, ApiResult};
+use crate::objects::{self, Objects};
 use crate::policy;
 use crate::schedule::Schedule;
 use crate::signals::{ServerCheck, valid_attribute};
@@ -22,7 +23,7 @@ use serde_json::json;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 use uuid::Uuid;
-use zt_policy::{Ipv4Net, Port, Selector};
+use zt_policy::{HealthStatus, Ipv4Net, Port, Selector, When};
 use zt_wire::control::CheckKind;
 
 pub fn routes() -> Router<Arc<App>> {
@@ -147,6 +148,7 @@ async fn enrol_approve(
             user: Some(s.user.id),
             tags: vec![],
             setup_key: None,
+            network: None,
             approved: !settings.require_device_approval,
             actor: s.actor(),
         },
@@ -204,7 +206,7 @@ fn sixty() -> i32 {
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct RuleBody {
-    name: String,
+    pub(crate) name: String,
     #[serde(default = "yes")]
     enabled: bool,
     #[serde(default)]
@@ -227,6 +229,12 @@ pub struct RuleBody {
     /// source needs in the network.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) min_health: Option<String>,
+    /// Allow rules: what source devices must meet.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) src_when: Option<When>,
+    /// Allow rules: what destination devices must meet.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) dst_when: Option<When>,
     #[serde(default)]
     schedule: Option<Schedule>,
     #[serde(default)]
@@ -246,7 +254,136 @@ pub struct RuleBody {
     mfa_max_age_minutes: Option<i32>,
 }
 
+/// Most tests in one side's condition, and how deep groups may nest: a
+/// group, and groups inside it.
+const WHEN_TESTS: usize = 16;
+const WHEN_DEPTH: usize = 2;
+
+/// Checks one side's condition. `section` is the rule's network.
+async fn check_when(db: &sqlx::PgPool, w: &When, section: Option<&str>) -> ApiResult<()> {
+    fn empty(w: &When) -> bool {
+        match w {
+            When::All(of) | When::Any(of) => of.is_empty() || of.iter().any(empty),
+            _ => false,
+        }
+    }
+    if empty(w) {
+        return Err(ApiError::bad("a group of conditions cannot be empty"));
+    }
+    let tests = w.tests();
+    if tests.len() > WHEN_TESTS || w.depth() > WHEN_DEPTH {
+        return Err(ApiError::bad(
+            "use at most 16 conditions, in groups no more than two deep",
+        ));
+    }
+    for t in tests {
+        match t {
+            When::All(_) | When::Any(_) => {}
+            When::Health { least, network } => {
+                if !matches!(least, HealthStatus::Healthy | HealthStatus::AtRisk) {
+                    return Err(ApiError::bad("least health is healthy or at_risk"));
+                }
+                let Some(n) = network else { continue };
+                if section.is_some_and(|s| s != n) {
+                    return Err(ApiError::bad(
+                        "a network's rules cannot name another network",
+                    ));
+                }
+                if !sqlx::query_scalar::<_, bool>(
+                    "SELECT EXISTS(SELECT 1 FROM mesh_networks WHERE id=$1)",
+                )
+                .bind(n)
+                .fetch_one(db)
+                .await?
+                {
+                    return Err(ApiError::bad("unknown network ID"));
+                }
+            }
+            When::Posture { check } => {
+                if check_row(db, check).await?.is_none() {
+                    return Err(ApiError::bad(format!("no posture check named {check:?}")));
+                }
+            }
+            When::Os { platforms } => {
+                if platforms.is_empty()
+                    || platforms.len() > 3
+                    || platforms
+                        .iter()
+                        .any(|p| !matches!(p.as_str(), "windows" | "linux" | "macos"))
+                {
+                    return Err(ApiError::bad("platforms are windows, linux and macos"));
+                }
+            }
+            When::Client { at_least } => {
+                if !dotted(at_least) {
+                    return Err(ApiError::bad("versions look like 1.2.3"));
+                }
+            }
+            When::CheckedIn { within_minutes } => {
+                if !(5..=43_200).contains(within_minutes) {
+                    return Err(ApiError::bad(
+                        "last check-in is within 5 minutes to 30 days",
+                    ));
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Numbers separated by dots, such as `1.2.3`.
+fn dotted(s: &str) -> bool {
+    !s.is_empty()
+        && s.split('.').count() <= 4
+        && s.split('.')
+            .all(|p| !p.is_empty() && p.len() <= 6 && p.chars().all(|c| c.is_ascii_digit()))
+}
+
+pub(crate) async fn network_exists(db: &sqlx::PgPool, id: &str) -> sqlx::Result<bool> {
+    sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM mesh_networks WHERE id = $1)")
+        .bind(id)
+        .fetch_one(db)
+        .await
+}
+
 pub(crate) async fn check_rule(db: &sqlx::PgPool, r: &mut RuleBody) -> ApiResult<()> {
+    let known = Objects::load(db).await?;
+    check_rule_with(db, r, &known).await
+}
+
+/// Checks a rule with the objects it names in place of `object:ID`, and
+/// puts it in the form it is stored in, which keeps the references.
+pub(crate) async fn check_rule_with(
+    db: &sqlx::PgPool,
+    r: &mut RuleBody,
+    known: &Objects,
+) -> ApiResult<()> {
+    for s in r.src.iter_mut().chain(&mut r.dst).chain(&mut r.ports) {
+        if let Some(id) = objects::reference(s) {
+            *s = format!("object:{id}");
+        } else if let Ok(Selector::Network(id)) = s.parse() {
+            *s = format!("network:{id}");
+        }
+    }
+    known.check(&r.src, &["devices"], "source")?;
+    known.check(&r.dst, &["devices", "addresses"], "destination")?;
+    known.check(&r.ports, &["services"], "service")?;
+    let mut full = RuleBody {
+        src: known.expand(&r.src, None),
+        dst: known.expand(&r.dst, None),
+        ports: known.expand(&r.ports, None),
+        ..r.clone()
+    };
+    check_plain(db, &mut full).await?;
+    r.require_posture = full.require_posture;
+    if r.action == "isolate" {
+        r.ports = full.ports;
+    }
+    Ok(())
+}
+
+/// Checks a rule that names no objects.
+async fn check_plain(db: &sqlx::PgPool, r: &mut RuleBody) -> ApiResult<()> {
     if !valid_display_name(&r.name) {
         return Err(ApiError::bad("rule names are 1 to 64 printable characters"));
     }
@@ -294,6 +431,17 @@ pub(crate) async fn check_rule(db: &sqlx::PgPool, r: &mut RuleBody) -> ApiResult
         }
         Some(_) => return Err(ApiError::bad("min_health is healthy or at_risk")),
     }
+    if (r.src_when.is_some() || r.dst_when.is_some()) && r.action != "allow" {
+        return Err(ApiError::bad("only allow rules can have conditions"));
+    }
+    for w in r.src_when.iter().chain(&r.dst_when) {
+        check_when(db, w, r.network.as_deref()).await?;
+    }
+    if r.dst_when.is_some() && r.dst.iter().any(|s| s.starts_with("net:")) {
+        return Err(ApiError::bad(
+            "destination conditions are for devices; a subnet has no health",
+        ));
+    }
     if isolate {
         // isolation blocks everything; ports and the rest do not apply
         r.ports = vec!["any".into()];
@@ -315,18 +463,11 @@ pub(crate) async fn check_rule(db: &sqlx::PgPool, r: &mut RuleBody) -> ApiResult
     if r.src.len() + r.dst.len() > 256 || r.ports.len() > 64 {
         return Err(ApiError::bad("too many selectors or ports"));
     }
-    for selector in r.src.iter_mut().chain(r.dst.iter_mut()) {
-        if let Ok(Selector::Network(id)) = selector.parse() {
-            if !sqlx::query_scalar::<_, bool>(
-                "SELECT EXISTS(SELECT 1 FROM mesh_networks WHERE id=$1)",
-            )
-            .bind(&id)
-            .fetch_one(db)
-            .await?
-            {
-                return Err(ApiError::bad("unknown network ID"));
-            }
-            *selector = format!("network:{id}");
+    for selector in r.src.iter().chain(&r.dst) {
+        if let Ok(Selector::Network(id)) = selector.parse()
+            && !network_exists(db, &id).await?
+        {
+            return Err(ApiError::bad("unknown network ID"));
         }
     }
     for s in &r.src {
@@ -400,7 +541,7 @@ pub(crate) async fn check_rule(db: &sqlx::PgPool, r: &mut RuleBody) -> ApiResult
 pub(crate) struct RuleView {
     id: Uuid,
     #[serde(flatten)]
-    body: RuleBody,
+    pub(crate) body: RuleBody,
     /// active, off_schedule, not_started, ended, disabled or requestable.
     status: &'static str,
 }
@@ -429,6 +570,7 @@ fn rule_status(r: &RuleRow, t: i64) -> &'static str {
 
 pub(crate) fn rule_view(r: RuleRow, t: i64) -> RuleView {
     let status = rule_status(&r, t);
+    let policy = r.to_policy();
     RuleView {
         id: r.id,
         status,
@@ -450,9 +592,20 @@ pub(crate) fn rule_view(r: RuleRow, t: i64) -> RuleView {
             mfa_max_age_minutes: r.mfa_max_age_minutes,
             network: r.network_id,
             log: r.log,
+            // a condition that cannot be read is shown as one nobody meets,
+            // which is how it is enforced
+            src_when: policy.src_when,
+            dst_when: policy.dst_when,
             min_health: r.min_health,
         },
     }
+}
+
+/// A rule as it would be stored.
+pub(crate) fn rule_row(id: Uuid, r: &RuleBody) -> ApiResult<RuleRow> {
+    let mut body = json!(r);
+    body["id"] = json!(id);
+    serde_json::from_value(body).map_err(|_| ApiError::bad("invalid rule"))
 }
 
 async fn list_rules(State(app): State<Arc<App>>, s: Session) -> ApiResult<Json<Vec<RuleView>>> {
@@ -467,16 +620,21 @@ async fn list_rules(State(app): State<Arc<App>>, s: Session) -> ApiResult<Json<V
     ))
 }
 
-async fn write_rule(db: &sqlx::PgPool, id: Uuid, r: &RuleBody, create: bool) -> ApiResult<bool> {
+pub(crate) async fn write_rule<'e, E: sqlx::PgExecutor<'e>>(
+    db: E,
+    id: Uuid,
+    r: &RuleBody,
+    create: bool,
+) -> ApiResult<bool> {
     let schedule = r
         .schedule
         .as_ref()
         .map(|s| serde_json::to_value(s).unwrap_or_default());
     let q = if create {
-        "INSERT INTO rules (id, name, enabled, position, src, dst, ports, action, schedule, valid_from, valid_until, require_posture, remediation, requestable, max_request_minutes, created_at, updated_at, mfa_max_age_minutes, network_id, log, min_health)
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $16, $17, $18, $19, $20)"
+        "INSERT INTO rules (id, name, enabled, position, src, dst, ports, action, schedule, valid_from, valid_until, require_posture, remediation, requestable, max_request_minutes, created_at, updated_at, mfa_max_age_minutes, network_id, log, min_health, src_when, dst_when)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $16, $17, $18, $19, $20, $21, $22)"
     } else {
-        "UPDATE rules SET name = $2, enabled = $3, position = $4, src = $5, dst = $6, ports = $7, action = $8, schedule = $9, valid_from = $10, valid_until = $11, require_posture = $12, remediation = $13, requestable = $14, max_request_minutes = $15, updated_at = $16, mfa_max_age_minutes = $17, network_id = $18, log = $19, min_health = $20 WHERE id = $1"
+        "UPDATE rules SET name = $2, enabled = $3, position = $4, src = $5, dst = $6, ports = $7, action = $8, schedule = $9, valid_from = $10, valid_until = $11, require_posture = $12, remediation = $13, requestable = $14, max_request_minutes = $15, updated_at = $16, mfa_max_age_minutes = $17, network_id = $18, log = $19, min_health = $20, src_when = $21, dst_when = $22 WHERE id = $1"
     };
     let n = sqlx::query(q)
         .bind(id)
@@ -499,6 +657,8 @@ async fn write_rule(db: &sqlx::PgPool, id: Uuid, r: &RuleBody, create: bool) -> 
         .bind(&r.network)
         .bind(r.log)
         .bind(&r.min_health)
+        .bind(r.src_when.as_ref().map(|w| json!(w)))
+        .bind(r.dst_when.as_ref().map(|w| json!(w)))
         .execute(db)
         .await?
         .rows_affected();
@@ -569,6 +729,12 @@ pub(crate) fn with_stored_firewall_fields(
         }
         if !o.contains_key("min_health") {
             o.insert("min_health".into(), json!(stored.min_health));
+        }
+        if !o.contains_key("src_when") {
+            o.insert("src_when".into(), json!(stored.src_when));
+        }
+        if !o.contains_key("dst_when") {
+            o.insert("dst_when".into(), json!(stored.dst_when));
         }
     }
     serde_json::from_value(body).map_err(|e| ApiError::bad(format!("invalid rule: {e}")))
@@ -656,6 +822,8 @@ pub(crate) async fn recheck(app: &App, c: &mut Change) -> ApiResult<()> {
         | Change::HealthProfileDelete { .. }
         | Change::NetworkHealthPut { .. } => crate::health_api::recheck(&app.db, c).await,
         Change::NetworkDefaultPut { .. } => crate::firewall_api::recheck(&app.db, c).await,
+        Change::ObjectPut { .. } | Change::ObjectDelete { .. } => objects::recheck(app, c).await,
+        Change::RuleSetPut { .. } => crate::rule_sets::recheck(app, c).await,
         Change::RuleDelete { .. } | Change::ApprovalOff => Ok(()),
     }
 }
@@ -668,6 +836,13 @@ pub(crate) async fn apply_policy_change(app: &App, actor: &Actor, c: &Change) ->
 }
 
 pub(crate) async fn persist_policy(db: &sqlx::PgPool, actor: &Actor, c: &Change) -> ApiResult<()> {
+    let sets = crate::rule_sets::before(db, c).await?;
+    write_policy(db, actor, c).await?;
+    crate::rule_sets::after(db, actor, sets).await;
+    Ok(())
+}
+
+async fn write_policy(db: &sqlx::PgPool, actor: &Actor, c: &Change) -> ApiResult<()> {
     match c {
         Change::RuleCreate { id, rule } => {
             write_rule(db, *id, rule, true).await?;
@@ -761,6 +936,10 @@ pub(crate) async fn persist_policy(db: &sqlx::PgPool, actor: &Actor, c: &Change)
         | Change::HealthProfileDelete { .. }
         | Change::NetworkHealthPut { .. } => crate::health_api::persist(db, actor, c).await?,
         Change::NetworkDefaultPut { .. } => crate::firewall_api::persist(db, actor, c).await?,
+        Change::ObjectPut { .. } | Change::ObjectDelete { .. } => {
+            objects::persist(db, actor, c).await?;
+        }
+        Change::RuleSetPut { .. } => crate::rule_sets::persist(db, actor, c).await?,
         Change::ApprovalOff => return Err(ApiError::bad("not a policy change")),
     }
 
@@ -974,12 +1153,6 @@ fn check_client_kind(c: &PostureRow) -> ApiResult<CheckKind> {
     check_common(c)?;
     let kind: CheckKind = serde_json::from_value(c.spec.clone())
         .map_err(|e| ApiError::bad(format!("check spec: {e}")))?;
-    let dotted = |s: &str| {
-        !s.is_empty()
-            && s.split('.').count() <= 4
-            && s.split('.')
-                .all(|p| !p.is_empty() && p.len() <= 6 && p.chars().all(|c| c.is_ascii_digit()))
-    };
     match &kind {
         CheckKind::ClientVersion { min } if !dotted(min) => {
             return Err(ApiError::bad("versions look like 1.2.3"));
@@ -1184,11 +1357,15 @@ async fn update_check(
 }
 
 async fn check_unused(app: &App, name: &str) -> ApiResult<()> {
-    let used: Vec<String> =
-        sqlx::query_scalar("SELECT name FROM rules WHERE $1 = ANY(require_posture)")
-            .bind(name)
-            .fetch_all(&app.db)
-            .await?;
+    let used: Vec<String> = db::rules(&app.db)
+        .await?
+        .into_iter()
+        .filter(|r| {
+            let (src, dst) = r.posture_needed();
+            src.iter().chain(&dst).any(|c| c == name)
+        })
+        .map(|r| r.name)
+        .collect();
     if !used.is_empty() {
         return Err(ApiError::conflict(format!(
             "rules still need this check: {}",

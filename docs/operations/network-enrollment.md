@@ -10,8 +10,8 @@ The agent queries up to sixteen configured locations over pinned TLS. A controll
 
 ## Join
 
-1. In **Networks**, create a network and open **Enrollment**. Enable discovery when new devices should be allowed to request access. Save changes.
-2. Give the user the Network ID, or issue a single-use invitation. Invitations expire after 15 minutes. The private link is for pasting into the agent. Avoid tickets, command lines and logs. Cancel unused links from Enrollment.
+1. In **Networks**, create a network and open its **Access** tab. Enable discovery when new devices should be allowed to request access. Save changes.
+2. Give the user the Network ID, or issue a single-use invitation. Invitations expire after 15 minutes. The private link is for pasting into the agent. Avoid tickets, command lines and logs. Cancel unused links from the same tab.
 3. Install the Windows MSI and launch ZenTrust. Paste the ID or invitation and select **Request access**. The CLI equivalent is `zt-node connect` with input on standard input and the same key provider used at installation.
 4. Verify the requester and device identity in **Devices** before approving any new computer. A network ID can be copied and a host name can be spoofed. Review the pending membership in **Networks → Members**. Invitation redemption approves only that membership. Optional automatic membership is limited to previously approved devices belonging to active users.
 5. Create an access rule and preview the effect. For dedicated addresses, use the same network selector at both ends of the rule. Specify the allowed protocols and any applicable posture checks. Verify the final grants in the firewall matrix.

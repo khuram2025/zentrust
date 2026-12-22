@@ -964,6 +964,8 @@ mod policy_tests {
             network_id: None,
             log: false,
             min_health: None,
+            src_when: None,
+            dst_when: None,
         }
     }
 
@@ -1084,6 +1086,7 @@ mod policy_tests {
             routing: Default::default(),
             health,
             members_reach: Default::default(),
+            objects: Default::default(),
         };
         World {
             laptop: laptop.id,

@@ -1,8 +1,8 @@
 // Monitor, Connections: every pair of devices that may talk, how they connect now, and what each end of a pair
 // measured. Choosing a device also draws its connections as a map.
-import { Fragment } from "react";
 import { Paths, PairState, when } from "../api";
-import { Badge, Empty, Err, Page, Table, Toolbar } from "../ui";
+import { DataTable } from "../table";
+import { Badge, Empty, Err, Page, Panel, Table, Toolbar } from "../ui";
 import { Icon } from "../icons";
 import { DeviceName, Node, useParams, useSecurity } from "./security";
 import { latency, reasons, reportText, usePaths } from "./Paths";
@@ -46,7 +46,7 @@ function PairDetail({ a, b }: { a: string; b: string }) {
             );
           })}</tbody>
         </Table>
-        <p className="caveat">Round trip is measured on direct paths only. <a href={"/policy?tab=reach&mode=devices&src=device:" + a + "&dst=device:" + b}>What the rules allow between these two</a></p>
+        <p className="caveat">Round trip is measured on direct paths only. <a href={"/policy?tab=test&mode=devices&src=device:" + a + "&dst=device:" + b}>What the rules allow between these two</a></p>
       </>}
     </div>
   );
@@ -88,10 +88,13 @@ export default function Connections() {
   const linked = peer && data?.pairs.find((p) => (p.a === device && p.b === peer) || (p.b === device && p.a === peer));
   const open = params.get("pair") ?? (linked ? pairId(linked) : "");
   const choose = (p: Pair) => change({ pair: open === pairId(p) ? "" : pairId(p), peer: "" }, true);
+  const shown = data?.pairs.find((p) => pairId(p) === open);
+  const last = (p: Pair) => Math.max(data?.devices[p.a]?.reported ?? 0, data?.devices[p.b]?.reported ?? 0);
   const silent = Object.values(data?.devices ?? {}).filter((d) => d.online && !d.reported);
   const devices = Object.entries(data?.devices ?? {}).sort((a, b) => a[1].name.localeCompare(b[1].name));
   return (
-    <Page title="Connections" description="Whether each pair of devices that may talk connects directly or through the relay, and why.">
+    <Page title="Connections" description="Whether each pair of devices that may talk connects directly or through the relay, and why."
+      panel={shown && <Panel title={name(shown.a) + " and " + name(shown.b)} onClose={() => choose(shown)}><PairDetail a={shown.a} b={shown.b} /></Panel>}>
       <Toolbar>
         <select aria-label="Filter network" value={network} onChange={(e) => change({ network: e.target.value }, true)}>
           <option value="">All networks</option>
@@ -123,33 +126,20 @@ export default function Connections() {
         Not reporting paths: {silent.map((d) => d.name + (d.agent ? " (client " + d.agent + ")" : "")).join(", ")}. Their pairs show as no report.
       </p>}
       {data && device && pairs.length > 0 && <PathMap id={device} data={data} pairs={pairs} open={open} choose={choose} />}
-      {data && (pairs.length ? (
-        <Table>
-          <thead><tr><th>Device</th><th>Peer</th><th>Path</th><th>Why relayed</th><th>Round trip</th><th>Policy</th><th>Last report</th><th /></tr></thead>
-          <tbody>{pairs.map((p) => {
-            const last = Math.max(data.devices[p.a]?.reported ?? 0, data.devices[p.b]?.reported ?? 0), shown = open === pairId(p);
-            return (
-              <Fragment key={pairId(p)}>
-                <tr className={shown ? "on" : undefined}>
-                  <td><a href={"/devices?device=" + p.a + "&tab=access"}>{name(p.a)}</a></td>
-                  <td><a href={"/devices?device=" + p.b + "&tab=access"}>{name(p.b)}</a></td>
-                  <td><Badge kind={PATH_STATE[p.state][0]}>{PATH_STATE[p.state][1]}</Badge></td>
-                  <td>{reasons([p.a_side, p.b_side]).join(", ")}</td>
-                  <td>{latency([p.a_side, p.b_side])}</td>
-                  <td>{PATH_POLICY[p.policy][0]}</td>
-                  <td>{last ? ago(last) : <span className="muted">{[p.a, p.b].map((id) => !data.devices[id]?.reported && name(id) + ": " + reportText(data.devices[id]).toLowerCase()).filter(Boolean).join("; ")}</span>}</td>
-                  <td className="row-actions"><button className="ghost" aria-expanded={shown} aria-label={"Details of " + name(p.a) + " and " + name(p.b)} onClick={() => choose(p)}>{shown ? "Hide" : "Details"}</button></td>
-                </tr>
-                {shown && <tr className="detail-row"><td colSpan={8}><PairDetail a={p.a} b={p.b} /></td></tr>}
-              </Fragment>
-            );
-          })}</tbody>
-        </Table>
-      ) : (
-        <Empty title={network || device || state ? "No pair matches" : "No device pairs yet"}>
+      {data && <DataTable id="connections" label="Connections" rows={pairs} rowKey={pairId} open={open} onOpen={choose}
+        columns={[
+          { id: "device", label: "Device", fixed: true, sort: (p) => name(p.a), cell: (p) => <a href={"/devices?device=" + p.a + "&tab=access"}>{name(p.a)}</a> },
+          { id: "peer", label: "Peer", fixed: true, sort: (p) => name(p.b), cell: (p) => <a href={"/devices?device=" + p.b + "&tab=access"}>{name(p.b)}</a> },
+          { id: "path", label: "Path", sort: (p) => PATH_STATE[p.state][1], cell: (p) => <Badge kind={PATH_STATE[p.state][0]}>{PATH_STATE[p.state][1]}</Badge> },
+          { id: "why", label: "Why relayed", sort: (p) => reasons([p.a_side, p.b_side]).join(), cell: (p) => reasons([p.a_side, p.b_side]).join(", ") },
+          { id: "rtt", label: "Round trip", num: true, sort: (p) => [p.a_side?.rtt_us, p.b_side?.rtt_us].filter((x) => x != null).sort((a, b) => a! - b!)[0], cell: (p) => latency([p.a_side, p.b_side]) },
+          { id: "policy", label: "Policy", sort: (p) => PATH_POLICY[p.policy][0], cell: (p) => PATH_POLICY[p.policy][0] },
+          { id: "report", label: "Last report", sort: last, cell: (p) => (last(p) ? ago(last(p)) : <span className="muted">{[p.a, p.b].map((id) => !data.devices[id]?.reported && name(id) + ": " + reportText(data.devices[id]).toLowerCase()).filter(Boolean).join("; ")}</span>) },
+        ]}
+        actions={(p) => <button className="ghost" aria-expanded={open === pairId(p)} aria-label={"Details of " + name(p.a) + " and " + name(p.b)} onClick={() => choose(p)}>{open === pairId(p) ? "Hide" : "Details"}</button>}
+        empty={<Empty title={network || device || state ? "No pair matches" : "No device pairs yet"}>
           A pair appears once rules let two approved devices talk. Each device reports its paths while it is online.
-        </Empty>
-      ))}
+        </Empty>} />}
     </Page>
   );
 }

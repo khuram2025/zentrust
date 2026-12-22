@@ -209,6 +209,9 @@ client certificate, never from the body.
 - Setup keys look like `ztsk_<id>_<secret>`; the controller stores
   SHA-256(secret), compares in constant time, and honours expiry, single use
   and revocation. Devices enrolled with one carry its tags and are approved.
+  A key may name one network, which the device then joins as an approved
+  member, or waits to join if the network cannot admit it, for example when
+  its address pool is full. Deleting the network revokes the key.
 - Users authenticate with an Argon2id password and a TOTP code (RFC 6238,
   SHA-1, 6 digits, 30 s, one step of drift, each code usable once). By
   default users must have TOTP to enrol. Five failures lock the account for
@@ -295,6 +298,22 @@ Destinations may also be IPv4 networks (`10.20.0.0/16`) served by a gateway
   the rule only while a window is open and stamps grants with `until` set to
   the window's close; it wakes up at the next opening or closing.
 - `require_posture`: names of posture checks the *source* device must pass.
+- `src_when`, `dst_when` (allow rules only): conditions on the source and the
+  destination device. A condition is one of `{health: {least, network?}}`
+  (`least` is `healthy` or `at_risk`; a global rule without `network` asks
+  every network that judges the device), `{posture: {check}}`,
+  `{os: {platforms}}`, `{client: {at_least}}` and
+  `{checked_in: {within_minutes}}`, or a group `{all: [...]}` or
+  `{any: [...]}` that may hold one more level of groups, 16 conditions at
+  most. What the controller does not know about a device counts as not met.
+  A rule with an IPv4 network destination takes no `dst_when`. Devices are
+  sent only the resulting grants, never the conditions.
+- `object:ID` in `src`, `dst` or `ports` names a reusable list of devices
+  (selectors), addresses (IPv4 networks, destinations only) or services
+  (ports). The controller puts the members in its place whenever it compiles
+  policy. An object in use cannot be deleted; should one be missing all the
+  same, an allow rule loses that part and a deny or isolation rule covers
+  everything there. Devices never see objects.
 - `remediation`: the rule also applies to quarantined devices (on either
   side), for patch, update and antivirus servers.
 - `requestable` and `max_request_minutes`: the rule grants nothing by itself.
@@ -304,6 +323,20 @@ Destinations may also be IPv4 networks (`10.20.0.0/16`) served by a gateway
   rule for that user's devices only, with `until` at the approved end; the
   user or an administrator can end it early. The setting
   `max_request_minutes` caps every request.
+
+**Rule sets.** The global section and each network's rules, with the
+network's default, form a rule set. Besides changing one rule at a time, an
+administrator can edit a set as a draft, which applies nothing. A review
+compiles the policy with the draft, lists what each device gains and loses
+and runs the saved access tests; publishing replaces the set in one
+transaction, and is refused if the live rules changed since the review, or if
+a test fails and the administrator does not insist (which the audit log
+records). Every change leaves a version, of which the newest 50 are kept, and
+going back to one is reviewed and published the same way. A version holds the
+references to objects, not their members. An access test names a source, a
+destination, a service and the expected answer; it passes when every device
+pair it names at that moment gets that answer, apart from allowed pairs that
+only quarantine, a rule's condition or an offline gateway holds back.
 
 ### 8.6 Device posture
 

@@ -1,5 +1,6 @@
 import { createContext, KeyboardEvent as KeyEvent, ReactNode, useCallback, useContext, useEffect, useRef, useState } from "react";
 import { Icon } from "./icons";
+import { useLocation } from "./nav";
 
 export function useLoad<T>(load: () => Promise<T>, deps: unknown[] = []) {
   const [data, setData] = useState<T | null>(null);
@@ -114,14 +115,18 @@ export function Table({ children, className }: { children: ReactNode; className?
   return <div className="table-wrap"><table className={className}>{children}</table></div>;
 }
 
-/** Rarely needed, consequential row actions, kept apart from everyday ones until asked for. */
-export function RowMenu({ label, children }: { label: string; children: ReactNode }) {
-  const [open, setOpen] = useState(false);
+/** A small menu under its button: open until something outside it is clicked or focused, or Escape. */
+export function useDropdown() {
+  const [open, set] = useState(false);
   const box = useRef<HTMLDivElement>(null);
   useEffect(() => {
     if (!open) return;
-    const away = (e: Event) => { if (!box.current?.contains(e.target as Node)) setOpen(false); };
-    const key = (e: KeyboardEvent) => { if (e.key === "Escape") setOpen(false); };
+    const away = (e: Event) => { if (!box.current?.contains(e.target as Node)) set(false); };
+    const key = (e: KeyboardEvent) => {
+      if (e.key !== "Escape") return;
+      set(false);
+      box.current?.querySelector<HTMLElement>("button[aria-expanded]")?.focus();
+    };
     document.addEventListener("mousedown", away);
     document.addEventListener("focusin", away);
     document.addEventListener("keydown", key);
@@ -131,12 +136,37 @@ export function RowMenu({ label, children }: { label: string; children: ReactNod
       document.removeEventListener("keydown", key);
     };
   }, [open]);
+  return { open, set, box };
+}
+
+/** Rarely needed, consequential row actions, kept apart from everyday ones until asked for. */
+export function RowMenu({ label, children }: { label: string; children: ReactNode }) {
+  const { open, set, box } = useDropdown();
   return (
     <div className="row-menu" ref={box}>
-      <button type="button" className="ghost" aria-label={label} title={label} aria-expanded={open} onClick={() => setOpen(!open)}>⋯</button>
-      {open && <div className="row-menu-list" onClick={() => setOpen(false)}>{children}</div>}
+      <button type="button" className="ghost" aria-label={label} title={label} aria-expanded={open} onClick={() => set(!open)}>⋯</button>
+      {open && <div className="row-menu-list" onClick={() => set(false)}>{children}</div>}
     </div>
   );
+}
+
+/**
+ * Scrolls to the part of a page that the address names (`?section=`), by its id, once `ready` says it is there.
+ * What loads above moves the part down: it is followed for a few seconds, or until the person takes over.
+ */
+export function useSection(ready: unknown = true) {
+  const part = useLocation().params.get("section");
+  useEffect(() => {
+    const el = part ? document.getElementById(part) : null;
+    if (!el?.closest("main")) return;
+    const over = new AbortController();
+    const seen = new ResizeObserver(() => el.scrollIntoView({ block: "start" }));
+    [...(el.parentElement?.children ?? [])].forEach((x) => seen.observe(x));
+    const stop = () => { seen.disconnect(); over.abort(); };
+    for (const kind of ["wheel", "pointerdown", "keydown"]) window.addEventListener(kind, stop, { signal: over.signal, passive: true });
+    const timer = window.setTimeout(stop, 4000);
+    return () => { window.clearTimeout(timer); stop(); };
+  }, [part, !!ready]);
 }
 
 /** Row density, kept per browser: compact unless the person chose comfortable. */
@@ -151,9 +181,10 @@ export function useDensity(): [Density, (d: Density) => void] {
 /** Details of the selected row, over the right edge of the page. Escape closes it. */
 export function Panel({ title, sub, onClose, children }: { title: string; sub?: ReactNode; onClose: () => void; children: ReactNode }) {
   useEffect(() => {
-    const key = (e: KeyboardEvent) => e.key === "Escape" && onClose();
-    window.addEventListener("keydown", key);
-    return () => window.removeEventListener("keydown", key);
+    // Escape answers an open question or menu first; seen on the way down, before that has closed
+    const key = (e: KeyboardEvent) => e.key === "Escape" && !document.querySelector('dialog[open], .panel [aria-expanded="true"]') && onClose();
+    window.addEventListener("keydown", key, true);
+    return () => window.removeEventListener("keydown", key, true);
   }, [onClose]);
   return (
     <aside className="panel" aria-label={title}>
