@@ -64,10 +64,14 @@ fn enforced(
             })
         })
         || snap.rules.iter().any(|r| {
-            r.enabled
-                && r.require_posture.contains(&check.name)
-                && r.network_id.as_ref().is_none_or(member)
-                && r.src.iter().any(|s| selectors.contains(s))
+            if !r.enabled || !r.network_id.as_ref().is_none_or(member) {
+                return false;
+            }
+            let (src, dst) = r.posture_needed();
+            let asked = |checks: &[String], side: &[String]| {
+                checks.contains(&check.name) && side.iter().any(|s| selectors.contains(s))
+            };
+            asked(&src, &r.src) || asked(&dst, &r.dst)
         })
 }
 
@@ -435,6 +439,8 @@ mod tests {
             network_id: None,
             log: false,
             min_health: None,
+            src_when: None,
+            dst_when: None,
         };
         snap.rules = vec![rule("tag:servers")];
         assert!(!limits(&snap, id));

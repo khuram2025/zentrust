@@ -964,6 +964,8 @@ mod policy_tests {
             network_id: None,
             log: false,
             min_health: None,
+            src_when: None,
+            dst_when: None,
         }
     }
 

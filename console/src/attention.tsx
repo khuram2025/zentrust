@@ -5,6 +5,7 @@ import { api, can, Device, Me, Rule, when } from "./api";
 import { act, Badge, confirmAction, Err, useLoad } from "./ui";
 import { useLive } from "./live";
 import { usePending } from "./pending";
+import { ruleBody } from "./pages/Conditions";
 
 const DAY = 86400;
 /** Rules are announced a week before they end, the trial two weeks. */
@@ -26,13 +27,7 @@ export const endsSoon = (r: Rule, now = Date.now() / 1000) =>
 
 /** Moves a rule's end a week further, leaving the rest of it as it is. */
 export const extendRule = (r: Rule) =>
-  api.put("/rules/" + r.id, {
-    name: r.name, enabled: r.enabled, position: r.position, src: r.src, dst: r.dst, ports: r.ports, action: r.action,
-    network: r.network ?? null, log: !!r.log, min_health: r.min_health ?? null, schedule: r.schedule,
-    valid_from: r.valid_from, valid_until: (r.valid_until ?? Date.now() / 1000) + 7 * DAY,
-    require_posture: r.require_posture, remediation: r.remediation, requestable: r.requestable,
-    max_request_minutes: r.max_request_minutes, mfa_max_age_minutes: r.mfa_max_age_minutes,
-  });
+  api.put("/rules/" + r.id, { ...ruleBody(r), valid_until: (r.valid_until ?? Date.now() / 1000) + 7 * DAY });
 
 /** When a rule ends, how soon, and a button to give it another week. */
 export function RuleEnd({ rule, canExtend, run }: { rule: Rule; canExtend: boolean; run: (f: () => Promise<unknown>) => void }) {

@@ -36,6 +36,10 @@ pub fn routes() -> Router<Arc<App>> {
             "/networks/{id}/health",
             get(read_network).put(set_network).delete(clear_network),
         )
+        .route(
+            "/networks/{id}/health/tiers",
+            get(crate::tiers::read).post(crate::tiers::preview),
+        )
         .route("/devices/{id}/health", get(device_health))
         .route("/devices/{id}/health/timeline", get(device_timeline))
 }

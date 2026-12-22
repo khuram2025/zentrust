@@ -766,6 +766,348 @@ async fn rule_sets_deny_health_defaults_and_explain() {
     ctl.abort();
 }
 
+/// Conditions on both sides, in network and global rules; who meets them
+/// before saving; and what each health state may reach.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn device_conditions_previews_and_tiers() {
+    let Some(db) = testing::fresh_database().await else {
+        return;
+    };
+    let ctl = testing::controller(db.clone()).await;
+    let pool = ctl.app.db.clone();
+    let owner = zt_controller::create_user(&db, "owner", "correct horse 123", Some("owner"))
+        .await
+        .unwrap();
+    let a = Admin {
+        ctl: &ctl,
+        cookie: testing::session_cookie(&ctl.app, owner).await,
+    };
+    for c in ["disk", "patch"] {
+        let (s, e) = a
+            .call(
+                "POST",
+                "/api/posture-checks",
+                Some(json!({ "name": c, "spec": { "kind": "firewall" } })),
+            )
+            .await;
+        assert_eq!(s, 201, "{e}");
+    }
+    let (_, n) = a
+        .call("POST", "/api/networks", Some(json!({ "name": "Office" })))
+        .await;
+    let net = n["id"].as_str().unwrap().to_string();
+    let (s, e) = a
+        .call(
+            "PUT",
+            &format!("/api/networks/{net}/firewall/default"),
+            Some(json!({ "members_can_reach": false })),
+        )
+        .await;
+    assert_eq!(s, 204, "{e}");
+    let mut ids = Vec::new();
+    for (i, (tag, disk, patch)) in [
+        ("laptop", true, true),
+        ("laptop", true, false),
+        ("laptop", false, true),
+        ("server", true, true),
+        ("desk", true, false),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        ids.push(
+            add_device(
+                &pool,
+                Uuid::new_v4(),
+                i as u8 + 1,
+                tag,
+                results(disk, patch),
+                &[&net],
+            )
+            .await,
+        );
+    }
+    let (healthy, at_risk, unhealthy, server, desk) = (ids[0], ids[1], ids[2], ids[3], ids[4]);
+    let (s, p) = a
+        .call(
+            "POST",
+            "/api/health-profiles",
+            Some(json!({ "name": "Managed", "checks": [
+                { "check": "disk", "severity": "critical" },
+                { "check": "patch", "severity": "warning" }] })),
+        )
+        .await;
+    assert_eq!(s, 201, "{p}");
+    let (s, e) = a
+        .call(
+            "PUT",
+            &format!("/api/networks/{net}/health"),
+            Some(json!({ "profile_id": p["id"], "on_unhealthy": "warn", "on_at_risk": "warn" })),
+        )
+        .await;
+    assert_eq!(s, 204, "{e}");
+
+    let rules = format!("/api/networks/{net}/firewall/rules");
+    let least = |l: &str| json!({ "all": [{ "health": { "least": l } }] });
+    let servers = json!({ "name": "servers", "src": ["tag:laptop"], "dst": ["tag:server"],
+        "ports": ["tcp:443"], "src_when": least("healthy") });
+    let help = json!({ "name": "help desk", "src": ["tag:laptop"], "dst": ["tag:desk"],
+        "ports": ["tcp:443"], "src_when": least("at_risk") });
+
+    // before saving: who the two rules together would let in
+    let draft = |r: &Value| {
+        let mut r = r.clone();
+        r["network"] = json!(net);
+        json!({ "rule": r })
+    };
+    let (s, v) = a
+        .call(
+            "POST",
+            "/api/security/simulate",
+            Some(json!({ "kind": "rules", "rules": [draft(&servers), draft(&help)] })),
+        )
+        .await;
+    assert_eq!(s, 200, "{v}");
+    assert_eq!(v["gain"].as_array().unwrap().len(), 2, "{v}");
+    assert_eq!(v["lose"], json!([]), "{v}");
+    assert_eq!(v["changes"].as_array().unwrap().len(), 3, "{v}");
+    let mut one = draft(&servers);
+    one["kind"] = json!("rule");
+    let (s, v) = a.call("POST", "/api/security/simulate", Some(one)).await;
+    assert_eq!(s, 200, "{v}");
+    assert_eq!(v["sides"]["source"]["named"], 3, "{v}");
+    assert_eq!(v["sides"]["source"]["meet"], 1, "{v}");
+    assert_eq!(
+        v["sides"]["source"]["short"][0]["unmet"]["condition"],
+        "health"
+    );
+    assert_eq!(v["sides"]["destination"]["meet"], 1, "{v}");
+    let tiers = format!("/api/networks/{net}/health/tiers");
+    let (s, v) = a
+        .call(
+            "POST",
+            &tiers,
+            Some(json!({ "rules": [draft(&servers), draft(&help)] })),
+        )
+        .await;
+    assert_eq!(s, 200, "{v}");
+    assert_eq!(v["rules"][1]["draft"], 1, "{v}");
+    assert_eq!(v["rules"][1]["access"]["at_risk"], "yes", "{v}");
+    assert_eq!(v["rules"][1]["access"]["unhealthy"], "no", "{v}");
+    let (_, all) = a.call("GET", "/api/rules", None).await;
+    assert_eq!(all, json!([]), "a preview saves nothing");
+
+    let servers_id = a.create(&rules, servers.clone()).await;
+    let help_id = a.create(&rules, help).await;
+    for (src, dst, ok) in [
+        (healthy, server, true),
+        (healthy, desk, true),
+        (at_risk, server, false),
+        (at_risk, desk, true),
+        (unhealthy, server, false),
+        (unhealthy, desk, false),
+    ] {
+        let e = a.explain(src, dst, "tcp", Some(443)).await;
+        assert_eq!(decision(&e).0, ok, "{e}");
+    }
+
+    // the same, as one view of the network
+    let (s, v) = a.call("GET", &tiers, None).await;
+    assert_eq!(s, 200, "{v}");
+    let access = |v: &Value, id: Uuid| {
+        v["rules"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|r| r["rule"]["id"] == id.to_string())
+            .map(|r| r["access"].clone())
+            .unwrap()
+    };
+    assert_eq!(
+        access(&v, servers_id),
+        json!({ "healthy": "yes", "at_risk": "no", "unhealthy": "no", "unknown": "no" })
+    );
+    assert_eq!(access(&v, help_id)["at_risk"], "yes");
+    assert_eq!(v["states"][1]["status"], "at_risk");
+    assert_eq!(
+        v["states"][1]["devices"].as_array().unwrap().len(),
+        2,
+        "{v}"
+    );
+    assert_eq!(v["unjudged"], 0);
+    // the network's own answer to at-risk members comes on top
+    let (s, _) = a
+        .call(
+            "PUT",
+            &format!("/api/networks/{net}/health"),
+            Some(json!({ "profile_id": p["id"], "on_unhealthy": "block_network", "on_at_risk": "block_network" })),
+        )
+        .await;
+    assert_eq!(s, 204);
+    let (_, v) = a.call("GET", &tiers, None).await;
+    assert_eq!(access(&v, help_id)["at_risk"], "no", "{v}");
+    assert_eq!(v["states"][1]["consequence"], "block_network");
+    let (s, _) = a
+        .call(
+            "PUT",
+            &format!("/api/networks/{net}/health"),
+            Some(json!({ "profile_id": p["id"], "on_unhealthy": "warn", "on_at_risk": "warn" })),
+        )
+        .await;
+    assert_eq!(s, 204);
+    let (s, _) = a
+        .call("GET", "/api/networks/00000000000000ff/health/tiers", None)
+        .await;
+    assert_eq!(s, 404);
+
+    // the destination, in the global section
+    let to_desk = a
+        .create(
+            "/api/firewall/global/rules",
+            json!({ "name": "to healthy", "src": ["tag:server"], "dst": ["tag:desk", "tag:laptop"], "ports": ["tcp:22"],
+                    "dst_when": { "all": [{ "health": { "least": "healthy", "network": net } }] } }),
+        )
+        .await;
+    assert!(decision(&a.explain(server, healthy, "tcp", Some(22)).await).0);
+    let e = a.explain(server, at_risk, "tcp", Some(22)).await;
+    assert_eq!(
+        decision(&e),
+        (false, "condition".into(), Some(to_desk.to_string())),
+        "{e}"
+    );
+    assert_eq!(e["steps"][0]["side"], "destination", "{e}");
+
+    // system, client version, last check-in and a posture check
+    sqlx::query("UPDATE devices SET os = 'windows x86_64', client_version = '0.0.54', last_seen = $2 WHERE id = $1")
+        .bind(healthy)
+        .bind(zt_controller::util::now() - 600)
+        .execute(&pool)
+        .await
+        .unwrap();
+    let set = |when: Value| {
+        let mut r = servers.clone();
+        r["src_when"] = when;
+        r["network"] = json!(net);
+        r
+    };
+    let path = format!("/api/rules/{servers_id}");
+    for (when, ok) in [
+        (
+            json!({ "all": [{ "os": { "platforms": ["windows"] } }, { "client": { "at_least": "0.0.54" } }] }),
+            true,
+        ),
+        (
+            json!({ "all": [{ "os": { "platforms": ["linux"] } }] }),
+            false,
+        ),
+        (
+            json!({ "all": [{ "client": { "at_least": "0.0.55" } }] }),
+            false,
+        ),
+        (
+            json!({ "any": [{ "client": { "at_least": "0.0.55" } }, { "posture": { "check": "disk" } }] }),
+            true,
+        ),
+        (
+            json!({ "all": [{ "checked_in": { "within_minutes": 30 } }] }),
+            true,
+        ),
+        (
+            json!({ "all": [{ "checked_in": { "within_minutes": 5 } }] }),
+            false,
+        ),
+    ] {
+        let (s, e) = a.call("PUT", &path, Some(set(when.clone()))).await;
+        assert_eq!(s, 204, "{e}");
+        let e = a.explain(healthy, server, "tcp", Some(443)).await;
+        assert_eq!(decision(&e).0, ok, "{when}: {e}");
+    }
+    // the check-in window ends by itself, without a change to anything
+    let (s, _) = a
+        .call(
+            "PUT",
+            &path,
+            Some(set(
+                json!({ "all": [{ "checked_in": { "within_minutes": 30 } }] }),
+            )),
+        )
+        .await;
+    assert_eq!(s, 204);
+    let snap = zt_controller::db::snapshot(&pool).await.unwrap();
+    let t = zt_controller::util::now();
+    let next = zt_controller::policy::build(&snap, 300, &BTreeSet::new(), t).next_change;
+    assert!(next.is_some_and(|n| n > t && n <= t + 1201), "{next:?}");
+
+    // an older console that does not know conditions keeps them
+    let mut old = servers.clone();
+    old.as_object_mut().unwrap().remove("src_when");
+    let (s, e) = a.call("PUT", &path, Some(old)).await;
+    assert_eq!(s, 204, "{e}");
+    let (_, all) = a.call("GET", "/api/rules", None).await;
+    let kept = all
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|r| r["id"] == servers_id.to_string())
+        .unwrap();
+    assert_eq!(
+        kept["src_when"]["all"][0]["checked_in"]["within_minutes"], 30,
+        "{kept}"
+    );
+
+    // a check a condition needs cannot be deleted
+    let (s, e) = a
+        .call(
+            "PUT",
+            &path,
+            Some(set(
+                json!({ "all": [{ "any": [{ "posture": { "check": "disk" } }] }] }),
+            )),
+        )
+        .await;
+    assert_eq!(s, 204, "{e}");
+    let (s, e) = a.call("DELETE", "/api/posture-checks/disk", None).await;
+    assert_eq!(s, 409, "{e}");
+    assert!(e.to_string().contains("servers"), "{e}");
+
+    // validation
+    let deep = json!({ "all": [{ "any": [{ "all": [{ "os": { "platforms": ["linux"] } }] }] }] });
+    let many: Vec<Value> = (0..17)
+        .map(|_| json!({ "posture": { "check": "disk" } }))
+        .collect();
+    for when in [
+        json!({ "all": [] }),
+        json!({ "any": [{ "all": [] }] }),
+        deep,
+        json!({ "all": many }),
+        json!({ "all": [{ "health": { "least": "unhealthy" } }] }),
+        json!({ "all": [{ "health": { "least": "healthy", "network": "00000000000000ff" } }] }),
+        json!({ "all": [{ "posture": { "check": "nope" } }] }),
+        json!({ "all": [{ "os": { "platforms": ["beos"] } }] }),
+        json!({ "all": [{ "client": { "at_least": "new" } }] }),
+        json!({ "all": [{ "checked_in": { "within_minutes": 1 } }] }),
+        json!({ "all": [{ "mood": {} }] }),
+    ] {
+        let (s, e) = a.call("POST", &rules, Some(set(when.clone()))).await;
+        assert_eq!(s, 400, "{when}: {e}");
+    }
+    for bad in [
+        json!({ "name": "x", "src": ["*"], "dst": ["net:10.0.0.0/8"], "ports": ["any"], "dst_when": least("healthy") }),
+        json!({ "name": "x", "src": ["*"], "dst": ["*"], "ports": ["any"], "action": "deny", "src_when": least("healthy") }),
+    ] {
+        let (s, e) = a.call("POST", &rules, Some(bad.clone())).await;
+        assert_eq!(s, 400, "{bad}: {e}");
+    }
+    // a stored condition nobody can read admits nobody
+    sqlx::query("UPDATE rules SET src_when = '{\"later\": 1}' WHERE id = $1")
+        .bind(servers_id)
+        .execute(&pool)
+        .await
+        .unwrap();
+    assert!(!decision(&a.explain(healthy, server, "tcp", Some(443)).await).0);
+    ctl.abort();
+}
+
 fn rec(
     outbound: bool,
     peer: Option<Uuid>,
@@ -1167,7 +1509,7 @@ async fn compiled(pool: &sqlx::PgPool) -> Value {
 /// Stored rules, without the columns 0019 adds.
 async fn stored_rules(pool: &sqlx::PgPool) -> Value {
     sqlx::query_scalar(
-        "SELECT coalesce(jsonb_agg(to_jsonb(r) - 'network_id' - 'log' - 'min_health' ORDER BY id), '[]')
+        "SELECT coalesce(jsonb_agg(to_jsonb(r) - 'network_id' - 'log' - 'min_health' - 'src_when' - 'dst_when' ORDER BY id), '[]')
          FROM rules r",
     )
     .fetch_one(pool)
@@ -1210,7 +1552,7 @@ async fn upgrades_from_schema_18_and_20_keep_every_rule_and_its_effect() {
             .await
             .unwrap();
         sqlx::raw_sql(
-            "CREATE TEMP VIEW rules AS SELECT r.*, NULL::text AS network_id, false AS log, NULL::text AS min_health FROM public.rules r;
+            "CREATE TEMP VIEW rules AS SELECT r.*, NULL::text AS network_id, false AS log, NULL::text AS min_health, NULL::jsonb AS src_when, NULL::jsonb AS dst_when FROM public.rules r;
              CREATE TEMP VIEW mesh_networks AS SELECT n.*, false AS members_reach FROM public.mesh_networks n;",
         )
         .execute(&one)

@@ -19,6 +19,7 @@ use std::{
     sync::Arc,
 };
 use uuid::Uuid;
+use zt_policy::{Action, Device, Unmet};
 
 pub(crate) async fn recheck(
     State(app): State<Arc<App>>,
@@ -56,12 +57,23 @@ pub(crate) async fn recheck(
     Ok(Json(body))
 }
 
+/// A rule as it would be saved; without an id, a new one.
+#[derive(Deserialize)]
+pub(crate) struct RuleDraft {
+    id: Option<Uuid>,
+    rule: Box<RuleBody>,
+}
+
+/// Most drafts one preview takes.
+pub(crate) const MAX_DRAFTS: usize = 64;
+
 #[derive(Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub(crate) enum Scenario {
-    Rule {
-        id: Option<Uuid>,
-        rule: Box<RuleBody>,
+    Rule(RuleDraft),
+    /// Several rules saved together.
+    Rules {
+        rules: Vec<RuleDraft>,
     },
     Toggle {
         id: Uuid,
@@ -87,6 +99,52 @@ fn directions(snap: &db::Snapshot, inputs: &policy::Inputs) -> Directions {
     out
 }
 
+/// Puts a draft in the snapshot in place of what it changes. Returns its row.
+pub(crate) async fn put_draft(
+    app: &App,
+    snap: &mut db::Snapshot,
+    RuleDraft { id, mut rule }: RuleDraft,
+) -> ApiResult<db::RuleRow> {
+    check_rule(&app.db, &mut rule).await?;
+    let mut body = json!(rule);
+    body["id"] = json!(id.unwrap_or_else(Uuid::new_v4));
+    let row: db::RuleRow =
+        serde_json::from_value(body).map_err(|_| ApiError::bad("Invalid draft"))?;
+    match id {
+        Some(id) => {
+            *snap
+                .rules
+                .iter_mut()
+                .find(|r| r.id == id)
+                .ok_or_else(ApiError::not_found)? = row.clone();
+        }
+        None => snap.rules.push(row.clone()),
+    }
+    Ok(row)
+}
+
+/// The devices one side of an allow rule names, and which of them do not
+/// meet its conditions now. Its schedule, requests and MFA are left out:
+/// they say when, not who.
+fn side(devices: &[Device], name: impl Fn(&Uuid) -> String, check: Check<'_>) -> Value {
+    let mut named = 0;
+    let mut short = Vec::new();
+    for d in devices.iter().filter(|d| d.active) {
+        match check(d) {
+            None => {}
+            Some(Ok(())) => named += 1,
+            Some(Err(Unmet::NotMember { .. })) => {}
+            Some(Err(unmet)) => {
+                named += 1;
+                short.push(json!({ "device": d.id, "name": name(&d.id), "unmet": unmet }));
+            }
+        }
+    }
+    json!({ "named": named, "meet": named - short.len(), "short": short })
+}
+
+type Check<'a> = &'a dyn Fn(&Device) -> Option<Result<(), Unmet>>;
+
 pub(crate) async fn simulate(
     State(app): State<Arc<App>>,
     s: Session,
@@ -100,25 +158,25 @@ pub(crate) async fn simulate(
     let t = now();
     let before = policy::build(&snap, interval, &online, t);
     let a = directions(&snap, &before);
+    let mut draft = None;
     let label = match scenario {
-        Scenario::Rule { id, mut rule } => {
+        Scenario::Rule(d) => {
             s.require(Perm::Rules)?;
-            check_rule(&app.db, &mut rule).await?;
-            let mut body = json!(rule);
-            body["id"] = json!(id.unwrap_or_else(Uuid::new_v4));
-            let row: db::RuleRow =
-                serde_json::from_value(body).map_err(|_| ApiError::bad("Invalid draft"))?;
-            let name = row.name.clone();
-            if let Some(id) = id {
-                *snap
-                    .rules
-                    .iter_mut()
-                    .find(|r| r.id == id)
-                    .ok_or_else(ApiError::not_found)? = row;
-            } else {
-                snap.rules.push(row);
+            let row = put_draft(&app, &mut snap, d).await?;
+            let label = format!("Draft · {}", row.name);
+            draft = Some(row.to_policy()).filter(|r| r.action == Action::Allow);
+            label
+        }
+        Scenario::Rules { rules } => {
+            s.require(Perm::Rules)?;
+            if rules.is_empty() || rules.len() > MAX_DRAFTS {
+                return Err(ApiError::bad("preview 1 to 64 rules at a time"));
             }
-            format!("Draft · {name}")
+            let n = rules.len();
+            for d in rules {
+                put_draft(&app, &mut snap, d).await?;
+            }
+            format!("{n} changed {}", if n == 1 { "rule" } else { "rules" })
         }
         Scenario::Toggle { id } => {
             let row = snap
@@ -156,6 +214,9 @@ pub(crate) async fn simulate(
     let b = directions(&snap, &after);
     let mut affected = BTreeSet::new();
     let mut changes = Vec::new();
+    // devices that can open connections to more, or to fewer, others
+    let mut gain = BTreeSet::new();
+    let mut lose = BTreeSet::new();
     let name = |id: &Uuid| {
         snap.devices
             .get(id)
@@ -165,6 +226,12 @@ pub(crate) async fn simulate(
     for key in a.keys().chain(b.keys()).collect::<BTreeSet<_>>() {
         if a.get(key) != b.get(key) {
             affected.extend([key.0, key.1]);
+            if !a.contains_key(key) {
+                gain.insert(key.0);
+            }
+            if !b.contains_key(key) {
+                lose.insert(key.0);
+            }
             changes.push(json!({"from":name(&key.0),"to":name(&key.1),"before":a.get(key),"after":b.get(key)}));
         }
     }
@@ -175,9 +242,18 @@ pub(crate) async fn simulate(
             quarantine.push(json!({"name":name(id),"before":before.quarantine.get(id),"after":after.quarantine.get(id)}));
         }
     }
+    let names = |ids: &BTreeSet<Uuid>| ids.iter().map(name).collect::<Vec<_>>();
+    let sides = draft.map(|r| {
+        let owned = |id: &Uuid| name(id).to_string();
+        json!({
+            "source": side(&after.devices, owned, &|d| r.source_check(d)),
+            "destination": side(&after.devices, owned, &|d| r.destination_check(d)),
+        })
+    });
     Ok(Json(
         json!({"at":t,"label":label,"changes":changes,"quarantine":quarantine,
-        "affected":affected.iter().map(name).collect::<Vec<_>>(),"before":a.len(),"after":b.len()}),
+        "affected":names(&affected),"gain":names(&gain),"lose":names(&lose),"sides":sides,
+        "before":a.len(),"after":b.len()}),
     ))
 }
 

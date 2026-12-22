@@ -1479,6 +1479,55 @@ paths:
         content: { application/json: { schema: { $ref: "#/components/schemas/FirewallSettings" } } }
       responses:
         "204": { description: Saved }
+  /api/networks/{id}/health/tiers:
+    get:
+      tags: [Health]
+      summary: What each health state may reach in the network, rule by rule
+      description: >-
+        `states` lists healthy, at_risk, unhealthy and unknown with the
+        members now in each and the consequence the network applies (for
+        unknown, that of a critical check). `rules` lists every enabled allow
+        rule of the network, its default, and global rules that name a
+        member as a source, each with `access` per state: yes, no, or depends
+        when another condition of the rule also decides. `unjudged` counts
+        members without a status, `restrictions` the deny and isolate rules
+        that apply whatever the health.
+      x-zentrust-permission: view
+      parameters:
+        - { in: path, name: id, required: true, schema: { type: string } }
+      responses:
+        "200": { description: States and rules, content: { application/json: { schema: { type: object } } } }
+        "404": { description: No such network }
+    post:
+      tags: [Health]
+      summary: The same with rule drafts in place of what they change, without writes
+      description: >-
+        Each rule in the answer that comes from a draft has `draft`, the
+        draft's position in the request.
+      x-zentrust-permission: rules
+      parameters:
+        - { in: path, name: id, required: true, schema: { type: string } }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [rules]
+              additionalProperties: false
+              properties:
+                rules:
+                  type: array
+                  maxItems: 64
+                  items:
+                    type: object
+                    required: [rule]
+                    properties:
+                      id: { type: string, format: uuid }
+                      rule: { $ref: "#/components/schemas/RuleBody" }
+      responses:
+        "200": { description: States and rules, content: { application/json: { schema: { type: object } } } }
+        "404": { description: No such network }
   /api/devices/{id}/health:
     get:
       tags: [Health]
@@ -1735,7 +1784,11 @@ paths:
   /api/security/simulate:
     post:
       tags: [Audit and settings]
-      summary: Preview a rule draft, rule toggle, required check or quarantine without writes
+      summary: Preview rule drafts, a rule toggle, required check or quarantine without writes
+      description: >-
+        Compiles the current policy with and without the change. A draft with
+        an `id` replaces that rule; without one it is new. `rules` takes up
+        to 64 drafts saved together.
       x-zentrust-permission: view
       requestBody:
         required: true
@@ -1745,13 +1798,28 @@ paths:
               type: object
               required: [kind]
               properties:
-                kind: { type: string, enum: [rule, toggle, quarantine, require] }
+                kind: { type: string, enum: [rule, rules, toggle, quarantine, require] }
                 rule: { type: object, description: Validated rule draft for policy administrators }
+                rules:
+                  type: array
+                  maxItems: 64
+                  items:
+                    type: object
+                    required: [rule]
+                    properties:
+                      id: { type: string, format: uuid }
+                      rule: { $ref: "#/components/schemas/RuleBody" }
                 id: { type: string, format: uuid }
                 device: { type: string, format: uuid }
                 name: { type: string }
       responses:
-        "200": { description: Directional changes and affected devices }
+        "200":
+          description: >-
+            Directional changes (`changes`), the devices they touch
+            (`affected`), those that can open connections to more or fewer
+            others (`gain`, `lose`), and for one allow rule draft `sides`:
+            how many devices each side names, how many meet its conditions
+            now, and what the others do not meet.
   /api/security/ask:
     post:
       tags: [Audit and settings]
@@ -2111,6 +2179,54 @@ components:
               days: { type: array, items: { type: string, enum: [mon, tue, wed, thu, fri, sat, sun] } }
               start: { type: string, examples: ["08:00"] }
               end: { type: string, examples: ["17:30", "24:00"] }
+    When:
+      type: object
+      minProperties: 1
+      maxProperties: 1
+      additionalProperties: false
+      description: >-
+        One condition on a device, or a group of them. A rule side takes at
+        most 16 conditions, in groups no more than two deep. Whatever the
+        controller does not know about a device counts as not met.
+      properties:
+        all: { type: array, minItems: 1, items: { $ref: "#/components/schemas/When" }, description: Every one is met }
+        any: { type: array, minItems: 1, items: { $ref: "#/components/schemas/When" }, description: At least one is met }
+        health:
+          type: object
+          required: [least]
+          additionalProperties: false
+          properties:
+            least: { type: string, enum: [healthy, at_risk] }
+            network:
+              type: string
+              description: >-
+                The network whose health profile judges the device. Absent:
+                the rule's network, or in a global rule every network of the
+                device that has a profile, of which the worst status counts.
+        posture:
+          type: object
+          required: [check]
+          additionalProperties: false
+          properties:
+            check: { type: string, description: Name of a posture check the device passes }
+        os:
+          type: object
+          required: [platforms]
+          additionalProperties: false
+          properties:
+            platforms: { type: array, minItems: 1, items: { type: string, enum: [windows, linux, macos] } }
+        client:
+          type: object
+          required: [at_least]
+          additionalProperties: false
+          properties:
+            at_least: { type: string, examples: ["0.0.54"], description: Oldest client version accepted }
+        checked_in:
+          type: object
+          required: [within_minutes]
+          additionalProperties: false
+          properties:
+            within_minutes: { type: integer, minimum: 5, maximum: 43200, description: Connected to the controller now or within this time }
     RuleBody:
       type: object
       required: [name, src, dst]
@@ -2148,6 +2264,16 @@ components:
             needs in the network. A source with no status there (no profile,
             no fresh result) does not qualify. Kept when an update leaves it
             out.
+        src_when:
+          oneOf: [{ $ref: "#/components/schemas/When" }, { type: "null" }]
+          description: >-
+            Allow rules only: what a source device must meet, on top of the
+            other fields. Kept when an update leaves it out.
+        dst_when:
+          oneOf: [{ $ref: "#/components/schemas/When" }, { type: "null" }]
+          description: >-
+            Allow rules without `net:` destinations only: what a destination
+            device must meet. Kept when an update leaves it out.
         schedule: { oneOf: [{ $ref: "#/components/schemas/Schedule" }, { type: "null" }] }
         valid_from: { type: [integer, "null"], description: Unix seconds }
         valid_until: { type: [integer, "null"], description: Unix seconds }

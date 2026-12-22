@@ -434,19 +434,33 @@ let failing; // the page to capture when a step fails
   await p.click('summary:has-text("Schedule")');
   await p.check('label:has-text("Only during set hours") input');
   await p.fill('label:has-text("Time zone") input','Asia/Riyadh');
-  await p.click('summary:has-text("Security conditions")');
-  await p.check('label.check:has-text("firewall-on") input');
-  await p.click('button:has-text("Preview impact")');
+  // what the devices must meet: a check, and one of two others; the impact follows the draft without a button
+  await p.selectOption('select[aria-label="Add source condition"]', 'posture');
+  await p.selectOption('select[aria-label="Check to pass"]', 'firewall-on');
+  await p.selectOption('select[aria-label="Add source condition"]', 'group');
+  const anyOf = p.locator('[aria-label="Group of conditions"]');
+  await anyOf.locator('select[aria-label="Add to this group"]').selectOption('os');
+  await p.selectOption('select[aria-label="Add destination condition"]', 'client');
+  await p.fill('input[aria-label="Oldest client version"]', 'latest');
+  await p.waitForSelector('form.pf-form >> text=Enter a client version, such as 0.0.54.');
+  await p.fill('input[aria-label="Oldest client version"]', '0.0.50');
   await p.waitForSelector('.preview .figures');
   await p.screenshot({path:S('03-rule-editor'), fullPage: true});
   await savePolicy('Office-hours SSH');
+  await p.waitForSelector('td small:has-text("Source: passes firewall-on and (healthy or runs Windows)")');
+  await p.waitForSelector('td small:has-text("Destination: client 0.0.50 or later")');
+  // the conditions come back as they were saved
+  await p.click('tr:has(td strong:text-is("Office-hours SSH")) button:has-text("Edit")');
+  await anyOf.waitFor();
+  if ((await p.inputValue('input[aria-label="Oldest client version"]')) !== '0.0.50') throw new Error('rule conditions are not kept');
+  await p.click('form.pf-form button:has-text("Cancel")');
   await newPolicy('Database on request', '*', 'tag:db', 'tcp:5432');
-  await p.click('summary:has-text("Security conditions")');
+  await p.click('summary:has-text("MFA, requests and quarantine")');
   await p.check('label:has-text("time-limited access request") input');
   await p.fill('label:has-text("Longest request") input','120');
   await savePolicy('Database on request');
   await newPolicy('Admin consoles with recent MFA', '*', 'tag:admin', 'tcp:443');
-  await p.click('summary:has-text("Security conditions")');
+  await p.click('summary:has-text("MFA, requests and quarantine")');
   await p.check('label:has-text("Require recent MFA") input');
   await p.fill('label:has-text("MFA within (hours)") input','2');
   await savePolicy('Admin consoles with recent MFA');
@@ -733,7 +747,37 @@ let failing; // the page to capture when a step fails
   await p.waitForSelector('.facts-line:has-text("Judged")');
   p.off('request', watchHealth);
   if (perDevice.length) throw new Error('network health tab asked per device: ' + perDevice.length);
+  // access by health: healthy members to servers, at-risk ones only to the help desk, seen before saving
+  const tiers = p.locator('section[aria-label="Access by health"]');
+  await tiers.locator('.note:has-text("Members can reach each other")').waitFor();
+  const tier = async (least, dst, key, name) => {
+    await tiers.locator('button:text-is("Add access")').click();
+    const f = tiers.locator('form[aria-label="Add access by health"]');
+    await f.locator('label:has-text("Who may connect") select').selectOption({ label: least });
+    await f.locator('button[aria-label="Select destination"]').click();
+    await f.locator('input[aria-label="Search destination"]').fill(dst);
+    await f.locator('input[aria-label="Search destination"]').press('Enter');
+    await f.locator('button[aria-label="Select destination"]').click();
+    await f.locator(`.pf-services button[title="${key}"]`).click();
+    await f.locator('label:has-text("Rule name") input').fill(name);
+    await f.locator('button:text-is("Add to the view")').click();
+  };
+  await tier('Healthy only', 'tag:servers', 'tcp:22', 'Healthy to servers');
+  await tier('Healthy or at risk', 'tag:helpdesk', 'tcp:443', 'Help desk');
+  const cells = (name) => tiers.locator('tr', { has: p.locator(`strong:text-is("${name}")`) }).locator('td .badge:text-matches("^(Allowed|Blocked|With conditions)$")').allTextContents();
+  await tiers.locator('tr.changed strong:text-is("Help desk")').waitFor();
+  if ((await cells('Healthy to servers')).join() !== 'Allowed,Blocked,Blocked') throw new Error('healthy tier: ' + await cells('Healthy to servers'));
+  if ((await cells('Help desk')).join() !== 'Allowed,Allowed,Blocked') throw new Error('help desk tier: ' + await cells('Help desk'));
+  await tiers.locator('.preview .figures').waitFor();
   await p.screenshot({ path: S('21-network-health'), fullPage: true });
+  await tiers.locator('button:text-is("Save 2 changes")').click();
+  await tiers.locator('text=Access by health saved.').waitFor();
+  // an existing row is changed in place, and undone before saving
+  await tiers.locator('select[aria-label="Who may use Help desk"]').selectOption('healthy');
+  await tiers.locator('tr.changed strong:text-is("Help desk")').waitFor();
+  await tiers.locator('button:text-is("Undo changes")').click();
+  await tiers.locator('tr.changed').waitFor({ state: 'detached' });
+  if ((await tiers.locator('select[aria-label="Who may use Help desk"]').inputValue()) !== 'at_risk') throw new Error('an undone change stayed');
   await go('/devices?device=' + laptop + '&tab=health');
   await p.waitForSelector('h2:text-is("Health by network")');
   await p.waitForSelector('table:has(th:text-is("Profile")) tr:has(a:text-is("Lab")) td:text-is("Baseline")');

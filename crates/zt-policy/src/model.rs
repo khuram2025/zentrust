@@ -1,5 +1,7 @@
 use crate::Ipv4Net;
 use crate::Port;
+use crate::When;
+use crate::when::healthy_enough;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::fmt;
@@ -183,6 +185,13 @@ pub struct Rule {
     /// has no health profile, or no fresh result) does not qualify.
     #[serde(default)]
     pub min_health: Option<HealthStatus>,
+    /// An allow rule: what source devices must meet.
+    #[serde(default)]
+    pub src_when: Option<When>,
+    /// An allow rule: what destination devices must meet. It says nothing
+    /// about routed networks, which are not devices.
+    #[serde(default)]
+    pub dst_when: Option<When>,
 }
 
 impl Rule {
@@ -203,6 +212,8 @@ impl Rule {
             network: None,
             log: false,
             min_health: None,
+            src_when: None,
+            dst_when: None,
         }
     }
 
@@ -279,7 +290,7 @@ impl Rule {
                 let network = self.network.clone().unwrap_or_default();
                 let actual = d.health.get(&network).copied();
                 // unknown and missing statuses never qualify
-                if !actual.is_some_and(|a| a <= required && a != HealthStatus::Unknown) {
+                if !healthy_enough(actual, required) {
                     return Err(Unmet::Health {
                         network,
                         required,
@@ -287,7 +298,7 @@ impl Rule {
                     });
                 }
             }
-            Ok(())
+            self.meets(&self.src_when, d)
         }))
     }
 
@@ -302,8 +313,16 @@ impl Rule {
             if d.quarantined && !self.remediation {
                 return Err(Unmet::Quarantined);
             }
-            self.section(d)
+            self.section(d)?;
+            self.meets(&self.dst_when, d)
         }))
+    }
+
+    fn meets(&self, when: &Option<When>, d: &Device) -> Result<(), Unmet> {
+        match when {
+            Some(w) => w.check(d, self.network.as_deref()),
+            None => Ok(()),
+        }
     }
 
     /// Whether gateway `gw` may carry `route` for this rule: any gateway
@@ -348,6 +367,21 @@ pub enum Unmet {
         /// `None`: the device has no status in the network.
         actual: Option<HealthStatus>,
     },
+    /// The rule is for other systems.
+    Os {
+        allowed: Vec<String>,
+        actual: String,
+    },
+    /// The rule needs a later client.
+    Client { required: String, actual: String },
+    /// The device has not been connected to the controller recently enough.
+    CheckedIn {
+        within_minutes: u32,
+        /// `None`: it never was.
+        silent_secs: Option<u64>,
+    },
+    /// None of several conditions, of which one is enough, is met.
+    AnyOf { of: Vec<Unmet> },
 }
 
 impl fmt::Display for Unmet {
@@ -376,6 +410,42 @@ impl fmt::Display for Unmet {
                 required.as_str(),
                 actual.map_or("unknown (no status)", |a| a.as_str())
             ),
+            Unmet::Os { allowed, actual } => write!(
+                f,
+                "for {} only; the device runs {}",
+                allowed.join(", "),
+                if actual.is_empty() {
+                    "an unknown system"
+                } else {
+                    actual
+                }
+            ),
+            Unmet::Client { required, actual } => write!(
+                f,
+                "needs client {required} or later; the device has {}",
+                if actual.is_empty() {
+                    "an unknown version"
+                } else {
+                    actual
+                }
+            ),
+            Unmet::CheckedIn {
+                within_minutes,
+                silent_secs,
+            } => {
+                write!(f, "must have checked in within {within_minutes} min; ")?;
+                match silent_secs {
+                    Some(s) => write!(f, "the device last did {} min ago", s / 60),
+                    None => f.write_str("the device never did"),
+                }
+            }
+            Unmet::AnyOf { of } => {
+                f.write_str("meets none of: ")?;
+                for (i, u) in of.iter().enumerate() {
+                    write!(f, "{}{u}", if i > 0 { "; " } else { "" })?;
+                }
+                Ok(())
+            }
         }
     }
 }
@@ -458,6 +528,13 @@ pub struct Device {
     /// that network's ID. A source limited in that network does not reach
     /// them.
     pub route_scopes: BTreeMap<Ipv4Net, String>,
+    /// `windows`, `linux`, `macos` or `other`; empty when unknown.
+    pub platform: String,
+    /// The client version it last reported; empty when unknown.
+    pub client_version: String,
+    /// Seconds since it was last connected to the controller, 0 while it
+    /// is; `None` if it never was.
+    pub silent_secs: Option<u64>,
 }
 
 impl Device {
@@ -487,6 +564,9 @@ impl Default for Device {
             health: BTreeMap::new(),
             network_limits: BTreeMap::new(),
             route_scopes: BTreeMap::new(),
+            platform: String::new(),
+            client_version: String::new(),
+            silent_secs: None,
         }
     }
 }
@@ -1759,6 +1839,45 @@ mod tests {
         a.health
             .insert("00000000000000bb".into(), HealthStatus::Healthy);
         assert!(!reach(&a, &r));
+    }
+
+    #[test]
+    fn conditions_apply_to_either_side() {
+        use crate::When;
+        let red = "00000000000000aa";
+        let mut a = member(dev(1, &["eng"], &[]), &[red]);
+        let mut srv = member(dev(2, &[], &["srv"]), &[red]);
+        a.platform = "windows".into();
+        srv.health.insert(red.into(), HealthStatus::AtRisk);
+        let healthy = |least| {
+            Some(When::Health {
+                least,
+                network: None,
+            })
+        };
+        let mut r = in_net(rule("group:eng", "tag:srv", "tcp:443"), red);
+        r.src_when = Some(When::Os {
+            platforms: vec!["windows".into()],
+        });
+        r.dst_when = healthy(HealthStatus::AtRisk);
+        let reach = |r: &Rule, a: &Device| {
+            let v = compile(std::slice::from_ref(r), &[a.clone(), srv.clone()]);
+            let out = v[&a.id].peers.contains_key(&srv.id);
+            assert_eq!(out, v[&srv.id].peers.contains_key(&a.id), "both ends agree");
+            out
+        };
+        assert!(reach(&r, &a));
+        r.dst_when = healthy(HealthStatus::Healthy);
+        assert!(!reach(&r, &a), "the destination is only at risk");
+        // the same in the global section, in the network the condition names
+        r.network = None;
+        r.dst_when = Some(When::Health {
+            least: HealthStatus::AtRisk,
+            network: Some(red.into()),
+        });
+        assert!(reach(&r, &a));
+        a.platform = "linux".into();
+        assert!(!reach(&r, &a), "the source runs another system");
     }
 
     #[test]

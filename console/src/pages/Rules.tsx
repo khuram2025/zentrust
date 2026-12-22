@@ -1,13 +1,13 @@
 import { DraftPreview } from "./DraftPreview";
 import { RuleEnd } from "../attention";
 import { useEffect, useState } from "react";
-import { api, Day, DAYS, FirewallHits, minutesText, NetworkFirewall, PostureCheck, Rule, RuleAction, RuleBody, Window, when } from "../api";
+import { api, Day, DAYS, FirewallHits, minutesText, NetworkFirewall, PostureCheck, Rule, RuleAction, RuleBody, When, Window, when } from "../api";
 import { Search, Badge, confirmAction, Empty, Err, isPending, Page, PendingNote, splitList, Toolbar, useLoad } from "../ui";
 import { actionBadge, FirewallCaveat, hitText } from "./Firewall";
 import { useLive } from "../live";
-import { HEALTH } from "../words";
 
 import { Icon } from "../icons";
+import { Conditions, countWhen, describeWhen, sourceWhen, whenProblem } from "./Conditions";
 import { useParams } from "./security";
 import {
   Chips,
@@ -32,13 +32,14 @@ type Draft = {
   /** The network whose rule set holds the rule; null for the global rules. */
   network: string | null;
   log: boolean;
-  minHealth: "" | "healthy" | "at_risk";
+  /** What source and destination devices must meet (allow rules). */
+  srcWhen: When | null;
+  dstWhen: When | null;
   scheduled: boolean;
   tz: string;
   windows: Window[];
   from: string;
   until: string;
-  posture: string[];
   remediation: boolean;
   requestable: boolean;
   maxMinutes: number;
@@ -58,13 +59,13 @@ const empty: Draft = {
   action: "allow",
   network: null,
   log: false,
-  minHealth: "",
+  srcWhen: null,
+  dstWhen: null,
   scheduled: false,
   tz: localTz,
   windows: [{ days: ["sun", "mon", "tue", "wed", "thu"], start: "08:00", end: "17:00" }],
   from: "",
   until: "",
-  posture: [],
   remediation: false,
   requestable: false,
   maxMinutes: 60,
@@ -89,21 +90,26 @@ function fromLocalInput(s: string): number | null {
 function toBody(d: Draft): RuleBody {
   // conditions belong to allow rules; deny and isolation rules take none
   const allow = d.action === "allow";
+  const dst = splitList(d.dst).map((v) => (/^\d+[.\d]*\/\d+$/.test(v) ? "net:" + v : v));
   return {
     name: d.name,
     enabled: d.enabled,
     position: d.position,
     src: splitList(d.src),
-    dst: splitList(d.dst).map((v) => (/^\d+[.\d]*\/\d+$/.test(v) ? "net:" + v : v)),
+    dst,
     ports: d.action === "isolate" ? ["any"] : splitList(d.ports),
     action: d.action,
     network: d.network,
     log: d.log,
-    min_health: allow && d.network && d.minHealth ? d.minHealth : null,
+    // both are part of the source conditions now
+    min_health: null,
+    require_posture: [],
+    src_when: allow ? d.srcWhen : null,
+    // a subnet has no health or client to ask about
+    dst_when: allow && !dst.some((v) => v.startsWith("net:")) ? d.dstWhen : null,
     schedule: d.scheduled ? { tz: d.tz, windows: d.windows } : null,
     valid_from: fromLocalInput(d.from),
     valid_until: fromLocalInput(d.until),
-    require_posture: allow ? d.posture : [],
     remediation: allow ? d.remediation : false,
     requestable: allow ? d.requestable : false,
     max_request_minutes: d.maxMinutes,
@@ -122,13 +128,13 @@ function toDraft(r: Rule): Draft {
     action: r.action,
     network: r.network ?? null,
     log: !!r.log,
-    minHealth: r.min_health ?? "",
+    srcWhen: sourceWhen(r),
+    dstWhen: r.dst_when ?? null,
     scheduled: !!r.schedule,
     tz: r.schedule?.tz ?? localTz,
     windows: r.schedule?.windows ?? empty.windows,
     from: toLocalInput(r.valid_from),
     until: toLocalInput(r.valid_until),
-    posture: r.require_posture,
     remediation: r.remediation,
     requestable: r.requestable,
     maxMinutes: r.max_request_minutes,
@@ -163,7 +169,7 @@ function fromLink(params: URLSearchParams): Draft | null {
   if (from && to && valid.test(from) && valid.test(to)) return { ...empty, src: from, dst: to };
   if (!from && to && valid.test(to)) return { ...empty, dst: to };
   if (route && validNet(route)) return { ...empty, src, dst: "net:" + route };
-  if (src && check && /^[\w.-]{1,64}$/.test(check)) return { ...empty, src, posture: [check] };
+  if (src && check && /^[\w.-]{1,64}$/.test(check)) return { ...empty, src, srcWhen: { all: [{ posture: { check } }] } };
   if (valid.test(network)) return { ...empty, src, dst: network };
   return params.get("new") === "1" ? empty : null;
 }
@@ -243,12 +249,13 @@ export default function Rules({ canEdit, network }: { canEdit: boolean; network?
       save(false);
     }
   }
+  const asks = (w: When | null | undefined) => (w ? describeWhen(w, netName) : "");
   const visible = (rules.data ?? []).filter((r) => {
     const keys = [...r.src, ...r.dst];
     return (
       (!path || policyPath(r.dst) === path) &&
       (!status || r.status === status || r.action === status) &&
-      [r.name, ...keys, ...keys.map(objects.describe), ...r.ports, ...r.ports.map(serviceName), ...r.require_posture]
+      [r.name, ...keys, ...keys.map(objects.describe), ...r.ports, ...r.ports.map(serviceName), asks(sourceWhen(r)), asks(r.dst_when)]
         .join(" ")
         .toLowerCase()
         .includes(q.trim().toLowerCase())
@@ -286,8 +293,8 @@ export default function Rules({ canEdit, network }: { canEdit: boolean; network?
         {r.valid_from && <small>From {when(r.valid_from)}</small>}
         {r.valid_until && <small>Until {when(r.valid_until)}</small>}
         <RuleEnd rule={r} canExtend={canEdit && !saving} run={(f) => run(f, "Rule extended.")} />
-        {!!r.require_posture.length && <small>Requires {r.require_posture.join(", ")}</small>}
-        {r.min_health && <small>Source must be {r.min_health === "healthy" ? HEALTH.healthy[1].toLowerCase() : "healthy or at risk"}</small>}
+        {sourceWhen(r) && <small>Source: {asks(sourceWhen(r))}</small>}
+        {r.dst_when && <small>Destination: {asks(r.dst_when)}</small>}
         {r.remediation && <small>Open while quarantined</small>}
         {r.requestable && <small>Request up to {r.max_request_minutes} min</small>}
         {r.mfa_max_age_minutes != null && <small>MFA within {minutesText(r.mfa_max_age_minutes)}</small>}
@@ -482,11 +489,6 @@ function RuleForm(props: {
   const missing = routed.filter(
     (c) => !matched.some((r) => r.state === "Ready" && coversRoute(c, r.cidr) && (c !== "0.0.0.0/0" || r.cidr === c)),
   );
-  const goodScope = (c: PostureCheck) =>
-    (!c.device_id || d.src === "device:" + c.device_id) && (!c.network_id || d.src === "network:" + c.network_id);
-  const scoped = checks.filter((c) => goodScope(c) || d.posture.includes(c.name));
-  const unresolved = d.posture.filter((name) => !checks.some((c) => c.name === name));
-  const staleCheck = allow && d.posture.some((name) => !checks.some((c) => c.name === name && goodScope(c)));
   const setWindow = (i: number, w: Partial<Window>) =>
     set({ windows: d.windows.map((x, j) => (j === i ? { ...x, ...w } : x)) });
   const toggleDay = (i: number, day: Day) => {
@@ -511,15 +513,19 @@ function RuleForm(props: {
                   ? "End time must be after start time."
                   : d.scheduled && (!d.tz.trim() || d.windows.some((w) => !w.days.length || !w.start || !w.end))
                     ? "Set the time zone, days and hours."
-                    : staleCheck
-                      ? "Remove health checks that no longer match the source."
+                    : allow && (whenProblem(body.src_when ?? null) || whenProblem(body.dst_when ?? null))
+                      ? whenProblem(body.src_when ?? null) || whenProblem(body.dst_when ?? null)
                       : allow && d.mfaFresh && (d.mfaHours * 60 < 5 || d.mfaHours > 720)
                         ? "MFA must be within 5 minutes to 30 days."
                         : allow && d.requestable && (d.maxMinutes < 5 || d.maxMinutes > 10080)
                           ? "Set the request duration from 5 to 10,080 minutes."
                           : "";
   const overview = (values: string[]) => values.map(objects.describe).join(", ") || "Select an object";
-  const advanced = d.posture.length + Number(d.mfaFresh) + Number(d.remediation) + Number(d.requestable);
+  const advanced = Number(d.mfaFresh) + Number(d.remediation) + Number(d.requestable);
+  const asked = countWhen(body.src_when ?? null) + countWhen(body.dst_when ?? null);
+  const netName = (id: string) => objects.networks.find((n) => n.id === id)?.name ?? id;
+  const versions = [...new Set(objects.peers.map((p) => p.client_version).filter(Boolean))].sort((a, b) => b.localeCompare(a, undefined, { numeric: true }));
+  const known = { network: d.network, networks: objects.networks, checks, versions };
   const summary = d.scheduled ? "Weekly schedule" : d.from || d.until ? "Fixed dates" : "Always";
   const net = body.src.find((s) => s.startsWith("network:"))?.slice(8);
   const swapPath = (next: string) => {
@@ -612,19 +618,6 @@ function RuleForm(props: {
               Log the connections this rule decides in the flow log
             </label>
           </div>
-          {d.network && allow && (
-            <div className="pf-row">
-              <label htmlFor="pf-health">Least health</label>
-              <div>
-                <select id="pf-health" value={d.minHealth} onChange={(e) => set({ minHealth: e.target.value as Draft["minHealth"] })}>
-                  <option value="">Any health</option>
-                  <option value="at_risk">Healthy or at risk</option>
-                  <option value="healthy">Healthy only</option>
-                </select>
-                <small>The source's health in this network, under the profile the network requires.</small>
-              </div>
-            </div>
-          )}
         </section>
         <section className="card flush">
           <header>
@@ -737,6 +730,28 @@ function RuleForm(props: {
             )}
           </div>
         </section>
+        {allow && <section className="card flush" aria-label="Device conditions">
+          <header>
+            <Icon name="posture" size={18} />
+            <h2>Device conditions</h2>
+          </header>
+          <div className="pf-row">
+            <span>Source</span>
+            <Conditions side="Source" value={d.srcWhen} change={(srcWhen) => set({ srcWhen })} {...known} />
+          </div>
+          {routed.length ? (
+            !!d.dstWhen && <div className="pf-row"><span>Destination</span><small>A subnet has no health to ask about, so the destination conditions are left out.</small></div>
+          ) : (
+            <div className="pf-row">
+              <span>Destination</span>
+              <Conditions side="Destination" value={d.dstWhen} change={(dstWhen) => set({ dstWhen })} {...known} />
+            </div>
+          )}
+          <datalist id="client-versions">{versions.map((v) => <option key={v} value={v} />)}</datalist>
+          <div className="pf-row"><span /><small>A device that does not meet these, or that the controller knows too little about, is left out of the rule. {d.network
+            ? "Health is judged by the profile this network requires."
+            : "Health is judged by the profiles its networks require."}</small></div>
+        </section>}
         <section className="card flush pf-more">
           <details open={times} onToggle={(e) => toggleTimes(e.currentTarget.open)}>
             <summary>
@@ -810,7 +825,6 @@ function RuleForm(props: {
             <details
               open={
                 !!(
-                  props.initial.posture.length ||
                   props.initial.requestable ||
                   props.initial.remediation ||
                   props.initial.mfaFresh
@@ -818,41 +832,9 @@ function RuleForm(props: {
               }
             >
               <summary>
-                Security conditions <span>{advanced ? advanced + " selected" : "Optional"}</span>
+                MFA, requests and quarantine <span>{advanced ? advanced + " selected" : "Optional"}</span>
               </summary>
               <div className="pf-extra">
-                {unresolved.map((name) => (
-                  <label key={name} className="check">
-                    <input
-                      type="checkbox"
-                      checked
-                      onChange={() => set({ posture: d.posture.filter((v) => v !== name) })}
-                    />
-                    {name} (unavailable)
-                  </label>
-                ))}
-                {scoped.length > 0 && (
-                  <div className="row wrap">
-                    <span className="muted">Required source checks</span>
-                    {scoped.map((c) => (
-                      <label key={c.name} className="check">
-                        <input
-                          type="checkbox"
-                          checked={d.posture.includes(c.name)}
-                          onChange={(e) =>
-                            set({
-                              posture: e.target.checked
-                                ? [...d.posture, c.name]
-                                : d.posture.filter((x) => x !== c.name),
-                            })
-                          }
-                        />{" "}
-                        {c.name}
-                        {!goodScope(c) && " (source changed)"}
-                      </label>
-                    ))}
-                  </div>
-                )}
                 <label className="check">
                   <input type="checkbox" checked={d.mfaFresh} onChange={(e) => set({ mfaFresh: e.target.checked })} />{" "}
                   Require recent MFA for the source user
@@ -959,7 +941,7 @@ function RuleForm(props: {
             {allow && (
               <div>
                 <span>Conditions</span>
-                <strong>{advanced ? advanced + " selected" : "None"}</strong>
+                <strong>{asked + advanced || "None"}</strong>
               </div>
             )}
             {isolate ? (
@@ -980,6 +962,8 @@ function RuleForm(props: {
             )}
           </div>
           <DraftPreview
+            live
+            net={netName}
             scenario={{ kind: "rule", rule: body, id: props.ruleId }}
             disabled={!!problem || props.busy}
           />

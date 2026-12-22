@@ -2,9 +2,10 @@
 // caveat every count carries (counts come only from devices that report connections).
 import { useState } from "react";
 import {
-  api, Device, Explanation, FirewallHits, FirewallSettings, Flow, Rule, Unmet, when,
+  api, Device, Explanation, FirewallHits, FirewallSettings, Flow, minutesText, Rule, Unmet, when,
 } from "../api";
 import { act, Badge, Empty, Err, Page, Table, Toolbar, useLoad } from "../ui";
+import { osName } from "./Conditions";
 import { useParams } from "./security";
 import { ago, DECIDED_BY, HEALTH } from "../words";
 
@@ -37,7 +38,8 @@ const EFFECT: Record<string, string> = {
   allows: "allows it", denies: "denies it", isolates: "isolates the two devices", not_applied: "does not apply",
 };
 
-function unmetText(u: Unmet, net: (id: string) => string): string {
+/** A condition a device does not meet, in words. */
+export function unmetText(u: Unmet, net: (id: string) => string): string {
   const x = u as Record<string, unknown>;
   switch (u.condition) {
     case "inactive": return "the device is not approved, or is revoked";
@@ -49,8 +51,13 @@ function unmetText(u: Unmet, net: (id: string) => string): string {
     case "health": {
       const req = HEALTH[x.required as keyof typeof HEALTH]?.[1] ?? String(x.required);
       const act = x.actual ? HEALTH[x.actual as keyof typeof HEALTH]?.[1] ?? String(x.actual) : "no health status";
-      return "the rule needs " + req + " in " + net(String(x.network)) + "; the device has " + act;
+      return "the rule needs " + req + (x.network ? " in " + net(String(x.network)) : "") + "; the device has " + act;
     }
+    case "os": return "the rule is for " + (x.allowed as string[]).map(osName).join(", ") + "; the device runs " + (x.actual ? osName(String(x.actual)) : "an unknown system");
+    case "client": return "the rule needs client " + x.required + " or later; the device has " + (x.actual || "an unknown version");
+    case "checked_in": return "the device must have checked in within " + minutesText(x.within_minutes as number) + "; "
+      + (x.silent_secs == null ? "it never has" : "it last did " + minutesText(Math.max(1, Math.round((x.silent_secs as number) / 60))) + " ago");
+    case "any_of": return "the device meets none of these: " + (x.of as Unmet[]).map((o) => unmetText(o, net)).join("; ");
     default: return u.condition.replace(/_/g, " ");
   }
 }

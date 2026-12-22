@@ -22,6 +22,7 @@ pub mod filter;
 mod model;
 mod net;
 mod port;
+mod when;
 
 pub use model::{
     Action, DEFAULT_ROUTE_PRIORITY, Device, Grant, HealthStatus, NetworkLimit, OwnerRank,
@@ -30,3 +31,4 @@ pub use model::{
 };
 pub use net::Ipv4Net;
 pub use port::{Port, Proto};
+pub use when::When;

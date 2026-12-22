@@ -298,6 +298,16 @@ Destinations may also be IPv4 networks (`10.20.0.0/16`) served by a gateway
   the rule only while a window is open and stamps grants with `until` set to
   the window's close; it wakes up at the next opening or closing.
 - `require_posture`: names of posture checks the *source* device must pass.
+- `src_when`, `dst_when` (allow rules only): conditions on the source and the
+  destination device. A condition is one of `{health: {least, network?}}`
+  (`least` is `healthy` or `at_risk`; a global rule without `network` asks
+  every network that judges the device), `{posture: {check}}`,
+  `{os: {platforms}}`, `{client: {at_least}}` and
+  `{checked_in: {within_minutes}}`, or a group `{all: [...]}` or
+  `{any: [...]}` that may hold one more level of groups, 16 conditions at
+  most. What the controller does not know about a device counts as not met.
+  A rule with an IPv4 network destination takes no `dst_when`. Devices are
+  sent only the resulting grants, never the conditions.
 - `remediation`: the rule also applies to quarantined devices (on either
   side), for patch, update and antivirus servers.
 - `requestable` and `max_request_minutes`: the rule grants nothing by itself.

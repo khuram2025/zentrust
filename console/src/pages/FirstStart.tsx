@@ -69,7 +69,7 @@ function Guide(){
      {d.installed?<a className="button" href="/devices">Open devices</a>:d.agent&&fresh?<button disabled={busy} onClick={async()=>{if(await confirmAction({title:"Enable the Windows download?",body:"The approved lab MSI is installed into the download catalog. The controller will restart briefly.",action:"Enable download"}))act("fetch-agent")}}>Enable Windows download</button>:<a href="https://zentryc.com/zentrust/downloads/windows/" target="_blank" rel="noreferrer">Request Windows Connect</a>}
      <p>Create a <a href="/devices?tab=keys">setup key</a> and approve the device under <a href="/devices?tab=approvals">Approvals</a>.</p></>}</li>
     <li data-done={steps[2][1]}><strong>{steps[2][1]?"✓ ":"3 · "}{steps[2][0]}</strong><p>Assign approved devices to a <a href="/networks">network</a>. Set required software in <a href="/policy?tab=health">Health checks</a>.</p>
-     <a href="/policy">Create firewall rules</a><p>Use Preview impact in the rule editor before enforcing a change.</p></li>
+     <a href="/policy">Create firewall rules</a><p>The rule editor shows who gains and loses access before you save.</p></li>
    </ol>
    {status}
   </section>:loaded&&<p className="small"><button className="link" onClick={()=>reopen(true)}>Show first steps</button>{complete?" · All steps done":""}</p>}

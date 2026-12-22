@@ -169,6 +169,16 @@ export interface Schedule {
   windows: Window[];
 }
 
+/** A condition on a device, or a group of them. */
+export type When =
+  | { all: When[] }
+  | { any: When[] }
+  | { health: { least: "healthy" | "at_risk"; network?: string | null } }
+  | { posture: { check: string } }
+  | { os: { platforms: string[] } }
+  | { client: { at_least: string } }
+  | { checked_in: { within_minutes: number } };
+
 export interface RuleBody {
   name: string;
   enabled: boolean;
@@ -183,6 +193,9 @@ export interface RuleBody {
   log?: boolean;
   /** Allow rules of a network: the least health a source needs in that network. */
   min_health?: "healthy" | "at_risk" | null;
+  /** Allow rules: what source and destination devices must meet. */
+  src_when?: When | null;
+  dst_when?: When | null;
   schedule: Schedule | null;
   valid_from: number | null;
   valid_until: number | null;
@@ -258,6 +271,10 @@ export type Unmet =
   | { condition: "network_limited"; network: string; limit: string | null }
   | { condition: "posture"; missing: string[] }
   | { condition: "health"; network: string; required: HealthStatus; actual: HealthStatus | null }
+  | { condition: "os"; allowed: string[]; actual: string }
+  | { condition: "client"; required: string; actual: string }
+  | { condition: "checked_in"; within_minutes: number; silent_secs: number | null }
+  | { condition: "any_of"; of: Unmet[] }
   | { condition: string; [k: string]: unknown };
 
 export interface ExplainStep {
@@ -313,6 +330,16 @@ export interface NetworkRequirement {
   /** When the member statuses were judged. */
   at: number;
   members: MemberHealth[];
+}
+
+/** What each health state may reach in a network, rule by rule. */
+export interface HealthTiers {
+  states: { status: HealthStatus; consequence: Consequence; devices: { id: string; name: string }[] }[];
+  /** Members without a health status here. */
+  unjudged: number;
+  rules: { rule: Rule; access: Record<HealthStatus, "yes" | "depends" | "no">; draft: number | null }[];
+  /** Deny and isolation rules, which apply whatever the health. */
+  restrictions: number;
 }
 
 /** One approved member's health in a network that requires a profile. */

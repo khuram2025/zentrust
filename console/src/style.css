@@ -553,7 +553,7 @@ button.switch[aria-checked="true"] span { transform: translateX(16px); }
 .pf-buttons, .pf-chips, .pf-box, .pf-find, .pf-gw { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
 .pf-buttons button { height: 30px; padding: 0 11px; background: #fff; color: var(--text); border-color: #dfe1e4; }
 .pf-buttons button[aria-pressed="true"], .pf-options button[aria-pressed="true"] { background: #eef6ff; border-color: #a0cbff; color: var(--blue); }
-.pf button.pf-add { border: 0; color: var(--link); background: none; height: 26px; padding: 0 7px; }
+:is(.pf, .tier-new) button.pf-add { border: 0; color: var(--link); background: none; height: 26px; padding: 0 7px; }
 .pf-box { min-height: 36px; border-radius: 4px; padding: 4px 6px; background: var(--field); }
 .pf-box .pf-add[aria-expanded="true"] { margin-left: auto; }
 .pf-chips:empty { display: none; }
@@ -615,6 +615,32 @@ button.switch[aria-checked="true"] span { transform: translateX(16px); }
 .pf-side .preview td:nth-child(2)::before { content: "To"; }
 .pf-side .preview td:nth-child(3)::before { content: "Current"; }
 .pf-side .preview td:nth-child(4)::before { content: "Proposed"; }
+
+.preview .stale { opacity: 0.55; }
+.preview summary { cursor: pointer; color: var(--link); }
+.preview ul { margin: 6px 0; padding-left: 18px; font-size: 12px; }
+
+/* what a rule asks of the devices on one side */
+.when { display: grid; gap: 8px; min-width: 0; }
+.when-in { padding: 10px; border: 1px solid var(--line); border-radius: 6px; }
+.when-line { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 10px; min-width: 0; }
+.when-line :is(select, input:not([type="checkbox"])) { width: auto; min-width: 120px; max-width: 100%; }
+.when-kind { width: 104px; color: var(--ink); }
+.when-end { margin-left: auto; }
+.when-add { width: auto; justify-self: start; color: var(--link); }
+
+/* access by health: one row per rule, one column per health state */
+.tiers th small { display: block; font-weight: 400; color: var(--muted); }
+.tiers td small { display: block; color: var(--muted); }
+.tiers td .badge { margin-left: 0; }
+.tiers td:first-child .badge { margin-left: 6px; }
+.tiers tr.changed { background: #f5faff; }
+.tiers select { width: auto; }
+section[aria-label="Access by health"] { margin: 18px 0; }
+.tier-new { display: grid; gap: 12px; }
+:is(.tier-new, .tier-save) h3 { margin: 0; }
+.tier-save .preview { margin-top: 0; }
+.tier-new > :is(label, div:not(.row)) { display: grid; gap: 4px; }
 
 @container (max-width: 890px) {
   .pf-form { grid-template-columns: minmax(0, 1fr); }

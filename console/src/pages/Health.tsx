@@ -7,6 +7,7 @@ import {
 import { act, Badge, confirmAction, Empty, Err, isPending, Page, PendingNote, Table, useLoad } from "../ui";
 import { useLive } from "../live";
 import { ago, CONSEQUENCE, HEALTH, SEVERITY } from "../words";
+import { NetworkTiers } from "./Tiers";
 
 const ORDER: Consequence[] = ["warn", "remediation", "block_network", "quarantine"];
 
@@ -196,6 +197,7 @@ export function NetworkHealthPanel({ id, canEdit }: { id: string; canEdit: boole
           {!profiles.data?.length && canEdit && <p className="muted">Create a profile first under <a href="/policy?tab=health">Policy, Health checks</a>.</p>}
         </form>
       ) : null}
+      {!req.error && <NetworkTiers id={id} canEdit={canEdit} judged={!!current} />}
       {current && <>
         <h2 className="sub-title">Members now</h2>
         <p className="facts-line">Judged {ago(current.at)}</p>

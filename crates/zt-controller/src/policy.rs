@@ -18,13 +18,16 @@
 //!   network says;
 //! - a rule that needs recent MFA becomes one copy per user whose last MFA
 //!   is recent enough, limited to that user's devices and ending when the
-//!   MFA grows too old. Devices without a user never satisfy it.
+//!   MFA grows too old. Devices without a user never satisfy it;
+//! - a rule may put conditions on its source and destination devices
+//!   (`zt_policy::When`); the facts they read, such as the client version
+//!   and the last check-in, are put on each device here.
 
 use crate::db::{DeviceRow, PostureRow, Snapshot};
 use crate::signals::ServerCheck;
 use std::collections::{BTreeMap, BTreeSet};
 use uuid::Uuid;
-use zt_policy::{Device, Ipv4Net, Rule};
+use zt_policy::{Device, Ipv4Net, Rule, When};
 use zt_wire::control::{CheckKind, DnsRecord, Lockdown, PostureCheck, PostureResult};
 use zt_wire::update::compare_versions;
 
@@ -249,6 +252,13 @@ pub fn build(snap: &Snapshot, posture_interval: u64, online: &BTreeSet<Uuid>, no
                 posture_ok,
                 routes,
                 online: online.contains(&d.id),
+                platform: platform_of(&d.os).into(),
+                client_version: d.client_version.clone(),
+                silent_secs: if online.contains(&d.id) {
+                    Some(0)
+                } else {
+                    d.last_seen.map(|t| now.saturating_sub(t).max(0) as u64)
+                },
                 health: nets
                     .iter()
                     .map(|h| (h.network_id.clone(), h.status))
@@ -301,6 +311,26 @@ pub fn build(snap: &Snapshot, posture_interval: u64, online: &BTreeSet<Uuid>, no
             Some(Err(_)) => continue,
         }
         let base = row.to_policy();
+        // an offline device falls out of a check-in condition by itself
+        for within in base
+            .src_when
+            .iter()
+            .chain(&base.dst_when)
+            .flat_map(When::tests)
+            .filter_map(|t| match t {
+                When::CheckedIn { within_minutes } => Some(i64::from(*within_minutes) * 60),
+                _ => None,
+            })
+        {
+            let ends = snap
+                .devices
+                .values()
+                .filter(|d| !online.contains(&d.id))
+                .filter_map(|d| Some(d.last_seen? + within + 1))
+                .filter(|end| *end > now)
+                .min();
+            next_change = earliest(next_change, ends);
+        }
         // when the user's MFA stops being recent enough for this rule; None
         // if it already has (or the user never did MFA)
         let mfa_end = |user: Uuid| -> Option<i64> {

@@ -48,6 +48,7 @@ pub mod server;
 pub mod siem;
 pub mod signals;
 pub mod testing;
+pub mod tiers;
 pub mod tokens;
 pub mod updates;
 pub mod util;

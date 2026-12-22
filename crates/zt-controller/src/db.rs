@@ -6,7 +6,7 @@ use sqlx::PgPool;
 use std::collections::{BTreeMap, BTreeSet};
 use std::net::Ipv4Addr;
 use uuid::Uuid;
-use zt_policy::{Action, HealthStatus, Ipv4Net, Rule};
+use zt_policy::{Action, HealthStatus, Ipv4Net, Rule, When};
 use zt_wire::Key32;
 
 /// Embedded schema migrations.
@@ -206,13 +206,23 @@ pub struct RuleRow {
     /// rule's network.
     #[serde(default)]
     pub min_health: Option<String>,
+    /// What source and destination devices must meet ([`When`] as JSON).
+    #[serde(default)]
+    pub src_when: Option<serde_json::Value>,
+    #[serde(default)]
+    pub dst_when: Option<serde_json::Value>,
+}
+
+/// A stored condition. One that cannot be read admits nobody.
+fn stored_when(v: &serde_json::Value) -> When {
+    serde_json::from_value(v.clone()).unwrap_or_else(|_| When::never())
 }
 
 /// Column list matching [`RuleRow`].
 #[macro_export]
 macro_rules! rule_cols {
     () => {
-        "id, name, enabled, position, src, dst, ports, action, schedule, valid_from, valid_until, require_posture, remediation, requestable, max_request_minutes, mfa_max_age_minutes, network_id, log, min_health"
+        "id, name, enabled, position, src, dst, ports, action, schedule, valid_from, valid_until, require_posture, remediation, requestable, max_request_minutes, mfa_max_age_minutes, network_id, log, min_health, src_when, dst_when"
     };
 }
 
@@ -246,7 +256,27 @@ impl RuleRow {
                 "at_risk" => HealthStatus::AtRisk,
                 _ => HealthStatus::Unknown,
             }),
+            src_when: self.src_when.as_ref().map(stored_when),
+            dst_when: self.dst_when.as_ref().map(stored_when),
         }
+    }
+
+    /// The posture checks the rule asks a source or destination to pass.
+    pub fn posture_needed(&self) -> (Vec<String>, Vec<String>) {
+        let named = |w: &Option<serde_json::Value>| -> Vec<String> {
+            w.as_ref()
+                .map(stored_when)
+                .iter()
+                .flat_map(When::tests)
+                .filter_map(|t| match t {
+                    When::Posture { check } => Some(check.clone()),
+                    _ => None,
+                })
+                .collect()
+        };
+        let mut src = self.require_posture.clone();
+        src.extend(named(&self.src_when));
+        (src, named(&self.dst_when))
     }
 
     pub fn schedule(&self) -> Option<Result<Schedule, String>> {
