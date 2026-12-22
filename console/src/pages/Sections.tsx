@@ -1,14 +1,16 @@
-import { ReactNode } from "react";
+import { ReactNode, useState } from "react";
 import { api, can, Me } from "../api";
 import { useLive } from "../live";
 import { navigate, useLocation } from "../nav";
 import { approvals, Count, usePending } from "../pending";
 import { Err, InFrame, Page, Tabs, useLoad } from "../ui";
+import { AccessTests, TestDraft } from "./AccessTests";
 import Appliance from "./Appliance";
 import Approvals from "./Approvals";
 import Audit from "./Audit";
 import Changes from "./Changes";
 import Devices from "./Devices";
+import PolicyObjects from "./Objects";
 import { useObjects } from "./PolicyObjects";
 import { CheckList, usePostureChecks } from "./Posture";
 import Reach from "./Reach";
@@ -83,8 +85,10 @@ export function UsersSection({ me }: { me: Me }) {
 /** Whether one connection is allowed and why, then who can reach whom overall. */
 function TestAccess({ canEdit }: { canEdit: boolean }) {
   const objects = useObjects();
+  const [test, write] = useState<TestDraft | null>(null);
   return <Page title="Test access" description="Whether one device can reach another and why, and who can reach whom right now.">
-    <InFrame frame={{ embedded: true, tab: "Test access" }}><Explain /></InFrame>
+    <InFrame frame={{ embedded: true, tab: "Test access" }}><Explain save={canEdit ? write : undefined} /></InFrame>
+    <AccessTests canEdit={canEdit} objects={objects} draft={test} setDraft={write} />
     <Reach canEdit={canEdit} networks={objects.networks} />
   </Page>;
 }
@@ -100,7 +104,7 @@ function HealthTab({ canEdit }: { canEdit: boolean }) {
   </Page>;
 }
 
-/** Policy: the rules for every network, health checks, testing what they add up to, and changes waiting for approval. */
+/** Policy: the rules for every network, the objects they name, health checks, testing what they add up to, and changes waiting for approval. */
 export function Policy({ me }: { me: Me }) {
   const { counts } = usePending();
   const asked = useLocation().params.get("tab");
@@ -108,6 +112,7 @@ export function Policy({ me }: { me: Me }) {
   return <Section path="/policy" title="Policy" description="Who may reach what, under which conditions, and how devices are checked."
     tabs={[
       { id: "rules", label: "Global rules", render: () => <Rules canEdit={rule} /> },
+      { id: "objects", label: "Objects", render: () => <PolicyObjects canEdit={rule} /> },
       { id: "health", label: "Health checks", render: () => <HealthTab canEdit={rule} /> },
       { id: "test", label: "Test access", render: () => <TestAccess canEdit={rule} /> },
       // only while two-person approval is on or something waits; its address always works

@@ -354,6 +354,8 @@ pub struct Snapshot {
     /// Networks whose members may reach each other by default
     /// (`crate::firewall::network_default`).
     pub members_reach: BTreeSet<String>,
+    /// Reusable objects; `rules` have their members in place already.
+    pub objects: crate::objects::Objects,
 }
 
 pub async fn snapshot(db: &PgPool) -> sqlx::Result<Snapshot> {
@@ -392,7 +394,11 @@ pub async fn snapshot(db: &PgPool) -> sqlx::Result<Snapshot> {
         sqlx::query_as("SELECT m.device_id,m.network_id,n.name,n.pool,m.address FROM mesh_members m JOIN mesh_networks n ON n.id=m.network_id WHERE m.approved")
             .fetch_all(&mut *tx)
             .await?;
-    let rules = rules(&mut *tx).await?;
+    let objects = crate::objects::Objects::load(&mut *tx).await?;
+    let mut rules = rules(&mut *tx).await?;
+    for r in &mut rules {
+        objects.apply(r);
+    }
     let posture = posture_checks(&mut *tx).await?;
     let grants: Vec<ActiveGrant> = sqlx::query_as(
         "SELECT rule_id, user_id, expires_at FROM access_requests WHERE state = 'approved' AND expires_at > $1",
@@ -474,6 +480,7 @@ pub async fn snapshot(db: &PgPool) -> sqlx::Result<Snapshot> {
         routing,
         health,
         members_reach,
+        objects,
     })
 }
 

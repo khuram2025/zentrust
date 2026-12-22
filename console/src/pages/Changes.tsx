@@ -1,6 +1,8 @@
 import { Fragment, useState } from "react";
-import { api, ChangeRequest, Me, when } from "../api";
+import { api, ChangeRequest, Me, RuleBody, when } from "../api";
 import { usePending } from "../pending";
+import { useObjects } from "./PolicyObjects";
+import { RuleChanges } from "./RuleSets";
 import { act, Badge, Err, Page, useLoad, Empty, Table } from "../ui";
 
 const OPS: Record<string, string> = {
@@ -10,6 +12,13 @@ const OPS: Record<string, string> = {
   check_create: "New health check",
   check_update: "Change health check",
   check_delete: "Delete health check",
+  object_put: "Save object",
+  object_delete: "Delete object",
+  rule_set_put: "Publish rule set",
+  health_profile_put: "Save health profile",
+  health_profile_delete: "Delete health profile",
+  network_health_put: "Change a network's health requirement",
+  network_default_put: "Change whether members reach each other",
   approval_off: "Turn off two-person approval",
 };
 
@@ -27,7 +36,30 @@ function proposed(c: ChangeRequest): unknown {
   const { op: _op, id: _id, ...rest } = c.change;
   if ("rule" in rest) return rest.rule;
   if ("check" in rest) return rest.check;
+  if ("object" in rest) return rest.object;
   return Object.keys(rest).length ? rest : null;
+}
+
+type SetPut = { network: string | null; note: string; restored: number | null; failing_tests: string[]; content: { members_can_reach?: boolean; rules: { id: string; rule: RuleBody }[] } };
+
+/** A published rule set: the rules that differ, rather than every rule twice. */
+function SetChange({ c }: { c: ChangeRequest }) {
+  const objects = useObjects();
+  const to = c.change as unknown as SetPut, from = c.before as { members_can_reach: boolean | null; rules: Record<string, RuleBody> } | null;
+  const was = from?.rules ?? {}, is = new Map(to.content.rules.map((r) => [r.id, r.rule]));
+  // the stored forms list their fields in different orders
+  const same = (a: RuleBody, b: RuleBody) => { const s = (r: RuleBody) => JSON.stringify(Object.entries(r).filter(([, v]) => v != null && v !== false).sort(([x], [y]) => (x < y ? -1 : 1))); return s(a) === s(b); };
+  const changes = [
+    ...[...is].filter(([id, r]) => !was[id] || !same(was[id], r)).map(([id, r]) => ({ id, name: r.name, kind: was[id] ? "changed" : "added", before: was[id] ?? null, after: r })),
+    ...Object.entries(was).filter(([id]) => !is.has(id)).map(([id, r]) => ({ id, name: r.name, kind: "removed", before: r, after: null })),
+  ];
+  const reach = to.content.members_can_reach;
+  return <div className="review">
+    <p>{to.network ? "Rules of " + (objects.networks.find((n) => n.id === to.network)?.name ?? to.network) : "Global rules"}{to.restored ? ", back to version " + to.restored : ""}{to.note && <>: {to.note}</>}</p>
+    {!!to.failing_tests.length && <p className="note warn">Fails these access tests: {to.failing_tests.join(", ")}</p>}
+    {reach != null && from && from.members_can_reach !== reach && <p>Members can reach each other: <del>{from.members_can_reach ? "On" : "Off"}</del> → <ins>{reach ? "On" : "Off"}</ins></p>}
+    <RuleChanges changes={changes} objects={objects} />
+  </div>;
 }
 
 function name(c: ChangeRequest): string {
@@ -51,7 +83,7 @@ export default function Changes({ me, canDecide }: { me: Me; canDecide: boolean 
   return (
     <Page title="Pending changes">
       <p className="muted">
-        With two-person approval on (System, Advanced), changes to firewall rules and health checks wait here until a second owner or policy admin
+        With two-person approval on (System, Advanced), changes to firewall rules, objects and health checks wait here until a second owner or policy admin
         approves them. Nobody approves their own change. A change to something that has changed since it was asked for cannot be
         approved, so what you approve is what you see.
       </p>
@@ -92,7 +124,7 @@ export default function Changes({ me, canDecide }: { me: Me; canDecide: boolean 
               {open === c.id && (
                 <tr>
                   <td colSpan={4}>
-                    <div className="grid2">
+                    {c.change.op === "rule_set_put" ? <SetChange c={c} /> : <div className="grid2">
                       <div>
                         <div className="muted small">Now</div>
                         <pre className="small">{c.before ? JSON.stringify(c.before, null, 2) : "(nothing: this is new)"}</pre>
@@ -101,7 +133,7 @@ export default function Changes({ me, canDecide }: { me: Me; canDecide: boolean 
                         <div className="muted small">After the change</div>
                         <pre className="small">{c.change.op.endsWith("_delete") ? "(deleted)" : JSON.stringify(proposed(c), null, 2)}</pre>
                       </div>
-                    </div>
+                    </div>}
                   </td>
                 </tr>
               )}

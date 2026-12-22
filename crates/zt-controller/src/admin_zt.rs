@@ -8,6 +8,7 @@ use crate::audit::{self, Actor};
 use crate::changes::{self, Change};
 use crate::db::{self, PostureRow, RuleRow};
 use crate::error::{ApiError, ApiResult};
+use crate::objects::{self, Objects};
 use crate::policy;
 use crate::schedule::Schedule;
 use crate::signals::{ServerCheck, valid_attribute};
@@ -205,7 +206,7 @@ fn sixty() -> i32 {
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct RuleBody {
-    name: String,
+    pub(crate) name: String,
     #[serde(default = "yes")]
     enabled: bool,
     #[serde(default)]
@@ -338,7 +339,51 @@ fn dotted(s: &str) -> bool {
             .all(|p| !p.is_empty() && p.len() <= 6 && p.chars().all(|c| c.is_ascii_digit()))
 }
 
+pub(crate) async fn network_exists(db: &sqlx::PgPool, id: &str) -> sqlx::Result<bool> {
+    sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM mesh_networks WHERE id = $1)")
+        .bind(id)
+        .fetch_one(db)
+        .await
+}
+
 pub(crate) async fn check_rule(db: &sqlx::PgPool, r: &mut RuleBody) -> ApiResult<()> {
+    let known = Objects::load(db).await?;
+    check_rule_with(db, r, &known).await
+}
+
+/// Checks a rule with the objects it names in place of `object:ID`, and
+/// puts it in the form it is stored in, which keeps the references.
+pub(crate) async fn check_rule_with(
+    db: &sqlx::PgPool,
+    r: &mut RuleBody,
+    known: &Objects,
+) -> ApiResult<()> {
+    for s in r.src.iter_mut().chain(&mut r.dst).chain(&mut r.ports) {
+        if let Some(id) = objects::reference(s) {
+            *s = format!("object:{id}");
+        } else if let Ok(Selector::Network(id)) = s.parse() {
+            *s = format!("network:{id}");
+        }
+    }
+    known.check(&r.src, &["devices"], "source")?;
+    known.check(&r.dst, &["devices", "addresses"], "destination")?;
+    known.check(&r.ports, &["services"], "service")?;
+    let mut full = RuleBody {
+        src: known.expand(&r.src, None),
+        dst: known.expand(&r.dst, None),
+        ports: known.expand(&r.ports, None),
+        ..r.clone()
+    };
+    check_plain(db, &mut full).await?;
+    r.require_posture = full.require_posture;
+    if r.action == "isolate" {
+        r.ports = full.ports;
+    }
+    Ok(())
+}
+
+/// Checks a rule that names no objects.
+async fn check_plain(db: &sqlx::PgPool, r: &mut RuleBody) -> ApiResult<()> {
     if !valid_display_name(&r.name) {
         return Err(ApiError::bad("rule names are 1 to 64 printable characters"));
     }
@@ -418,18 +463,11 @@ pub(crate) async fn check_rule(db: &sqlx::PgPool, r: &mut RuleBody) -> ApiResult
     if r.src.len() + r.dst.len() > 256 || r.ports.len() > 64 {
         return Err(ApiError::bad("too many selectors or ports"));
     }
-    for selector in r.src.iter_mut().chain(r.dst.iter_mut()) {
-        if let Ok(Selector::Network(id)) = selector.parse() {
-            if !sqlx::query_scalar::<_, bool>(
-                "SELECT EXISTS(SELECT 1 FROM mesh_networks WHERE id=$1)",
-            )
-            .bind(&id)
-            .fetch_one(db)
-            .await?
-            {
-                return Err(ApiError::bad("unknown network ID"));
-            }
-            *selector = format!("network:{id}");
+    for selector in r.src.iter().chain(&r.dst) {
+        if let Ok(Selector::Network(id)) = selector.parse()
+            && !network_exists(db, &id).await?
+        {
+            return Err(ApiError::bad("unknown network ID"));
         }
     }
     for s in &r.src {
@@ -503,7 +541,7 @@ pub(crate) async fn check_rule(db: &sqlx::PgPool, r: &mut RuleBody) -> ApiResult
 pub(crate) struct RuleView {
     id: Uuid,
     #[serde(flatten)]
-    body: RuleBody,
+    pub(crate) body: RuleBody,
     /// active, off_schedule, not_started, ended, disabled or requestable.
     status: &'static str,
 }
@@ -563,6 +601,13 @@ pub(crate) fn rule_view(r: RuleRow, t: i64) -> RuleView {
     }
 }
 
+/// A rule as it would be stored.
+pub(crate) fn rule_row(id: Uuid, r: &RuleBody) -> ApiResult<RuleRow> {
+    let mut body = json!(r);
+    body["id"] = json!(id);
+    serde_json::from_value(body).map_err(|_| ApiError::bad("invalid rule"))
+}
+
 async fn list_rules(State(app): State<Arc<App>>, s: Session) -> ApiResult<Json<Vec<RuleView>>> {
     s.require(Perm::View)?;
     let t = now();
@@ -575,7 +620,12 @@ async fn list_rules(State(app): State<Arc<App>>, s: Session) -> ApiResult<Json<V
     ))
 }
 
-async fn write_rule(db: &sqlx::PgPool, id: Uuid, r: &RuleBody, create: bool) -> ApiResult<bool> {
+pub(crate) async fn write_rule<'e, E: sqlx::PgExecutor<'e>>(
+    db: E,
+    id: Uuid,
+    r: &RuleBody,
+    create: bool,
+) -> ApiResult<bool> {
     let schedule = r
         .schedule
         .as_ref()
@@ -772,6 +822,8 @@ pub(crate) async fn recheck(app: &App, c: &mut Change) -> ApiResult<()> {
         | Change::HealthProfileDelete { .. }
         | Change::NetworkHealthPut { .. } => crate::health_api::recheck(&app.db, c).await,
         Change::NetworkDefaultPut { .. } => crate::firewall_api::recheck(&app.db, c).await,
+        Change::ObjectPut { .. } | Change::ObjectDelete { .. } => objects::recheck(app, c).await,
+        Change::RuleSetPut { .. } => crate::rule_sets::recheck(app, c).await,
         Change::RuleDelete { .. } | Change::ApprovalOff => Ok(()),
     }
 }
@@ -784,6 +836,13 @@ pub(crate) async fn apply_policy_change(app: &App, actor: &Actor, c: &Change) ->
 }
 
 pub(crate) async fn persist_policy(db: &sqlx::PgPool, actor: &Actor, c: &Change) -> ApiResult<()> {
+    let sets = crate::rule_sets::before(db, c).await?;
+    write_policy(db, actor, c).await?;
+    crate::rule_sets::after(db, actor, sets).await;
+    Ok(())
+}
+
+async fn write_policy(db: &sqlx::PgPool, actor: &Actor, c: &Change) -> ApiResult<()> {
     match c {
         Change::RuleCreate { id, rule } => {
             write_rule(db, *id, rule, true).await?;
@@ -877,6 +936,10 @@ pub(crate) async fn persist_policy(db: &sqlx::PgPool, actor: &Actor, c: &Change)
         | Change::HealthProfileDelete { .. }
         | Change::NetworkHealthPut { .. } => crate::health_api::persist(db, actor, c).await?,
         Change::NetworkDefaultPut { .. } => crate::firewall_api::persist(db, actor, c).await?,
+        Change::ObjectPut { .. } | Change::ObjectDelete { .. } => {
+            objects::persist(db, actor, c).await?;
+        }
+        Change::RuleSetPut { .. } => crate::rule_sets::persist(db, actor, c).await?,
         Change::ApprovalOff => return Err(ApiError::bad("not a policy change")),
     }
 

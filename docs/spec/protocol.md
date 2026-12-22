@@ -308,6 +308,12 @@ Destinations may also be IPv4 networks (`10.20.0.0/16`) served by a gateway
   most. What the controller does not know about a device counts as not met.
   A rule with an IPv4 network destination takes no `dst_when`. Devices are
   sent only the resulting grants, never the conditions.
+- `object:ID` in `src`, `dst` or `ports` names a reusable list of devices
+  (selectors), addresses (IPv4 networks, destinations only) or services
+  (ports). The controller puts the members in its place whenever it compiles
+  policy. An object in use cannot be deleted; should one be missing all the
+  same, an allow rule loses that part and a deny or isolation rule covers
+  everything there. Devices never see objects.
 - `remediation`: the rule also applies to quarantined devices (on either
   side), for patch, update and antivirus servers.
 - `requestable` and `max_request_minutes`: the rule grants nothing by itself.
@@ -317,6 +323,20 @@ Destinations may also be IPv4 networks (`10.20.0.0/16`) served by a gateway
   rule for that user's devices only, with `until` at the approved end; the
   user or an administrator can end it early. The setting
   `max_request_minutes` caps every request.
+
+**Rule sets.** The global section and each network's rules, with the
+network's default, form a rule set. Besides changing one rule at a time, an
+administrator can edit a set as a draft, which applies nothing. A review
+compiles the policy with the draft, lists what each device gains and loses
+and runs the saved access tests; publishing replaces the set in one
+transaction, and is refused if the live rules changed since the review, or if
+a test fails and the administrator does not insist (which the audit log
+records). Every change leaves a version, of which the newest 50 are kept, and
+going back to one is reviewed and published the same way. A version holds the
+references to objects, not their members. An access test names a source, a
+destination, a service and the expected answer; it passes when every device
+pair it names at that moment gets that answer, apart from allowed pairs that
+only quarantine, a rule's condition or an offline gateway holds back.
 
 ### 8.6 Device posture
 

@@ -620,6 +620,40 @@ button.switch[aria-checked="true"] span { transform: translateX(16px); }
 .preview summary { cursor: pointer; color: var(--link); }
 .preview ul { margin: 6px 0; padding-left: 18px; font-size: 12px; }
 
+/* a rule set's draft, its review and its history */
+.pf small.hint { color: #7a5300; }
+.pf small.bad { color: var(--danger); }
+.draft-bar { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px 16px; margin: 0 0 12px; padding: 10px 14px; border: 1px solid #f0dfa8; border-radius: 6px; background: #fffbef; }
+.draft-bar > div:first-child { flex: 1 1 320px; min-width: 0; }
+.draft-bar .row { margin: 0; }
+.review { display: grid; gap: 14px; max-width: calc(var(--form-max) + 200px); }
+.review :is(.card, p, .note) { margin: 0; }
+.review .preview { gap: 8px; }
+.review .preview :is(h2, p, .figures) { margin: 0; }
+.rule-changes, .test-list { list-style: none; margin: 8px 0 0; padding: 0; }
+.rule-changes li { padding: 10px 0; border-top: 1px solid var(--line); }
+.rule-changes li > div .badge { margin: 0 6px 0 0; }
+.rule-changes dl { display: grid; gap: 3px; margin: 6px 0 0; }
+.rule-changes dl > div { display: grid; grid-template-columns: 150px minmax(0, 1fr); gap: 10px; }
+.rule-changes dt { color: var(--muted); }
+.rule-changes dd { margin: 0; overflow-wrap: anywhere; }
+.review del { color: var(--danger); }
+.review ins { color: var(--ok); text-decoration: none; }
+.test-list li { padding: 5px 0; }
+.test-list .badge { margin: 0 6px 0 0; }
+.templates { display: grid; gap: 14px; max-width: calc(var(--form-max) + 100px); justify-items: start; }
+.templates > form { width: 100%; }
+.template-cards { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(220px, 100%), 1fr)); gap: 10px; width: 100%; }
+.template-cards button.ghost { display: block; height: auto; padding: 12px 14px; text-align: left; white-space: normal; }
+.template-cards button.ghost[aria-pressed="true"] { border-color: #a0cbff; background: #eef6ff; }
+.template-cards strong { display: block; margin-bottom: 3px; color: var(--ink); }
+
+.object-form { max-width: var(--form-max); }
+.object-preview { padding: 0 16px; border-top: 1px solid var(--line); }
+.object-form .pf-save { position: static; }
+.test-form { margin: 10px 0; padding: 2px 0; border-top: 1px solid var(--line); border-bottom: 1px solid var(--line); max-width: var(--form-max); }
+.test-form .segment + :is(input, .pf-picker) { margin-top: 8px; }
+
 /* what a rule asks of the devices on one side */
 .when { display: grid; gap: 8px; min-width: 0; }
 .when-in { padding: 10px; border: 1px solid var(--line); border-radius: 6px; }

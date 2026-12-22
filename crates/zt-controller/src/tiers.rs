@@ -126,8 +126,16 @@ async fn view(app: &App, id: String, drafts: Vec<RuleDraft>) -> ApiResult<Json<V
     }
     // which draft each drafted rule came from
     let mut drafted = BTreeMap::new();
+    // as written, with the objects they name
+    let mut written: BTreeMap<_, _> = db::rules(&app.db)
+        .await?
+        .into_iter()
+        .map(|r| (r.id, r))
+        .collect();
     for (i, d) in drafts.into_iter().enumerate() {
-        drafted.insert(put_draft(app, &mut snap, d).await?.id, i);
+        let row = put_draft(app, &mut snap, d).await?;
+        drafted.insert(row.id, i);
+        written.insert(row.id, row);
     }
     let settings = db::settings(&app.db).await?;
     let t = now();
@@ -203,7 +211,8 @@ async fn view(app: &App, id: String, drafts: Vec<RuleDraft>) -> ApiResult<Json<V
             continue;
         }
         let extra = r.requestable || r.mfa_max_age_minutes.is_some();
-        rules.push(row(&rule, extra, json!(admin_zt::rule_view(r.clone(), t))));
+        let shown = written.remove(&r.id).unwrap_or_else(|| r.clone());
+        rules.push(row(&rule, extra, json!(admin_zt::rule_view(shown, t))));
     }
     let unjudged = members
         .iter()

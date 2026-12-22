@@ -105,7 +105,7 @@ let failing; // the page to capture when a step fails
   await nav('Overview');
   if (await policyShowsChanges()) throw new Error('Policy shows Pending changes with nothing to approve');
   const policyTabs = await tabLabels('Policy');
-  if (policyTabs.join() !== 'Global rules,Health checks,Test access') throw new Error('policy tabs: ' + policyTabs.join(', '));
+  if (policyTabs.join() !== 'Global rules,Objects,Health checks,Test access') throw new Error('policy tabs: ' + policyTabs.join(', '));
 
   // every earlier address lands on its new home with its query string, on a full page load and on a link in the console
   const net = await p.evaluate(async () => {
@@ -888,6 +888,58 @@ let failing; // the page to capture when a step fails
   await p.waitForSelector('.members-reach:has-text("Rules only")');
   if (await p.locator('main input[aria-label="Members can reach each other"]').count()) throw new Error('a second switch on the overview');
   console.log('network firewall and explain ok');
+
+  // what was explained is kept as a test; a draft that breaks it is stopped, published anyway, and undone
+  await explain(22);
+  await p.click('[aria-label="Explanation"] button:text-is("Save as test")');
+  await p.fill('#test-name', 'Laptop stays out');
+  await p.click('form[aria-label="Access test"] button:text-is("Save test")');
+  const kept22 = p.locator('section[aria-label="Saved access tests"] tr', { has: p.locator('strong:text-is("Laptop stays out")') });
+  await kept22.locator('.badge:text-is("Pass")').waitFor();
+  await p.screenshot({ path: S('36-access-tests'), fullPage: true });
+  await section('Policy', 'Objects');
+  await p.waitForSelector('text=No objects yet');
+  await p.click('main button:text-is("+ New object")');
+  await p.fill('#object-name', 'Lab machines');
+  await pick('members', 'lab-desktop');
+  await p.click('form[aria-label="Object"] button:text-is("Create object")');
+  await p.waitForSelector('td strong:text-is("Lab machines")');
+  await go('/networks?id=' + N + '&tab=firewall');
+  await p.click('main button:text-is("From template")');
+  await p.click('.template-cards button:has-text("Servers only")');
+  await pick('servers', 'Lab machines');
+  await service('tcp:22');
+  await p.click('main button:text-is("Add to draft")');
+  const made2 = p.locator('tr', { has: p.locator('td strong:text-is("Clients to servers")') });
+  await made2.locator('.badge:text-is("New")').waitFor();
+  await p.screenshot({ path: S('37-rule-draft'), fullPage: true });
+  await noSideScroll('the draft');
+  if ((await explain(22))[0] !== 'Blocked') throw new Error('a draft applied before it was published');
+  await go('/networks?id=' + N + '&tab=firewall&view=review');
+  const review = p.locator('[aria-label="Review"]');
+  await review.locator('.test-list li:has(strong:text-is("Laptop stays out")) .badge:text-is("Fail")').waitFor();
+  await p.screenshot({ path: S('38-draft-review'), fullPage: true });
+  if (await review.locator('button:text-is("Publish")').isEnabled()) throw new Error('a failing test does not stop a publish');
+  await review.locator('label.check:has-text("Publish although a test fails") input').check();
+  await review.locator('button:text-is("Publish")').click();
+  await p.waitForSelector('[role="status"]:has-text("Draft published.")');
+  await made2.waitFor();
+  const opened = (await call('GET', '/access-tests')).body.find((x) => x.name === 'Laptop stays out');
+  if (opened.result.status !== 'fail') throw new Error('the published rule does not apply: ' + JSON.stringify(opened));
+  await p.click('[role="status"] button:text-is("Undo")');
+  await p.waitForSelector('[role="status"]:has-text("Undone")');
+  await made2.waitFor({ state: 'detached' });
+  await denyRow.waitFor();
+  why = await explain(22);
+  if (why.join() !== 'Blocked,No rule allows it') throw new Error('undo did not put the rules back: ' + why);
+  await go('/networks?id=' + N + '&tab=firewall&view=history');
+  await p.waitForSelector('tr:has-text("Went back") .badge:text-is("applies now")');
+  await p.screenshot({ path: S('39-rule-history'), fullPage: true });
+  await section('Policy', 'Objects');
+  await p.click('tr:has(strong:text-is("Lab machines")) button:text-is("Delete")');
+  await p.click('dialog.modal button:text-is("Delete object")');
+  await p.waitForSelector('text=No objects yet');
+  console.log('objects, tests, drafts and undo ok');
 
   // flow log: no device reports connections here, so only empty results can be checked
   await go('/monitor?tab=flows');

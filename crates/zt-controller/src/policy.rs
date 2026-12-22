@@ -582,6 +582,7 @@ mod tests {
             routing: Default::default(),
             health: Default::default(),
             members_reach: Default::default(),
+            objects: Default::default(),
         }
     }
 

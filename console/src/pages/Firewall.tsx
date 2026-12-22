@@ -6,6 +6,7 @@ import {
 } from "../api";
 import { act, Badge, Empty, Err, Page, Table, Toolbar, useLoad } from "../ui";
 import { osName } from "./Conditions";
+import type { TestDraft } from "./AccessTests";
 import { useParams } from "./security";
 import { ago, DECIDED_BY, HEALTH } from "../words";
 
@@ -63,7 +64,7 @@ export function unmetText(u: Unmet, net: (id: string) => string): string {
 }
 
 /** Can A reach B on this service, and which rule decided. */
-export function Explain() {
+export function Explain({ save }: { save?: (t: TestDraft) => void }) {
   const devices = useLoad(() => api.get<Device[]>("/devices"));
   const nets = useLoad(() => api.get<Net[]>("/networks"));
   const [src, setSrc] = useState("");
@@ -74,6 +75,8 @@ export function Explain() {
   const [busy, setBusy] = useState(false);
   const [err, setErr] = useState<string | null>(null);
   const [result, setResult] = useState<Explanation | null>(null);
+  // the connection the answer is about, whatever the form says by now
+  const [asked, about] = useState<Pick<TestDraft, "src" | "dst" | "proto" | "port"> | null>(null);
   const usable = (devices.data ?? []).filter((d) => d.state !== "pending");
   const name = (id: string | null | undefined) => (id && devices.data?.find((d) => d.id === id)?.name) || id || "";
   const net = (id: string) => nets.data?.find((n) => n.id === id)?.name ?? id;
@@ -87,6 +90,7 @@ export function Explain() {
       setResult(await api.post<Explanation>("/firewall/explain", {
         src, ...(dst ? { dst } : { dst_ip: ip.trim() }), proto, ...(ported ? { port: Number(port) } : {}),
       }));
+      about({ src: "device:" + src, dst: dst ? "device:" + dst : "net:" + ip.trim() + "/32", proto, port: ported ? Number(port) : null });
     } catch (e) {
       setErr((e as Error).message);
       setResult(null);
@@ -122,6 +126,10 @@ export function Explain() {
           <div className="verdict">
             <Badge kind={result.allowed ? "approved" : "revoked"}>{result.allowed ? "Allowed" : "Blocked"}</Badge>
             <span>{decider ? decider.name : DECIDED_BY[result.decided_by] ?? result.decided_by}</span>
+            {save && asked && <button type="button" className="ghost" onClick={() => save({
+              ...asked, expect: result.allowed ? "allowed" : "blocked",
+              name: (name(src) + " to " + (result.dst_device ? name(result.dst_device) : result.dst_ip)).slice(0, 64),
+            })}>Save as test</button>}
           </div>
           <p className="muted">
             {name(src)} to {result.dst_device ? name(result.dst_device) : result.dst_ip}

@@ -79,6 +79,27 @@ pub enum Change {
         network_id: String,
         members_can_reach: bool,
     },
+    /// Creates or replaces a reusable object (`objects.rs`).
+    ObjectPut {
+        id: Uuid,
+        object: crate::objects::ObjectBody,
+    },
+    ObjectDelete {
+        id: Uuid,
+    },
+    /// Replaces the rules and default of the global section or a network
+    /// (`rule_sets.rs`).
+    RuleSetPut {
+        network: Option<String>,
+        content: crate::rule_sets::Content,
+        /// Fingerprint of the rule set it was reviewed against.
+        over: String,
+        note: String,
+        /// The version it restores.
+        restored: Option<i64>,
+        /// Saved access tests that fail with it.
+        failing_tests: Vec<String>,
+    },
     /// Turns two-person approval off.
     ApprovalOff,
 }
@@ -97,6 +118,10 @@ impl Change {
             }
             Change::NetworkHealthPut { network_id, .. }
             | Change::NetworkDefaultPut { network_id, .. } => network_id.clone(),
+            Change::ObjectPut { id, .. } | Change::ObjectDelete { id } => id.to_string(),
+            Change::RuleSetPut { network, .. } => {
+                network.clone().unwrap_or_else(|| "global".into())
+            }
             Change::ApprovalOff => "two_person_approval".into(),
         }
     }
@@ -125,6 +150,12 @@ async fn current(app: &App, c: &Change) -> ApiResult<Option<Value>> {
         | Change::HealthProfileDelete { .. }
         | Change::NetworkHealthPut { .. } => crate::health_api::current(&app.db, c).await?,
         Change::NetworkDefaultPut { .. } => crate::firewall_api::current(&app.db, c).await?,
+        Change::ObjectPut { id, .. } | Change::ObjectDelete { id } => {
+            crate::objects::current(app, *id).await?
+        }
+        Change::RuleSetPut { network, .. } => {
+            crate::rule_sets::current(app, network.as_deref()).await?
+        }
         Change::RuleCreate { .. } | Change::CheckCreate { .. } | Change::ApprovalOff => None,
     })
 }

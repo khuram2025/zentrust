@@ -1086,6 +1086,7 @@ mod policy_tests {
             routing: Default::default(),
             health,
             members_reach: Default::default(),
+            objects: Default::default(),
         };
         World {
             laptop: laptop.id,

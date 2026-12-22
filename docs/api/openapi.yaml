@@ -1479,6 +1479,207 @@ paths:
         content: { application/json: { schema: { $ref: "#/components/schemas/FirewallSettings" } } }
       responses:
         "204": { description: Saved }
+  /api/policy-objects:
+    get:
+      tags: [Firewall]
+      summary: Reusable lists of devices, addresses and services, with the rules that use them
+      x-zentrust-permission: view
+      responses:
+        "200": { description: Objects by name, content: { application/json: { schema: { type: array, items: { allOf: [{ $ref: "#/components/schemas/PolicyObject" }, { type: object, properties: { id: { type: string, format: uuid }, updated_at: { type: integer }, used_by: { type: array, items: { type: object, properties: { id: { type: string, format: uuid }, name: { type: string }, network: { type: [string, "null"] } } } } } }] } } } } } }
+    post:
+      tags: [Firewall]
+      summary: Create a reusable object
+      x-zentrust-permission: rules
+      requestBody:
+        required: true
+        content: { application/json: { schema: { $ref: "#/components/schemas/PolicyObject" } } }
+      responses:
+        "200": { description: Created, content: { application/json: { schema: { type: object, properties: { id: { type: string, format: uuid } } } } } }
+        "202": { $ref: "#/components/responses/Pending" }
+        "409": { description: Another object has this name }
+  /api/policy-objects/{id}:
+    put:
+      tags: [Firewall]
+      summary: Change an object, and with it every rule that uses it
+      description: >-
+        Applies at once, also to rules in network rule sets. Refused when a
+        rule that uses the object would no longer be valid. The kind cannot
+        change.
+      x-zentrust-permission: rules
+      parameters: [{ $ref: "#/components/parameters/Id" }]
+      requestBody:
+        required: true
+        content: { application/json: { schema: { $ref: "#/components/schemas/PolicyObject" } } }
+      responses:
+        "200": { description: Changed }
+        "202": { $ref: "#/components/responses/Pending" }
+    delete:
+      tags: [Firewall]
+      summary: Delete an object no rule, draft or access test uses
+      x-zentrust-permission: rules
+      parameters: [{ $ref: "#/components/parameters/Id" }]
+      responses:
+        "204": { description: Deleted }
+        "202": { $ref: "#/components/responses/Pending" }
+        "409": { description: Still in use }
+  /api/rule-sets/{scope}:
+    get:
+      tags: [Firewall]
+      summary: A rule set's draft, versions and hints
+      description: >-
+        The rule set is the global section or one network's rules with its
+        "members can reach each other" default. `hints` lists, by rule id,
+        why a rule does nothing: `covered` (another rule already allows or
+        blocks all of it), `blocked` (a deny or isolation rule takes all of
+        it away), `no_device` (one side names no approved device now) and
+        `unused` (no reported connection used it for `days`; only while
+        devices report). `draft` is null or the shared draft with its rules,
+        what it changes, and `stale` when the rules changed after it was
+        started. `versions` are the newest 50, `live` marking those equal to
+        what applies now.
+      x-zentrust-permission: view
+      parameters:
+        - { in: path, name: scope, required: true, schema: { type: string }, description: "`global`, or a network ID" }
+      responses:
+        "200": { description: Rule set, content: { application/json: { schema: { type: object } } } }
+        "404": { description: No such network }
+  /api/rule-sets/{scope}/draft:
+    put:
+      tags: [Firewall]
+      summary: Save the shared draft; nothing in it applies until it is published
+      description: >-
+        Rules that keep their `id` change that rule; rules without one are
+        new; rules left out are deleted by publishing. Rules that are not
+        valid yet are kept and reported by the review.
+      x-zentrust-permission: rules
+      parameters:
+        - { in: path, name: scope, required: true, schema: { type: string }, description: "`global`, or a network ID" }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [revision, rules]
+              additionalProperties: false
+              properties:
+                revision: { type: integer, description: The revision this replaces; 0 starts a draft }
+                members_can_reach: { type: boolean, description: The network's default. The live value when left out. }
+                rules:
+                  type: array
+                  maxItems: 500
+                  items: { $ref: "#/components/schemas/DraftRule" }
+      responses:
+        "200": { description: Saved, content: { application/json: { schema: { type: object, properties: { revision: { type: integer } } } } } }
+        "409": { description: Someone else changed the draft }
+    delete:
+      tags: [Firewall]
+      summary: Discard the draft
+      x-zentrust-permission: rules
+      parameters:
+        - { in: path, name: scope, required: true, schema: { type: string }, description: "`global`, or a network ID" }
+      responses:
+        "204": { description: Discarded }
+  /api/rule-sets/{scope}/draft/review:
+    get:
+      tags: [Firewall]
+      summary: What publishing the draft would change, and whether the access tests pass with it
+      x-zentrust-permission: rules
+      parameters:
+        - { in: path, name: scope, required: true, schema: { type: string }, description: "`global`, or a network ID" }
+      responses:
+        "200": { $ref: "#/components/responses/RuleSetReview" }
+        "404": { description: No draft }
+  /api/rule-sets/{scope}/draft/publish:
+    post:
+      tags: [Firewall]
+      summary: Replace the rule set with the draft in one step
+      x-zentrust-permission: rules
+      parameters:
+        - { in: path, name: scope, required: true, schema: { type: string }, description: "`global`, or a network ID" }
+      requestBody:
+        required: true
+        content: { application/json: { schema: { $ref: "#/components/schemas/PublishRuleSet" } } }
+      responses:
+        "204": { description: Published }
+        "202": { $ref: "#/components/responses/Pending" }
+        "409": { description: "The rules changed since the review, or access tests fail and `anyway` is not set" }
+  /api/rule-sets/{scope}/versions/{number}:
+    get:
+      tags: [Firewall]
+      summary: The rules of a version
+      x-zentrust-permission: view
+      parameters:
+        - { in: path, name: scope, required: true, schema: { type: string }, description: "`global`, or a network ID" }
+        - { in: path, name: number, required: true, schema: { type: integer } }
+      responses:
+        "200": { description: Rules and default, content: { application/json: { schema: { type: object } } } }
+        "404": { description: No such version }
+  /api/rule-sets/{scope}/versions/{number}/review:
+    get:
+      tags: [Firewall]
+      summary: What going back to a version would change
+      x-zentrust-permission: rules
+      parameters:
+        - { in: path, name: scope, required: true, schema: { type: string }, description: "`global`, or a network ID" }
+        - { in: path, name: number, required: true, schema: { type: integer } }
+      responses:
+        "200": { $ref: "#/components/responses/RuleSetReview" }
+        "404": { description: No such version }
+  /api/rule-sets/{scope}/versions/{number}/restore:
+    post:
+      tags: [Firewall]
+      summary: Go back to a version in one step; a draft stays as it is
+      x-zentrust-permission: rules
+      parameters:
+        - { in: path, name: scope, required: true, schema: { type: string }, description: "`global`, or a network ID" }
+        - { in: path, name: number, required: true, schema: { type: integer } }
+      requestBody:
+        required: true
+        content: { application/json: { schema: { $ref: "#/components/schemas/PublishRuleSet" } } }
+      responses:
+        "204": { description: Restored }
+        "202": { $ref: "#/components/responses/Pending" }
+        "409": { description: "The rules changed since the review, or access tests fail and `anyway` is not set" }
+  /api/access-tests:
+    get:
+      tags: [Firewall]
+      summary: Saved access tests with their result under the policy that applies now
+      description: >-
+        `result.status` is pass, fail or empty (no device matches). A test
+        that expects allowed passes when every device pair can connect,
+        leaving out pairs only a device's own state holds back (`held`:
+        quarantine, a condition, no gateway online).
+      x-zentrust-permission: view
+      responses:
+        "200": { description: Tests, content: { application/json: { schema: { type: array, items: { $ref: "#/components/schemas/AccessTest" } } } } }
+    post:
+      tags: [Firewall]
+      summary: Save an access test, run before every publish
+      x-zentrust-permission: rules
+      requestBody:
+        required: true
+        content: { application/json: { schema: { $ref: "#/components/schemas/AccessTest" } } }
+      responses:
+        "200": { description: Created, content: { application/json: { schema: { type: object, properties: { id: { type: string, format: uuid } } } } } }
+  /api/access-tests/{id}:
+    put:
+      tags: [Firewall]
+      summary: Change an access test
+      x-zentrust-permission: rules
+      parameters: [{ $ref: "#/components/parameters/Id" }]
+      requestBody:
+        required: true
+        content: { application/json: { schema: { $ref: "#/components/schemas/AccessTest" } } }
+      responses:
+        "204": { description: Changed }
+    delete:
+      tags: [Firewall]
+      summary: Delete an access test
+      x-zentrust-permission: rules
+      parameters: [{ $ref: "#/components/parameters/Id" }]
+      responses:
+        "204": { description: Deleted }
   /api/networks/{id}/health/tiers:
     get:
       tags: [Health]
@@ -1798,7 +1999,7 @@ paths:
               type: object
               required: [kind]
               properties:
-                kind: { type: string, enum: [rule, rules, toggle, quarantine, require] }
+                kind: { type: string, enum: [rule, rules, toggle, quarantine, require, set, object] }
                 rule: { type: object, description: Validated rule draft for policy administrators }
                 rules:
                   type: array
@@ -1812,6 +2013,10 @@ paths:
                 id: { type: string, format: uuid }
                 device: { type: string, format: uuid }
                 name: { type: string }
+                network: { type: string, description: "`set`: the network whose rule set `rules` replace, up to 500; absent for the global section" }
+                members_can_reach: { type: boolean, description: "`set`: the network's default" }
+                focus: { type: integer, description: "`set`: position in `rules` of the rule to report `sides` for" }
+                object: { $ref: "#/components/schemas/PolicyObject" }
       responses:
         "200":
           description: >-
@@ -1819,7 +2024,8 @@ paths:
             (`affected`), those that can open connections to more or fewer
             others (`gain`, `lose`), and for one allow rule draft `sides`:
             how many devices each side names, how many meet its conditions
-            now, and what the others do not meet.
+            now, and what the others do not meet. `broken_tests` are saved
+            access tests that pass now and would fail.
   /api/security/ask:
     post:
       tags: [Audit and settings]
@@ -2019,6 +2225,15 @@ components:
             properties:
               code: { type: string }
   responses:
+    RuleSetReview:
+      description: >-
+        `over` identifies the rules it was compared with, for publishing.
+        `problems` names rules that are not valid; without any, `impact` has
+        the fields of /api/security/simulate and `tests` the result of every
+        saved access test, `fails_now` telling whether it fails already.
+        `changes` lists rules added, changed and removed with their content
+        before and after.
+      content: { application/json: { schema: { type: object } } }
     Pending:
       description: >-
         Two-person approval is on: the change was stored and applies once a
@@ -2227,6 +2442,50 @@ components:
           additionalProperties: false
           properties:
             within_minutes: { type: integer, minimum: 5, maximum: 43200, description: Connected to the controller now or within this time }
+    PolicyObject:
+      type: object
+      required: [name, kind, members]
+      additionalProperties: false
+      description: >-
+        A named list that rules use as `object:ID`. Rules act on the members
+        the object has at the moment. Objects do not contain objects.
+      properties:
+        name: { type: string, maxLength: 64, description: "Unique, ignoring case" }
+        kind: { type: string, enum: [devices, addresses, services] }
+        members:
+          type: array
+          minItems: 1
+          maxItems: 128
+          items: { type: string }
+          description: >-
+            devices: selectors other than `net:`. addresses: subnets such as
+            `net:10.0.0.0/8`. services: ports such as `tcp:443`, at most 64.
+        description: { type: string, maxLength: 200 }
+    DraftRule:
+      type: object
+      required: [rule]
+      additionalProperties: false
+      properties:
+        id: { type: string, format: uuid }
+        rule: { $ref: "#/components/schemas/RuleBody" }
+    PublishRuleSet:
+      type: object
+      required: [over]
+      additionalProperties: false
+      properties:
+        over: { type: string, description: "`over` of the review; refused if the rules changed since" }
+        note: { type: string, maxLength: 500 }
+        anyway: { type: boolean, default: false, description: Publish although access tests fail. Audited. }
+    AccessTest:
+      type: object
+      required: [name, src, dst, proto, expect]
+      properties:
+        name: { type: string, maxLength: 64 }
+        src: { type: string, description: A selector or `object:ID` that names devices }
+        dst: { type: string, description: "The same, or one address behind a gateway" }
+        proto: { type: string, enum: [tcp, udp, icmp] }
+        port: { type: [integer, "null"], minimum: 1, maximum: 65535, description: For tcp and udp }
+        expect: { type: string, enum: [allowed, blocked] }
     RuleBody:
       type: object
       required: [name, src, dst]
@@ -2234,7 +2493,10 @@ components:
         name: { type: string }
         enabled: { type: boolean, default: true }
         position: { type: integer, default: 0 }
-        src: { type: array, items: { $ref: "#/components/schemas/Selector" } }
+        src:
+          type: array
+          items: { $ref: "#/components/schemas/Selector" }
+          description: "Also `object:ID` of a list of devices; in `dst` of devices or addresses, in `ports` of services"
         dst: { type: array, items: { $ref: "#/components/schemas/Selector" } }
         ports: { type: array, items: { type: string, examples: ["tcp:443", "udp:53", "tcp:8000-8100", icmp, any] } }
         action:

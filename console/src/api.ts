@@ -642,6 +642,101 @@ export interface Settings {
   lockdown_kill_switch: string[];
 }
 
+/** A named list of devices, addresses or services that rules use as `object:ID`. */
+export interface PolicyObject {
+  id: string;
+  name: string;
+  kind: "devices" | "addresses" | "services";
+  members: string[];
+  description: string;
+  updated_at: number;
+  used_by: { id: string; name: string; network: string | null }[];
+}
+
+/** Why a rule does nothing, as far as the rules themselves tell. */
+export type Hint =
+  | { kind: "covered" | "blocked"; rule: string; name: string }
+  | { kind: "no_device"; side: "source" | "destination" }
+  | { kind: "unused"; days: number };
+
+export interface RuleSetDraft {
+  revision: number;
+  updated_by: string;
+  updated_at: number;
+  /** The rules that apply changed after the draft was started. */
+  stale: boolean;
+  members_can_reach: boolean | null;
+  rules: Rule[];
+  changes: { id: string; name: string; kind: "added" | "changed" | "removed" }[];
+  hints: Record<string, Hint[]>;
+  problems: { id: string; name: string; message: string }[];
+}
+
+export interface RuleSetVersion {
+  number: number;
+  at: number;
+  by: string;
+  source: "start" | "edit" | "publish" | "restore";
+  note: string;
+  rules: number | null;
+  live: boolean;
+}
+
+export interface RuleSet {
+  network: string | null;
+  members_can_reach: boolean | null;
+  hints: Record<string, Hint[]>;
+  draft: RuleSetDraft | null;
+  versions: RuleSetVersion[];
+}
+
+export interface TestResult {
+  id: string;
+  name: string;
+  expect: "allowed" | "blocked";
+  status: "pass" | "fail" | "empty";
+  pairs: number;
+  failed: number;
+  held: number;
+  examples: { from: string; to: string; rule: string | null }[];
+  too_many?: boolean;
+  /** In a review: whether it fails with the rules that apply now too. */
+  fails_now?: boolean;
+}
+
+export interface AccessTest {
+  id: string;
+  name: string;
+  src: string;
+  dst: string;
+  proto: string;
+  port: number | null;
+  expect: "allowed" | "blocked";
+  result: TestResult;
+}
+
+/** What publishing a draft, or going back to a version, would change. */
+export interface RuleSetReview {
+  over: string;
+  problems: { id: string; name: string; message: string }[];
+  changes: { id: string; name: string; kind: "added" | "changed" | "removed"; before: RuleBody | null; after: RuleBody | null }[];
+  members_can_reach: { before: boolean; after: boolean } | null;
+  impact: Impact | null;
+  tests: TestResult[];
+}
+
+/** What differs for devices between the policy that applies and another. */
+export interface Impact {
+  before: number;
+  after: number;
+  affected: string[];
+  gain: string[];
+  lose: string[];
+  changes: { from: string; to: string; before: Granted[] | null; after: Granted[] | null }[];
+  quarantine: { name: string; before: string | null; after: string | null }[];
+}
+export type Granted = { net: string; ports: string[]; until?: number };
+
 export interface ChangeRequest {
   id: string;
   change: { op: string; [k: string]: unknown };

@@ -7,7 +7,7 @@ import { useLive } from "../live";
 import { CONSEQUENCE, HEALTH } from "../words";
 import { Least, leastOf, ruleBody, withLeast } from "./Conditions";
 import { DraftPreview } from "./DraftPreview";
-import { Chips, ObjectField, Objects, serviceName, Services, useObjects } from "./PolicyObjects";
+import { Chips, ObjectField, Objects, Services, useObjects } from "./PolicyObjects";
 
 type Draft = { id?: string; rule: RuleBody };
 const SHOWN: HealthStatus[] = ["healthy", "at_risk", "unhealthy"];
@@ -38,7 +38,7 @@ function NewRow({ network, objects, add, cancel }: { network: string; objects: O
         {LEAST.map(([k, v]) => <option key={k} value={k}>{v}</option>)}
       </select></label>
       <div><span>To</span><ObjectField label="Destination" values={dst} change={setDst} objects={objects} /></div>
-      <div><span>Service</span><Services values={ports} change={setPorts} /></div>
+      <div><span>Service</span><Services values={ports} change={setPorts} objects={objects} /></div>
       <label>Rule name<input maxLength={64} value={name} placeholder={suggested} onChange={(e) => setName(e.target.value)} /></label>
       <div className="row">
         <button disabled={!ready}>Add to the view</button>
@@ -136,7 +136,7 @@ export function NetworkTiers({ id, canEdit, judged }: { id: string; canEdit: boo
                   {rule.status !== "active" && !isNew && <Badge kind="pending">{rule.status.replace(/_/g, " ")}</Badge>}
                   <small>{rule.builtin ? "Default of this network" : own ? "" : "Global rule"}</small></td>
                 <td><Chips values={rule.dst} objects={objects} /></td>
-                <td>{rule.ports.map((p) => <div key={p} title={p}>{serviceName(p)}</div>)}</td>
+                <td>{rule.ports.map((p) => <div key={p} title={p}>{objects.service(p)}</div>)}</td>
                 <td>{own && canEdit && least !== null
                   ? <select aria-label={"Who may use " + rule.name} value={least} disabled={busy} onChange={(e) => setLeast(rule, e.target.value as Least | "", draft)}>
                     {LEAST.map(([k, t]) => <option key={k} value={k}>{t}</option>)}

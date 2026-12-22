@@ -1,5 +1,5 @@
 import { useState } from "react";
-import { api, Device, Group, User } from "../api";
+import { api, Device, Group, PolicyObject, User } from "../api";
 import { Icon } from "../icons";
 import { useLoad } from "../ui";
 
@@ -12,10 +12,19 @@ export function useObjects() {
   const devices = useLoad(() => api.get<Device[]>("/devices"));
   const groups = useLoad(() => api.get<Group[]>("/groups"));
   const users = useLoad(() => api.get<User[]>("/users"));
+  const lists = useLoad(() => api.get<PolicyObject[]>("/policy-objects"));
   const all = devices.data ?? [];
   const items: Item[] = [];
   const add = (key: string, title: string, kind: string, detail: string, icon: string) =>
     items.push({ key, title, kind, detail, icon });
+  // reusable objects, by where a rule can name them: devices on both sides, addresses as destinations, services
+  const byId = new Map((lists.data ?? []).map((o) => ["object:" + o.id, o]));
+  const reusable = (kind: PolicyObject["kind"]): Item[] =>
+    (lists.data ?? []).filter((o) => o.kind === kind).map((o) => ({
+      key: "object:" + o.id, title: o.name, kind: "Objects", icon: kind === "devices" ? "networks" : kind === "addresses" ? "topology" : "rules",
+      detail: o.description || o.members.length + (o.members.length === 1 ? " member" : " members"),
+    }));
+  items.push(...reusable("devices"));
   for (const n of networks.data ?? []) add("network:" + n.id, n.name, "Networks", n.id, "networks");
   for (const d of all.filter((d) => d.state === "approved"))
     add(
@@ -31,7 +40,10 @@ export function useObjects() {
   for (const t of [...new Set(all.flatMap((d) => d.tags))].sort())
     if (/^[\w.-]{1,64}$/.test(t)) add("tag:" + t, t, "Tags", "Device tag", "rules");
   add("*", "All devices", "All devices", "Every matching device across networks", "topology");
-  const lookup = new Map(items.map((i) => [i.key, i]));
+  const addresses = reusable("addresses"), services = reusable("services");
+  const lookup = new Map([...items, ...addresses, ...services].map((i) => [i.key, i]));
+  const describe = (key: string) =>
+    lookup.get(key)?.title ?? (key === exitNet ? "Internet exit" : key.startsWith("object:") ? (lists.data ? "Deleted object" : "…") : key.replace(/^net:/, ""));
   const routes = all
     .flatMap((d) =>
       [...new Set([...d.advertised_routes, ...d.approved_routes])].map((cidr) => {
@@ -59,18 +71,27 @@ export function useObjects() {
     routes,
     peers: all.filter((d) => d.state === "approved"),
     networks: networks.data ?? [],
-    describe: (key: string) =>
-      lookup.get(key)?.title ?? (key === exitNet ? "Internet exit" : key.replace(/^net:/, "")),
-    errors: [devices, networks, groups, users]
+    lists: lists.data ?? [],
+    addresses,
+    services,
+    describe,
+    /** A service of a rule: a port, or a reusable list of them. */
+    service: (key: string) => (key.startsWith("object:") ? describe(key) : serviceName(key)),
+    /** Whether a destination is a subnet behind a gateway rather than devices. */
+    subnet: (key: string) => key.startsWith("net:") || byId.get(key)?.kind === "addresses",
+    /** The same with reusable objects replaced by their members. */
+    expand: (keys: string[]) => [...new Set(keys.flatMap((k) => (k.startsWith("object:") ? byId.get(k)?.members ?? [] : [k])))],
+    errors: [devices, networks, groups, users, lists]
       .map((x) => x.error)
       .filter(Boolean)
       .join(" · "),
-    busy: [devices, networks, groups, users].some((x) => !x.error && !x.data),
+    busy: [devices, networks, groups, users, lists].some((x) => !x.error && !x.data),
     refresh: () => {
       devices.reload();
       networks.reload();
       groups.reload();
       users.reload();
+      lists.reload();
     },
   };
 }
@@ -162,18 +183,21 @@ export function ObjectField({
   change,
   objects,
   routed = false,
+  plain = false,
 }: {
   label: string;
   values: string[];
   change: (v: string[]) => void;
   objects: Objects;
   routed?: boolean;
+  /** Leaves reusable objects out, for the members of one. */
+  plain?: boolean;
 }) {
   const [open, show] = useState(false);
   const [q, query] = useState("");
   const [kind, filter] = useState("All");
   const options = routed
-    ? [...new Set(objects.routes.map((r) => r.cidr))]
+    ? [...(plain ? [] : objects.addresses), ...[...new Set(objects.routes.map((r) => r.cidr))]
         .filter((r) => r !== "0.0.0.0/0")
         .map((cidr) => ({
           key: "net:" + cidr,
@@ -184,8 +208,8 @@ export function ObjectField({
             .filter((r) => r.cidr === cidr)
             .map((r) => r.d.name + " · " + r.state)
             .join(", "),
-        }))
-    : objects.items;
+        }))]
+    : objects.items.filter((i) => !plain || i.kind !== "Objects");
   const kinds = ["All", ...new Set(options.map((i) => i.kind))];
   const matches = options.filter(
     (i) =>
@@ -298,7 +322,11 @@ const presets: Record<string, string> = {
   any: "All services",
 };
 export const serviceName = (s: string) => presets[s] || s.toUpperCase();
-export function Services({ values, change }: { values: string[]; change: (v: string[]) => void }) {
+export function Services({ values, change, objects, plain = false }: {
+  values: string[]; change: (v: string[]) => void; objects: Objects;
+  /** Only single ports, for the members of a reusable object. */
+  plain?: boolean;
+}) {
   const [custom, open] = useState(false),
     [protocol, proto] = useState("tcp"),
     [port, edit] = useState("");
@@ -315,16 +343,20 @@ export function Services({ values, change }: { values: string[]; change: (v: str
   return (
     <div className="pf-services">
       <div className="pf-buttons">
-        {[...new Set([...Object.keys(presets), ...values])].map((k) => (
+        {[...new Set([
+          ...Object.keys(presets).filter((k) => !plain || k !== "any"),
+          ...(plain ? [] : objects.services.map((s) => s.key)),
+          ...values,
+        ])].map((k) => (
           <button
             key={k}
             type="button"
-            title={k}
+            title={k.startsWith("object:") ? objects.expand([k]).map(serviceName).join(", ") : k}
             aria-pressed={values.includes(k)}
             onClick={() => change(choose(values, k, "any"))}
           >
             {values.includes(k) ? "✓ " : ""}
-            {serviceName(k)}
+            {objects.service(k)}
           </button>
         ))}
         <button type="button" className="pf-add" aria-expanded={custom} onClick={() => open(!custom)}>

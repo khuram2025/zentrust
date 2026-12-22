@@ -17,6 +17,7 @@
 //! that knows nothing of deny rules enforces them all the same.
 //! [`explain`] says which rule, default or condition decides a connection.
 
+mod covers;
 pub mod explain;
 pub mod filter;
 mod model;

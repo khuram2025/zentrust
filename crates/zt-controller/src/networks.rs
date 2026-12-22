@@ -400,6 +400,17 @@ async fn remove(
         ));
     }
     if sqlx::query_scalar::<_, bool>(
+        "SELECT EXISTS (SELECT 1 FROM policy_objects WHERE $1 = ANY(members))",
+    )
+    .bind(format!("network:{id}"))
+    .fetch_one(&mut *tx)
+    .await?
+    {
+        return Err(ApiError::conflict(
+            "Remove this network from its reusable objects first.",
+        ));
+    }
+    if sqlx::query_scalar::<_, bool>(
         "SELECT EXISTS(SELECT 1 FROM posture_checks WHERE network_id=$1)",
     )
     .bind(&id)

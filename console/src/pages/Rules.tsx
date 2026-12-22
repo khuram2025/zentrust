@@ -1,13 +1,15 @@
 import { DraftPreview } from "./DraftPreview";
 import { RuleEnd } from "../attention";
 import { useEffect, useState } from "react";
-import { api, Day, DAYS, FirewallHits, minutesText, NetworkFirewall, PostureCheck, Rule, RuleAction, RuleBody, When, Window, when } from "../api";
+import { api, Day, DAYS, FirewallHits, minutesText, NetworkFirewall, PostureCheck, Rule, RuleAction, RuleBody, RuleSet, RuleSetReview, When, Window, when } from "../api";
 import { Search, Badge, confirmAction, Empty, Err, isPending, Page, PendingNote, splitList, Toolbar, useLoad } from "../ui";
 import { actionBadge, FirewallCaveat, hitText } from "./Firewall";
 import { useLive } from "../live";
 
 import { Icon } from "../icons";
-import { Conditions, countWhen, describeWhen, sourceWhen, whenProblem } from "./Conditions";
+import { Conditions, countWhen, describeWhen, ruleBody, sourceWhen, whenProblem } from "./Conditions";
+import { changeBadge, hintText, History, Review, setPath, Templates } from "./RuleSets";
+import { ago } from "../words";
 import { useParams } from "./security";
 import {
   Chips,
@@ -16,7 +18,6 @@ import {
   Services,
   coversRoute,
   exitNet,
-  serviceName,
   useObjects,
   validNet,
 } from "./PolicyObjects";
@@ -87,7 +88,7 @@ function fromLocalInput(s: string): number | null {
   return Number.isNaN(t) ? null : Math.floor(t / 1000);
 }
 
-function toBody(d: Draft): RuleBody {
+function toBody(d: Draft, objects: Objects): RuleBody {
   // conditions belong to allow rules; deny and isolation rules take none
   const allow = d.action === "allow";
   const dst = splitList(d.dst).map((v) => (/^\d+[.\d]*\/\d+$/.test(v) ? "net:" + v : v));
@@ -106,7 +107,7 @@ function toBody(d: Draft): RuleBody {
     require_posture: [],
     src_when: allow ? d.srcWhen : null,
     // a subnet has no health or client to ask about
-    dst_when: allow && !dst.some((v) => v.startsWith("net:")) ? d.dstWhen : null,
+    dst_when: allow && !dst.some(objects.subnet) ? d.dstWhen : null,
     schedule: d.scheduled ? { tz: d.tz, windows: d.windows } : null,
     valid_from: fromLocalInput(d.from),
     valid_until: fromLocalInput(d.until),
@@ -174,8 +175,8 @@ function fromLink(params: URLSearchParams): Draft | null {
   return params.get("new") === "1" ? empty : null;
 }
 
-function policyPath(dst: string[]) {
-  const nets = dst.filter((x) => x.startsWith("net:"));
+function policyPath(dst: string[], objects: Objects) {
+  const nets = dst.filter(objects.subnet);
   if (!nets.length) return "Mesh";
   if (nets.length !== dst.length || (nets.includes(exitNet) && nets.length > 1)) return "Mixed";
   return nets.includes(exitNet) ? "Internet exit" : "Subnet";
@@ -184,6 +185,9 @@ function policyPath(dst: string[]) {
 /**
  * Firewall rules: the global rules, or one network's rule set (`network`, or the rule set chosen on the
  * page) with its "members can reach each other" default. Hit counts come from devices that report.
+ *
+ * The address says which face of the rule set is shown (`view`): the rules that apply, which change at once;
+ * the draft, which changes nothing until it is reviewed and published; its history; or the templates.
  */
 export default function Rules({ canEdit, network }: { canEdit: boolean; network?: string }) {
   // the fields a network's default rule leaves out
@@ -208,14 +212,30 @@ export default function Rules({ canEdit, network }: { canEdit: boolean; network?
   const all = useLoad(() => api.get<Rule[]>("/rules"));
   const hits = useLoad(() => api.get<FirewallHits>("/firewall/hits"));
   // while another rule set loads, the previous answer is still held: use it only if it is this rule set's
+  const base = setPath(scope);
+  const info = useLoad(() => api.get<RuleSet>(base), [base]);
+  const whole = info.data && (info.data.network ?? "") === scope ? info.data : null;
+  const view = params.get("view") ?? "";
+  const drafting = view === "draft" || view === "review";
+  const draft = whole?.draft ?? null;
+  const version = view.startsWith("version-") ? Number(view.slice(8)) : 0;
+  const [undoable, canUndo] = useState(false);
   const held = set.data && "network_id" in set.data ? (set.data as NetworkFirewall) : null;
   const net = scope && held?.network_id === scope ? held : null;
   const shownRules = (scope ? net : !held && set.data) ? set.data!.rules : null;
-  const rules = { data: shownRules, error: set.error || all.error, reload: () => { set.reload(); all.reload(); hits.reload(); } };
+  const rules = {
+    data: drafting ? draft?.rules ?? null : shownRules,
+    error: set.error || all.error || info.error,
+    reload: () => { set.reload(); all.reload(); hits.reload(); info.reload(); },
+  };
+  const hints = (drafting ? draft?.hints : whole?.hints) ?? {};
+  const changed = new Map(drafting ? draft?.changes.map((c) => [c.id, c.kind]) : []);
+  const wrong = new Map(drafting ? draft?.problems.map((p) => [p.id, p.message]) : []);
+  const reach = drafting ? draft?.members_can_reach ?? false : net?.members_can_reach ?? false;
   const netName = (id: string) => objects.networks.find((n) => n.id === id)?.name ?? id;
   const editing = canEdit ? params.get("edit") : null;
   const copying = canEdit ? params.get("copy") : null;
-  const selected = all.data?.find((r) => r.id === (editing || copying));
+  const selected = (drafting ? draft?.rules : all.data)?.find((r) => r.id === (editing || copying));
   const initial = selected
     ? {
         ...toDraft(selected),
@@ -224,22 +244,35 @@ export default function Rules({ canEdit, network }: { canEdit: boolean; network?
     : canEdit && !editing && !copying
       ? (() => { const d = fromLink(params); return d && { ...d, network: d.network ?? (scope || null) }; })()
       : null;
+  // the draft as it is saved, with one rule put in: in place of `id`, or as a new one at the end
+  const draftRules = (rs: Rule[]) => rs.map((r): { id?: string; rule: RuleBody } => ({ id: r.id, rule: ruleBody(r) }));
+  const withRule = (body: RuleBody, id: string | null) => {
+    const rs = draftRules(draft?.rules ?? []);
+    const at = id ? rs.findIndex((r) => r.id === id) : -1;
+    if (at >= 0) rs[at] = { id: rs[at].id, rule: body };
+    else rs.push({ rule: body });
+    return { rules: rs, at: at >= 0 ? at : rs.length - 1 };
+  };
+  const saveDraft = (rs: { id?: string; rule: RuleBody }[], members: boolean | null | undefined) =>
+    api.put(base + "/draft", { revision: draft?.revision ?? 0, rules: rs, ...(scope && members != null ? { members_can_reach: members } : {}) });
   const reset = { edit: "", copy: "", new: "", from: "", to: "", device: "", check: "", network: "", route: "" };
   function navigate(fields: Record<string, string>, replace = false) {
     setErr(null);
     say("");
+    canUndo(false);
     setPending(false);
     change({ ...reset, ...fields }, replace);
     document.querySelector(".page")?.scrollTo(0, 0);
   }
-  async function run(fn: () => Promise<unknown>, message: string) {
+  async function run(fn: () => Promise<unknown>, message: string, go: Record<string, string> = {}) {
     if (saving) return;
     save(true);
     setErr(null);
     say("");
+    canUndo(false);
     try {
       const r = await fn();
-      if (initial) navigate({}, true);
+      if (initial || Object.keys(go).length) navigate(go, true);
       setPending(isPending(r));
       if (!isPending(r)) say(message);
       rules.reload();
@@ -249,13 +282,27 @@ export default function Rules({ canEdit, network }: { canEdit: boolean; network?
       save(false);
     }
   }
+  const startDraft = () => run(() => saveDraft(draftRules(shownRules ?? []), net?.members_can_reach), "", { view: "draft" });
+  /** Goes back to the version before the newest change, without asking about it again. */
+  const undo = () => run(async () => {
+    const [last, before] = (await api.get<RuleSet>(base)).versions;
+    if (!last?.live || !before) throw new Error("The rules have changed again. Choose a version under History.");
+    const { over } = await api.get<RuleSetReview>(base + "/versions/" + before.number + "/review");
+    return api.post(base + "/versions/" + before.number + "/restore", { over, anyway: true, note: "Undo" });
+  }, "Undone: the rules are as they were before.");
+  const applied = (r: unknown) => {
+    navigate({ view: "" }, true);
+    setPending(isPending(r));
+    if (!isPending(r)) { say(version ? "Version " + version + " applies again." : "Draft published."); canUndo(true); }
+    rules.reload();
+  };
   const asks = (w: When | null | undefined) => (w ? describeWhen(w, netName) : "");
   const visible = (rules.data ?? []).filter((r) => {
     const keys = [...r.src, ...r.dst];
     return (
-      (!path || policyPath(r.dst) === path) &&
-      (!status || r.status === status || r.action === status) &&
-      [r.name, ...keys, ...keys.map(objects.describe), ...r.ports, ...r.ports.map(serviceName), asks(sourceWhen(r)), asks(r.dst_when)]
+      (!path || policyPath(r.dst, objects) === path) &&
+      (!status || r.status === status || r.action === status || (status === "hint" && !!hints[r.id])) &&
+      [r.name, ...keys, ...keys.map(objects.describe), ...r.ports, ...r.ports.map(objects.service), asks(sourceWhen(r)), asks(r.dst_when)]
         .join(" ")
         .toLowerCase()
         .includes(q.trim().toLowerCase())
@@ -268,6 +315,7 @@ export default function Rules({ canEdit, network }: { canEdit: boolean; network?
   const create = () => navigate(scope ? { network: scope } : { new: "1" });
   const setDefault = async (on: boolean) => {
     if (!net) return;
+    if (drafting) return void run(() => saveDraft(draftRules(draft?.rules ?? []), on), "Saved in the draft.");
     if (!on && !(await confirmAction({
       title: "Stop members reaching each other?",
       body: "Members of this network can then reach each other only where a rule allows it.",
@@ -280,19 +328,21 @@ export default function Rules({ canEdit, network }: { canEdit: boolean; network?
     <tr key={r.id} className={builtin ? "builtin" : undefined}>
       <td>
         <strong>{r.name}</strong>
-        <small>{builtin ? "Default of this network" : policyPath(r.dst)}</small>
+        <small>{builtin ? "Default of this network" : policyPath(r.dst, objects)}</small>
         <Badge kind={STATUS[r.status]?.[0] ?? ""}>{STATUS[r.status]?.[1] ?? r.status}</Badge>
+        {wrong.has(r.id) && <small className="bad">{wrong.get(r.id)}</small>}
+        {hints[r.id]?.map((h) => <small key={h.kind + ("side" in h ? h.side : "")} className="hint">{hintText(h)}</small>)}
       </td>
       <td><Chips values={r.src} objects={objects} /></td>
       <td><Chips values={r.dst} objects={objects} /></td>
       <td>{r.ports.map((k) => k === "any" && r.action === "allow" && !builtin
         ? <span key={k} title="Every port and protocol is open. Name the services this rule needs."><Badge kind="pending">All services</Badge></span>
-        : <div title={k} key={k}>{serviceName(k)}</div>)}</td>
+        : <div title={k.startsWith("object:") ? objects.expand([k]).join(", ") : k} key={k}>{objects.service(k)}</div>)}</td>
       <td>
         {r.schedule ? describeSchedule(r) : r.valid_from || r.valid_until ? "Fixed dates" : "Always"}
         {r.valid_from && <small>From {when(r.valid_from)}</small>}
         {r.valid_until && <small>Until {when(r.valid_until)}</small>}
-        <RuleEnd rule={r} canExtend={canEdit && !saving} run={(f) => run(f, "Rule extended.")} />
+        <RuleEnd rule={r} canExtend={canEdit && !saving && !drafting} run={(f) => run(f, "Rule extended.")} />
         {sourceWhen(r) && <small>Source: {asks(sourceWhen(r))}</small>}
         {r.dst_when && <small>Destination: {asks(r.dst_when)}</small>}
         {r.remediation && <small>Open while quarantined</small>}
@@ -300,21 +350,23 @@ export default function Rules({ canEdit, network }: { canEdit: boolean; network?
         {r.mfa_max_age_minutes != null && <small>MFA within {minutesText(r.mfa_max_age_minutes)}</small>}
       </td>
       <td>{actionBadge(r.action)}{r.log && <small>Logged</small>}</td>
-      <td className="num">{hitText(r.hits, r.last_hit_at)}</td>
+      {drafting ? <td>{builtin ? net && net.members_can_reach !== reach && changeBadge("changed") : changed.has(r.id) && changeBadge(changed.get(r.id)!)}</td>
+        : <td className="num">{hitText(r.hits, r.last_hit_at)}</td>}
       {canEdit && (
         <td>
           {builtin ? (
             <label className="check" title="Members can reach each other">
-              <input type="checkbox" aria-label="Members can reach each other" checked={net?.members_can_reach ?? false} disabled={saving}
+              <input type="checkbox" aria-label="Members can reach each other" checked={reach} disabled={saving}
                 onChange={(e) => setDefault(e.target.checked)} />
-              {net?.members_can_reach ? "On" : "Off"}
+              {reach ? "On" : "Off"}
             </label>
           ) : (
             <div className="pf-manage">
               <button className="link" disabled={saving} onClick={() => navigate({ edit: r.id })}>Edit</button>
               <button className="link" disabled={saving} onClick={() => navigate({ copy: r.id })}>Clone</button>
               <button className="link" disabled={saving} onClick={() =>
-                confirmAction({
+                drafting ? run(() => saveDraft(draftRules(draft!.rules).filter((x) => x.id !== r.id), draft!.members_can_reach), "“" + r.name + "” is left out of the draft.")
+                : confirmAction({
                   title: "Delete rule “" + r.name + "”?",
                   body: "The rule is removed and stops applying to the devices it covers.",
                   action: "Delete rule",
@@ -327,21 +379,40 @@ export default function Rules({ canEdit, network }: { canEdit: boolean; network?
       )}
     </tr>
   );
-  const nothing = rules.data && !rules.data.length && !net;
+  const nothing = rules.data && !rules.data.length && !net && !drafting;
+  const setName = scope ? "rules of " + netName(scope) : "global rules";
+  const hinted = (rules.data ?? []).filter((r) => hints[r.id]).length;
+  // templates and versions fill the page in place of the list, as the rule form does
+  const face = !canEdit && (drafting || version || view === "templates") ? "" : view;
   return (
     <Page
-      title={initial ? (editing ? "Edit rule" : "New rule") : network ? "Firewall rules" : scope ? "Rules of " + netName(scope) : "Global rules"}
+      title={initial ? (editing ? "Edit rule" : "New rule")
+        : face === "draft" ? "Draft of the " + setName
+        : face === "review" ? "Review the draft"
+        : face === "history" ? "History of the " + setName
+        : face === "templates" ? "Start from a template"
+        : version ? "Go back to version " + version
+        : network ? "Firewall rules" : scope ? "Rules of " + netName(scope) : "Global rules"}
       actions={
         initial ? (
           <button type="button" className="ghost" disabled={saving} onClick={back}>
-            All rules
+            {drafting ? "Back to the draft" : "All rules"}
+          </button>
+        ) : face && face !== "draft" ? (
+          <button type="button" className="ghost" disabled={saving} onClick={() => navigate({ view: face === "review" ? "draft" : version ? "history" : "" })}>
+            {face === "review" ? "Back to the draft" : version ? "All versions" : "All rules"}
           </button>
         ) : (
-          canEdit && (
-            <button disabled={saving} onClick={create}>
-              + Create rule
-            </button>
-          )
+          <>
+            {!drafting && <button className="ghost" onClick={() => navigate({ view: "history" })}>History</button>}
+            {canEdit && <>
+              <button className="ghost" disabled={saving} onClick={() => navigate({ view: "templates" })}>From template</button>
+              {!drafting && (draft
+                ? <button className="ghost" onClick={() => navigate({ view: "draft" })}>Open draft</button>
+                : <button className="ghost" disabled={saving || !shownRules || !whole} onClick={startDraft}>Edit as draft</button>)}
+              {(!drafting || draft) && <button disabled={saving} onClick={create}>+ Create rule</button>}
+            </>}
+          </>
         )
       }
     >
@@ -350,10 +421,13 @@ export default function Rules({ canEdit, network }: { canEdit: boolean; network?
         <PendingNote show={pending} />
         {notice && (
           <div role="status" className="ok">
-            {notice}
+            {notice}{" "}
+            {undoable && <button className="link" disabled={saving} onClick={undo}>Undo</button>}
           </div>
         )}
-        {initial ? (
+        {initial && objects.busy ? (
+          <p className="empty">Loading…</p>
+        ) : initial ? (
           <RuleForm
             key={params.toString()}
             initial={initial}
@@ -363,8 +437,14 @@ export default function Rules({ canEdit, network }: { canEdit: boolean; network?
             busy={saving}
             error={err}
             cancel={back}
+            draft={drafting}
+            scenario={(body) => {
+              if (!drafting) return { kind: "rule", rule: body, id: editing };
+              const { rules: rs, at } = withRule(body, editing);
+              return { kind: "set", ...(scope ? { network: scope, members_can_reach: draft?.members_can_reach } : {}), rules: rs, focus: at };
+            }}
             submit={(body) =>
-              run(
+              drafting ? run(() => saveDraft(withRule(body, editing).rules, draft?.members_can_reach), "Saved in the draft.") : run(
                 () => (editing ? api.put("/rules/" + editing, body)
                   : body.network ? api.post("/networks/" + body.network + "/firewall/rules", body)
                   : api.post("/firewall/global/rules", body)),
@@ -374,17 +454,54 @@ export default function Rules({ canEdit, network }: { canEdit: boolean; network?
           />
         ) : editing || copying ? (
           <div className="empty">
-            {all.data ? "Rule unavailable." : "Loading rule…"}{" "}
+            {(drafting ? whole : all.data) ? "Rule unavailable." : "Loading rule…"}{" "}
             <button className="link" onClick={back}>
               All rules
             </button>
           </div>
+        ) : face === "templates" ? (
+          <>
+            <Err msg={err} />
+            <Templates scope={scope} objects={objects} busy={saving || !whole || (!draft && !shownRules)} cancel={() => navigate({ view: draft ? "draft" : "" })}
+              add={(made, members) => run(
+                () => saveDraft([...draftRules(draft?.rules ?? shownRules ?? []), ...made.map((rule) => ({ rule }))], members ?? draft?.members_can_reach ?? net?.members_can_reach),
+                "Added to the draft. Nothing applies until you publish it.", { view: "draft" })} />
+          </>
+        ) : face === "history" ? (
+          whole ? <History set={whole} open={canEdit ? (n) => navigate({ view: "version-" + n }) : undefined} /> : <p className="empty">Loading…</p>
+        ) : face === "review" || (version && canEdit) ? (
+          <Review key={face} base={base + (version ? "/versions/" + version : "/draft")} restore={version || undefined} objects={objects}
+            done={applied} cancel={() => navigate({ view: version ? "history" : "draft" })} />
+        ) : face === "draft" && !draft ? (
+          whole ? <Empty title="There is no draft" action={<button onClick={() => navigate({ view: "" })}>All rules</button>}>It was published or discarded.</Empty> : <p className="empty">Loading…</p>
         ) : (
           <>
             <Err msg={err} />
-            {!network && (
+            {draft && (face === "draft" ? (
+              <div className="draft-bar" role="note">
+                <div>
+                  <strong>Nothing here applies until you publish it.</strong>{" "}
+                  {draft.changes.length ? draft.changes.length + (draft.changes.length === 1 ? " rule differs" : " rules differ") : "No rule differs yet"}
+                  {draft.changes.some((c) => c.kind === "removed") && <> · Removed: {draft.changes.filter((c) => c.kind === "removed").map((c) => c.name).join(", ")}</>}
+                  {" "}· Saved by {draft.updated_by} {ago(draft.updated_at)}
+                  {draft.stale && <small className="bad">The rules that apply changed after this draft was started. Publishing replaces them; the review shows every difference.</small>}
+                </div>
+                <div className="row">
+                  <button disabled={saving} onClick={() => navigate({ view: "review" })}>Review and publish</button>
+                  <button className="ghost" disabled={saving} onClick={() => navigate({ view: "" })}>Rules that apply</button>
+                  <button className="ghost danger" disabled={saving} onClick={() => confirmAction({
+                    title: "Discard this draft?", body: "Its changes are lost. The rules that apply stay as they are.", action: "Discard draft", danger: true,
+                  }).then((ok) => { if (ok) run(() => api.del(base + "/draft"), "Draft discarded.", { view: "" }); })}>Discard</button>
+                </div>
+              </div>
+            ) : (
+              <div className="draft-bar" role="note">
+                <div>A draft of these rules by {draft.updated_by}, saved {ago(draft.updated_at)}, is not published yet. The list below is what applies now.</div>
+              </div>
+            ))}
+            {!network && !drafting && (
               <Toolbar>
-                <select aria-label="Rule set" value={scope} onChange={(e) => change({ ...reset, set: e.target.value }, true)}>
+                <select aria-label="Rule set" value={scope} onChange={(e) => change({ ...reset, view: "", set: e.target.value }, true)}>
                   <option value="">Global rules</option>
                   {objects.networks.map((n) => <option key={n.id} value={n.id}>Rules of {n.name}</option>)}
                 </select>
@@ -419,16 +536,18 @@ export default function Rules({ canEdit, network }: { canEdit: boolean; network?
                         {v[1]}
                       </option>
                     ))}
+                    <option value="hint">With a hint</option>
                   </select>
                 </Toolbar>
                 <div className="line small muted">
                   <span>
                     {visible.length} of {rules.data?.length ?? 0} rules{scope ? " in " + netName(scope) : " for all networks"}
+                    {!!hinted && status !== "hint" && <> · <button className="link" onClick={() => filter("hint")}>{hinted} with a hint</button></>}
                   </span>
-                  <span>{net ? (net.members_can_reach ? "Members can reach each other, then default deny" : "Default deny") : "Default deny, except where a network lets its members reach each other"} · Deny and isolation take precedence over allow · Listed in saved order, which does not affect access</span>
+                  <span>{net ? (reach ? "Members can reach each other, then default deny" : "Default deny") : "Default deny, except where a network lets its members reach each other"} · Deny and isolation take precedence over allow · Listed in saved order, which does not affect access</span>
                 </div>
-                <FirewallCaveat hits={hits.data} />
-                {!scope && hits.data && <p className="caveat">Connections no rule allowed: {hitText(hits.data.default_deny.hits, hits.data.default_deny.last_hit_at)} · <a href="/monitor?tab=flows&action=deny">See them in the flow log</a></p>}
+                {!drafting && <FirewallCaveat hits={hits.data} />}
+                {!scope && !drafting && hits.data && <p className="caveat">Connections no rule allowed: {hitText(hits.data.default_deny.hits, hits.data.default_deny.last_hit_at)} · <a href="/monitor?tab=flows&action=deny">See them in the flow log</a></p>}
                 <div className="table-wrap policies">
                   <table>
                     <thead>
@@ -439,12 +558,12 @@ export default function Rules({ canEdit, network }: { canEdit: boolean; network?
                         <th>Service</th>
                         <th>Schedule &amp; conditions</th>
                         <th>Action</th>
-                        <th className="num">Hits</th>
+                        {drafting ? <th>Change</th> : <th className="num">Hits</th>}
                         {canEdit && <th>Manage</th>}
                       </tr>
                     </thead>
                     <tbody>
-                      {net && row({ ...BUILTIN, ...net.default_rule }, true)}
+                      {net && row({ ...BUILTIN, ...net.default_rule, ...(drafting ? { enabled: reach, status: reach ? "active" : "disabled" } : {}) }, true)}
                       {visible.map((r) => row(r))}
                     </tbody>
                   </table>
@@ -468,12 +587,16 @@ function RuleForm(props: {
   ruleId: string | null;
   busy: boolean;
   error: string | null;
+  /** Saved into the draft of its rule set rather than applied. */
+  draft: boolean;
+  /** What the preview compares for the rule as it stands. */
+  scenario: (body: RuleBody) => object;
   cancel: () => void;
   submit: (body: RuleBody) => void;
 }) {
   const { objects, checks } = props;
   const [d, setDraft] = useState(props.initial);
-  const [path, via] = useState(policyPath(splitList(d.dst)));
+  const [path, via] = useState(policyPath(splitList(d.dst), objects));
   const [savedMesh, rememberMesh] = useState("");
   const [savedSubnet, rememberSubnet] = useState("");
   const [times, toggleTimes] = useState(!!(d.scheduled || d.from || d.until));
@@ -482,9 +605,11 @@ function RuleForm(props: {
   const allow = d.action === "allow";
   const deny = d.action === "deny";
   const setName = d.network ? objects.networks.find((n) => n.id === d.network)?.name ?? d.network : "";
-  const body = toBody({ ...d, name: d.name.trim() });
-  const routed = body.dst.filter((v) => v.startsWith("net:")).map((v) => v.slice(4));
-  const mesh = body.dst.filter((v) => !v.startsWith("net:"));
+  const body = toBody({ ...d, name: d.name.trim() }, objects);
+  // subnets as chosen, reusable lists of them included, and the subnets that makes
+  const chosen = body.dst.filter(objects.subnet);
+  const routed = objects.expand(chosen).map((v) => v.replace(/^net:/, ""));
+  const mesh = body.dst.filter((v) => !objects.subnet(v));
   const matched = objects.routes.filter((r) => routed.some((c) => coversRoute(c, r.cidr)));
   const missing = routed.filter(
     (c) => !matched.some((r) => r.state === "Ready" && coversRoute(c, r.cidr) && (c !== "0.0.0.0/0" || r.cidr === c)),
@@ -530,10 +655,7 @@ function RuleForm(props: {
   const net = body.src.find((s) => s.startsWith("network:"))?.slice(8);
   const swapPath = (next: string) => {
     if (next === path) return;
-    const subnets = routed
-      .filter((v) => v !== "0.0.0.0/0")
-      .map((v) => "net:" + v)
-      .join(", ");
+    const subnets = chosen.filter((v) => v !== exitNet).join(", ");
     if (path === "Mesh" || path === "Mixed") rememberMesh(mesh.join(", "));
     if (path === "Subnet" || path === "Mixed") rememberSubnet(subnets);
     via(next);
@@ -665,7 +787,7 @@ function RuleForm(props: {
               <ObjectField
                 label="Destination"
                 values={mesh}
-                change={(v) => set({ dst: [...v, ...routed.map((s) => "net:" + s)].join(", ") })}
+                change={(v) => set({ dst: [...v, ...chosen].join(", ") })}
                 objects={objects}
               />
             </div>
@@ -676,7 +798,7 @@ function RuleForm(props: {
               <ObjectField
                 label="Subnet"
                 routed
-                values={routed.map((s) => "net:" + s)}
+                values={chosen}
                 objects={objects}
                 change={(v) => set({ dst: [...mesh, ...v].join(", ") })}
               />
@@ -726,7 +848,7 @@ function RuleForm(props: {
             {isolate ? (
               <strong>All services blocked</strong>
             ) : (
-              <Services values={body.ports} change={(v) => set({ ports: v.join(", ") })} />
+              <Services values={body.ports} change={(v) => set({ ports: v.join(", ") })} objects={objects} />
             )}
           </div>
         </section>
@@ -919,7 +1041,7 @@ function RuleForm(props: {
                       : path}
               </small>
               <strong>
-                {isolate ? "All services" : body.ports.map(serviceName).join(", ") || "Select a service"}
+                {isolate ? "All services" : body.ports.map(objects.service).join(", ") || "Select a service"}
               </strong>
             </div>
             <div>
@@ -964,7 +1086,8 @@ function RuleForm(props: {
           <DraftPreview
             live
             net={netName}
-            scenario={{ kind: "rule", rule: body, id: props.ruleId }}
+            title={props.draft ? "If you publish the draft with this" : undefined}
+            scenario={props.scenario(body)}
             disabled={!!problem || props.busy}
           />
           <div className="pf-save">
@@ -975,7 +1098,7 @@ function RuleForm(props: {
                 Cancel
               </button>
               <button disabled={!!problem || props.busy}>
-                {props.busy ? "Saving…" : props.ruleId ? "Save changes" : "Create rule"}
+                {props.busy ? "Saving…" : props.draft ? "Save in draft" : props.ruleId ? "Save changes" : "Create rule"}
               </button>
             </div>
           </div>

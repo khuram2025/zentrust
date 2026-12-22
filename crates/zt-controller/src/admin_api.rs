@@ -300,6 +300,9 @@ pub fn router(app: Arc<App>) -> Router {
         .merge(crate::paths::routes())
         .merge(crate::events::routes())
         .merge(crate::firewall_api::routes())
+        .merge(crate::objects::routes())
+        .merge(crate::rule_sets::routes())
+        .merge(crate::access_tests::routes())
         .layer(middleware::from_fn(guard))
         .with_state(app);
     Router::new().nest("/api", api)
