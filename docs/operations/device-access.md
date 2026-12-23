@@ -14,7 +14,7 @@ The overview lists devices whose access ends within seven days, and [notificatio
 
 A device that enrolls with a setup key has no user and its access has no end. For any other machine nobody signs in from, choose **Never end** on its **Settings** tab.
 
-## Devices enrolled before 0.0.55
+## Devices enrolled before 0.0.60
 
 They keep their access without an end after the update. **Apply to devices enrolled earlier** gives them one, counted from that day. It leaves out devices without a user, devices set to never end, and gateways with approved routes.
 
@@ -24,4 +24,4 @@ For containers and test machines, make a setup key with **Remove its devices aft
 
 ## Older clients
 
-The controller enforces the end, so it holds for every client version. A client older than 0.0.55 shows that it waits for approval instead of saying that the access ended.
+The controller enforces the end, so it holds for every client version. A client older than 0.0.60 shows that it waits for approval instead of saying that the access ended.
