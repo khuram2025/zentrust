@@ -123,6 +123,25 @@ class MaintenanceTests(unittest.TestCase):
             jobs.system_update(self.meta, self.root)
         run.assert_not_called()
 
+    def test_only_a_finished_check_is_dated(self):
+        def check(offer):
+            state = {}
+            with (
+                patch.object(jobs.op, "replication", return_value={"role": "Standalone"}),
+                patch.object(jobs.op, "network_status", return_value={"interfaces": []}),
+                patch.object(jobs, "offer", side_effect=offer),
+                patch.object(jobs, "save"),
+                patch.object(jobs, "QUEUE", self.root / "rolling.json"),
+            ):
+                try:
+                    jobs.perform({"action": "check"}, state, self.root)
+                except SystemExit:
+                    pass
+            return state.get("checked")
+
+        self.assertAlmostEqual(check([None, None]), time.time(), delta=5)
+        self.assertIsNone(check(SystemExit("Signature rejected")))
+
     def test_no_live_ha_os_install(self):
         with (
             patch.dict(sys.modules, {"local_access": SimpleNamespace(pending=lambda: None)}),

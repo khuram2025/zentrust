@@ -581,7 +581,7 @@ let failing; // the page to capture when a step fails
   await saveGroup('Notifications');
   await p.waitForSelector('input[placeholder="leave blank to keep the one at 127.0.0.1:9"]');
   const told = await p.evaluate(async () => (await fetch('/api/notices/settings')).text());
-  if (told.includes('s3cret') || JSON.parse(told).kinds.length !== 5) throw new Error('notification settings: ' + told);
+  if (told.includes('s3cret') || JSON.parse(told).kinds.length !== 10) throw new Error('notification settings: ' + told);
   await p.uncheck('label:has-text("Post to a webhook") input');
   await saveGroup('Notifications');
   console.log('notifications ok');

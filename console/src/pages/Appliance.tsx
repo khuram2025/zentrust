@@ -32,12 +32,9 @@ function Upkeep({ items }: { items: UpkeepItem[] }) {
   const sorted = [...items].sort((a, b) => URGENCY.indexOf(a.state) - URGENCY.indexOf(b.state));
   return <section className="card" id="upkeep" aria-label="Maintenance">
     <h2>Maintenance</h2>
-    <table><thead><tr><th>What</th><th>State</th><th>Details</th></tr></thead>
-      <tbody>{sorted.map((i) => <tr key={i.id + i.text}>
-        <td className="nowrap">{i.link.startsWith("/system?tab=appliance") ? i.name : <a href={i.link}>{i.name}</a>}</td>
-        <td><Badge kind={UPKEEP[i.state][0]}>{UPKEEP[i.state][1]}</Badge></td>
-        <td>{i.text}{i.fix && <div className="muted small">{i.fix}</div>}</td></tr>)}</tbody>
-    </table>
+    <ul className="attention">{sorted.map((i) => <li key={i.id + i.text}>
+      <Badge kind={UPKEEP[i.state][0]}>{UPKEEP[i.state][1]}</Badge> {i.link.startsWith("/system?tab=appliance") ? <strong>{i.name}</strong> : <a href={i.link}>{i.name}</a>}
+      <div>{i.text}{i.fix && <> <span className="muted">{i.fix}</span></>}</div></li>)}</ul>
     <p className="caveat">Owners choose who is told under <a href="/system?tab=integrations&section=notices">Notifications</a>.</p>
   </section>;
 }

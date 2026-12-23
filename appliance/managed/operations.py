@@ -65,11 +65,13 @@ def latest():
                default=None, key=lambda f: f.stat().st_mtime)
 
 
-def last_backup(before):
+def last_backup(before, newest):
     """How the latest run of the backup service ended, or None if that is not known.
 
-    systemd forgets a unit's past when the machine restarts, so what the
-    report before this one said (`before`) stands until a newer run ends.
+    systemd forgets a unit's past when the machine restarts, and that of a
+    unit no timer needs as soon as it ends. So what the report before this
+    one said (`before`) stands until a newer run ends, and a failure until
+    there is a newer file (`newest`).
     """
     if not isinstance(before, dict) or type(before.get("at")) is not int or type(before.get("ok")) is not bool:
         before = None
@@ -79,11 +81,13 @@ def last_backup(before):
             "-p", "LoadState,ActiveState,Result,InactiveEnterTimestamp").splitlines())
         if unit["LoadState"] != "loaded" or unit["ActiveState"] not in ("inactive", "failed"):
             return before
+        if before and not before["ok"] and before["at"] < (newest or 0) <= time.time() + 300:
+            before = {"at": newest, "ok": True, "result": "success"}
         ended = int(unit["InactiveEnterTimestamp"].removeprefix("@") or 0)
     except (OSError, sp.CalledProcessError, ValueError, KeyError):
         return before
     # The same run as before: clearing a failed unit does not make it succeed
-    if not ended or before and before["at"] == ended:
+    if not ended or before and before["at"] >= ended:
         return before
     return {"at": ended, "ok": unit["Result"] == "success", "result": unit["Result"][:40]}
 
@@ -103,7 +107,7 @@ def backups(ha, before):
         "since": int(key.stat().st_mtime) if key.is_file() else None,
         "timer": ok("systemctl", "is-active", "--quiet", "zentrust-backup.timer"),
         "newest": newest,
-        "last": last_backup(before),
+        "last": last_backup(before, newest),
     }
 
 
