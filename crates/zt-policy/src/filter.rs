@@ -61,6 +61,7 @@ struct Meta {
     /// non-first fragments and protocols without ports.
     ports: Option<(u16, u16)>,
     tcp_fin_or_rst: bool,
+    echo_request: bool,
     /// For ICMP errors: the flow key of the packet that caused the error,
     /// seen from the side that sent that packet.
     icmp_error_of: Option<FlowKey>,
@@ -85,6 +86,7 @@ fn parse(p: &[u8]) -> Option<Meta> {
         dst,
         ports: None,
         tcp_fin_or_rst: false,
+        echo_request: false,
         icmp_error_of: None,
     };
     if frag_offset != 0 {
@@ -114,6 +116,7 @@ fn parse(p: &[u8]) -> Option<Meta> {
                 // echo request / reply: the identifier pairs them
                 0 | 8 => {
                     let id = u16::from_be_bytes([l4[4], l4[5]]);
+                    m.echo_request = l4[0] == 8;
                     m.ports = Some((id, id));
                 }
                 // destination unreachable, time exceeded: carry the header
@@ -277,6 +280,7 @@ impl<K: Hash + Eq + Clone> PacketFilter<K> {
                 dst: k.remote,
                 ports: Some((k.local_port, k.remote_port)),
                 tcp_fin_or_rst: false,
+                echo_request: false,
                 icmp_error_of: None,
             };
             let rev = Meta {
@@ -367,7 +371,10 @@ impl<K: Hash + Eq + Clone> PacketFilter<K> {
             };
         }
 
-        if m.ports.is_some()
+        // Each echo request must be authorized in its own direction. An
+        // established echo flow admits replies, never a new reverse request.
+        if !m.echo_request
+            && m.ports.is_some()
             && let Some(exp) = self.flows.get_mut(&(peer.clone(), key))
             && *exp > now
         {
@@ -527,6 +534,23 @@ mod tests {
         let mut f = filter(&["icmp", "udp:9"], &[]);
         f.outbound(&7, &echo(ME, PEER, false, 77), now).unwrap();
         assert_eq!(f.inbound(&7, &echo(PEER, ME, true, 77), now), Ok(()));
+        assert_eq!(
+            f.inbound(&7, &echo(PEER, ME, false, 77), now),
+            Err(Drop::NotAllowed)
+        );
+        let mut receiving = filter(&[], &["icmp"]);
+        assert_eq!(
+            receiving.inbound(&7, &echo(PEER, ME, false, 77), now),
+            Ok(())
+        );
+        assert_eq!(
+            receiving.outbound(&7, &echo(ME, PEER, true, 77), now),
+            Ok(())
+        );
+        assert_eq!(
+            receiving.outbound(&7, &echo(ME, PEER, false, 77), now),
+            Err(Drop::NotAllowed)
+        );
         assert_eq!(
             f.inbound(&7, &echo(PEER, ME, false, 78), now),
             Err(Drop::NotAllowed),
