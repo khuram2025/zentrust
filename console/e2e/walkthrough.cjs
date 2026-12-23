@@ -1322,7 +1322,7 @@ let failing; // the page to capture when a step fails
   if (await policyShowsChanges(q)) throw new Error('pending changes shown with nothing to approve');
 
   await section('System', 'Advanced');
-  await p.check('label:has-text("Two-person approval") input');
+  await p.check('label:has-text("Require two people to approve") input');
   await saveGroup('Change approval');
   await nav('Policy');
   await newPolicy('Printers for everyone', '*', 'tag:printer', 'tcp:631');
