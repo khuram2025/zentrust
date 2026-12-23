@@ -566,7 +566,7 @@ async fn review(app: &App, network: Option<&str>, content: &mut Content) -> ApiR
     if !r.problems.is_empty() {
         return Ok(r);
     }
-    let mut snap = db::snapshot(&app.db).await?;
+    let mut snap = app.live_snapshot().await?;
     crate::routing::overlay(app, &mut snap);
     let moment = Moment::now(app).await?;
     let was = moment.world(&snap);
@@ -743,7 +743,7 @@ async fn read(
     let network = parse_scope(&scope);
     let network = network.as_deref();
     let content = live_now(&app, network).await?;
-    let snap = db::snapshot(&app.db).await?;
+    let snap = app.live_snapshot().await?;
     let (ours, rest): (Vec<_>, Vec<_>) = db::rules(&app.db)
         .await?
         .into_iter()

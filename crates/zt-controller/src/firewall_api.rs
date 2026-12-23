@@ -165,7 +165,7 @@ fn default_view(network: &str, on: bool, hits: &BTreeMap<Uuid, (i64, i64)>) -> V
 /// reach: among each other, or behind a gateway. The network's own rules and
 /// its default do not switch them off.
 async fn inherited(app: &App, network: &str) -> ApiResult<Vec<Uuid>> {
-    let snap = db::snapshot(&app.db).await?;
+    let snap = app.live_snapshot().await?;
     let global: Vec<_> = snap
         .rules
         .iter()
@@ -438,7 +438,7 @@ async fn explain(
             "give a port for tcp and udp, and only for them",
         ));
     }
-    let mut snap = db::snapshot(&app.db).await?;
+    let mut snap = app.live_snapshot().await?;
     crate::routing::overlay(&app, &mut snap);
     let settings = db::settings(&app.db).await?;
     let online: BTreeSet<Uuid> = app.hub.connected().await.into_iter().collect();

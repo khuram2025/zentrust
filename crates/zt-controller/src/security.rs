@@ -232,7 +232,7 @@ impl Cache {
         {
             return Ok(c.clone());
         }
-        let c = Arc::new(compile(app, generation, t).await?);
+        let c = Arc::new(compile(app, generation).await?);
         self.builds
             .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         *slot = Some(c.clone());
@@ -240,13 +240,14 @@ impl Cache {
     }
 }
 
-async fn compile(app: &App, generation: u64, t: i64) -> sqlx::Result<Compiled> {
-    let mut snap = db::snapshot(&app.db).await?;
+async fn compile(app: &App, generation: u64) -> sqlx::Result<Compiled> {
+    let mut snap = app.live_snapshot().await?;
     // the same gateway hold-downs as the maps devices really receive
     crate::routing::overlay(app, &mut snap);
     let interval = db::settings(&app.db).await?.posture_interval_secs;
     let path_policies = crate::paths::policies(&app.db).await?;
     let online: BTreeSet<Uuid> = app.hub.connected().await.into_iter().collect();
+    let t = now();
     let input = policy::build(&snap, interval, &online, t);
     let views = crate::fabric::views(&snap, &input);
     let matches = selectors(&input);
@@ -412,7 +413,6 @@ mod tests {
             approved_routes: vec![],
             platform: String::new(),
             lock_sig: None,
-            last_addr: None,
             access_until: None,
             access_unlimited: false,
             temporary: false,

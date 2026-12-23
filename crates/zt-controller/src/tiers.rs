@@ -115,7 +115,7 @@ pub(crate) async fn preview(
 }
 
 async fn view(app: &App, id: String, drafts: Vec<RuleDraft>) -> ApiResult<Json<Value>> {
-    let mut snap = db::snapshot(&app.db).await?;
+    let mut snap = app.live_snapshot().await?;
     let known: bool =
         sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM mesh_networks WHERE id = $1)")
             .bind(&id)

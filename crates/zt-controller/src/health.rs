@@ -422,7 +422,7 @@ pub fn outcome(
         return (Outcome::NotApplicable, String::new());
     }
     if let Some(sc) = ServerCheck::parse(&c.spec) {
-        let (ok, detail) = sc.judge(dev, snap.signals.get(&dev.id), now);
+        let (ok, detail) = sc.judge(snap, dev.id, now);
         return (if ok { Outcome::Pass } else { Outcome::Fail }, detail);
     }
     if let Some(why) = policy::cannot_run(c, dev) {
@@ -927,7 +927,6 @@ mod policy_tests {
             approved_routes: vec![],
             platform: String::new(),
             lock_sig: None,
-            last_addr: None,
             access_until: None,
             access_unlimited: false,
             temporary: false,
@@ -1081,6 +1080,7 @@ mod policy_tests {
             posture: vec![check("disk"), check("patch")],
             grants: vec![],
             mfa_at: BTreeMap::new(),
+            control_peers: BTreeMap::new(),
             signals: BTreeMap::new(),
             networks,
             adapters: Default::default(),

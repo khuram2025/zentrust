@@ -49,6 +49,17 @@ function grants(gs: Grant[], peerIp: string): string {
     .join("; ");
 }
 
+function controlSource(d: Device) {
+  const source = d.control_source;
+  switch (source?.kind) {
+    case "socket": return <span>Socket · <code>{source.address}</code></span>;
+    case "local_proxy": return "Unknown · local connection or cloud tunnel";
+    case "stale": return "Unknown · heartbeat overdue";
+    case "offline": return "Unknown · offline";
+    default: return "Unknown";
+  }
+}
+
 type DeviceProps = { d: Device; canEdit: boolean; canTag: boolean; onChange: () => void };
 
 function Settings({ d, canEdit, canTag, onChange }: DeviceProps) {
@@ -155,7 +166,7 @@ function advice(c?: PostureCheck) {
     case "client_version": return "Upgrade the client to " + s.min + " or later.";
     case "firewall": return "Restore the host firewall using the approved configuration.";
     case "external": return "Request a fresh signal from the device management system.";
-    case "source_network": return "Reconnect from an approved network.";
+    case "source_network": return "Connect directly from an approved network. A cloud tunnel hides the source address.";
     default: return "Review the check requirement and correct the device configuration.";
   }
 }
@@ -454,6 +465,7 @@ export default function DeviceDetail(props: DeviceProps & {canRule: boolean; err
         </div>
         <Facts rows={[
           ["Network IP",<code>{d.ip}</code>],["DNS name",d.dns_name],["Client",d.client_version],
+          ["Control source",controlSource(d)],
           ["Last seen",d.online ? "Now" : when(d.last_seen)],["Owner",d.user],["Tags",d.tags.join(", ")],
           ["Networks",networks.join(", ")],["Access",accessText(d)],["Enrolled",new Date(d.created_at*1000).toLocaleDateString()]
         ]} />

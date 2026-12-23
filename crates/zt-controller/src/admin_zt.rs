@@ -956,7 +956,7 @@ async fn device_access(
     Path(id): Path<Uuid>,
 ) -> ApiResult<Json<serde_json::Value>> {
     s.require(Perm::View)?;
-    let mut snap = db::snapshot(&app.db).await?;
+    let mut snap = app.live_snapshot().await?;
     crate::routing::overlay(&app, &mut snap);
     let settings = db::settings(&app.db).await?;
     let online: BTreeSet<Uuid> = app.hub.connected().await.into_iter().collect();
@@ -1550,7 +1550,7 @@ async fn rules_for_user(
     user: Uuid,
     pick: impl Fn(&RuleRow) -> bool,
 ) -> ApiResult<Vec<RuleRow>> {
-    let snap = db::snapshot(&app.db).await?;
+    let snap = app.live_snapshot().await?;
     let groups = snap.groups_of.get(&user).cloned().unwrap_or_default();
     let mut candidates: Vec<zt_policy::Device> = snap
         .devices

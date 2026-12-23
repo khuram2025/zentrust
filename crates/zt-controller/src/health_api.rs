@@ -512,7 +512,7 @@ async fn read_network(
     let mut v = json!(b);
     v["profile"] = json!(profile);
     // the members' statuses, from one snapshot for the whole network
-    let snap = db::snapshot(&app.db).await?;
+    let snap = app.live_snapshot().await?;
     let settings = db::settings(&app.db).await?;
     let t = now();
     v["at"] = json!(t);
@@ -622,7 +622,7 @@ async fn device_health(
     Path(id): Path<Uuid>,
 ) -> ApiResult<Json<Value>> {
     s.require(Perm::View)?;
-    let snap = db::snapshot(&app.db).await?;
+    let snap = app.live_snapshot().await?;
     if !snap.devices.contains_key(&id) {
         return Err(ApiError::not_found());
     }

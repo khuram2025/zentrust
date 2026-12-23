@@ -1156,7 +1156,7 @@ impl Loaded {
 }
 
 pub(crate) async fn load(app: &App) -> ApiResult<Loaded> {
-    let mut snap = db::snapshot(&app.db).await?;
+    let mut snap = app.live_snapshot().await?;
     overlay(app, &mut snap);
     let settings = db::settings(&app.db).await?;
     let online: BTreeSet<Uuid> = app.hub.connected().await.into_iter().collect();
@@ -1528,7 +1528,6 @@ mod tests {
             approved_routes: routes,
             platform: String::new(),
             lock_sig: None,
-            last_addr: None,
             access_until: None,
             access_unlimited: false,
             temporary: false,

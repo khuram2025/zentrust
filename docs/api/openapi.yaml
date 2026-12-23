@@ -2697,6 +2697,13 @@ components:
         quarantined_by_admin: { type: boolean }
         posture: { type: object, description: Latest result of each health check }
         posture_at: { type: [integer, "null"] }
+        control_source:
+          type: object
+          description: Current control socket peer. Only socket can satisfy source_network. A local connection or cloud tunnel appears as local_proxy.
+          required: [kind]
+          properties:
+            kind: { type: string, enum: [socket, local_proxy, offline, stale, unknown] }
+            address: { type: string, description: Observed IP address when kind is socket. }
         server_posture:
           type: array
           description: Results of the checks the controller judges itself (source_network, external)

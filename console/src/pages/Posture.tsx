@@ -368,7 +368,7 @@ export function CheckList({ canEdit, fixedNetwork, checks }: {
           )}
           {draft.kind === "source_network" && (
             <p className="muted small">
-              The address the controller sees the device's connection come from. Behind a proxy or load balancer that is the proxy's address.
+              Checks the current control connection. The controller may see a shared NAT or remote proxy address. A cloud tunnel or local proxy hides the source and fails this check.
             </p>
           )}
           {draft.kind === "external" && (

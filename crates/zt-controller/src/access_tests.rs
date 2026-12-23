@@ -14,7 +14,7 @@ use crate::App;
 use crate::admin_api::{Perm, Session};
 use crate::admin_zt;
 use crate::audit;
-use crate::db::{self, Snapshot};
+use crate::db::Snapshot;
 use crate::error::{ApiError, ApiResult};
 use crate::firewall::Compiled;
 use crate::objects;
@@ -289,7 +289,7 @@ async fn list(State(app): State<Arc<App>>, s: Session) -> ApiResult<Json<Vec<Val
     if tests.is_empty() {
         return Ok(Json(Vec::new()));
     }
-    let mut snap = db::snapshot(&app.db).await?;
+    let mut snap = app.live_snapshot().await?;
     crate::routing::overlay(&app, &mut snap);
     let w = Moment::now(&app).await?.world(&snap);
     let results = run(&tests, &snap, &w);

@@ -64,6 +64,8 @@ export interface Device {
   quarantined_by_admin: boolean;
   posture: PostureResult[] | null;
   posture_at: number | null;
+  control_source?: { kind: "socket"; address: string }
+    | { kind: "local_proxy" | "stale" | "offline" | "unknown" };
   server_posture: PostureResult[];
   /** Failing checks that take access away now; other failures are report only or in their grace period. */
   limited_by: string[];

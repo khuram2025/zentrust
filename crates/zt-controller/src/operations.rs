@@ -30,7 +30,7 @@ pub(crate) async fn recheck(
     Path(id): Path<Uuid>,
 ) -> ApiResult<Json<Value>> {
     s.require(Perm::Devices)?;
-    let snap = db::snapshot(&app.db).await?;
+    let snap = app.live_snapshot().await?;
     let d = snap.devices.get(&id).ok_or_else(ApiError::not_found)?;
     if d.state != "approved"
         || !zt_wire::update::compare_versions(&d.client_version, "0.0.29")
@@ -245,7 +245,7 @@ pub(crate) async fn simulate(
     Json(scenario): Json<Scenario>,
 ) -> ApiResult<Json<Value>> {
     s.require(Perm::View)?;
-    let mut snap = db::snapshot(&app.db).await?;
+    let mut snap = app.live_snapshot().await?;
     crate::routing::overlay(&app, &mut snap);
     let moment = Moment::now(&app).await?;
     let before = moment.world(&snap);

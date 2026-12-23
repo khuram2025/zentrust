@@ -142,8 +142,7 @@ pub fn server_results(snap: &Snapshot, dev: &DeviceRow, now: i64) -> Vec<Posture
         .iter()
         .filter(|c| applies(snap, c, dev))
         .filter_map(|c| {
-            let (ok, detail) =
-                ServerCheck::parse(&c.spec)?.judge(dev, snap.signals.get(&dev.id), now);
+            let (ok, detail) = ServerCheck::parse(&c.spec)?.judge(snap, dev.id, now);
             Some(PostureResult {
                 name: c.name.clone(),
                 ok,
@@ -173,7 +172,7 @@ fn posture_of(
         }
         let why = cannot_run(c, dev);
         let pass = match ServerCheck::parse(&c.spec) {
-            Some(sc) => sc.judge(dev, snap.signals.get(&dev.id), now).0,
+            Some(sc) => sc.judge(snap, dev.id, now).0,
             None => why.is_none() && results.iter().any(|r| r.name == c.name && r.ok),
         };
         if pass {
@@ -210,6 +209,20 @@ pub fn build(snap: &Snapshot, posture_interval: u64, online: &BTreeSet<Uuid>, no
                 .filter_map(|d| d.access_until.filter(|t| *t > now)),
         )
         .min();
+    // Re-evaluate source checks even if the old socket never closes.
+    if snap
+        .posture
+        .iter()
+        .any(|c| c.spec["kind"] == "source_network")
+    {
+        let deadline = snap
+            .control_peers
+            .values()
+            .map(|p| p.heard.saturating_add(crate::signals::SOURCE_TTL))
+            .filter(|end| *end > now)
+            .min();
+        next_change = earliest(next_change, deadline);
+    }
     let devices: Vec<Device> = snap
         .devices
         .values()
@@ -567,7 +580,6 @@ mod tests {
             approved_routes: vec![],
             platform: String::new(),
             lock_sig: None,
-            last_addr: None,
             access_until: None,
             access_unlimited: false,
             temporary: false,
@@ -582,6 +594,7 @@ mod tests {
             posture: checks,
             grants: vec![],
             mfa_at: BTreeMap::new(),
+            control_peers: BTreeMap::new(),
             signals: BTreeMap::new(),
             networks: BTreeMap::new(),
             adapters: Default::default(),
@@ -646,6 +659,35 @@ mod tests {
             spec,
             required: true,
         }
+    }
+
+    #[test]
+    fn control_source_rechecks_and_quarantines_silent_connections() {
+        let dev = device("windows", "0.0.40", serde_json::Value::Null);
+        let c = check(
+            "office",
+            serde_json::json!({"kind":"source_network","networks":["0.0.0.0/0"]}),
+            &[],
+        );
+        let mut snap = snapshot(&dev, vec![c]);
+        let online = BTreeSet::from([dev.id]);
+        let denied = |s: &Snapshot, t| build(s, 300, &online, t).quarantine.contains_key(&dev.id);
+        assert!(denied(&snap, 1000));
+        snap.control_peers.insert(
+            dev.id,
+            crate::signals::ControlPeer {
+                remote: Some("198.51.100.17".parse().unwrap()),
+                heard: 1000,
+            },
+        );
+        let input = build(&snap, 300, &online, 1089);
+        assert!(!input.quarantine.contains_key(&dev.id));
+        assert_eq!(input.next_change, Some(1090));
+        assert!(denied(&snap, 1090));
+        let peer = snap.control_peers.get_mut(&dev.id).unwrap();
+        peer.remote = Some("127.0.0.1".parse().unwrap());
+        peer.heard = 1091;
+        assert!(denied(&snap, 1091));
     }
 
     #[test]

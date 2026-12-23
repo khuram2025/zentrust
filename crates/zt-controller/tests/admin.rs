@@ -1304,9 +1304,9 @@ async fn health_the_controller_judges_itself() {
     assert_eq!(owner.get("/api/rules").await.1, before_rules);
     assert_eq!(owner.get("/api/posture-checks").await.1, before_checks);
     let judge = || {
-        let db = pool.clone();
+        let app = ctl.app.clone();
         async move {
-            let snap = zt_controller::db::snapshot(&db).await.unwrap();
+            let snap = app.live_snapshot().await.unwrap();
             let dev = snap.devices[&laptop].clone();
             // never sent to devices, whatever their version
             assert!(zt_controller::policy::checks_for(&snap, &dev).is_empty());
@@ -1324,18 +1324,52 @@ async fn health_the_controller_judges_itself() {
     assert!(ok.is_empty(), "{ok:?}");
     assert_eq!(q.as_deref(), Some("fails required posture: edr"));
 
-    // where it connects from, as the controller saw it
+    // Stored history alone cannot authorize a disconnected device.
     sqlx::query("UPDATE devices SET last_addr = '198.51.100.7' WHERE id = $1")
         .bind(laptop)
         .execute(&pool)
         .await
         .unwrap();
+    assert!(!judge().await.0.contains("office"));
+    let register = |remote: &'static str| {
+        let app = ctl.app.clone();
+        async move {
+            let (tx, rx) = tokio::sync::mpsc::channel(16);
+            let g = app
+                .hub
+                .register_socket(
+                    laptop,
+                    tx,
+                    vec!["198.51.100.7:6554".parse().unwrap()],
+                    Some(remote.parse().unwrap()),
+                )
+                .await;
+            (g, rx)
+        }
+    };
+    let (office, _first) = register("::ffff:198.51.100.7").await;
     assert!(judge().await.0.contains("office"));
-    sqlx::query("UPDATE devices SET last_addr = '203.0.113.7' WHERE id = $1")
-        .bind(laptop)
-        .execute(&pool)
-        .await
+
+    // A reconnect through the local tunnel loses the old evidence. Late
+    // cleanup of the old socket cannot undo the replacement.
+    let (proxy, _second) = register("127.0.0.1").await;
+    ctl.app.hub.unregister(laptop, office).await;
+    assert!(!judge().await.0.contains("office"));
+    let (_, devices) = owner.get("/api/devices").await;
+    let lap = devices
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|d| d["name"] == "laptop")
         .unwrap();
+    assert_eq!(lap["control_source"], json!({"kind":"local_proxy"}));
+    let results = lap["server_posture"].as_array().unwrap();
+    assert!(results.iter().any(|r| r["name"] == "office"
+        && r["ok"] == false
+        && r["detail"].as_str().unwrap().contains("unknown")));
+    ctl.app.hub.unregister(laptop, proxy).await;
+    assert!(!judge().await.0.contains("office"));
+    let (_, _third) = register("203.0.113.7").await;
     assert!(!judge().await.0.contains("office"));
 
     // an EDR reports through the API

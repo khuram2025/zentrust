@@ -60,3 +60,26 @@ working, and fail safe, while the controller is unreachable.
 - A required check that a platform cannot run (for example disk encryption
   on an unknown Linux layout) fails; administrators limit such checks to
   platforms where they work.
+
+## Control source and tunnels
+
+In Devices, open a device and inspect Control source. The same observation
+appears in `GET /api/devices` under `control_source`. A `socket` value means
+the controller observed that IP on an authenticated control connection.
+The address can be a shared NAT or a remote proxy. Only allow such an
+address when every client behind it may satisfy the network check.
+The control path and the device's mesh traffic can take different routes.
+
+The cloud connector passes TLS through a local socket. The controller
+cannot distinguish the connector from a local client. Both show as
+`local_proxy` with an unknown origin. Recovering an original address
+would require authenticated evidence tied to that specific connection.
+Forwarded headers, advertised peer addresses and database history are
+never used. A disconnect removes the observation. A new session replaces
+the previous one. A session silent for 90 seconds becomes `stale`.
+
+Only a current `socket` value can pass `source_network`, even for a
+catch-all network. Test in reporting mode before requiring this check.
+For tunnel-only deployments use an independently verified external
+signal for posture. An offline device can retain a previously issued map
+until its existing expiration.

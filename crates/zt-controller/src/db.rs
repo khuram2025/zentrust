@@ -42,9 +42,6 @@ pub struct DeviceRow {
     pub approved_routes: Vec<String>,
     pub platform: String,
     pub lock_sig: Option<serde_json::Value>,
-    /// Source address of the latest control connection, as the
-    /// controller's own socket saw it.
-    pub last_addr: Option<String>,
     /// When the device's access ends (Unix seconds), if it does.
     pub access_until: Option<i64>,
     /// An administrator decided that it does not end.
@@ -124,7 +121,7 @@ pub async fn connect(url: &str) -> anyhow::Result<PgPool> {
 #[macro_export]
 macro_rules! device_cols {
     () => {
-        "id, name, user_id, os, wg_key, disco_key, identity_key, overlay_ip, tags, state, setup_key_id, created_at, approved_at, last_seen, quarantined, quarantine_reason, posture, posture_at, client_version, advertised_routes, approved_routes, platform, lock_sig, last_addr, access_until, access_unlimited, temporary"
+        "id, name, user_id, os, wg_key, disco_key, identity_key, overlay_ip, tags, state, setup_key_id, created_at, approved_at, last_seen, quarantined, quarantine_reason, posture, posture_at, client_version, advertised_routes, approved_routes, platform, lock_sig, access_until, access_unlimited, temporary"
     };
 }
 
@@ -357,6 +354,8 @@ pub struct Snapshot {
     pub mfa_at: BTreeMap<Uuid, i64>,
     /// What outside systems last reported about each device.
     pub signals: crate::signals::Signals,
+    /// Supplied only by App::live_snapshot for this process and connection.
+    pub control_peers: BTreeMap<Uuid, crate::signals::ControlPeer>,
     pub networks: BTreeMap<Uuid, BTreeMap<String, String>>,
     pub adapters: crate::fabric::Adapters,
     pub split_dns: BTreeMap<String, crate::networks::Resolvers>,
@@ -486,6 +485,7 @@ pub async fn snapshot(db: &PgPool) -> sqlx::Result<Snapshot> {
         }
     }
     Ok(Snapshot {
+        control_peers: BTreeMap::new(),
         split_dns,
         devices,
         groups_of,

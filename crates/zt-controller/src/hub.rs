@@ -38,6 +38,7 @@ struct Conn {
     portal: Option<(Uuid, i64, Option<zt_wire::control::PortalStatus>)>,
     observation: Observation,
     conn_id: u64,
+    remote: Option<std::net::IpAddr>,
     tx: mpsc::Sender<ControllerMsg>,
     candidates: Vec<SocketAddr>,
     peers: BTreeSet<Uuid>,
@@ -66,6 +67,29 @@ pub struct Hub {
     pub(crate) security: crate::security::Cache,
     /// Live updates for console viewers.
     pub events: crate::events::Bus,
+}
+
+impl App {
+    /// Attach one connection snapshot to all policy, preview and display
+    /// paths. The legacy devices.last_addr column can contain an address
+    /// from a past session, restart or restore and is never evidence.
+    pub async fn live_snapshot(&self) -> sqlx::Result<crate::db::Snapshot> {
+        let mut snap = crate::db::snapshot(&self.db).await?;
+        let conns = self.hub.conns.lock().await;
+        snap.control_peers = conns
+            .iter()
+            .map(|(&id, c)| {
+                (
+                    id,
+                    crate::signals::ControlPeer {
+                        remote: c.remote,
+                        heard: c.heard,
+                    },
+                )
+            })
+            .collect();
+        Ok(snap)
+    }
 }
 
 impl Default for Hub {
@@ -356,6 +380,18 @@ impl Hub {
         tx: mpsc::Sender<ControllerMsg>,
         candidates: Vec<SocketAddr>,
     ) -> u64 {
+        self.register_socket(id, tx, candidates, None).await
+    }
+
+    /// The address is from the accepted TLS socket, never the client's
+    /// hello, candidate list, forwarded headers or discovery record.
+    pub async fn register_socket(
+        &self,
+        id: Uuid,
+        tx: mpsc::Sender<ControllerMsg>,
+        candidates: Vec<SocketAddr>,
+        remote: Option<std::net::IpAddr>,
+    ) -> u64 {
         let conn_id = self.next_conn.fetch_add(1, Ordering::Relaxed);
         let mut conns = self.conns.lock().await;
         // peers that already hold this device learn where it is now
@@ -377,6 +413,7 @@ impl Hub {
                 path_tests: false,
                 portal: None,
                 conn_id,
+                remote,
                 tx,
                 candidates,
                 peers: BTreeSet::new(),
@@ -403,7 +440,11 @@ impl Hub {
             .get_mut(&id)
             .filter(|c| c.conn_id == conn)
         {
-            c.heard = crate::util::now();
+            let now = crate::util::now();
+            if now.saturating_sub(c.heard) >= crate::signals::SOURCE_TTL || now < c.heard {
+                self.mark_dirty();
+            }
+            c.heard = now;
         }
     }
 
@@ -496,7 +537,7 @@ pub async fn recompute(app: &App) -> anyhow::Result<Option<i64>> {
     if let Err(e) = crate::route_auto::apply(app).await {
         warn!(error = %e.message, "could not approve routes of trusted tags");
     }
-    let mut snap = crate::db::snapshot(&app.db).await?;
+    let mut snap = app.live_snapshot().await?;
     let settings = crate::db::settings(&app.db).await?;
     let now = unix_now();
     let heard: BTreeMap<Uuid, i64> = app

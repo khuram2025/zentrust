@@ -861,23 +861,6 @@ async fn record_posture(
     Ok(())
 }
 
-/// Remembers where a device's control connection comes from, for
-/// `source_network` checks. A change of network changes policy.
-async fn record_addr(app: &App, id: Uuid, ip: std::net::IpAddr) -> sqlx::Result<()> {
-    let ip = match ip {
-        std::net::IpAddr::V6(v) => v.to_ipv4_mapped().map_or(ip, std::net::IpAddr::V4),
-        v4 => v4,
-    };
-    sqlx::query(
-        "UPDATE devices SET last_addr = $2 WHERE id = $1 AND last_addr IS DISTINCT FROM $2",
-    )
-    .bind(id)
-    .bind(ip.to_string())
-    .execute(&app.db)
-    .await?;
-    Ok(())
-}
-
 async fn session(app: Arc<App>, id: Uuid, remote: std::net::IpAddr, socket: WebSocket) {
     let (mut sink, mut stream) = socket.split();
     let hello = tokio::time::timeout(Duration::from_secs(10), stream.next()).await;
@@ -894,9 +877,6 @@ async fn session(app: Arc<App>, id: Uuid, remote: std::net::IpAddr, socket: WebS
                 ..
             }) if version == PROTOCOL_VERSION => {
                 debug!(device = %id, %client_version, "device connected");
-                if let Err(e) = record_addr(&app, id, remote).await {
-                    warn!(device = %id, error = %e, "could not record the device's address");
-                }
                 if let Err(e) = record_hello(&app, id, &client_version, &platform, &routes).await {
                     warn!(device = %id, error = %e, "could not record device details");
                 }
@@ -919,7 +899,10 @@ async fn session(app: Arc<App>, id: Uuid, remote: std::net::IpAddr, socket: WebS
     if modern {
         let _ = tx.try_send(ControllerMsg::Observe);
     }
-    let conn = app.hub.register(id, tx, candidates).await;
+    let conn = app
+        .hub
+        .register_socket(id, tx, candidates, Some(remote))
+        .await;
     if connect_updates {
         app.hub.enable_connect_updates(id, conn).await;
     }

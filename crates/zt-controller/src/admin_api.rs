@@ -651,6 +651,7 @@ pub(crate) struct DeviceView {
     created_at: i64,
     last_seen: Option<i64>,
     pub(crate) online: bool,
+    control_source: crate::signals::ControlSource,
     client_version: String,
     /// Why the device is quarantined, if it is (by hand or by posture).
     pub(crate) quarantine: Option<String>,
@@ -716,7 +717,7 @@ pub(crate) async fn device_views(app: &App, rows: Vec<DeviceRow>) -> ApiResult<V
             .into_iter()
             .collect();
     let online: BTreeSet<Uuid> = app.hub.connected().await.into_iter().collect();
-    let snap = db::snapshot(&app.db).await?;
+    let snap = app.live_snapshot().await?;
     let settings = db::settings(&app.db).await?;
     let inputs = crate::policy::build(&snap, settings.posture_interval_secs, &online, now());
     let labels = crate::policy::dns_labels(&snap.devices);
@@ -724,6 +725,7 @@ pub(crate) async fn device_views(app: &App, rows: Vec<DeviceRow>) -> ApiResult<V
     Ok(rows
         .into_iter()
         .map(|d| DeviceView {
+            control_source: snap.control_source(d.id, now()),
             server_posture: crate::policy::server_results(&snap, &d, now()),
             limited_by: {
                 let nets = crate::security::slice(&inputs.health, d.id);
