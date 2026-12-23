@@ -1,8 +1,9 @@
+import { RecordTable } from "../recordTable";
 import { DraftPreview } from "./DraftPreview";
 import { useSecurity, useParams, State } from "./security";
 import { useState } from "react";
 import { api, CheckSpec, PostureCheck } from "../api";
-import { act, Badge, confirmAction, Empty, Err, isPending, Page, PendingNote, splitList, Table, Toolbar, useLoad } from "../ui";
+import { act, Badge, confirmAction, Empty, Err, isPending, Page, PendingNote, splitList, Toolbar, useLoad } from "../ui";
 
 type Kind = CheckSpec["kind"];
 
@@ -416,7 +417,7 @@ export function CheckList({ canEdit, fixedNetwork, checks }: {
           </div>
         </form>
       )}
-      {!draft&&data&&!data.length?<Empty title="No health checks yet" action={canEdit&&<button onClick={()=>{setEditing(null);setInventoryFor("");setDraft({...empty,network_id:network||undefined});}}>New check</button>}>Health checks test each device, such as its firewall, disk encryption or EDR. A required check quarantines a device that fails it; a reporting check can be a condition in a firewall rule.</Empty>:!draft&&<><Table>
+      {!draft&&data&&!data.length?<Empty title="No health checks yet" action={canEdit&&<button onClick={()=>{setEditing(null);setInventoryFor("");setDraft({...empty,network_id:network||undefined});}}>New check</button>}>Health checks test each device, such as its firewall, disk encryption or EDR. A required check quarantines a device that fails it; a reporting check can be a condition in a firewall rule.</Empty>:!draft&&<><RecordTable id="checks" label="Health checks" external filters={["q"]} empty="">
        <thead><tr><th>Check</th><th>Requirement</th><th>Scope</th><th>Results</th><th/></tr></thead>
        <tbody>{filtered?.map(c=>{
          const results=fleet.devices.filter(n=>n.state==="approved").flatMap(n=>n.health.filter(r=>r.name===c.name).map(r=>({n,r})));
@@ -442,7 +443,7 @@ export function CheckList({ canEdit, fixedNetwork, checks }: {
              .then(async ok=>ok&&run(()=>api.del("/posture-checks/"+c.name)))}>Delete</button>
           </div>}</td></tr>
        })}</tbody>
-      </Table>{filtered&&!filtered.length&&<p className="empty">No matching checks.</p>}</>}
+      </RecordTable>{filtered&&!filtered.length&&<p className="empty">No matching checks.</p>}</>}
     </Page>
   );
 }

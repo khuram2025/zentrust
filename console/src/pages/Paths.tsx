@@ -1,8 +1,9 @@
+import { RecordTable } from "../recordTable";
 // How devices reach each other: directly or through the relay, why relayed, the round trip, and the path
 // policy each network sets. Devices on older clients do not report paths; the pages say so.
 import { useState } from "react";
 import { api, DevicePaths, PathPolicy, Paths, PathSide } from "../api";
-import { act, Badge, Err, Table, useLoad } from "../ui";
+import { act, Badge, Err, useLoad } from "../ui";
 import { useLive } from "../live";
 import { ago, PATH_POLICY, PATH_STATE, RELAY_REASON, rtt } from "../words";
 
@@ -88,7 +89,7 @@ export function DevicePathsPanel({ id }: { id: string }) {
       <Err msg={data.error} />
       {d && <p className="caveat">{d.reported ? "Reported " + ago(d.reported) : d.online ? "This device does not report paths" + (d.agent ? " (client " + d.agent + ")" : "") + "." : "Offline; paths show once it connects."}</p>}
       {d && (d.peers.length ? (
-        <Table>
+        <RecordTable id="paths" label="Peer paths">
           <thead><tr><th>Peer</th><th>Path</th><th>Why relayed</th><th>Round trip</th><th>Policy</th></tr></thead>
           <tbody>{d.peers.map((p) => (
             <tr key={p.peer}>
@@ -99,7 +100,7 @@ export function DevicePathsPanel({ id }: { id: string }) {
               <td>{PATH_POLICY[p.policy][0]}{p.reported_policy && p.reported_policy !== p.policy && <span className="muted small"> · device enforces {PATH_POLICY[p.reported_policy][0].toLowerCase()}</span>}</td>
             </tr>
           ))}</tbody>
-        </Table>
+        </RecordTable>
       ) : <p className="muted">No peer this device may reach.</p>)}
     </>
   );

@@ -1,9 +1,10 @@
+import { RecordTable } from "../recordTable";
 // Subnet and exit routes in one place: which gateway carries each (primary) and which stand by, why, and the rules
 // that allow it; what each gateway checks behind the route, approvals, and the appliance's own routes; the same for one network, with what it
 // inherits; the gateways themselves; and the routes one device receives.
 import { useEffect, useRef, useState } from "react";
 import { api, Device, EffectiveRoute, NetworkRoute, RouteApproval, RouteCheck, RouteView, when } from "../api";
-import { Badge, confirmAction, Empty, Err, isPending, Page, PendingNote, RowMenu, Table, Toolbar, useLoad } from "../ui";
+import { Badge, confirmAction, Empty, Err, isPending, Page, PendingNote, RowMenu, Toolbar, useLoad } from "../ui";
 import { useLive } from "../live";
 import { DataTable } from "../table";
 import { useParams } from "./security";
@@ -161,7 +162,7 @@ function KernelTable({ gw, publish, edit }: { gw: GatewayState; publish: (port: 
   return <>
     <h2>Appliance IPv4 table</h2>
     <p className="caveat">Every route installed on the appliance, scanned {new Date(g.time * 1000).toLocaleTimeString()}. System and DHCP entries follow the interface settings.</p>
-    <Table>
+    <RecordTable id="kernel-routes" label="Appliance routing table">
       <thead><tr>{["Destination", "Next hop", "Interface", "Table", "Source", "Metric", ""].map((h) => <th key={h}>{h}</th>)}</tr></thead>
       <tbody>{g.table.map((r, i) => {
         const port = ports.find((n) => n.name === r.interface && connected(n) === r.prefix);
@@ -175,7 +176,7 @@ function KernelTable({ gw, publish, edit }: { gw: GatewayState; publish: (port: 
           </tr>
         );
       })}</tbody>
-    </Table>
+    </RecordTable>
     {g.truncated && <p className="caveat">Showing the first 128 installed routes.</p>}
   </>;
 }
@@ -199,10 +200,8 @@ export function RoutesPage({ canEdit, owner, fixed, exits = false }: { canEdit: 
   const { g } = gw;
   const { params, change } = useParams();
   const network = fixed ?? params.get("network") ?? "", technical = !fixed && !exits && params.get("view") === "technical";
-  const linked = params.get("q") ?? "";
-  const [q, query] = useState(linked);
-  // a search result opened while this page is already shown
-  useEffect(() => query(linked), [linked]);
+  const q = params.get("q") ?? "";
+  const query = (q: string) => change({ q }, true);
   const [err, setErr] = useState<string | null>(null);
   const [notice, say] = useState("");
   const [pending, setPending] = useState(false);
@@ -302,7 +301,7 @@ export function RoutesPage({ canEdit, owner, fixed, exits = false }: { canEdit: 
           : shown.length ? "Routes that cover " + text + ", most specific first." : "No route covers " + text + "."}
           {!text.includes("/") && <> <a href={"/routing?tab=path&address=" + text}>Test the path from a device</a></>}</p>}
         {routes.data && (shown.length ? (
-          <Table>
+          <RecordTable id="routes" label="Routes" external filters={["q"]} empty="">
             <thead><tr><th>Destination</th><th>Gateway</th><th>State</th><th>Allowed by</th>{fixed && <th>Applies from</th>}<th>Priority and scope</th><th /></tr></thead>
             <tbody>{shown.map((r, i) => {
               const own = !!g?.standalone && r.managed_in === "appliance" && r.gateway === g.device, draft = r.approval === "draft";
@@ -313,17 +312,17 @@ export function RoutesPage({ canEdit, owner, fixed, exits = false }: { canEdit: 
               const offered = r.advertised && (r.approval === "pending" || r.approval === "rejected");
               return (
                 <tr key={r.id + i}>
-                  <td>{(i === 0 || shown[i - 1].destination !== r.destination) && <strong>{r.destination}</strong>}
+                  <td data-sort={r.destination}><strong>{r.destination}</strong>
                     {r.kind === "exit" && <span className="muted small"> internet exit</span>}
                     {saved && <div className="muted small">{saved.interface} · {saved.via ? "via " + saved.via : "directly connected"}</div>}
                     {r.mode && <div className="muted small" title={ROUTE_MODE[r.mode]?.[1]}>{ROUTE_MODE[r.mode]?.[0] ?? r.mode}</div>}
                     {r.overlaps.map((o) => <div key={o} className="muted small">{o}</div>)}
                     {blocked && <div className="error small">{blocked}</div>}</td>
                   <td><a href={"/devices?device=" + r.gateway + "&tab=access"}>{r.gateway_name}</a>{!r.gateway_online && <span className="muted small"> · offline</span>}</td>
-                  <td><State r={r} /></td>
-                  <td><AllowedBy r={r} /></td>
+                  <td data-sort={r.approval + " " + r.live}><State r={r} /></td>
+                  <td data-sort={r.rules.map(rule => rule.name).join(", ")}><AllowedBy r={r} /></td>
                   {fixed && <td>{r.relation && <span title={RELATION[r.relation][1]}>{RELATION[r.relation][0]}</span>}</td>}
-                  <td><RouteSettings key={r.id + r.priority + r.network} r={r} nets={nets.data ?? []} canEdit={canEdit} saved={done} setErr={setErr} />
+                  <td data-sort={r.priority}><RouteSettings key={r.id + r.priority + r.network} r={r} nets={nets.data ?? []} canEdit={canEdit} saved={done} setErr={setErr} />
                     {r.managed_in === "appliance" && <div className="muted small">{r.network_name ? r.network_name + " only" : "All networks"} · set on the appliance</div>}</td>
                   <td className="row-actions">
                     {canEdit && offered && <button disabled={!!blocked} onClick={() => approve(r)}>{approvals.data?.items.some((a) => a.two_person && a.gateway === r.gateway && a.destination === r.destination) ? "Request approval" : "Approve"}</button>}
@@ -340,7 +339,7 @@ export function RoutesPage({ canEdit, owner, fixed, exits = false }: { canEdit: 
                 </tr>
               );
             })}</tbody>
-          </Table>
+          </RecordTable>
         ) : !lookup && (
           <Empty title={text || (network && !fixed) ? "No route matches" : fixed ? "No routes for this network" : exits ? "No exit nodes yet" : "No routes yet"}>
             {exits ? "A device becomes an exit node when it offers the route 0.0.0.0/0. Approve it here, then a firewall rule to the internet exit decides who may use it."
@@ -402,7 +401,7 @@ export function EffectiveRoutes({ id }: { id: string }) {
       <h2>Routes</h2>
       <Err msg={data.error} />
       {data.data && (data.data.routes.length ? (
-        <Table>
+        <RecordTable id="effective" label="Effective routes">
           <thead><tr><th>Destination</th><th>Status</th><th>Gateway</th><th>Allowed by</th><th>Other gateways</th></tr></thead>
           <tbody>{data.data.routes.map((r) => (
             <tr key={r.destination}>
@@ -413,7 +412,7 @@ export function EffectiveRoutes({ id }: { id: string }) {
               <td>{r.candidates.filter((c) => !c.chosen).map((c) => <div key={c.gateway}>{c.name}: <span className="muted">{c.reason}</span></div>)}</td>
             </tr>
           ))}</tbody>
-        </Table>
+        </RecordTable>
       ) : <p className="muted">No gateway offers a route this device could use.</p>)}
     </>
   );

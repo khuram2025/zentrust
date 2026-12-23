@@ -1,3 +1,4 @@
+import { RecordTable } from "../recordTable";
 import { useState } from "react";
 import { api } from "../api";
 import { act, Badge, Err, Page, useLoad } from "../ui";
@@ -71,7 +72,7 @@ export default function NetworkLock({ canEdit }: { canEdit: boolean }) {
         </div>
       )}
       <h2>Devices</h2>
-      <table>
+      <RecordTable id="network-lock" label="Network signatures">
         <thead><tr><th>Device</th><th>WireGuard key</th><th>Signature</th></tr></thead>
         <tbody>
           {(data?.devices ?? []).map((d) => (
@@ -82,7 +83,7 @@ export default function NetworkLock({ canEdit }: { canEdit: boolean }) {
             </tr>
           ))}
         </tbody>
-      </table>
+      </RecordTable>
       {canEdit && (
         <>
           <h2>Upload from zt-lock</h2>

@@ -1,3 +1,4 @@
+import { RecordTable } from "../recordTable";
 import { useState } from "react";
 import { api, Me, Passkey, passkeyRegister, when } from "../api";
 import { act, confirmAction, Err, Page, useLoad } from "../ui";
@@ -26,7 +27,7 @@ export default function Account({ me }: { me: Me }) {
       ) : (
         <p className="muted">This browser does not support passkeys.</p>
       )}
-      <table>
+      <RecordTable id="passkeys" label="Passkeys">
         <thead><tr><th>Passkey</th><th>Added</th><th>Last used</th><th /></tr></thead>
         <tbody>
           {(data ?? []).map((p) => (
@@ -41,7 +42,7 @@ export default function Account({ me }: { me: Me }) {
             </tr>
           ))}
         </tbody>
-      </table>
+      </RecordTable>
       {data && data.length === 0 && <p className="muted">No passkeys yet.</p>}
       {!me.totp_enabled && <AddAuthenticator required={me.mfa_required} />}
     </Page>

@@ -1,9 +1,10 @@
+import { RecordTable } from "../recordTable";
 // System, Local access: which computers reach this appliance's console, SSH and ping. A change is tried on the
 // running firewall for 90 seconds and saved only once this browser has connected again under the new rules.
 import { FormEvent, useCallback, useEffect, useRef, useState } from "react";
 import { api, ApiError } from "../api";
 import { Icon } from "../icons";
-import { Badge, Err, Page, RowMenu, Table } from "../ui";
+import { Badge, Err, Page, RowMenu } from "../ui";
 
 const PATH = "/v1/appliance/local-access";
 const ANYWHERE = "0.0.0.0/0";
@@ -131,7 +132,7 @@ export default function LocalAccess() {
       <button disabled={locked} onClick={() => send("stage", draft.base, draft.rules)}>{busy ? "Starting…" : "Test changes"}</button>{" "}
       <button className="ghost" disabled={busy} onClick={() => { setDraft(undefined); setError(""); }}>Discard</button>
     </div>}
-    {(!view.problem || !!rules.length) && <Table>
+    {(!view.problem || !!rules.length) && <RecordTable id="local-access" label="Local access">
       <thead><tr><th>From</th><th>Interface</th>{SERVICES.map(([k, label, port]) => <th key={k} title={port}>{label}</th>)}<th>Enabled</th><th /></tr></thead>
       <tbody>{rules.map((r, i) => {
         const name = where(r) + (r.port ? " on " + r.port : "");
@@ -147,7 +148,7 @@ export default function LocalAccess() {
           </td>
         </tr>;
       })}</tbody>
-    </Table>}
+    </RecordTable>}
     <p className="caveat">Everything not listed is blocked. Devices, relays, mesh traffic and routes do not use these rules and are not affected.
       You are connected from {view.source}{view.via && " through " + view.via}.{!view.ssh && " SSH was turned off at setup and stays off."} Connections that are already open stay open.</p>
     {editing && <RuleDrawer view={view} rule={editing.rule} isNew={editing.at === null}

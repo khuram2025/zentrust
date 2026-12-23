@@ -1,8 +1,9 @@
+import { RecordTable } from "../recordTable";
 // Monitor, Connections: every pair of devices that may talk, how they connect now, and what each end of a pair
 // measured; the same as a map, and how it was over the last two weeks.
 import { PairState, when } from "../api";
 import { DataTable } from "../table";
-import { Badge, Empty, Err, Page, Panel, Table, Toolbar } from "../ui";
+import { Badge, Empty, Err, Page, Panel, Toolbar } from "../ui";
 import { DeviceName, Node, useParams, useSecurity } from "./security";
 import { Advice, ConnectionTest } from "./PathCheck";
 import { History } from "./PathHistory";
@@ -33,20 +34,20 @@ function PairDetail({ a, b, relay }: { a: string; b: string; relay?: number }) {
     <div className="pair-detail" aria-label="Connection details">
       <Err msg={error} />
       {!data ? !error && <p className="muted">Loading…</p> : !x || !y ? <p className="muted">One of these devices is no longer enrolled.</p> : <>
-        <Table>
+        <RecordTable id="peer-links" label="Connection reports">
           <thead><tr><th>Reported by</th><th>Path</th><th>Round trip</th><th>Last handshake</th><th>Sent</th><th>Received</th></tr></thead>
           <tbody>{[[x, y], [y, x]].map(([n, peer]) => {
             const { text, sample } = measured(n, peer, data.at);
             return (
               <tr key={n.id}>
-                <td><DeviceName node={n} /></td><td>{text}</td>
+                <td data-sort={n.name}><DeviceName node={n} /></td><td>{text}</td>
                 <td>{sample?.direct && sample.rtt_us != null ? (sample.rtt_us / 1000).toFixed(2) + " ms" : sample && !sample.direct && relay != null ? "about " + rtt(relay) : "—"}</td>
-                <td>{sample?.handshake_secs != null ? sample.handshake_secs + " s ago" : "—"}</td>
-                <td>{sample ? size(sample.tx) : "—"}</td><td>{sample ? size(sample.rx) : "—"}</td>
+                <td data-sort={sample?.handshake_secs}>{sample?.handshake_secs != null ? sample.handshake_secs + " s ago" : "—"}</td>
+                <td data-sort={sample?.tx}>{sample ? size(sample.tx) : "—"}</td><td data-sort={sample?.rx}>{sample ? size(sample.rx) : "—"}</td>
               </tr>
             );
           })}</tbody>
-        </Table>
+        </RecordTable>
         <p className="caveat"><a href={"/policy?tab=test&mode=devices&src=device:" + a + "&dst=device:" + b}>What the rules allow between these two</a></p>
       </>}
     </div>

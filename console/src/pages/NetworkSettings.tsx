@@ -1,3 +1,4 @@
+import { RecordTable } from "../recordTable";
 import {useState} from "react";
 import {Device,api,when} from "../api";
 import {confirmAction,Err} from "../ui";
@@ -38,10 +39,10 @@ export function NetworkSettings({id,tab,config,devices,canConfigure,canInvite,re
    {total>0&&<><progress value={members.length} max={total}/><span>{members.length} allocated · {total-members.length} available</span></>}
   </section>
   <section className="card"><h2>Address assignments</h2>
-    {members.length?<div className="table-wrap"><table><thead><tr><th>Device</th><th>Pool address</th><th>Network IP</th><th>Client</th><th>State</th></tr></thead>
+    {members.length?<RecordTable id="addresses" label="Dedicated addresses"><thead><tr><th>Device</th><th>Pool address</th><th>Network IP</th><th>Client</th><th>State</th></tr></thead>
      <tbody>{members.map(([device,ip])=>{const d=devices.find(x=>x.id===device);return <tr key={device}>
       <td><a href={"/devices?device="+device}>{d?.name||device}</a></td><td>{ip}</td><td>{d?.ip}</td><td>{d?.client_version||"—"}</td><td>{d?.state!=="approved"?"Approval required":d.quarantine?"Quarantined":d.online?"Online":"Offline"}</td>
-     </tr>})}</tbody></table></div>:<p className="empty">No dedicated addresses assigned.</p>}
+     </tr>})}</tbody></RecordTable>:<p className="empty">No dedicated addresses assigned.</p>}
   </section>
  </>:<>
   <section className="card stack">

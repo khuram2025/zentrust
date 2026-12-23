@@ -1,9 +1,10 @@
+import { RecordTable } from "../recordTable";
 import { Fragment, useState } from "react";
 import { api, can, ChangeRequest, Me, RuleBody, when } from "../api";
 import { usePending } from "../pending";
 import { useObjects } from "./PolicyObjects";
 import { RuleChanges } from "./RuleSets";
-import { act, Badge, Err, Page, useLoad, Empty, Table } from "../ui";
+import { act, Badge, Err, Page, useLoad, Empty } from "../ui";
 
 const OPS: Record<string, string> = {
   rule_create: "New firewall rule",
@@ -100,7 +101,7 @@ export default function Changes({ me, canDecide }: { me: Me; canDecide: boolean 
         approved, so what you approve is what you see.
       </p>
       <Err msg={error ?? err} />
-      {!!rows.length && <Table>
+      {!!rows.length && <RecordTable id="changes" label="Pending changes">
         <thead><tr><th>Change</th><th>Asked by</th><th>State</th><th /></tr></thead>
         <tbody>
           {rows.map((c) => (
@@ -152,7 +153,7 @@ export default function Changes({ me, canDecide }: { me: Me; canDecide: boolean 
             </Fragment>
           ))}
         </tbody>
-      </Table>}
+      </RecordTable>}
       {rows.some((c) => c.state === "pending" && allowed(c)) && (
         <label>
           Note with your decision (optional)

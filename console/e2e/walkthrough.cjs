@@ -816,9 +816,9 @@ let failing; // the page to capture when a step fails
   await requirement.locator('label:has-text("When a member is at risk") select').selectOption('warn');
   await requirement.locator('button:text-is("Save requirement")').click();
   await p.waitForSelector('text=Health requirement saved.');
-  const memberHealth = p.locator('table:has(th:text-is("Next change")) tr', { has: p.locator('a:text-is("lab-laptop")') });
+  const memberHealth = p.locator('table:has(th:has(button:text-is("Next change"))) tr', { has: p.locator('a:text-is("lab-laptop")') });
   await memberHealth.locator('.badge').waitFor();
-  await p.locator('table:has(th:text-is("Next change")) tr', { has: p.locator('a:text-is("lab-desktop")') }).locator('.badge').waitFor();
+  await p.locator('table:has(th:has(button:text-is("Next change"))) tr', { has: p.locator('a:text-is("lab-desktop")') }).locator('.badge').waitFor();
   await p.waitForSelector('.facts-line:has-text("Judged")');
   p.off('request', watchHealth);
   if (perDevice.length) throw new Error('network health tab asked per device: ' + perDevice.length);
@@ -855,7 +855,7 @@ let failing; // the page to capture when a step fails
   if ((await tiers.locator('select[aria-label="Who may use Help desk"]').inputValue()) !== 'at_risk') throw new Error('an undone change stayed');
   await go('/devices?device=' + laptop + '&tab=health');
   await p.waitForSelector('h2:text-is("Health by network")');
-  await p.waitForSelector('table:has(th:text-is("Profile")) tr:has(a:text-is("Lab")) td:text-is("Baseline")');
+  await p.waitForSelector('table:has(th:has(button:text-is("Profile"))) tr:has(a:text-is("Lab")) td:text-is("Baseline")');
   await p.waitForSelector('h2:text-is("Health history")');
   await p.screenshot({ path: S('22-device-health'), fullPage: true });
   // a profile a network requires is not deleted
@@ -897,7 +897,7 @@ let failing; // the page to capture when a step fails
   const denyRow = p.locator('tr', { has: p.locator('td strong:text-is("No file sharing")') });
   await denyRow.locator('.badge:text-is("Deny")').waitFor();
   await denyRow.locator('small:text-is("Logged")').waitFor();
-  await p.waitForSelector('th:text-is("Hits")');
+  await p.waitForSelector('th:has(button:text-is("Hits"))');
   await p.waitForSelector('.caveat:has-text("reports lost")');
   await p.screenshot({ path: S('23-network-firewall'), fullPage: true });
   // the same rule set from Policy
@@ -1075,7 +1075,7 @@ let failing; // the page to capture when a step fails
   await p.waitForSelector('[aria-label="Connections of lab-laptop"] button:has-text("lab-desktop")');
   await p.locator('main button:text-is("Details")').click();
   await p.waitForURL((url) => url.searchParams.has('pair'));
-  await p.waitForSelector('[aria-label="Connection details"] th:text-is("Last handshake")');
+  await p.waitForSelector('[aria-label="Connection details"] th:has(button:text-is("Last handshake"))');
   await p.waitForSelector('[aria-label="Connection details"] td:text-is("Offline") >> nth=1');
   await p.screenshot({ path: S('30-connections-device'), fullPage: true });
   // a global rule that opens everything shows in the network it reaches, with what it opens

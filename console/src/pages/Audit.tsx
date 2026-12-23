@@ -1,6 +1,7 @@
+import { RecordTable } from "../recordTable";
 import {Fragment,useEffect,useState} from "react";
 import {api,AuditEntry,Device,Rule,User,when} from "../api";
-import {Empty,Err,Page,Panel,Table,Toolbar} from "../ui";
+import {Empty,Err,Page,Panel,Toolbar} from "../ui";
 import {useParams} from "./security";
 import {cameFrom} from "../words";
 
@@ -192,13 +193,13 @@ export default function Audit({scope}:{scope?:string}){
      <button className="link" onClick={()=>change({category:"",days:"",q:""})}>Clear</button>
    </Toolbar>
    <div className="small muted">Controller events and changes to effective permissions · Select an event for the full record.</div>
-   <Table><thead><tr><th>When</th><th>Event</th><th>Actor</th><th>Target</th><th>Details</th></tr></thead>
+   <RecordTable id="events" label="Activity" external filters={["q","days","category"]} empty=""><thead><tr><th>When</th><th>Event</th><th>Actor</th><th>Target</th><th>Details</th></tr></thead>
    <tbody>{events.slice(0,50).filter(e=>!scope||!q||JSON.stringify(e).toLowerCase().includes(q.toLowerCase())).map(e=><tr key={e.seq}>
-    <td>{when(e.at)}</td><td><button className="link" title={e.action} onClick={()=>setEntry(e)}>{label(e.action)}</button>
+    <td data-sort={e.at}>{when(e.at)}</td><td><button className="link" title={e.action} onClick={()=>setEntry(e)}>{label(e.action)}</button>
      <div className="small muted"><code>{e.action}</code></div></td>
     <td title={e.actor}>{names(e.actor)}</td>
     <td title={e.target}>{subject(e,names)}</td>
-    <td>{clip(details(e,names))}</td></tr>)}</tbody></Table>
+    <td>{clip(details(e,names))}</td></tr>)}</tbody></RecordTable>
     {!events.length&&(busy?<p className="empty">Loading events…</p>:q||category||days?<p className="empty">No events match these filters.</p>:<Empty title="No activity yet">Sign-ins, device enrollment, rule changes and access decisions appear here as they happen.</Empty>)}
     <div className="line">
      <button className="ghost" disabled={busy||!pages.length} onClick={()=>setPages(pages.slice(0,-1))}>Newer</button>

@@ -1,7 +1,8 @@
+import { RecordTable } from "../recordTable";
 // Telling administrators what needs them without the console open: over which channels, about what, and what was sent.
 import { useState } from "react";
 import { api, Notice, NoticeChannel, NoticeKind, NoticeSettings, when } from "../api";
-import { act, Badge, Err, splitList, Table, useLoad } from "../ui";
+import { act, Badge, Err, splitList, useLoad } from "../ui";
 import { ago } from "../words";
 
 const KINDS: [NoticeKind, string][] = [
@@ -136,12 +137,12 @@ export default function Notices({ canEdit }: { canEdit: boolean }) {
     <Err msg={settings.error ?? recent.error} />
     {settings.data && <Channels saved={settings.data} reload={settings.reload} recent={recent.data ?? null} again={recent.reload} />}
     <details className="card" open={!canEdit}><summary>Recent notifications · {list.length}</summary>
-      {!list.length ? <p className="muted">Nothing has needed an administrator so far.</p> : <Table>
+      {!list.length ? <p className="muted">Nothing has needed an administrator so far.</p> : <RecordTable id="notices" label="Notices">
         <thead><tr><th>Since</th><th>What</th><th>State</th></tr></thead>
         <tbody>{list.map((n) => <tr key={n.id}>
-          <td className="nowrap">{when(n.at)}</td><td><a href={n.link}>{n.title}</a></td>
+          <td className="nowrap" data-sort={n.at}>{when(n.at)}</td><td><a href={n.link}>{n.title}</a></td>
           <td>{n.ended_at ? <Badge kind="approved">Over</Badge> : <Badge kind="pending">Open</Badge>}</td></tr>)}</tbody>
-      </Table>}
+      </RecordTable>}
       <p className="caveat">Recorded even when no channel is set up, and kept for 30 days.</p>
     </details>
   </>;

@@ -111,8 +111,8 @@ export function Toolbar({ children }: { children: ReactNode }) {
 }
 
 /** The one table: rows sized by the density setting; a wide table scrolls inside its own box, never the page. */
-export function Table({ children, className }: { children: ReactNode; className?: string }) {
-  return <div className="table-wrap"><table className={className}>{children}</table></div>;
+export function Table({ children, className, label }: { children: ReactNode; className?: string; label?: string }) {
+  return <div className="table-wrap" tabIndex={label ? 0 : undefined} role={label ? "region" : undefined} aria-label={label}><table className={className} aria-label={label}>{children}</table></div>;
 }
 
 /** A small menu under its button: open until something outside it is clicked or focused, or Escape. */

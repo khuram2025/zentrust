@@ -1,10 +1,11 @@
+import { RecordTable } from "../recordTable";
 // The firewall's own views: why a connection is allowed or blocked, the flow log and its settings, and the
 // caveat every count carries (counts come only from devices that report connections).
 import { useState } from "react";
 import {
   api, Device, Explanation, FirewallHits, FirewallSettings, Flow, minutesText, Rule, Unmet, when,
 } from "../api";
-import { act, Badge, Empty, Err, Page, Table, Toolbar, useLoad } from "../ui";
+import { act, Badge, Empty, Err, Page, Toolbar, useLoad } from "../ui";
 import { osName } from "./Conditions";
 import type { TestDraft } from "./AccessTests";
 import { useParams } from "./security";
@@ -213,21 +214,21 @@ export function FlowLog({ canEdit }: { canEdit: boolean }) {
         {canEdit && <button className="ghost" onClick={() => act(setErr, settings.reload)(() => api.put("/firewall/settings", { ...settings.data!, log_default_denies: true }))}>Log them from now on</button>}
       </p>}
       {flows.data && (flows.data.flows.length ? <>
-        <Table>
+        <RecordTable id="flows" label="Flows on this page">
           <thead><tr><th>When</th><th>From</th><th>To</th><th>Service</th><th>Action</th><th>Decided by</th><th>Network</th><th className="num">Count</th></tr></thead>
           <tbody>{flows.data.flows.map((x) => (
             <tr key={x.id}>
-              <td title={x.count > 1 ? "First " + when(x.first_at) + ", last " + when(x.at) : when(x.at)}>{ago(x.at)}</td>
+              <td data-sort={x.at} title={x.count > 1 ? "First " + when(x.first_at) + ", last " + when(x.at) : when(x.at)}>{ago(x.at)}</td>
               <td>{name(x.src_device, x.src_ip)}</td>
               <td>{name(x.dst_device, x.dst_ip)}</td>
               <td>{x.proto.toUpperCase()}{x.port != null && " " + x.port}</td>
-              <td>{actionBadge(x.action)}</td>
+              <td data-sort={x.action}>{actionBadge(x.action)}</td>
               <td>{ruleName(x.rule_id) ?? DECIDED_BY[x.decided_by] ?? x.decided_by}</td>
               <td>{net(x.network_id)}</td>
               <td className="num">{x.count}</td>
             </tr>
           ))}</tbody>
-        </Table>
+        </RecordTable>
         <div className="row">
           <button className="ghost" disabled={!cursors.length} onClick={() => setCursors(cursors.slice(0, -1))}>Newer</button>
           <button className="ghost" disabled={!flows.data.next} onClick={() => flows.data?.next && setCursors([...cursors, flows.data.next])}>Older</button>

@@ -1,3 +1,5 @@
+import { useParams } from "./security";
+import { RecordTable } from "../recordTable";
 import { useEffect, useRef, useState } from "react";
 import type { Config, Link, Maintenance, Port, Snapshot } from "./Gateway";
 import { confirmAction } from "../ui";
@@ -37,8 +39,9 @@ function stateBadge(n:Link){
 type Editor={nic:Link;port?:Port;rev:string};
 
 export default function Interfaces({data,gateway:g,locked,busy,message,save,manage}:Props){
-  const [query,search]=useState("");
-  const [filter,choose]=useState("All");
+  const {params,change}=useParams();
+  const query=params.get("portSearch")??"", search=(portSearch:string)=>change({portSearch},true);
+  const filter=params.get("portState")||"All",choose=(portState:string)=>change({portState:portState==="All"?"":portState},true);
   const [editor,open]=useState<Editor>();
   const [now,clock]=useState(Date.now()/1000);
   const cfg=g.config;
@@ -80,7 +83,7 @@ export default function Interfaces({data,gateway:g,locked,busy,message,save,mana
       <div className="line"><div className="segment">{["All","Enabled","Disabled"].map(f=>
         <button key={f} aria-pressed={filter===f} onClick={()=>choose(f)}>{f} <span>{f==="All"?g.interfaces.length:g.interfaces.filter(n=>n.enabled===(f==="Enabled")).length}</span></button>
       )}</div><label className="search"><SymbolIcon kind="search"/><input type="search" aria-label="Search interfaces" placeholder="Search port, IP or MAC" value={query} onChange={e=>search(e.target.value)}/></label></div>
-      <div className="table-wrap"><table aria-label="Network interfaces"><thead><tr>{["Interface","Status","IPv4 address","Mode","MTU","Enabled",""].map(h=><th key={h}>{h}</th>)}</tr></thead>
+      <RecordTable id="interfaces" label="Network interfaces" external filters={["portSearch","portState"]} empty=""><thead><tr>{["Interface","Status","IPv4 address","Mode","MTU","Enabled",""].map(h=><th key={h}>{h}</th>)}</tr></thead>
         <tbody>{list.map(n=>{
           const p=find(n);
           const editable=g.standalone&&(n.primary||selectable(n));
@@ -99,7 +102,7 @@ export default function Interfaces({data,gateway:g,locked,busy,message,save,mana
             <td>{editable&&!occupied?<button className="ghost" aria-label={"Edit "+n.name} disabled={blocked} onClick={()=>open({nic:n,port:p,rev:g.revision})}>
               <SymbolIcon kind="edit"/>Edit</button>:<small>Protected</small>}</td>
           </tr>;
-        })}</tbody></table></div>
+        })}</tbody></RecordTable>
       {!list.length&&<p className="empty">No interfaces match these filters.</p>}
       <footer><span>{list.length} of {g.interfaces.length} interfaces</span><span>Last scan {new Date(g.time*1000).toLocaleTimeString()}</span></footer>
     </div>

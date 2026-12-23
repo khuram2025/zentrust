@@ -747,3 +747,15 @@ section[aria-label="Access by health"] { margin: 18px 0; }
   .meters { gap: 14px; }
   .path-map { grid-template-columns: 1fr; padding: 12px; gap: 12px; }
 }
+
+/* Keep the scrollable record area and keyboard focus within the page. */
+.list { min-width: 0; max-width: 100%; }
+.list .table-wrap:focus-visible, .list .sort:focus-visible { outline: 2px solid var(--blue); outline-offset: -2px; }
+.list .sort { white-space: normal; text-align: left; }
+.list .dropdown:first-child .dropdown-list { left: 0; right: auto; }
+.list .dropdown-list { max-width: min(310px, 85vw); max-height: 52vh; overflow-y: auto; }
+@media (max-width: 650px) {
+  .list .dropdown-list { left: 0; right: auto; }
+  .list .toolbar .search { min-width: 100%; max-width: 100%; }
+  .list .toolbar { row-gap: 6px; }
+}

@@ -1,4 +1,5 @@
-import { useState } from "react";
+import { useParams } from "./security";
+import { RecordTable } from "../recordTable";
 import RouteEditor from "./RouteEditor";
 
 export interface NetworkReport {
@@ -11,7 +12,9 @@ export interface NetworkReport {
 }
 
 export default function Routing({net,primary}:{net:NetworkReport; primary:boolean}) {
-  const [view, setView] = useState(0);
+  const { params, change } = useParams();
+  const view = Math.max(0, ["interfaces", "neighbors", "routes"].indexOf(params.get("transit") ?? ""));
+  const setView = (v: number) => change({ transit: ["", "neighbors", "routes"][v] });
   if (net.error) return <p role="alert">Network data unavailable. Check the appliance health service.</p>;
   const ready = net.active && net.peers.every(p => ["Established","Full"].includes(p.state));
   const views = ["Interfaces", "Neighbors", "Routes"];
@@ -33,8 +36,7 @@ export default function Routing({net,primary}:{net:NetworkReport; primary:boolea
         {label} <span>{[net.interfaces.length, net.peers.length,net.routes.length][i]}</span>
       </button>)}
     </div>
-    <div className="table-wrap" tabIndex={0} role="region" aria-label={views[view]}>
-      <table><thead><tr>{cols[view].map(col=><th key={col}>{col}</th>)}</tr></thead><tbody>
+    <RecordTable id={"transit-"+view} label={views[view]}><thead><tr>{cols[view].map(col=><th key={col}>{col}</th>)}</tr></thead><tbody>
         {view === 0 && net.interfaces.map(n=><tr key={n.name}><td data-label="Interface"><b>{n.name}</b></td><td data-label="Role">{n.role}</td>
           <td data-label="IPv4 address">{n.addresses.join(", ") || "Unassigned"}</td><td data-label="MTU">{n.mtu}</td>
           <td data-label="Link"><span className={n.up ? "badge approved" : undefined}>{n.up ? "Up" : "Down"}</span></td></tr>)}
@@ -42,8 +44,7 @@ export default function Routing({net,primary}:{net:NetworkReport; primary:boolea
           <td data-label="Interface">{p.interface}</td><td data-label="Authentication">{p.protocol==="BGP"?"TCP MD5":"HMAC-SHA-256"}</td><td data-label="Session"><span className={["Full","Established"].includes(p.state) ? "badge approved" : "badge pending"}>{p.state}</span></td></tr>)}
         {view === 2 && net.routes.map(r=><tr key={r.interface+r.prefix}><td data-label="Destination"><b>{r.prefix}</b></td>
           <td data-label="Next hop">{r.gateway || "On link"}</td><td data-label="Interface">{r.interface}</td><td data-label="Source">{r.protocol}</td></tr>)}
-      </tbody></table>
-    </div>
+      </tbody></RecordTable>
     <p>{!net.configured ? "Transit routing is not configured." : !net.active ?
       "Transit interfaces require the active HA role." : "This routing table is isolated from service, management and HA traffic."}</p>
   </div>;

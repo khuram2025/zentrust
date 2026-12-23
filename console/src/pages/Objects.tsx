@@ -1,7 +1,8 @@
+import { RecordTable } from "../recordTable";
 // Policy, Objects: named lists of devices, addresses and services that rules use, so a change is made once.
 import { useState } from "react";
 import { api, PolicyObject } from "../api";
-import { confirmAction, Empty, Err, isPending, Page, PendingNote, Search, Table, Toolbar } from "../ui";
+import { confirmAction, Empty, Err, isPending, Page, PendingNote, Search, Toolbar } from "../ui";
 import { useLive } from "../live";
 import { DraftPreview } from "./DraftPreview";
 import { Chips, ObjectField, Objects, serviceName, Services, useObjects } from "./PolicyObjects";
@@ -19,7 +20,7 @@ const body = ({ id: _id, ...o }: Draft) => ({ ...o, name: o.name.trim(), descrip
 export default function PolicyObjects({ canEdit }: { canEdit: boolean }) {
   const objects = useObjects();
   const { params, change } = useParams();
-  const [q, query] = useState("");
+  const q = params.get("objectSearch") ?? "", query = (objectSearch: string) => change({ objectSearch }, true);
   const [err, setErr] = useState<string | null>(null);
   const [notice, say] = useState("");
   const [pending, wait] = useState(false);
@@ -68,13 +69,13 @@ export default function PolicyObjects({ canEdit }: { canEdit: boolean }) {
             </Empty>
           ) : <>
             <Toolbar><Search value={q} onChange={query} label="Search objects" /></Toolbar>
-            <Table className="policies">
+            <RecordTable id="objects" label="Policy objects" external filters={["objectSearch"]} className="policies" empty="">
               <thead><tr><th>Object</th><th>Kind</th><th>Members</th><th>Used by</th>{canEdit && <th>Manage</th>}</tr></thead>
               <tbody>{shown.map((o) => (
                 <tr key={o.id}>
                   <td><strong>{o.name}</strong>{o.description && <small>{o.description}</small>}</td>
                   <td>{KIND[o.kind][0]}</td>
-                  <td>{members(o)}</td>
+                  <td data-sort={o.members.join(", ")}>{members(o)}</td>
                   <td>{o.used_by.length ? o.used_by.map((r) => (
                     <div key={r.id}><a href={(canEdit ? "/policy?edit=" + r.id : "/policy") + (r.network ? (canEdit ? "&" : "?") + "set=" + r.network : "")}>{r.name}</a></div>
                   )) : <span className="muted">No rule</span>}</td>
@@ -86,7 +87,7 @@ export default function PolicyObjects({ canEdit }: { canEdit: boolean }) {
                   </div></td>}
                 </tr>
               ))}</tbody>
-            </Table>
+            </RecordTable>
             {!shown.length && <p className="empty">No matching objects.</p>}
           </>}
         </>}

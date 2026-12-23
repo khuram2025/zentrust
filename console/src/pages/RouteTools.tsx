@@ -1,9 +1,10 @@
+import { RecordTable } from "../recordTable";
 // Routing tools: which way traffic from one device to an address goes and why, and the tags whose devices may offer
 // routes without waiting for approval.
 import { FormEvent, useEffect, useState } from "react";
 import { api, Device, PathTo, RouteTrust } from "../api";
 import { useLive } from "../live";
-import { act, Badge, isPending, confirmAction, Empty, Err, Page, Table, useLoad } from "../ui";
+import { act, Badge, isPending, confirmAction, Empty, Err, Page, useLoad } from "../ui";
 import { DataTable } from "../table";
 import { validNet } from "./PolicyObjects";
 import { useParams } from "./security";
@@ -59,7 +60,7 @@ export function PathTest() {
         </div>
         {r.considered.length > 0 && <>
           <h2>Routes that cover {r.address}</h2>
-          <Table>
+          <RecordTable id="considered" label="Considered routes">
             <thead><tr><th>Destination</th><th>Gateway</th><th>Used</th><th>Why</th></tr></thead>
             <tbody>{r.considered.map((c) => (
               <tr key={c.destination}>
@@ -69,7 +70,7 @@ export function PathTest() {
                 <td>{c.reason}{c.candidates?.filter((x) => !x.chosen).map((x) => <div key={x.gateway} className="muted small">{x.name}: {x.reason}</div>)}</td>
               </tr>
             ))}</tbody>
-          </Table>
+          </RecordTable>
         </>}
       </> : !err && <Empty title="Choose a device and an address">The answer comes from what that device holds now: the gateway it uses, the ports that are open, and why other routes are left out.</Empty>}
     </Page>

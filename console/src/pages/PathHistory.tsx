@@ -1,7 +1,8 @@
+import { RecordTable } from "../recordTable";
 // How connections were over the last day or two weeks: the share that ran direct and the round trip, per hour.
 import { useState } from "react";
 import { api, PathHistory } from "../api";
-import { Err, Table, useLoad } from "../ui";
+import { Err, useLoad } from "../ui";
 import { rtt } from "../words";
 
 export type Point = { at: number; v: number | null; text: string };
@@ -72,10 +73,10 @@ export function History({ pair }: { pair?: { a: string; b: string } }) {
       </div>
       <Err msg={error} />
       {data && (!data.hours.length ? <p className="muted">No samples in this time. {pair ? "This connection is" : "Connections are"} sampled every five minutes while both devices are online, and kept for two weeks.</p>
-        : table ? <Table>
+        : table ? <RecordTable id="path-history" label="Path history">
           <thead><tr><th>Hour</th><th>Direct</th><th>Round trip</th></tr></thead>
-          <tbody>{slots.map((at, i) => by.has(at) && <tr key={at}><td>{clock(at, true)}</td><td>{share[i].text.replace(" direct", "")}</td><td>{by.get(at)!.rtt_us == null ? "—" : time[i].text}</td></tr>).reverse()}</tbody>
-        </Table>
+          <tbody>{slots.map((at, i) => by.has(at) && <tr key={at}><td data-sort={at}>{clock(at, true)}</td><td>{share[i].text.replace(" direct", "")}</td><td>{by.get(at)!.rtt_us == null ? "—" : time[i].text}</td></tr>).reverse()}</tbody>
+        </RecordTable>
         : <div className="trends">
           <Line label={pair ? "Time connected directly" : "Pairs connected directly"} points={share} top={100} axis={(v) => v + "%"} />
           <Line label="Average round trip" points={time} top={nice} axis={(v) => v + " ms"} />

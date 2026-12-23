@@ -1,7 +1,8 @@
+import { RecordTable } from "../recordTable";
 // Saved access tests: who must, and who must not, reach what. They are checked before a draft is published.
 import { useState } from "react";
 import { AccessTest, api } from "../api";
-import { act, confirmAction, Empty, Err, Table, useLoad } from "../ui";
+import { act, confirmAction, Empty, Err, useLoad } from "../ui";
 import { useLive } from "../live";
 import { ObjectField, Objects } from "./PolicyObjects";
 import { testBadge, testText } from "./RuleSets";
@@ -39,7 +40,7 @@ export function AccessTests({ canEdit, objects, draft, setDraft }: {
         }} />}
       {tests.data && (rows.length ? <>
         <p className="muted">{failing ? failing + " of " + rows.length + (failing === 1 ? " fails" : " fail") + " with the rules that apply now." : "None fails with the rules that apply now."} Every review of a draft runs them, and a failing test stops a publish until someone accepts it.</p>
-        <Table>
+        <RecordTable id="access-tests" label="Access tests">
           <thead><tr><th>Test</th><th>From</th><th>To</th><th>Service</th><th>Expected</th><th>Result</th>{canEdit && <th>Manage</th>}</tr></thead>
           <tbody>{rows.map((t) => (
             <tr key={t.id}>
@@ -56,7 +57,7 @@ export function AccessTests({ canEdit, objects, draft, setDraft }: {
               </div></td>}
             </tr>
           ))}</tbody>
-        </Table>
+        </RecordTable>
       </> : !draft && <Empty title="No tests yet" action={canEdit && <button onClick={() => setDraft(emptyTest)}>New test</button>}>
         Write down what must keep working, such as “staff reach the file server”, and what must stay closed, such as
         “guests cannot reach printers”. Before a draft is published, every test runs against it.

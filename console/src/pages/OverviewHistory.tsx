@@ -1,7 +1,8 @@
+import { RecordTable } from "../recordTable";
 // How the installation did over the last day or two weeks: devices, traffic and refused connections, per hour.
 import { useState } from "react";
 import { api, OverviewHistory } from "../api";
-import { Err, Table, useLoad } from "../ui";
+import { Err, useLoad } from "../ui";
 import { clock, Line, niceTop, Point, Span } from "./PathHistory";
 
 type Hour = OverviewHistory["hours"][number];
@@ -41,10 +42,10 @@ export function History() {
           {data && data.hours.length > 0 && <button className="ghost" aria-pressed={table} onClick={() => setTable(!table)}>{table ? "Show charts" : "Show as a table"}</button>}</div></div>
       <Err msg={error} />
       {data && (!data.hours.length ? <p className="muted">Nothing recorded yet. The first point appears a few minutes after the controller starts, and two weeks are kept.</p>
-        : table ? <Table>
+        : table ? <RecordTable id="overview-history" label="Overview history">
           <thead><tr><th>Hour</th>{MEASURES.map((m) => <th key={m.label}>{m.label}</th>)}</tr></thead>
-          <tbody>{slots.map((at, i) => by.has(at) && <tr key={at}><td>{clock(at, true)}</td>{lines.map((l, n) => <td key={n}>{l[i].v == null ? "—" : l[i].text}</td>)}</tr>).reverse()}</tbody>
-        </Table>
+          <tbody>{slots.map((at, i) => by.has(at) && <tr key={at}><td data-sort={at}>{clock(at, true)}</td>{lines.map((l, n) => <td key={n}>{l[i].v == null ? "—" : l[i].text}</td>)}</tr>).reverse()}</tbody>
+        </RecordTable>
         : <div className="trends two">{MEASURES.map((m, n) => <Line key={m.label} label={m.label} points={lines[n]} top={niceTop(lines[n])} axis={m.axis} />)}</div>)}
       {data && data.hours.length > 0 && <p className="caveat">Devices are averages of each hour, the others are totals; the last hour is still running. Traffic is what devices report sending to each other.
         {data.reporting ? "" : <> Refused connections are not counted while devices do not report them: <a href="/system?tab=advanced&section=flows">Flow reporting</a>.</>}</p>}

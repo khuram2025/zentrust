@@ -1,9 +1,10 @@
+import { RecordTable } from "../recordTable";
 // A rule set as a whole: what a draft changes, the review before it is published, earlier versions, templates
 // that write the usual rules, and hints about rules that do nothing.
 import { ReactNode, useState } from "react";
 import { api, Hint, minutesText, RuleBody, RuleSet, RuleSetReview, RuleSetVersion, TestResult, when } from "../api";
 import { ago } from "../words";
-import { Badge, Empty, Err, Table, useLoad } from "../ui";
+import { Badge, Empty, Err, useLoad } from "../ui";
 import { describeWhen, sourceWhen } from "./Conditions";
 import { ImpactView } from "./DraftPreview";
 import { ObjectField, Objects, Services } from "./PolicyObjects";
@@ -165,19 +166,19 @@ export function History({ set, open }: { set: RuleSet; open?: (n: number) => voi
   return (
     <>
       <p className="muted">The newest {set.versions.length === 1 ? "version" : set.versions.length + " versions"}. Going back shows what would change first. A version keeps the rules as they were; reusable objects keep the members they have now.</p>
-      <Table>
+      <RecordTable id="versions" label="Rule history">
         <thead><tr><th>Version</th><th>When</th><th>By</th><th>What</th><th className="num">Rules</th>{open && <th />}</tr></thead>
         <tbody>{set.versions.map((v) => (
           <tr key={v.number}>
             <td>{v.number} {v.live && <Badge kind="approved">applies now</Badge>}</td>
-            <td title={when(v.at)}>{ago(v.at)}</td>
+            <td data-sort={v.at} title={when(v.at)}>{ago(v.at)}</td>
             <td>{v.by || "—"}</td>
             <td>{SOURCE[v.source] ?? v.source}{v.note && <small>{v.note}</small>}</td>
             <td className="num">{v.rules ?? "—"}</td>
             {open && <td>{!v.live && <button className="link" onClick={() => open(v.number)}>Review and restore</button>}</td>}
           </tr>
         ))}</tbody>
-      </Table>
+      </RecordTable>
     </>
   );
 }

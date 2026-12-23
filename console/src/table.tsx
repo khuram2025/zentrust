@@ -1,7 +1,9 @@
 // The one list: sorted by any column, with the columns a person chooses, rows sized by the density setting, and
 // a row that opens its details in the side panel. What someone picks is kept per list in this browser.
-import { KeyboardEvent, MouseEvent, ReactNode, useState } from "react";
-import { Search, Table, Toolbar, useDropdown } from "./ui";
+import { navigate, useLocation } from "./nav";
+import { useTableView } from "./tableView";
+import { KeyboardEvent, MouseEvent, ReactNode } from "react";
+import { Search, Table, Toolbar } from "./ui";
 
 type Value = string | number | boolean | null | undefined;
 export type Column<T> = {
@@ -17,22 +19,15 @@ export type Column<T> = {
   off?: boolean;
   num?: boolean;
 };
-type Saved = { on?: string[]; off?: string[]; sort?: [string, number] | null };
-
-const KEY = "zt-list:";
-function read(id: string): Saved {
-  try { return JSON.parse(localStorage.getItem(KEY + id) ?? "{}") ?? {}; } catch { return {}; }
-}
-
 /** Empty values last in either direction; numbers by size, text the way people order it (2 before 10). */
-function compare(a: Value, b: Value, dir: number) {
+export function compare(a: Value, b: Value, dir: number) {
   const none = (v: Value) => v == null || v === "";
   if (none(a) || none(b)) return Number(none(a)) - Number(none(b));
   if (typeof a === "string" || typeof b === "string") return dir * String(a).localeCompare(String(b), undefined, { numeric: true, sensitivity: "base" });
   return dir * (Number(a) - Number(b));
 }
 
-export function DataTable<T>({ id, label, columns, rows, rowKey, actions, open, onOpen, search, toolbar, rowClass, empty }: {
+export function DataTable<T>({ id, label, columns, rows, rowKey, actions, open, onOpen, search, toolbar, rowClass, empty, pageSize }: {
   /** Names the list in this browser's storage. */
   id: string;
   label: string;
@@ -48,26 +43,26 @@ export function DataTable<T>({ id, label, columns, rows, rowKey, actions, open, 
   rowClass?: (row: T) => string | undefined;
   /** Shown in place of the list while there is nothing to list. */
   empty?: ReactNode;
+  pageSize?: number;
 }) {
-  const [saved, setSaved] = useState(() => read(id));
-  const [typed, type] = useState("");
-  const chooser = useDropdown();
-  const save = (s: Saved) => { localStorage.setItem(KEY + id, JSON.stringify(s)); setSaved(s); };
-  const shows = (c: Column<T>) => c.fixed || (c.off ? !!saved.on?.includes(c.id) : !saved.off?.includes(c.id));
-  const shown = columns.filter(shows);
-  const optional = columns.filter((c) => !c.fixed);
-  const toggle = (c: Column<T>) => {
-    const list = c.off ? "on" : "off", now = saved[list] ?? [];
-    save({ ...saved, [list]: now.includes(c.id) ? now.filter((x) => x !== c.id) : [...now, c.id] });
-  };
-  const [by, dir] = saved.sort ?? [null, 1];
-  const key = shown.find((c) => c.id === by)?.sort;
-  // one way, then the other, then back to the order the page gives
-  const turn = (c: Column<T>) => save({ ...saved, sort: by !== c.id ? [c.id, 1] : dir > 0 ? [c.id, -1] : null });
-
-  const q = (search?.value ?? typed).trim().toLowerCase();
-  const found = search && q ? rows.filter((r) => search.text(r).toLowerCase().includes(q)) : rows;
+  const { by, dir, shows, turn, tools, typed, type } = useTableView(id, label, columns);
+  const shown = columns.filter(c => shows(c));
+  const key = shown.find(c => c.id === by)?.sort;
+  const searchText = search?.text ?? ((row: T) => columns.map(c => c.sort?.(row)).join(" "));
+  const q = (search?.value ?? (id === "devices" ? "" : typed)).trim().toLowerCase();
+  const found = q ? rows.filter(r => searchText(r).toLowerCase().includes(q)) : rows;
   const list = key ? [...found].sort((a, b) => compare(key(a), key(b), dir)) : found;
+
+  const { params } = useLocation();
+  const field = "list-" + id + "-page";
+  const pages = pageSize ? Math.ceil(list.length / pageSize) : 1;
+  const page = Math.max(1, Math.min(pages, Math.floor(Number(params.get(field))) || 1));
+  const visible = pageSize ? list.slice((page - 1) * pageSize, page * pageSize) : list;
+  const go = (n: number) => {
+    const next = new URLSearchParams(params);
+    if (n === 1) next.delete(field); else next.set(field, String(n));
+    navigate(location.pathname + (next.size ? "?" + next : "") + location.hash);
+  };
 
   const act = (r: T) => (e: MouseEvent<HTMLTableRowElement> | KeyboardEvent<HTMLTableRowElement>) => {
     if ("key" in e) {
@@ -80,28 +75,26 @@ export function DataTable<T>({ id, label, columns, rows, rowKey, actions, open, 
   return (
     <div className="list" aria-label={label}>
       <Toolbar>
-        {search && <Search label={search.label} value={search.value ?? typed} onChange={search.onChange ?? type} />}
+        {(search || (id !== "devices" && columns.some(c => c.sort))) && <Search label={search?.label ?? "Search " + label.toLowerCase()} value={search?.value ?? typed} onChange={search?.onChange ?? type} />}
         {toolbar}
-        {!!optional.length && <div className="dropdown" ref={chooser.box}>
-          <button type="button" className="ghost" aria-expanded={chooser.open} aria-label={"Columns of " + label.toLowerCase()} onClick={() => chooser.set(!chooser.open)}>Columns</button>
-          {chooser.open && <fieldset className="dropdown-list">
-            <legend>Columns</legend>
-            {optional.map((c) => <label key={c.id} className="check"><input type="checkbox" checked={shows(c)} onChange={() => toggle(c)} />{c.label}</label>)}
-            {!!(saved.on?.length || saved.off?.length || saved.sort) && <button type="button" className="link" onClick={() => save({})}>Back to the usual</button>}
-          </fieldset>}
-        </div>}
+        {tools}
+        {pages > 1 && <nav aria-label={label + " pages"} className="row">
+          <button type="button" className="ghost" disabled={page <= 1} onClick={() => go(page - 1)}>Previous</button>
+          <span role="status">Page {page} of {pages} · {list.length} records</span>
+          <button type="button" className="ghost" disabled={page >= pages} onClick={() => go(page + 1)}>Next</button>
+        </nav>}
       </Toolbar>
       {list.length ? (
-        <Table>
+        <Table label={label}>
           <thead><tr>
             {shown.map((c) => (
-              <th key={c.id} className={c.num ? "num" : undefined} aria-sort={c.sort && (by !== c.id ? "none" : dir > 0 ? "ascending" : "descending")}>
+              <th key={c.id} className={c.num ? "num" : undefined} aria-sort={c.sort && by === c.id ? dir > 0 ? "ascending" : "descending" : undefined}>
                 {c.sort ? <button type="button" className="sort" onClick={() => turn(c)}>{c.label}<i aria-hidden="true">{by !== c.id ? "" : dir > 0 ? "↑" : "↓"}</i></button> : c.label}
               </th>
             ))}
             {actions && <th aria-label="Actions" />}
           </tr></thead>
-          <tbody>{list.map((r) => {
+          <tbody>{visible.map((r) => {
             const k = rowKey(r);
             return (
               <tr key={k} className={[open === k && "on", onOpen && "opens", rowClass?.(r)].filter(Boolean).join(" ") || undefined}
@@ -112,7 +105,7 @@ export function DataTable<T>({ id, label, columns, rows, rowKey, actions, open, 
             );
           })}</tbody>
         </Table>
-      ) : <p className="empty">Nothing matches.</p>}
+      ) : <p className="empty" role="status">{rows.length ? "Nothing matches. Clear the search or reset the view." : "No records yet."}</p>}
     </div>
   );
 }

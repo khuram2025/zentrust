@@ -1,3 +1,4 @@
+import { RecordTable } from "../recordTable";
 // Health profiles (a named set of health checks, each with a weight and a grace period), what a network
 // requires of its members, and each device's health per network with its history.
 import { useState } from "react";
@@ -63,7 +64,7 @@ export function HealthProfiles({ canEdit, checks }: { canEdit: boolean; checks: 
           : api.post("/health-profiles", { name: d.name, description: d.description, checks: d.checks }),
         d.id ? "Profile saved." : "Profile created.")} />}
       {profiles.data && (profiles.data.length ? (
-        <Table>
+        <RecordTable id="profiles" label="Health profiles">
           <thead><tr><th>Profile</th><th>Checks</th><th>Required by</th><th>Changed</th>{canEdit && <th />}</tr></thead>
           <tbody>{profiles.data.map((p) => (
             <tr key={p.id}>
@@ -84,7 +85,7 @@ export function HealthProfiles({ canEdit, checks }: { canEdit: boolean; checks: 
               </td>}
             </tr>
           ))}</tbody>
-        </Table>
+        </RecordTable>
       ) : !draft && (
         <Empty title="No health profiles yet" action={canEdit && <button onClick={start} disabled={!usable.length}>New profile</button>}>
           A profile groups health checks with a weight each: a failing critical check makes a device unhealthy, a failing
@@ -202,7 +203,7 @@ export function NetworkHealthPanel({ id, canEdit }: { id: string; canEdit: boole
         <h2 className="sub-title">Members now</h2>
         <p className="facts-line">Judged {ago(current.at)}</p>
         {current.members.length ? (
-          <Table>
+          <RecordTable id="member-health" label="Member health">
             <thead><tr><th>Member</th><th>Health</th><th>What applies</th><th>Checks that fail or do not report</th><th>Next change</th></tr></thead>
             <tbody>{current.members.map((m) => (
               <tr key={m.device}>
@@ -215,7 +216,7 @@ export function NetworkHealthPanel({ id, canEdit }: { id: string; canEdit: boole
                 <td>{m.next_change ? when(m.next_change) : ""}</td>
               </tr>
             ))}</tbody>
-          </Table>
+          </RecordTable>
         ) : <p className="muted">No approved members yet.</p>}
       </>}
       {current === null && <p className="muted">No health profile is required, so members are not judged here. Each device's own checks are on its Health tab.</p>}
@@ -235,7 +236,7 @@ export function DeviceHealthPanel({ id }: { id: string }) {
       <div className="line"><h2>Health by network</h2>{h?.worst && <Badge kind={HEALTH[h.worst][0]}>{HEALTH[h.worst][1]}</Badge>}</div>
       <Err msg={health.error || timeline.error} />
       {h && (h.networks.length ? (
-        <Table>
+        <RecordTable id="network-health" label="Network health">
           <thead><tr><th>Network</th><th>Profile</th><th>Health</th><th>What applies</th><th>Checks</th></tr></thead>
           <tbody>{h.networks.map((n) => (
             <tr key={n.network_id}>
@@ -249,11 +250,11 @@ export function DeviceHealthPanel({ id }: { id: string }) {
               ))}</td>
             </tr>
           ))}</tbody>
-        </Table>
+        </RecordTable>
       ) : <p className="muted">No network this device belongs to requires a health profile.</p>)}
       <h2>Health history</h2>
       {timeline.data && (timeline.data.length ? (
-        <Table>
+        <RecordTable id="health-history" label="Health history">
           <thead><tr><th>When</th><th>Network</th><th>Change</th><th>What applied</th></tr></thead>
           <tbody>{timeline.data.map((t, i) => (
             <tr key={t.at + ":" + i}>
@@ -263,7 +264,7 @@ export function DeviceHealthPanel({ id }: { id: string }) {
               <td>{CONSEQUENCE[t.consequence]}</td>
             </tr>
           ))}</tbody>
-        </Table>
+        </RecordTable>
       ) : <p className="muted">No change in health recorded yet.</p>)}
     </>
   );

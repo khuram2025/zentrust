@@ -1,3 +1,4 @@
+import { RecordTable } from "../recordTable";
 import { DraftPreview } from "./DraftPreview";
 import { RuleEnd } from "../attention";
 import { useEffect, useState } from "react";
@@ -199,9 +200,10 @@ export default function Rules({ canEdit, network }: { canEdit: boolean; network?
   const [notice, say] = useState("");
   const [pending, setPending] = useState(false);
   const [saving, save] = useState(false);
-  const [q, query] = useState("");
-  const [status, filter] = useState("");
-  const [path, via] = useState("");
+  const q = params.get("ruleSearch") ?? "", status = params.get("ruleStatus") ?? "", path = params.get("rulePath") ?? "";
+  const query = (ruleSearch: string) => change({ ruleSearch }, true);
+  const filter = (ruleStatus: string) => change({ ruleStatus }, true);
+  const via = (rulePath: string) => change({ rulePath }, true);
   // on the Policy page the rule set is in the address (`set`), so a link can open a network's rules
   const scope = network || params.get("set") || "";
   const set = useLoad(
@@ -329,15 +331,15 @@ export default function Rules({ canEdit, network }: { canEdit: boolean; network?
   const wideOpen = (inherited ?? []).filter((r) => r.status === "active" && r.action === "allow" && r.ports.includes("any"));
   const row = (r: Rule, builtin = false, global = false) => (
     <tr key={r.id} className={builtin ? "builtin" : undefined}>
-      <td>
+      <td data-sort={r.name}>
         <strong>{r.name}</strong>
         <small>{builtin ? "Default of this network" : policyPath(r.dst, objects)}</small>
         <Badge kind={STATUS[r.status]?.[0] ?? ""}>{STATUS[r.status]?.[1] ?? r.status}</Badge>
         {wrong.has(r.id) && <small className="bad">{wrong.get(r.id)}</small>}
         {!global && hints[r.id]?.map((h) => <small key={h.kind + ("side" in h ? h.side : "")} className="hint">{hintText(h)}</small>)}
       </td>
-      <td><Chips values={r.src} objects={objects} /></td>
-      <td><Chips values={r.dst} objects={objects} /></td>
+      <td data-sort={r.src.map(objects.describe).join(", ")}><Chips values={r.src} objects={objects} /></td>
+      <td data-sort={r.dst.map(objects.describe).join(", ")}><Chips values={r.dst} objects={objects} /></td>
       <td>{r.ports.map((k) => k === "any" && r.action === "allow" && !builtin
         ? <span key={k} title="Every port and protocol is open. Name the services this rule needs."><Badge kind="pending">All services</Badge></span>
         : <div title={k.startsWith("object:") ? objects.expand([k]).join(", ") : k} key={k}>{objects.service(k)}</div>)}</td>
@@ -352,9 +354,9 @@ export default function Rules({ canEdit, network }: { canEdit: boolean; network?
         {r.requestable && <small>Request up to {r.max_request_minutes} min</small>}
         {r.mfa_max_age_minutes != null && <small>MFA within {minutesText(r.mfa_max_age_minutes)}</small>}
       </td>
-      <td>{actionBadge(r.action)}{r.log && <small>Logged</small>}</td>
+      <td data-sort={r.action}>{actionBadge(r.action)}{r.log && <small>Logged</small>}</td>
       {drafting ? <td>{builtin ? net && net.members_can_reach !== reach && changeBadge("changed") : changed.has(r.id) && changeBadge(changed.get(r.id)!)}</td>
-        : <td className="num">{hitText(r.hits, r.last_hit_at)}</td>}
+        : <td className="num" data-sort={r.hits}>{hitText(r.hits, r.last_hit_at)}</td>}
       {canEdit && (
         <td>
           {global ? <a href={"/policy?edit=" + r.id}>Edit global rule</a> : builtin ? (
@@ -504,7 +506,7 @@ export default function Rules({ canEdit, network }: { canEdit: boolean; network?
             ))}
             {!network && !drafting && (
               <Toolbar>
-                <select aria-label="Rule set" value={scope} onChange={(e) => change({ ...reset, view: "", set: e.target.value }, true)}>
+                <select aria-label="Rule set" value={scope} onChange={(e) => change({ ...reset, view: "", set: e.target.value, ruleSearch: "", rulePath: "", ruleStatus: "" }, true)}>
                   <option value="">Global rules</option>
                   {objects.networks.map((n) => <option key={n.id} value={n.id}>Rules of {n.name}</option>)}
                 </select>
@@ -547,12 +549,11 @@ export default function Rules({ canEdit, network }: { canEdit: boolean; network?
                     {visible.length} of {rules.data?.length ?? 0} rules{scope ? " in " + netName(scope) : " for all networks"}
                     {!!hinted && status !== "hint" && <> · <button className="link" onClick={() => filter("hint")}>{hinted} with a hint</button></>}
                   </span>
-                  <span>{net ? (reach ? "Members can reach each other, then default deny" : "Default deny") : "Default deny, except where a network lets its members reach each other"}{!!inherited?.length && <> · <a href="#inherited">{inherited.length} global {inherited.length === 1 ? "rule also applies" : "rules also apply"}</a></>} · Deny and isolation take precedence over allow · Listed in saved order, which does not affect access</span>
+                  <span>{net ? (reach ? "Members can reach each other, then default deny" : "Default deny") : "Default deny, except where a network lets its members reach each other"}{!!inherited?.length && <> · <a href="#inherited">{inherited.length} global {inherited.length === 1 ? "rule also applies" : "rules also apply"}</a></>} · Deny and isolation take precedence over allow · Sorting this view never changes saved rules or their precedence</span>
                 </div>
                 {!drafting && <FirewallCaveat hits={hits.data} />}
                 {!scope && !drafting && hits.data && <p className="caveat">Connections no rule allowed: {hitText(hits.data.default_deny.hits, hits.data.default_deny.last_hit_at)} · <a href="/monitor?tab=flows&action=deny">See them in the flow log</a></p>}
-                <div className="table-wrap policies">
-                  <table>
+                <RecordTable id="firewall" label="Firewall rules" external filters={["ruleSearch","rulePath","ruleStatus"]} className="policies" empty="">
                     <thead>
                       <tr>
                         <th>Rule</th>
@@ -569,8 +570,7 @@ export default function Rules({ canEdit, network }: { canEdit: boolean; network?
                       {net && row({ ...BUILTIN, ...net.default_rule, ...(drafting ? { enabled: reach, status: reach ? "active" : "disabled" } : {}) }, true)}
                       {visible.map((r) => row(r))}
                     </tbody>
-                  </table>
-                </div>
+                  </RecordTable>
                 {!visible.length && (
                   <div className="empty">{rules.data ? (rules.data.length ? "No matching rules." : "No rules of its own yet.") : "Loading rules…"}</div>
                 )}
@@ -579,10 +579,10 @@ export default function Rules({ canEdit, network }: { canEdit: boolean; network?
                   <p className="muted small">{inherited.length ? "These cover members of this network too. They count together with the rules above, and are changed under Policy."
                     : "No global rule covers members of this network."}</p>
                   {wideOpen.map((r) => <p key={r.id} className="note warn">“{r.name}” opens every service between the devices it names, not only what its name or this network’s own rules suggest.</p>)}
-                  {!!inherited.length && <div className="table-wrap policies"><table>
+                  {!!inherited.length && <RecordTable id="global-rules" label="Inherited rules" className="policies">
                     <thead><tr><th>Rule</th><th>Source</th><th>Destination</th><th>Service</th><th>Schedule &amp; conditions</th><th>Action</th><th className="num">Hits</th>{canEdit && <th>Manage</th>}</tr></thead>
                     <tbody>{inherited.map((r) => row(r, false, true))}</tbody>
-                  </table></div>}
+                  </RecordTable>}
                 </section>}
               </>
             )}

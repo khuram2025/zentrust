@@ -1,3 +1,4 @@
+import { RecordTable } from "../recordTable";
 import { useState } from "react";
 import { api, Device, when } from "../api";
 import { WindowsDownload } from "./Devices";
@@ -85,7 +86,7 @@ export default function MyDevices() {
         <Err msg={err} />
       </div>
       <Err msg={error} />
-      <table>
+      <RecordTable id="my-devices" label="My devices">
         <thead><tr><th>Name</th><th>Access</th><th>State</th><th>Address</th><th>Last seen</th></tr></thead>
         <tbody>
           {(data ?? []).map((d) => (
@@ -101,7 +102,7 @@ export default function MyDevices() {
             </tr>
           ))}
         </tbody>
-      </table>
+      </RecordTable>
     </Page>
   );
 }
