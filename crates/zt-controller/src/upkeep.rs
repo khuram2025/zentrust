@@ -187,13 +187,6 @@ impl Sources {
             .read()
             .filter(|h| (-AHEAD..=STALE).contains(&(now - h.time)))
     }
-
-    /// Whether an appliance's report is missing, broken or old. A
-    /// controller that does not run on an appliance has nothing to report.
-    pub fn silent(&self, now: i64) -> bool {
-        let appliance = !(self.health.missing() && self.jobs.missing() && self.cloud.missing());
-        appliance && self.fresh(now).is_none()
-    }
 }
 
 // ---- what it means -------------------------------------------------------------

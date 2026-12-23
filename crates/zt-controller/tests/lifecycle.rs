@@ -761,7 +761,21 @@ async fn administrators_hear_what_the_appliance_needs() {
         "{m}"
     );
     assert!(!m.contains("zentrust_backup_last_run_ok"), "{m}");
+
+    // a monitor elsewhere needs no sign-in to see that the controller runs,
+    // and gets no answer once it has stopped
+    let (status, _) = testing::admin_call(&ctl, "GET", "/api/oidc/info", None, None).await;
+    assert_eq!(status, 200);
     ctl.abort();
+    let mut answers = true;
+    for _ in 0..50 {
+        answers = tokio::net::TcpStream::connect(ctl.admin_addr).await.is_ok();
+        if !answers {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert!(!answers, "a stopped controller still answers");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
