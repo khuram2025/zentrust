@@ -1,11 +1,19 @@
 // One name for each concept the console shows, so every page says the same thing.
-import type { Consequence, HealthStatus, PairState, PathPolicy, RouteView, Severity } from "./api";
+import type { Consequence, HealthStatus, PairState, PathPolicy, RouteView, Severity, UpkeepItem } from "./api";
 
 export const HEALTH: Record<HealthStatus, [badge: string, text: string]> = {
   healthy: ["approved", "Healthy"],
   at_risk: ["pending", "At risk"],
   unknown: ["pending", "Not reported"],
   unhealthy: ["revoked", "Unhealthy"],
+};
+
+/** How something the appliance needs is doing. */
+export const UPKEEP: Record<UpkeepItem["state"], [badge: string, text: string]> = {
+  ok: ["approved", "OK"],
+  warning: ["pending", "Warning"],
+  critical: ["revoked", "Critical"],
+  unknown: ["", "Unknown"],
 };
 
 export const SEVERITY: Record<Severity, string> = { warning: "Warning", critical: "Critical" };

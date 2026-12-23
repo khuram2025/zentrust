@@ -1,6 +1,7 @@
 import { useEffect } from "react";
-import { api } from "../api";
-import { Err, Page, useLoad, useSection } from "../ui";
+import { api, UpkeepItem } from "../api";
+import { Badge, Err, Page, useLoad, useSection } from "../ui";
+import { UPKEEP } from "../words";
 import CloudSettings from "./CloudSettings";
 import FirstStart from "./FirstStart";
 import { InterfacesPanel } from "./Gateway";
@@ -24,10 +25,27 @@ interface Report {
   checks: Record<string, boolean>;
 }
 
+const URGENCY = ["critical", "warning", "unknown", "ok"];
+
+/** Backups, storage, the license and updates: how each is doing and what to do about it. */
+function Upkeep({ items }: { items: UpkeepItem[] }) {
+  const sorted = [...items].sort((a, b) => URGENCY.indexOf(a.state) - URGENCY.indexOf(b.state));
+  return <section className="card" id="upkeep" aria-label="Maintenance">
+    <h2>Maintenance</h2>
+    <table><thead><tr><th>What</th><th>State</th><th>Details</th></tr></thead>
+      <tbody>{sorted.map((i) => <tr key={i.id + i.text}>
+        <td className="nowrap">{i.link.startsWith("/system?tab=appliance") ? i.name : <a href={i.link}>{i.name}</a>}</td>
+        <td><Badge kind={UPKEEP[i.state][0]}>{UPKEEP[i.state][1]}</Badge></td>
+        <td>{i.text}{i.fix && <div className="muted small">{i.fix}</div>}</td></tr>)}</tbody>
+    </table>
+    <p className="caveat">Owners choose who is told under <a href="/system?tab=integrations&section=notices">Notifications</a>.</p>
+  </section>;
+}
+
 /** System, Appliance: the machine's health, the controller on it and its network ports, each once. */
 export default function Appliance({ owner }: { owner: boolean }) {
   const { data, error, reload } = useLoad(() =>
-    api.get<{ available: boolean; report?: Report }>("/v1/appliance"));
+    api.get<{ available: boolean; report?: Report; upkeep?: UpkeepItem[] }>("/v1/appliance"));
   useEffect(() => {
     const timer = window.setInterval(reload, 30000);
     return () => window.clearInterval(timer);
@@ -41,6 +59,7 @@ export default function Appliance({ owner }: { owner: boolean }) {
     <Err msg={error} />
     {data && !data.available && <p className="muted">This controller does not report on the machine it runs on. An appliance does; on one, check the ZenTrust health timer.</p>}
     {owner && <FirstStart />}
+    {!!data?.upkeep?.length && <Upkeep items={data.upkeep} />}
     {r && <div className="stack">
       {(stale || error) && <p role="alert">This report may be out of date. Check the appliance before maintenance.</p>}
       <section className="figures" aria-label="System summary">

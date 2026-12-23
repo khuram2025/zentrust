@@ -188,7 +188,7 @@ def perform(req, s, tmp):
                 return
         message = standalone.perform(action, req.get("profile"))
         if action in ("leave-managed", "enroll-managed"):
-            for name in ("core", "os", "last_core_sequence", "last_os_sequence"):
+            for name in ("core", "os", "checked", "last_core_sequence", "last_os_sequence"):
                 s.pop(name, None)
         save(s, "ready", message)
         return
@@ -257,6 +257,7 @@ def perform(req, s, tmp):
         )
         s["last_os_sequence"] = int(op.read(op.STATE / "os-sequence", "0"))
         s["last_core_sequence"] = int(op.read(op.STATE / "sequence", "0"))
+        s["checked"] = int(time.time())
         if QUEUE.exists():
             q = json.loads(QUEUE.read_bytes())
             if (

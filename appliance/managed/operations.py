@@ -65,6 +65,71 @@ def latest():
                default=None, key=lambda f: f.stat().st_mtime)
 
 
+def last_backup(before):
+    """How the latest run of the backup service ended, or None if that is not known.
+
+    systemd forgets a unit's past when the machine restarts, so what the
+    report before this one said (`before`) stands until a newer run ends.
+    """
+    if not isinstance(before, dict) or type(before.get("at")) is not int or type(before.get("ok")) is not bool:
+        before = None
+    try:
+        unit = dict(line.split("=", 1) for line in output(
+            "systemctl", "show", "zentrust-backup.service", "--timestamp=unix",
+            "-p", "LoadState,ActiveState,Result,InactiveEnterTimestamp").splitlines())
+        if unit["LoadState"] != "loaded" or unit["ActiveState"] not in ("inactive", "failed"):
+            return before
+        ended = int(unit["InactiveEnterTimestamp"].removeprefix("@") or 0)
+    except (OSError, sp.CalledProcessError, ValueError, KeyError):
+        return before
+    # The same run as before: clearing a failed unit does not make it succeed
+    if not ended or before and before["at"] == ended:
+        return before
+    return {"at": ended, "ok": unit["Result"] == "success", "result": unit["Result"][:40]}
+
+
+def backups(ha, before):
+    """What is known of the daily backup. A value that could not be read is None."""
+    key = ETC/"backup.passphrase"
+    try:
+        path = latest()
+        newest = int(path.stat().st_mtime) if path else 0
+    except OSError:
+        newest = None
+    return {
+        # a standby holds a copy of the primary's database and saves nothing
+        "expected": ha["role"] != "Standby",
+        "configured": key.is_file(),
+        "since": int(key.stat().st_mtime) if key.is_file() else None,
+        "timer": ok("systemctl", "is-active", "--quiet", "zentrust-backup.timer"),
+        "newest": newest,
+        "last": last_backup(before),
+    }
+
+
+GIB = 2**30
+
+
+def volumes():
+    """Free space of each volume ZenTrust writes to, once each, with the free
+    bytes below which it is low and critical. An update needs 1 GiB."""
+    rows, seen = [], set()
+    for name, path in (("system", "/"), ("database", "/var/lib/postgresql"),
+                       ("backup", "/var/backups/zentrust")):
+        try:
+            device = os.stat(path).st_dev
+            if device in seen:
+                continue
+            use = shutil.disk_usage(path)
+        except OSError:
+            continue
+        seen.add(device)
+        critical = max(GIB, min(use.total // 20, 3*GIB))
+        rows.append(dict(name=name, free=use.free, total=use.total, critical=critical,
+                         low=max(critical*3//2, min(use.total*15 // 100, 10*GIB))))
+    return rows
+
+
 def replication():
     if not (ETC/"ha-address").is_file():
         return {"role": "Standalone"}
@@ -145,6 +210,10 @@ def health():
     backup = latest()
     now = int(time.time())
     saved = int(backup.stat().st_mtime) if backup else 0
+    try:
+        before = json.loads(read(ETC/"health.json", "{}"))["backups"]["last"]
+    except (OSError, ValueError, KeyError, TypeError):
+        before = None
     active = lambda unit: ok("systemctl", "is-active", "--quiet", unit)
     packages = output("dpkg-query", "-W", "-f=${db:Status-Abbrev}\\n")
     try:
@@ -171,6 +240,13 @@ def health():
         "Daily backup timer": active("zentrust-backup.timer"),
         "Backup within 26 hours": 0 <= now - saved <= 93600,
     }
+    saves = backups(ha, before)
+    if saves["expected"] and saves["last"]:
+        checks["Last backup run"] = saves["last"]["ok"]
+    disks = volumes()
+    if disks:
+        checks["Free storage"] = all(d["free"] >= d["low"] for d in disks)
+    uptime = read(Path("/proc/uptime"))
     if (ETC/"require-tpm").exists():
         checks["Required TPM resource manager"] = tpm
     if ha["role"] != "Standalone":
@@ -198,7 +274,8 @@ def health():
                   release=read(STATE/"release", "base image"), channel=read(ETC/"channel", "offline"),
                   available=updates, packages=sum(x.startswith("ii") for x in packages.splitlines()),
                   free=shutil.disk_usage("/").free, reboot=Path("/run/reboot-required").exists(),
-                  backup=saved, checks=checks)
+                  backup=saved, checks=checks, backups=saves, volumes=disks,
+                  boot=now - int(float(uptime.split()[0])) if uptime else None)
     atomic(ETC/"health.json", json.dumps(report, indent=2).encode(), 0o644)
     lines = [f"{report['os']}   |   {report['version']}   |   {report['channel']}",
              time.strftime("%Y-%m-%d %H:%M UTC", time.gmtime(now))]

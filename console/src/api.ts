@@ -683,7 +683,18 @@ export interface SiemConfig {
   flows: boolean;
 }
 
-export type NoticeKind = "device_blocked" | "gateway_down" | "approval_waiting" | "rule_ending" | "access_ending" | "license_ending";
+export type NoticeKind = "device_blocked" | "gateway_down" | "approval_waiting" | "rule_ending" | "access_ending" | "license_ending"
+  | "backup_failed" | "backup_missed" | "storage_low" | "update_expiring" | "appliance_silent";
+
+/** One thing the appliance needs, judged by the controller. "unknown": the appliance could not tell. */
+export interface UpkeepItem {
+  id: "report" | "backup" | "backup_run" | "storage" | "license" | "update";
+  name: string;
+  state: "ok" | "warning" | "critical" | "unknown";
+  text: string;
+  fix?: string;
+  link: string;
+}
 
 /** Where administrators are told what needs them. Secrets arrive empty; sent back empty, the stored one stays. */
 export interface NoticeSettings {

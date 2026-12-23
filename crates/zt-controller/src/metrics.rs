@@ -173,6 +173,62 @@ async fn db_counts(app: &App) -> sqlx::Result<DbCounts> {
     })
 }
 
+/// What the appliance's own services reported. A value that is not known is
+/// left out, so an alert can tell it from zero.
+fn appliance(o: &mut Out, f: &crate::upkeep::Facts) {
+    for (name, help, value) in [
+        (
+            "zentrust_appliance_report_timestamp_seconds",
+            "When the appliance last reported its state (Unix time)",
+            f.reported,
+        ),
+        (
+            "zentrust_backup_newest_timestamp_seconds",
+            "When the newest local backup was made (Unix time, 0 if there is none)",
+            f.backup_newest,
+        ),
+        (
+            "zentrust_backup_last_run_ok",
+            "1 if the latest run of the daily backup succeeded",
+            f.backup_ok.map(i64::from),
+        ),
+        (
+            "zentrust_license_end_timestamp_seconds",
+            "When the license ends, as the cloud last said (Unix time)",
+            f.license_ends,
+        ),
+        (
+            "zentrust_update_expires_timestamp_seconds",
+            "When the signed update that waits expires (Unix time)",
+            f.update_expires,
+        ),
+    ] {
+        if let Some(v) = value {
+            o.one(name, "gauge", help, v);
+        }
+    }
+    if f.volumes.is_empty() {
+        return;
+    }
+    for (name, help, free) in [
+        (
+            "zentrust_storage_free_bytes",
+            "Free space on the appliance's volumes",
+            true,
+        ),
+        (
+            "zentrust_storage_size_bytes",
+            "Size of the appliance's volumes",
+            false,
+        ),
+    ] {
+        o.family(name, "gauge", help);
+        for (volume, left, total) in &f.volumes {
+            o.sample(name, &[("volume", volume)], if free { left } else { total });
+        }
+    }
+}
+
 async fn render(app: &App) -> String {
     let m = &app.metrics;
     let get = |c: &AtomicU64| c.load(Ordering::Relaxed);
@@ -264,6 +320,8 @@ async fn render(app: &App) -> String {
         "When LDAP sync last applied successfully (Unix time, 0 if never since start)",
         app.ldap.last_ok_at(),
     );
+
+    appliance(&mut o, &crate::upkeep::sources(app).await.facts(now()));
 
     // inventory from the database
     let db = db_counts(app).await;

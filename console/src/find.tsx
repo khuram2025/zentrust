@@ -46,6 +46,7 @@ const PAGES: Hit[] = [
   setting("License", "/system?tab=cloud&section=license", "trial plan expiry"),
   setting("Software updates", "/system?tab=updates", "upgrade release appliance backup"),
   setting("SIEM forwarding", "/system?tab=integrations&section=siem", "syslog logs collector flow"),
+  setting("Backups and storage", "/system?tab=appliance&section=upkeep", "maintenance backup failed missed disk space free license update expiry"),
   setting("Notifications", "/system?tab=integrations&section=notices", "webhook email alert slack teams mail smtp"),
   setting("API tokens", "/system?tab=integrations&section=tokens", "automation terraform script"),
   setting("Device timing and limits", "/system?tab=advanced&section=devices", "map lifetime health interval just in time longest"),

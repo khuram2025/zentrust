@@ -250,6 +250,7 @@ async fn controller_on(ip: Ipv4Addr, db: String) -> zt_controller::Running {
         overlay_net: "100.64.0.0/10".parse().unwrap(),
         tpm: None,
         release_keys: Vec::new(),
+        appliance_dir: zt_controller::testing::temp_dir("appliance"),
     })
     .await
     .expect("controller starts")

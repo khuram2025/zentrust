@@ -1728,9 +1728,11 @@ async fn maintenance_backup(
     ))
 }
 
-async fn appliance(s: Session) -> ApiResult<Json<serde_json::Value>> {
+async fn appliance(State(app): State<Arc<App>>, s: Session) -> ApiResult<Json<serde_json::Value>> {
     s.require(Perm::View)?;
-    let file = "/etc/zentrust/health.json";
+    // what the appliance needs is told also when the report is not usable
+    let upkeep = crate::upkeep::look(&app, now()).await?.items;
+    let file = &app.cfg.appliance_dir.join("health.json");
     if tokio::fs::metadata(file)
         .await
         .is_ok_and(|m| m.len() > 32768)
@@ -1738,14 +1740,16 @@ async fn appliance(s: Session) -> ApiResult<Json<serde_json::Value>> {
         return Err(ApiError::conflict("oversized appliance health snapshot"));
     }
     let Ok(raw) = tokio::fs::read(file).await else {
-        return Ok(Json(json!({"available": false})));
+        return Ok(Json(json!({"available": false, "upkeep": upkeep})));
     };
     let report: serde_json::Value = serde_json::from_slice(&raw)
         .map_err(|_| ApiError::conflict("invalid appliance health snapshot"))?;
     if raw.len() > 32768 || report["schema"] != 1 {
         return Err(ApiError::conflict("unsupported appliance health snapshot"));
     }
-    Ok(Json(json!({"available": true, "report": report})))
+    Ok(Json(
+        json!({"available": true, "report": report, "upkeep": upkeep}),
+    ))
 }
 
 async fn overview(State(app): State<Arc<App>>, s: Session) -> ApiResult<Json<serde_json::Value>> {

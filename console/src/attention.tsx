@@ -1,11 +1,12 @@
 // What needs someone's attention now, gathered once: devices waiting or cut off, rules and the trial about to
 // end. Each entry says what it is and links to where it is dealt with.
 import { ReactNode, useEffect, useState } from "react";
-import { api, can, Device, Me, Rule, when } from "./api";
+import { api, can, Device, Me, Rule, UpkeepItem, when } from "./api";
 import { act, Badge, confirmAction, Err, useLoad } from "./ui";
 import { useLive } from "./live";
 import { usePending } from "./pending";
 import { ruleBody } from "./pages/Conditions";
+import { UPKEEP } from "./words";
 
 const DAY = 86400;
 /** Rules and device access are announced a week before they end, the trial two weeks. */
@@ -58,12 +59,15 @@ export function useAttention(me: Me) {
   const rules = useLoad(() => api.get<Rule[]>("/rules"));
   // the appliance's plan is for owners only; elsewhere there is simply no plan to warn about
   const plan = useLoad(() => (can(me, "admins") ? api.get<Plan>("/v1/appliance/maintenance").catch(() => ({}) as Plan) : Promise.resolve({} as Plan)));
+  // how the machine is doing; elsewhere than on an appliance there is nothing to say
+  const machine = useLoad(() => api.get<{ upkeep?: UpkeepItem[] }>("/v1/appliance").catch(() => ({}) as { upkeep?: UpkeepItem[] }));
   const { counts, reload: recount } = usePending();
-  const reload = () => { devices.reload(); rules.reload(); plan.reload(); recount(); };
+  const reload = () => { devices.reload(); rules.reload(); plan.reload(); machine.reload(); recount(); };
   useLive(["device_online", "device_offline", "approval_pending", "health_changed", "policy_changed"], reload);
-  // time alone brings a rule or the trial closer to its end
+  // time alone brings a rule or the trial closer to its end, and no event says how the machine is
   const [, tick] = useState(0);
-  useEffect(() => { const t = setInterval(() => tick((n) => n + 1), 60000); return () => clearInterval(t); }, []);
+  const again = machine.reload;
+  useEffect(() => { const t = setInterval(() => { tick((n) => n + 1); again(); }, 60000); return () => clearInterval(t); }, [again]);
   const [err, setErr] = useState<string | null>(null);
   const run = act(setErr, reload);
 
@@ -76,6 +80,11 @@ export function useAttention(me: Me) {
     entries.push({ id: "plan", tone: ends - now <= 3 * DAY ? "revoked" : "pending", tag: ends > now ? "Ends " + until(ends) : "Expired",
       body: <>{trial ? "The trial license" : "The license"} {ends > now ? "ends " + when(ends) : "ended " + when(ends)}. Cloud discovery, remote connections and update checks {ends > now ? "then pause" : "are paused"}; the console and local access keep working. <a href="/system?tab=cloud&section=license">License</a></> });
   }
+  // what the appliance cannot tell is worth a look when it says nothing at all; owners see the license above
+  const upkeep = (machine.data?.upkeep ?? []).filter((i) => i.state === "warning" || i.state === "critical" || i.id === "report")
+    .filter((i) => i.id !== "license" || !entries.length);
+  for (const i of upkeep) entries.push({ id: "upkeep-" + i.id + i.text, tone: i.state === "critical" ? "revoked" : "pending",
+    tag: i.state === "unknown" ? i.name + ": " + UPKEEP.unknown[1].toLowerCase() : i.name, body: <>{i.text} <a href={i.id === "update" ? i.link : "/system?tab=appliance&section=upkeep"}>What to do</a></> });
   if (!me.mfa_required && me.role) entries.push({ id: "mfa", tone: "pending", tag: "MFA is off",
     body: <>Anyone who learns a console password can sign in with it alone. <a href="/system?tab=signin&section=console-signin">Turn MFA on</a> before real use.</> });
   const quarantined = all.filter((d) => d.quarantine);
@@ -103,7 +112,7 @@ export function useAttention(me: Me) {
   ];
   for (const [id, n, tag, text, href] of waits)
     if (n) entries.push({ id, tone: "pending", tag: n + " " + tag, body: <>{text} <a href={href}>Review</a></> });
-  if (plan.data?.core?.available) entries.push({ id: "update", tone: "pending", tag: "Update ready",
+  if (plan.data?.core?.available && !upkeep.some((i) => i.id === "update")) entries.push({ id: "update", tone: "pending", tag: "Update ready",
     body: <>ZenTrust {plan.data.core.version} is available for this controller. <a href="/system?tab=updates">Updates</a></> });
   for (const r of (rules.data ?? []).filter((r) => endsSoon(r)).sort((a, b) => a.valid_until! - b.valid_until!))
     entries.push({ id: r.id, tone: "pending", tag: "Rule",

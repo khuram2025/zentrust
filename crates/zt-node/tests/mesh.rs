@@ -356,6 +356,7 @@ async fn relay_switches_when_only_the_other_edge_responds() {
         overlay_net: "100.64.0.0/10".parse().unwrap(),
         tpm: None,
         release_keys: vec![],
+        appliance_dir: zt_controller::testing::temp_dir("appliance"),
     })
     .await
     .unwrap();

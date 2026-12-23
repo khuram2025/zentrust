@@ -7,7 +7,8 @@
 //! [`SETTLE`]: when it comes back within that time, nobody is told again, so
 //! a gateway with a bad line does not send a message per minute. After that
 //! it is settled, and for the kinds where it matters the channels that
-//! announced it also say that it is over.
+//! announced it also say that it is over. A matter whose state cannot be
+//! found out stays as it is, because silence is not a recovery.
 //!
 //! A channel that fails is tried again, first after a minute, later less
 //! often; nothing is lost meanwhile, because a notice counts as sent only
@@ -46,10 +47,7 @@ const OFFLINE_FOR: i64 = 120;
 /// Rules and device access are announced this long before they end, and
 /// again a day before.
 const ENDS_SOON: i64 = 7 * 86_400;
-const DAY: i64 = 86_400;
-/// The license is announced this long before it ends, and again three days
-/// before.
-const LICENSE_SOON: i64 = 14 * 86_400;
+pub(crate) const DAY: i64 = 86_400;
 /// Days settled notices are kept to look at.
 const KEEP_DAYS: i64 = 30;
 /// Most matters one message lists.
@@ -71,19 +69,55 @@ pub enum Kind {
     AccessEnding,
     /// The appliance's license is about to end, or has.
     LicenseEnding,
+    /// The latest backup of the appliance failed.
+    BackupFailed,
+    /// No backup was made when one was due.
+    BackupMissed,
+    /// A volume of the appliance has little space left.
+    StorageLow,
+    /// A signed update waits and is about to expire, or has.
+    UpdateExpiring,
+    /// The appliance no longer reports how it is.
+    ApplianceSilent,
 }
 
 impl Kind {
-    pub const ALL: [Kind; 6] = [
+    pub const ALL: [Kind; 11] = [
         Kind::DeviceBlocked,
         Kind::GatewayDown,
         Kind::ApprovalWaiting,
         Kind::RuleEnding,
         Kind::AccessEnding,
         Kind::LicenseEnding,
+        Kind::BackupFailed,
+        Kind::BackupMissed,
+        Kind::StorageLow,
+        Kind::UpdateExpiring,
+        Kind::ApplianceSilent,
     ];
 
-    fn name(self) -> &'static str {
+    /// What is known only from what the appliance publishes
+    /// ([`crate::upkeep`]).
+    pub const APPLIANCE: [Kind; 6] = [
+        Kind::LicenseEnding,
+        Kind::BackupFailed,
+        Kind::BackupMissed,
+        Kind::StorageLow,
+        Kind::UpdateExpiring,
+        Kind::ApplianceSilent,
+    ];
+
+    /// Kinds added after settings could already be saved. Which of them are
+    /// off is stored apart ([`KEY_OFF`]).
+    const LATER: [Kind; 5] = [
+        Kind::BackupFailed,
+        Kind::BackupMissed,
+        Kind::StorageLow,
+        Kind::UpdateExpiring,
+        Kind::ApplianceSilent,
+    ];
+
+    pub(crate) fn name(self) -> &'static str {
         match self {
             Kind::DeviceBlocked => "device_blocked",
             Kind::GatewayDown => "gateway_down",
@@ -91,12 +125,38 @@ impl Kind {
             Kind::RuleEnding => "rule_ending",
             Kind::AccessEnding => "access_ending",
             Kind::LicenseEnding => "license_ending",
+            Kind::BackupFailed => "backup_failed",
+            Kind::BackupMissed => "backup_missed",
+            Kind::StorageLow => "storage_low",
+            Kind::UpdateExpiring => "update_expiring",
+            Kind::ApplianceSilent => "appliance_silent",
         }
     }
 
-    /// Whether the end of the matter is news.
-    fn says_over(self) -> bool {
-        matches!(self, Kind::DeviceBlocked | Kind::GatewayDown)
+    /// What the message that the matter is over starts with, for the kinds
+    /// where that is news.
+    fn over(self) -> Option<&'static str> {
+        match self {
+            Kind::DeviceBlocked
+            | Kind::GatewayDown
+            | Kind::BackupFailed
+            | Kind::BackupMissed
+            | Kind::StorageLow
+            | Kind::ApplianceSilent => Some("Over: "),
+            // "over" would read as if the end had come
+            Kind::LicenseEnding => Some("Renewed or changed: "),
+            Kind::UpdateExpiring => Some("Installed or replaced: "),
+            Kind::ApprovalWaiting | Kind::RuleEnding | Kind::AccessEnding => None,
+        }
+    }
+
+    /// Whether the last part of the matter's key is a stage: the next stage
+    /// of the same matter does not mean that the one before is over.
+    fn staged(self) -> bool {
+        matches!(
+            self,
+            Kind::StorageLow | Kind::LicenseEnding | Kind::UpdateExpiring
+        )
     }
 }
 
@@ -139,26 +199,50 @@ impl Default for Config {
 }
 
 const KEY: &str = "notices";
+/// Which kinds of [`Kind::LATER`] are off. Settings saved before a kind
+/// existed do not say that nobody wants it, so it is on; and a controller
+/// from before the kind still reads what is under [`KEY`].
+const KEY_OFF: &str = "notices_off";
 
 pub async fn config(db: &sqlx::PgPool) -> sqlx::Result<Config> {
-    let v: Option<Value> = sqlx::query_scalar("SELECT value FROM settings WHERE key = $1")
-        .bind(KEY)
-        .fetch_optional(db)
-        .await?;
-    Ok(v.and_then(|v| serde_json::from_value(v).ok())
-        .unwrap_or_default())
+    let get = async |key: &str| -> sqlx::Result<Option<Value>> {
+        sqlx::query_scalar("SELECT value FROM settings WHERE key = $1")
+            .bind(key)
+            .fetch_optional(db)
+            .await
+    };
+    let mut c: Config = get(KEY)
+        .await?
+        .and_then(|v| serde_json::from_value(v).ok())
+        .unwrap_or_default();
+    let off: BTreeSet<Kind> = get(KEY_OFF)
+        .await?
+        .and_then(|v| serde_json::from_value(v).ok())
+        .unwrap_or_default();
+    c.kinds.extend(Kind::LATER);
+    c.kinds.retain(|k| !off.contains(k));
+    Ok(c)
 }
 
 pub async fn save_config(db: &sqlx::PgPool, c: &Config) -> sqlx::Result<()> {
-    sqlx::query(
-        "INSERT INTO settings (key, value) VALUES ($1, $2)
-         ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value",
-    )
-    .bind(KEY)
-    .bind(serde_json::to_value(c).unwrap_or_default())
-    .execute(db)
-    .await?;
-    Ok(())
+    let mut first = c.clone();
+    first.kinds.retain(|k| !Kind::LATER.contains(k));
+    let off: Vec<Kind> = Kind::LATER
+        .into_iter()
+        .filter(|k| !c.kinds.contains(k))
+        .collect();
+    let mut tx = db.begin().await?;
+    for (key, value) in [(KEY, json!(first)), (KEY_OFF, json!(off))] {
+        sqlx::query(
+            "INSERT INTO settings (key, value) VALUES ($1, $2)
+             ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value",
+        )
+        .bind(key)
+        .bind(value)
+        .execute(&mut *tx)
+        .await?;
+    }
+    tx.commit().await
 }
 
 /// The host a webhook posts to, which may be shown.
@@ -179,7 +263,7 @@ pub struct Matter {
     pub link: String,
 }
 
-fn matter(kind: Kind, key: String, title: String, link: String) -> Matter {
+pub(crate) fn matter(kind: Kind, key: String, title: String, link: String) -> Matter {
     Matter {
         key: format!("{}:{key}", kind.name()),
         kind,
@@ -188,7 +272,7 @@ fn matter(kind: Kind, key: String, title: String, link: String) -> Matter {
     }
 }
 
-fn date(at: i64) -> String {
+pub(crate) fn date(at: i64) -> String {
     jiff::Timestamp::from_second(at)
         .map(|t| t.strftime("%Y-%m-%d %H:%M UTC").to_string())
         .unwrap_or_default()
@@ -196,7 +280,7 @@ fn date(at: i64) -> String {
 
 /// The stage of an ending: none while it is far away, then `soon`, `last`
 /// and `over`. Each stage is a matter of its own.
-fn stage(end: i64, now: i64, soon: i64, last: i64) -> Option<&'static str> {
+pub(crate) fn stage(end: i64, now: i64, soon: i64, last: i64) -> Option<&'static str> {
     match end - now {
         s if s <= 0 => Some("over"),
         s if s <= last => Some("last"),
@@ -205,54 +289,38 @@ fn stage(end: i64, now: i64, soon: i64, last: i64) -> Option<&'static str> {
     }
 }
 
-/// When the appliance's license ends, as its cloud connection last said.
-#[derive(Deserialize)]
-struct License {
-    until: Option<i64>,
-    plan: Option<String>,
-}
-
-fn license(raw: &str, now: i64) -> Option<Matter> {
-    let l: License = serde_json::from_str(raw).ok()?;
-    let end = l.until?;
-    let stage = stage(end, now, LICENSE_SOON, 3 * DAY)?;
-    let what = match l.plan.as_deref() {
-        Some("Trial") => "The trial license",
-        _ => "The license",
-    };
-    let title = if stage == "over" {
-        format!(
-            "{what} ended on {}. Cloud discovery, remote connections and update checks are paused.",
-            date(end)
-        )
-    } else {
-        format!(
-            "{what} ends on {}. Cloud discovery, remote connections and update checks then pause.",
-            date(end)
-        )
-    };
-    Some(matter(
-        Kind::LicenseEnding,
-        format!("{end}:{stage}"),
-        title,
-        "/system?tab=cloud".into(),
-    ))
+/// What one look found.
+#[derive(Clone, Debug, Default)]
+pub struct Found {
+    pub matters: Vec<Matter>,
+    /// Kinds about which nothing could be found out: what is open about
+    /// them stays open.
+    pub unknown: BTreeSet<Kind>,
 }
 
 /// Everything that needs someone at `now`.
-pub async fn collect(app: &App, offline: &mut Offline, now: i64) -> ApiResult<Vec<Matter>> {
+pub async fn collect(app: &App, offline: &mut Offline, now: i64) -> ApiResult<Found> {
     let mut out = Vec::new();
+    let mut appliance = crate::upkeep::look(app, now).await?;
     let devices = crate::admin_api::device_views(app, db::devices(&app.db).await?).await?;
     let checks = app.route_checks.current();
-    let gateways: BTreeSet<Uuid> = devices
+    let mut away: BTreeSet<Uuid> = devices
         .iter()
         .filter(|d| d.is_gateway() && !d.online)
         .map(|d| d.id)
         .collect();
-    let gone: BTreeSet<Uuid> = offline
-        .track(now, &gateways, OFFLINE_FOR)
-        .into_iter()
-        .collect();
+    // the appliance itself, which has no id: after a start, its first report
+    // may take a moment
+    let itself = Uuid::nil();
+    let silent = |m: &Matter| m.kind == Kind::ApplianceSilent;
+    if appliance.matters.iter().any(silent) {
+        away.insert(itself);
+    }
+    let gone: BTreeSet<Uuid> = offline.track(now, &away, OFFLINE_FOR).into_iter().collect();
+    if away.contains(&itself) && !gone.contains(&itself) {
+        appliance.matters.retain(|m| !silent(m));
+        appliance.unknown.insert(Kind::ApplianceSilent);
+    }
     for d in devices.iter().filter(|d| d.state != "revoked") {
         let page = |tab: &str| format!("/devices?device={}&tab={tab}", d.id);
         if d.state == "pending" {
@@ -412,16 +480,18 @@ pub async fn collect(app: &App, offline: &mut Offline, now: i64) -> ApiResult<Ve
             format!("/policy?edit={id}"),
         ));
     }
-    if let Ok(raw) = tokio::fs::read_to_string("/etc/zentrust/directory-state.json").await {
-        out.extend(license(&raw, now));
-    }
-    Ok(out)
+    out.append(&mut appliance.matters);
+    Ok(Found {
+        matters: out,
+        unknown: appliance.unknown,
+    })
 }
 
 // ---- the record ----------------------------------------------------------------
 
 /// Brings the record in line with what needs someone now.
-pub async fn note(db: &sqlx::PgPool, matters: &[Matter], now: i64) -> sqlx::Result<()> {
+pub async fn note(db: &sqlx::PgPool, found: &Found, now: i64) -> sqlx::Result<()> {
+    let matters = &found.matters;
     let mut tx = db.begin().await?;
     for m in matters {
         // back within the settling time: the same matter, not a new one
@@ -439,32 +509,44 @@ pub async fn note(db: &sqlx::PgPool, matters: &[Matter], now: i64) -> sqlx::Resu
         .await?;
     }
     let keys: Vec<&str> = matters.iter().map(|m| m.key.as_str()).collect();
+    let unknown: Vec<&str> = found.unknown.iter().map(|k| k.name()).collect();
     sqlx::query(
         "UPDATE notices SET ended_at = $1
-         WHERE NOT settled AND ended_at IS NULL AND NOT (key = ANY($2))",
+         WHERE NOT settled AND ended_at IS NULL AND NOT (key = ANY($2)) AND NOT (kind = ANY($3))",
     )
     .bind(now)
     .bind(&keys)
+    .bind(&unknown)
     .execute(&mut *tx)
     .await?;
-    let says_over: Vec<&str> = Kind::ALL
+    let (says_over, words): (Vec<&str>, Vec<&str>) = Kind::ALL
         .iter()
-        .filter(|k| k.says_over())
+        .filter_map(|k| Some((k.name(), k.over()?)))
+        .unzip();
+    let staged: Vec<&str> = Kind::ALL
+        .iter()
+        .filter(|k| k.staged())
         .map(|k| k.name())
         .collect();
     // whoever heard of it hears that it is over; a channel that did not is
-    // marked as done with it
+    // marked as done with it. Of a matter in stages only the latest counts
     sqlx::query(
         "INSERT INTO notices (key, kind, title, link, at, ended_at, settled, webhook_at, email_at)
-         SELECT 'over:' || key, kind, 'Over: ' || title, link, $1, ended_at, true,
-                CASE WHEN webhook_at IS NULL THEN $1 END, CASE WHEN email_at IS NULL THEN $1 END
-         FROM notices
-         WHERE NOT settled AND ended_at <= $2 AND kind = ANY($3)
-           AND (webhook_at IS NOT NULL OR email_at IS NOT NULL)",
+         SELECT 'over:' || n.key, n.kind, s.words || n.title, n.link, $1, n.ended_at, true,
+                CASE WHEN n.webhook_at IS NULL THEN $1 END, CASE WHEN n.email_at IS NULL THEN $1 END
+         FROM notices n JOIN unnest($3::text[], $4::text[]) AS s(kind, words) ON s.kind = n.kind
+         WHERE NOT n.settled AND n.ended_at <= $2
+           AND (n.webhook_at IS NOT NULL OR n.email_at IS NOT NULL)
+           AND NOT (n.kind = ANY($5) AND EXISTS (
+                 SELECT 1 FROM notices l
+                  WHERE NOT l.settled AND l.id > n.id AND l.kind = n.kind
+                    AND regexp_replace(l.key, ':[^:]*$', '') = regexp_replace(n.key, ':[^:]*$', '')))",
     )
     .bind(now)
     .bind(now - SETTLE)
     .bind(&says_over)
+    .bind(&words)
+    .bind(&staged)
     .execute(&mut *tx)
     .await?;
     sqlx::query(
@@ -652,10 +734,10 @@ async fn deliver(app: &App, cfg: &Config, channel: Channel, base: &str, now: i64
 
 /// One look: what needs someone, what is new, and telling them.
 pub async fn look(app: &App, offline: &mut Offline, now: i64) -> Result<()> {
-    let matters = collect(app, offline, now)
+    let found = collect(app, offline, now)
         .await
         .map_err(|e| anyhow::anyhow!(e.message))?;
-    note(&app.db, &matters, now).await?;
+    note(&app.db, &found, now).await?;
     let cfg = config(&app.db).await?;
     let base = db::settings(&app.db).await?.console_url;
     let (a, b) = tokio::join!(
@@ -836,20 +918,6 @@ mod tests {
         assert_eq!(stage(1000, 500, 500, 100), Some("soon"));
         assert_eq!(stage(1000, 900, 500, 100), Some("last"));
         assert_eq!(stage(1000, 1000, 500, 100), Some("over"));
-        let l = license(
-            r#"{"until":1000000,"plan":"Trial","id":"x"}"#,
-            1_000_000 - DAY,
-        )
-        .unwrap();
-        assert!(
-            l.title.starts_with("The trial license ends on 1970-01-12"),
-            "{}",
-            l.title
-        );
-        assert!(l.key.ends_with(":last"));
-        assert!(license(r#"{"until":100000000}"#, 0).is_none());
-        assert!(license(r#"{"paused":true}"#, 0).is_none());
-        assert!(license("", 0).is_none());
     }
 
     #[test]

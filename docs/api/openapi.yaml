@@ -538,7 +538,27 @@ paths:
       x-zentrust-permission: view
       responses:
         '200':
-          description: Availability and optional schema 1 health report
+          description: Availability, optional schema 1 health report, and what the appliance needs
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  available: { type: boolean }
+                  report: { type: object }
+                  upkeep:
+                    type: array
+                    description: Empty when the controller does not run on an appliance
+                    items:
+                      type: object
+                      required: [id, name, state, text, link]
+                      properties:
+                        id: { type: string, enum: [report, backup, backup_run, storage, license, update] }
+                        name: { type: string }
+                        state: { type: string, enum: [ok, warning, critical, unknown], description: "unknown: the appliance could not tell" }
+                        text: { type: string }
+                        fix: { type: string, description: What to do about it }
+                        link: { type: string, description: Path in the console }
         '403':
           description: Insufficient permissions
   /api/v1/appliance/maintenance:
@@ -2718,7 +2738,7 @@ components:
         access_until: { type: [integer, "null"] }
     NoticeKind:
       type: string
-      enum: [device_blocked, gateway_down, approval_waiting, rule_ending, access_ending, license_ending]
+      enum: [device_blocked, gateway_down, approval_waiting, rule_ending, access_ending, license_ending, backup_failed, backup_missed, storage_low, update_expiring, appliance_silent]
     NoticeChannel:
       type: [object, "null"]
       description: null when the channel is not set up

@@ -64,6 +64,7 @@ pub mod testing;
 pub mod tiers;
 pub mod tokens;
 pub mod updates;
+pub mod upkeep;
 pub mod util;
 pub mod webauthn;
 pub mod xmldsig;
@@ -110,6 +111,9 @@ pub struct Config {
     /// Release keys whose signed client updates this controller accepts
     /// ([`zt_wire::update::release_keys`] in production builds).
     pub release_keys: Vec<zt_wire::Key32>,
+    /// Where the appliance's own services publish their state
+    /// ([`upkeep::DIR`]).
+    pub appliance_dir: PathBuf,
 }
 
 /// Shared state.
