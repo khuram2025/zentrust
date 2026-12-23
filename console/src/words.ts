@@ -54,9 +54,9 @@ export const RELAY_FIX: Record<string, string> = {
   no_candidates: "The other device has not said where it can be reached. Check its network connection and restart its client.",
   probing: "The devices are still trying. This takes up to a minute after one of them connects.",
   direct_lost: "A direct path worked before and stopped. The devices keep trying. If it happens often, look for an unstable link or a firewall that closes idle UDP connections.",
-  no_response: "A firewall or router drops the direct packets. At one of the two ends, allow incoming UDP port 41641 or turn on UPnP or NAT-PMP in the router.",
-  symmetric_nat_suspected: "The router here uses a different port for each destination. Turn on UPnP or NAT-PMP in it, or forward UDP port 41641 to this device.",
-  symmetric_nat_both: "Both routers use a different port for each destination. It is enough to change one: turn on UPnP or NAT-PMP, or forward UDP port 41641 to the device.",
+  no_response: "Check the firewall and NAT rules for the configured UDP port at one end (Windows Connect uses 41746).",
+  symmetric_nat_suspected: "The router may change ports per destination. Check NAT rules for the configured UDP port at one end (Windows Connect uses 41746).",
+  symmetric_nat_both: "The router may change ports per destination. Check NAT rules for the configured UDP port at one end (Windows Connect uses 41746).",
   unknown: "Test the connection to see what is answered.",
 };
 

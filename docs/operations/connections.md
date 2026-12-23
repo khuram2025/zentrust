@@ -11,8 +11,8 @@ Open a pair. The panel names the reason at each end and what to change there.
 | Network allows the relay only | The path policy under the network's settings |
 | Set to relay only on the device | The client's own relay only option |
 | UDP blocked | Allow outgoing UDP on that device's network |
-| Peer did not answer | Allow incoming UDP 41641 at one end, or turn on UPnP or NAT-PMP in its router |
-| Strict NAT | Turn on UPnP or NAT-PMP, or forward UDP 41641 to the device. With strict NAT on both sides, one side is enough |
+| Peer did not answer | Check the firewall at each end for the configured UDP port. Windows Connect uses 41746. |
+| Strict NAT | Check NAT rules for the configured UDP port at one end. Windows Connect uses 41746 with automatic mappings disabled. |
 | Direct path lost | Look for an unstable link, or a firewall that closes idle UDP connections |
 
 Relayed traffic is encrypted between the two devices in the same way as direct traffic.
@@ -21,7 +21,7 @@ Relayed traffic is encrypted between the two devices in the same way as direct t
 
 **Test now** in the panel asks both devices to reach each other for five seconds, on every address they know and through the relay. The result shows what was answered at each end. A test changes no rule and no path, and is written to the activity log. It needs the devices permission. Addresses are not reported, only whether they are local or public.
 
-A client older than 0.0.55 takes no part and does not answer probes through the relay. Its end shows as too old.
+Upgrade both clients to 0.0.59 or later for connection tests and relay measurements. An older client without test support shows as too old.
 
 ## Round trip and history
 

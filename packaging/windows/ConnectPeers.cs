@@ -19,8 +19,8 @@ sealed partial class ConnectClient {
         {"no_candidates",new[]{"No address to try","The other device has not said where it can be reached. Check its network connection."}},
         {"probing",new[]{"Still trying","The two devices are still trying to connect directly. This takes up to a minute."}},
         {"direct_lost",new[]{"Direct path lost","A direct connection worked before and stopped. The devices keep trying."}},
-        {"no_response",new[]{"No direct answer","A firewall or router drops the direct packets. At one of the two ends, allow incoming UDP port 41641 or turn on UPnP or NAT-PMP in the router."}},
-        {"symmetric_nat_suspected",new[]{"Router changes ports","The router here uses a different port for each destination. Turn on UPnP or NAT-PMP in it, or forward UDP port 41641 to this computer."}}
+        {"no_response",new[]{"No direct answer","Check the firewall and NAT rules for UDP 41746 on this PC."}},
+        {"symmetric_nat_suspected",new[]{"Router changes ports","The router may change ports per destination. Check NAT rules for UDP 41746 on this PC."}}
     };
     static string[] RelayWords(string reason){
         string[] words;

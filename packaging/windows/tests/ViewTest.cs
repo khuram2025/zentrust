@@ -49,7 +49,7 @@ class ViewTest {
             if(list.Items.Count!=3 || list.Items[1].SubItems[1].Text!="Relayed")return 6;
             list.Items[1].Selected=true;
             Application.DoEvents();
-            if(!((Label)t.GetField("peerAdvice",flags).GetValue(f)).Text.Contains("41641"))return 7;
+            if(!((Label)t.GetField("peerAdvice",flags).GetValue(f)).Text.Contains("41746"))return 7;
             t.GetMethod("FillPeers",flags).Invoke(f,new object[]{true});
             if(list.SelectedItems.Count!=1)return 8;
             using(var bmp=new Bitmap(window.Width,window.Height)){
