@@ -825,7 +825,7 @@ pub(crate) async fn recheck(app: &App, c: &mut Change) -> ApiResult<()> {
         Change::NetworkDefaultPut { .. } => crate::firewall_api::recheck(&app.db, c).await,
         Change::ObjectPut { .. } | Change::ObjectDelete { .. } => objects::recheck(app, c).await,
         Change::RuleSetPut { .. } => crate::rule_sets::recheck(app, c).await,
-        Change::RuleDelete { .. } | Change::ApprovalOff => Ok(()),
+        Change::RuleDelete { .. } | Change::Route { .. } | Change::ApprovalOff => Ok(()),
     }
 }
 
@@ -941,7 +941,9 @@ async fn write_policy(db: &sqlx::PgPool, actor: &Actor, c: &Change) -> ApiResult
             objects::persist(db, actor, c).await?;
         }
         Change::RuleSetPut { .. } => crate::rule_sets::persist(db, actor, c).await?,
-        Change::ApprovalOff => return Err(ApiError::bad("not a policy change")),
+        Change::Route { .. } | Change::ApprovalOff => {
+            return Err(ApiError::bad("not a policy change"));
+        }
     }
 
     Ok(())
@@ -1061,21 +1063,47 @@ async fn set_routes(
     s: Session,
     Path(id): Path<Uuid>,
     Json(r): Json<RoutesReq>,
-) -> ApiResult<StatusCode> {
+) -> ApiResult<axum::response::Response> {
     // routes expose whole networks, so this sits with setup keys and tags
     s.require(Perm::SetupKeys)?;
     if r.approved.len() > 64 {
         return Err(ApiError::bad("at most 64 routes"));
     }
-    let mut tx = app.db.begin().await?;
+    let mut approved = r
+        .approved
+        .iter()
+        .map(|x| {
+            x.parse::<Ipv4Net>()
+                .map(|n| n.to_string())
+                .map_err(ApiError::bad)
+        })
+        .collect::<ApiResult<Vec<_>>>()?;
+    approved.sort();
+    approved.dedup();
+    crate::route_review::RouteEdit::Replace {
+        gateway: id,
+        approved,
+    }
+    .submit(&app, &s)
+    .await
+}
+
+pub(crate) async fn replace_in(
+    app: &App,
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    actor: &audit::Actor,
+    id: Uuid,
+    approved: &[String],
+    check_only: bool,
+) -> ApiResult<()> {
     sqlx::query("LOCK TABLE mesh_networks IN SHARE MODE")
-        .execute(&mut *tx)
+        .execute(&mut **tx)
         .await?;
     let pools: Vec<String> = sqlx::query_scalar("SELECT pool FROM mesh_networks WHERE pool<>''")
-        .fetch_all(&mut *tx)
+        .fetch_all(&mut **tx)
         .await?;
     let mut nets = Vec::new();
-    for x in &r.approved {
+    for x in approved {
         let n: Ipv4Net = x.parse().map_err(ApiError::bad)?;
         // 0.0.0.0/0 makes the device an exit gateway for internet traffic
         let exit = n.prefix_len() == 0;
@@ -1101,27 +1129,28 @@ async fn set_routes(
         "SELECT approved_routes FROM devices WHERE id = $1 FOR UPDATE",
     )
     .bind(id)
-    .fetch_optional(&mut *tx)
+    .fetch_optional(&mut **tx)
     .await?
     .ok_or_else(ApiError::not_found)?;
+    if check_only {
+        return Ok(());
+    }
     sqlx::query("UPDATE devices SET approved_routes = $2 WHERE id = $1")
         .bind(id)
         .bind(&nets)
-        .execute(&mut *tx)
+        .execute(&mut **tx)
         .await?;
     let gone: Vec<String> = before.into_iter().filter(|p| !nets.contains(p)).collect();
-    crate::route_auto::withdrawn(&mut tx, id, &gone).await?;
-    tx.commit().await?;
-    audit::record(
-        &app.db,
-        &s.actor(),
+    crate::route_auto::withdrawn(tx, id, &gone).await?;
+    audit::append(
+        tx,
+        actor,
         "device.routes_approved",
         &id.to_string(),
         json!({ "routes": nets }),
     )
     .await?;
-    app.hub.mark_dirty();
-    Ok(StatusCode::NO_CONTENT)
+    Ok(())
 }
 
 // ---- posture checks --------------------------------------------------------

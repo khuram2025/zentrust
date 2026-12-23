@@ -50,6 +50,7 @@ pub mod ratelimit;
 pub mod route_auto;
 pub mod route_checks;
 mod route_path;
+mod route_review;
 pub mod routing;
 pub mod rule_sets;
 pub mod saml;

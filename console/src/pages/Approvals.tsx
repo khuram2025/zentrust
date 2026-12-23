@@ -60,7 +60,7 @@ export default function Approvals({ canDevices, canRoutes, canMembers }: { canDe
     ...(routes.data?.items ?? []).map((r): Row => ({
       id: "route:" + r.gateway + r.destination, kind: "Route", name: r.destination, since: null, text: [r.gateway_name, r.network_name].join(" "),
       about: <><a href={"/routing?q=" + encodeURIComponent(r.destination)}>{r.kind === "exit" ? "Internet exit" : r.destination}</a> <span className="muted">through</span> {link(r.gateway, "&tab=access")}
-        <div className="muted small">{r.network_name ? r.network_name + " only" : "All networks"}{!r.gateway_online && " · gateway offline"}</div>
+        <div className="muted small">{r.network_name ? r.network_name + " only" : "All networks"}{!r.gateway_online && " · gateway offline"}{r.two_person && " · requires a second reviewer"}</div>
         {r.overlaps.map((o) => <div key={o} className="muted small">{o}</div>)}</>,
       blocked: r.blocked,
       ...(canRoutes ? { approve: () => api.post("/route-approvals/approve", { gateway: r.gateway, prefix: r.destination }), decline: {

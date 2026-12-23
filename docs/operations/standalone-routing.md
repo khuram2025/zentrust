@@ -33,6 +33,21 @@ A gateway that stays connected but loses the network behind it, for example thro
 
 The state of the route names the target and whether it answers. **The gateway does not check** means that its client is too old. A gateway that is the only one left keeps the route even while its target is silent. The appliance accepts only replies to its own checks on its gateway ports.
 
+## Review route changes with two people
+
+Enable **System → Advanced → Two-person approval** with at least two enabled owners or policy admins. Review requests in **Policy → Pending changes** using a different signed-in account. API tokens can request device route changes. Approval requires an interactive session. A request expires after seven days. If the gateway, tags, advertised routes, active approvals or saved settings changed, refresh and resubmit. Review both the recorded state and the proposed values.
+
+| Change | Required reviewers when enabled | Emergency action |
+| --- | --- | --- |
+| Approve an offer, add a device route or exit, or replace grants with a mix of additions and removals | Two owners or network admins, in any combination | Submit only removals for immediate withdrawal. Declining an offer also takes effect immediately. |
+| Change device scope, priority or health target | Two owners or network admins | Withdraw the route first when access must stop immediately. |
+| Trust a tag for a destination | Two owners or network admins | Remove trust immediately to prevent new automatic grants. Revoke existing approvals separately. |
+| Publish appliance routes or change gateway ports | Two interactive owners | Remove routes with the ports unchanged. Saving drafts alone also remains immediate. Verify the maintenance result after approval. |
+
+A **202** response with a **pending** ID means that the change awaits review. It grants no additional access. Rejection or cancellation leaves routing unchanged. To restore a withdrawn grant, submit a new request. Audit records identify the requester and reviewer. Disabling two-person approval also requires a second reviewer.
+
+With this protection enabled only gateways reviewed together with a trust rule can gain automatic approvals under it. Gateways added to the tag later and rules created without review are ineligible. Remove and resubmit the trust rule to review a new set. Existing route approvals remain until withdrawn. With protection disabled, the original behavior applies to every approved device with the tag.
+
 ## Approve the routes of trusted gateways automatically
 
 Under **Routing → Automatic approval** an administrator who may approve routes can trust a tag for a prefix. An approved device with that tag then offers any subnet inside the prefix without waiting. Trust `0.0.0.0/0` to approve exit nodes; no other prefix does. Declining a route or withdrawing its approval holds for these devices too. Firewall rules still decide who may use a route.

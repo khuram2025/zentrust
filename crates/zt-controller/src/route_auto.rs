@@ -69,6 +69,21 @@ async fn trusted<'e, E: PgExecutor<'e>>(db: E) -> sqlx::Result<Vec<Trusted>> {
         .collect())
 }
 
+async fn reviewed_gateways<'e, E: PgExecutor<'e>>(
+    db: E,
+    dual: bool,
+) -> sqlx::Result<std::collections::BTreeSet<(Uuid, Uuid)>> {
+    if !dual {
+        return Ok(Default::default());
+    }
+    Ok(sqlx::query_as::<_,(Uuid,Uuid)>(
+            "SELECT r.id, (d->>'id')::uuid FROM route_auto_approvals r
+             JOIN change_requests c ON c.change->'route'->>'id'=r.id::text
+             CROSS JOIN LATERAL jsonb_array_elements(c.before->'gateways') d
+             WHERE c.state='approved' AND c.change->>'op'='route' AND c.change->'route'->>'action'='trust'")
+            .fetch_all(db).await?.into_iter().collect())
+}
+
 /// Approves every offered route a trusted tag covers. Runs before each
 /// policy recompute, so a new offer, a new tag and a new rule all count at
 /// once.
@@ -77,6 +92,13 @@ pub(crate) async fn apply(app: &App) -> ApiResult<usize> {
         return Ok(0);
     }
     let mut tx = app.db.begin().await?;
+    let dual = crate::route_review::dual(&mut tx).await?;
+    // Serialize rule removal against automatic grants. Only reviewed gateway
+    // identities are eligible, even if another operator later assigns the tag.
+    sqlx::query("LOCK TABLE route_auto_approvals IN SHARE MODE")
+        .execute(&mut *tx)
+        .await?;
+    let reviewed = reviewed_gateways(&mut *tx, dual).await?;
     // as when a person approves: no address pool may appear meanwhile
     sqlx::query("LOCK TABLE mesh_networks IN SHARE MODE")
         .execute(&mut *tx)
@@ -107,7 +129,9 @@ pub(crate) async fn apply(app: &App) -> ApiResult<usize> {
                 continue;
             };
             if approved.len() < 64
-                && let Some(rule) = rules.iter().find(|r| r.covers(&tags, net))
+                && let Some(rule) = rules
+                    .iter()
+                    .find(|r| r.covers(&tags, net) && (!dual || reviewed.contains(&(r.id, id))))
             {
                 approved.push(prefix.clone());
                 by.push((prefix, rule));
@@ -143,12 +167,16 @@ pub(crate) async fn apply(app: &App) -> ApiResult<usize> {
 }
 
 /// An administrator took back approvals: a trusted tag must not give them
-/// again. Routes no tag covers simply wait for approval, as before.
+/// again. With dual approval, remember withdrawals even when a tag was removed first.
 pub(crate) async fn withdrawn(
     tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
     gateway: Uuid,
     prefixes: &[String],
 ) -> sqlx::Result<()> {
+    if prefixes.is_empty() {
+        return Ok(());
+    }
+    let dual:bool=sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM settings WHERE key='general' AND value->'two_person_approval'='true'::jsonb)").fetch_one(&mut **tx).await?;
     let rules = trusted(&mut **tx).await?;
     let tags: Vec<String> = sqlx::query_scalar("SELECT unnest(tags) FROM devices WHERE id = $1")
         .bind(gateway)
@@ -158,7 +186,7 @@ pub(crate) async fn withdrawn(
         let covered = p
             .parse::<Ipv4Net>()
             .is_ok_and(|n| rules.iter().any(|r| r.covers(&tags, n)));
-        if covered {
+        if dual || covered {
             sqlx::query(
                 "INSERT INTO route_settings (gateway_id, prefix, rejected_at, updated_at) VALUES ($1, $2, $3, $3)
                  ON CONFLICT (gateway_id, prefix) DO UPDATE SET rejected_at = $3, updated_at = $3",
@@ -180,13 +208,17 @@ async fn list(State(app): State<Arc<App>>, s: Session) -> ApiResult<Json<Value>>
     )
     .fetch_all(&app.db)
     .await?;
+    let dual = crate::changes::required(&app).await?;
+    let reviewed = reviewed_gateways(&app.db, dual).await?;
     let items: Vec<Value> = trusted(&app.db)
         .await?
         .iter()
         .map(|r| {
             let tagged: Vec<Value> = devices
                 .iter()
-                .filter(|(_, _, tags, _)| tags.contains(&r.tag))
+                .filter(|(id, _, tags, _)| {
+                    tags.contains(&r.tag) && (!dual || reviewed.contains(&(r.id, *id)))
+                })
                 .map(|(id, name, tags, approved)| {
                     let routes: Vec<&String> = approved
                         .iter()
@@ -198,7 +230,7 @@ async fn list(State(app): State<Arc<App>>, s: Session) -> ApiResult<Json<Value>>
             json!({"id": r.id, "tag": r.tag, "prefix": r.prefix.to_string(), "devices": tagged})
         })
         .collect();
-    Ok(Json(json!({"items": items})))
+    Ok(Json(json!({"items": items,"two_person":dual})))
 }
 
 #[derive(Deserialize)]
@@ -212,7 +244,7 @@ async fn create(
     State(app): State<Arc<App>>,
     s: Session,
     Json(r): Json<NewRule>,
-) -> ApiResult<Json<Value>> {
+) -> ApiResult<axum::response::Response> {
     // it stands for approving routes, which has this permission
     s.require(Perm::SetupKeys)?;
     let tag = r.tag.trim().trim_start_matches("tag:").to_string();
@@ -230,34 +262,58 @@ async fn create(
             "{net} is too wide; use /8 or longer, or 0.0.0.0/0 for the internet exit"
         )));
     }
-    let id = Uuid::new_v4();
-    let mut tx = app.db.begin().await?;
+    crate::route_review::RouteEdit::Trust {
+        id: Uuid::new_v4(),
+        tag,
+        prefix: net.to_string(),
+    }
+    .submit(&app, &s)
+    .await
+}
+
+pub(crate) async fn trust_in(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    actor: &audit::Actor,
+    id: Uuid,
+    tag: &str,
+    prefix: &str,
+    check_only: bool,
+) -> ApiResult<()> {
+    if check_only {
+        if sqlx::query("SELECT id FROM route_auto_approvals WHERE tag=$1 AND prefix=$2")
+            .bind(tag)
+            .bind(prefix)
+            .fetch_optional(&mut **tx)
+            .await?
+            .is_some()
+        {
+            return Err(ApiError::conflict("This tag is already trusted for it."));
+        }
+        return Ok(());
+    }
     let added = sqlx::query(
         "INSERT INTO route_auto_approvals (id, tag, prefix, created_at) VALUES ($1, $2, $3, $4)
          ON CONFLICT (tag, prefix) DO NOTHING",
     )
     .bind(id)
-    .bind(&tag)
-    .bind(net.to_string())
+    .bind(tag)
+    .bind(prefix)
     .bind(now())
-    .execute(&mut *tx)
+    .execute(&mut **tx)
     .await?
     .rows_affected();
     if added == 0 {
         return Err(ApiError::conflict("This tag is already trusted for it."));
     }
     audit::append(
-        &mut tx,
-        &s.actor(),
+        tx,
+        actor,
         "route.auto_approval_add",
         &format!("tag:{tag}"),
-        json!({"prefix": net.to_string()}),
+        json!({"prefix": prefix}),
     )
     .await?;
-    tx.commit().await?;
-    let approved = apply(&app).await?;
-    app.hub.mark_dirty();
-    Ok(Json(json!({"id": id, "approved": approved})))
+    Ok(())
 }
 
 async fn remove(

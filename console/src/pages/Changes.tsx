@@ -1,5 +1,5 @@
 import { Fragment, useState } from "react";
-import { api, ChangeRequest, Me, RuleBody, when } from "../api";
+import { api, can, ChangeRequest, Me, RuleBody, when } from "../api";
 import { usePending } from "../pending";
 import { useObjects } from "./PolicyObjects";
 import { RuleChanges } from "./RuleSets";
@@ -19,6 +19,7 @@ const OPS: Record<string, string> = {
   health_profile_delete: "Delete health profile",
   network_health_put: "Change a network's health requirement",
   network_default_put: "Change whether members reach each other",
+  route: "Route access",
   approval_off: "Turn off two-person approval",
 };
 
@@ -62,7 +63,15 @@ function SetChange({ c }: { c: ChangeRequest }) {
   </div>;
 }
 
+function route(c: ChangeRequest) {
+  return c.change.route as { action: string; gateway?: string; prefix?: string; tag?: string } | undefined;
+}
 function name(c: ChangeRequest): string {
+  const r = route(c);
+  if (r) {
+    const actions: Record<string, string> = { approve: "Approve offer", replace: "Replace approved routes", settings: "Edit route settings", trust: "Trust tag", appliance: "Publish gateway configuration" };
+    return [actions[r.action], r.tag, (c.before as { name?: string } | null)?.name ?? r.gateway, r.prefix].filter(Boolean).join(" · ");
+  }
   const p = proposed(c) as { name?: string } | null;
   const b = c.before as { name?: string } | null;
   return p?.name ?? b?.name ?? (c.change.name as string | undefined) ?? "";
@@ -80,11 +89,14 @@ export default function Changes({ me, canDecide }: { me: Me; canDecide: boolean 
     waiting.reload();
   });
   const rows = data ?? [];
+  const allowed = (c: ChangeRequest) => c.change.op === "route"
+    ? can(me, route(c)?.action === "appliance" ? "admins" : "keys")
+    : canDecide;
   return (
     <Page title="Pending changes">
       <p className="muted">
-        With two-person approval on (System, Advanced), changes to firewall rules, objects and health checks wait here until a second owner or policy admin
-        approves them. Nobody approves their own change. A change to something that has changed since it was asked for cannot be
+        With two-person approval on (System, Advanced), a second owner or policy admin reviews firewall and health changes.
+        A second owner or network admin reviews routes. Publishing appliance routes requires two owners. Nobody approves their own change. A change to something that has changed since it was asked for cannot be
         approved, so what you approve is what you see.
       </p>
       <Err msg={error ?? err} />
@@ -110,7 +122,7 @@ export default function Changes({ me, canDecide }: { me: Me; canDecide: boolean 
                   {c.state === "pending" && <div className="muted small">lapses {when(c.expires_at)}</div>}
                 </td>
                 <td className="row-actions">
-                  {c.state === "pending" && canDecide && c.requested_by !== me.username && (
+                  {c.state === "pending" && allowed(c) && c.requested_by !== me.username && (
                     <>
                       <button onClick={() => run(() => api.post(`/changes/${c.id}/approve`, { note }))}>Approve</button>
                       <button className="danger" onClick={() => run(() => api.post(`/changes/${c.id}/reject`, { note }))}>Reject</button>
@@ -141,13 +153,13 @@ export default function Changes({ me, canDecide }: { me: Me; canDecide: boolean 
           ))}
         </tbody>
       </Table>}
-      {canDecide && rows.some((c) => c.state === "pending") && (
+      {rows.some((c) => c.state === "pending" && allowed(c)) && (
         <label>
           Note with your decision (optional)
           <input value={note} maxLength={500} onChange={(e) => setNote(e.target.value)} />
         </label>
       )}
-      {data && rows.length === 0 && <Empty title="Nothing waits for approval">With two-person approval on, each change to a firewall rule or health check waits here for a second administrator.</Empty>}
+      {data && rows.length === 0 && <Empty title="Nothing waits for approval">With two-person approval on, each proposed route grant, firewall rule or health check waits here for a second administrator.</Empty>}
     </Page>
   );
 }

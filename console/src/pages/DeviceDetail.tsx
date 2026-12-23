@@ -105,6 +105,7 @@ function Settings({ d, canEdit, canTag, onChange }: DeviceProps) {
 
 function Connections({ d, data, canTag, onChange }: DeviceProps & { data: Access }) {
   const [routes, setRoutes] = useState<string[]>(d.approved_routes);
+  const [pending, setPending] = useState(false);
   const [err, setErr] = useState<string | null>(null);
   const run = act(setErr, onChange);
   return (
@@ -117,6 +118,7 @@ function Connections({ d, data, canTag, onChange }: DeviceProps & { data: Access
       {(d.advertised_routes.length > 0 || d.approved_routes.length > 0) && (
         <>
           <h3>Networks behind this device</h3>
+          <PendingNote show={pending} />
           <p className="muted small">The device offers to route these. Traffic flows only to approved networks that a rule allows.</p>
           <div className="row wrap">
             {[...new Set([...d.advertised_routes, ...d.approved_routes])].map((r) => (
@@ -131,7 +133,11 @@ function Connections({ d, data, canTag, onChange }: DeviceProps & { data: Access
                 {!d.advertised_routes.includes(r) && <span className="muted small"> (no longer offered)</span>}
               </label>
             ))}
-            {canTag && <button onClick={() => run(() => api.put(`/devices/${d.id}/routes`, { approved: routes }))}>Save routes</button>}
+            {canTag && <button onClick={() => run(async () => {
+              const result = await api.put(`/devices/${d.id}/routes`, { approved: routes });
+              setPending(isPending(result));
+              if (isPending(result)) setRoutes(d.approved_routes);
+            })}>Save routes</button>}
           </div>
         </>
       )}

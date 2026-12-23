@@ -3,7 +3,7 @@
 import { FormEvent, useEffect, useState } from "react";
 import { api, Device, PathTo, RouteTrust } from "../api";
 import { useLive } from "../live";
-import { act, Badge, confirmAction, Empty, Err, Page, Table, useLoad } from "../ui";
+import { act, Badge, isPending, confirmAction, Empty, Err, Page, Table, useLoad } from "../ui";
 import { DataTable } from "../table";
 import { validNet } from "./PolicyObjects";
 import { useParams } from "./security";
@@ -78,7 +78,7 @@ export function PathTest() {
 
 /** Routing, Automatic approval. */
 export function RouteTrusts({ canEdit }: { canEdit: boolean }) {
-  const list = useLoad(() => api.get<{ items: RouteTrust[] }>("/route-auto-approvals"));
+  const list = useLoad(() => api.get<{ items: RouteTrust[]; two_person?: boolean }>("/route-auto-approvals"));
   const devices = useLoad(() => api.get<Device[]>("/devices"));
   useLive(["policy_changed", "approval_pending"], list.reload);
   const [tag, setTag] = useState(""), [prefix, setPrefix] = useState("");
@@ -91,11 +91,12 @@ export function RouteTrusts({ canEdit }: { canEdit: boolean }) {
     const name = tag.trim().replace(/^tag:/, "");
     const waiting = (devices.data ?? []).filter((d) => d.state === "approved" && d.tags.includes(name)).length;
     if (!(await confirmAction({ title: "Trust tag:" + name + " for " + (net === "0.0.0.0/0" ? "the internet exit" : net) + "?",
-      body: "Every approved device with this tag, now " + waiting + ", can then " + (net === "0.0.0.0/0" ? "act as an exit node" : "offer any subnet inside " + net) + " without asking. Rules still decide who may use a route.", action: "Trust this tag" }))) return;
+      body: (list.data?.two_person ? "Only the " + waiting + " approved devices reviewed with this tag can then " : "Every approved device with this tag, now " + waiting + ", can then ") + (net === "0.0.0.0/0" ? "act as an exit node" : "offer any subnet inside " + net) + " without asking. Rules still decide who may use a route.", action: "Trust this tag" }))) return;
     setErr(null); say("");
     try {
-      const { approved } = await api.post<{ approved: number }>("/route-auto-approvals", { tag: name, prefix: net });
-      say(approved ? approved + (approved === 1 ? " waiting route was" : " waiting routes were") + " approved." : "Saved. No route waited for this.");
+      const result = await api.post<{ approved: number }>("/route-auto-approvals", { tag: name, prefix: net });
+      const { approved } = result;
+      say(isPending(result) ? "Waiting for review in Policy → Pending changes." : approved ? approved + (approved === 1 ? " waiting route was" : " waiting routes were") + " approved." : "Saved. No route waited for this.");
       setTag(""); setPrefix("");
       list.reload();
     } catch (x) { setErr((x as Error).message); }
@@ -104,6 +105,7 @@ export function RouteTrusts({ canEdit }: { canEdit: boolean }) {
   return (
     <Page title="Automatic approval" description="Tags whose devices may offer subnets without waiting for approval.">
       <Err msg={err || list.error} />
+      {list.data?.two_person && <p className="muted">Only gateways reviewed with a tag can receive new automatic approvals. Remove and resubmit an older trust rule to include additional gateways. Withdraw existing routes separately.</p>}
       {note && <div className="ok" role="status">{note}</div>}
       {canEdit && <form className="inline-form" aria-label="Trust a tag" onSubmit={add}>
         <label>Devices with tag<input aria-label="Tag" list="route-tags" placeholder="router" value={tag} onChange={(e) => setTag(e.target.value)} /></label>
@@ -116,7 +118,7 @@ export function RouteTrusts({ canEdit }: { canEdit: boolean }) {
           { id: "tag", label: "Tag", fixed: true, sort: (t) => t.tag, cell: (t) => <Badge kind="tag">tag:{t.tag}</Badge> },
           { id: "prefix", label: "May offer", sort: (t) => t.prefix, cell: (t) => (t.prefix === "0.0.0.0/0" ? "The internet exit" : "Subnets inside " + t.prefix) },
           { id: "devices", label: "Devices and their approved routes", cell: (t) => (t.devices.length ? t.devices.map((d) => <div key={d.id}>{device(d.id, d.name)} <span className="muted small">{d.routes.join(", ") || "no route yet"}</span></div>)
-            : <span className="muted">No approved device has this tag</span>) },
+            : <span className="muted">{list.data?.two_person ? "No reviewed gateway currently has this tag" : "No approved device has this tag"}</span>) },
         ]}
         actions={canEdit ? (t) => <button className="ghost" onClick={async () => {
           if (await confirmAction({ title: "Stop trusting tag:" + t.tag + "?", body: "New routes of these devices wait for approval again. Routes already approved stay approved.", action: "Stop trusting", danger: true }))

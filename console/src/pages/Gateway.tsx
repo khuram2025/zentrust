@@ -1,7 +1,7 @@
 // The appliance's own gateway: its Ethernet ports and the routes it publishes, as one saved configuration.
 import { useEffect, useState } from "react";
 import { api, ApiError, Device } from "../api";
-import { confirmAction, Err } from "../ui";
+import { confirmAction, Err, isPending } from "../ui";
 import Interfaces from "./Interfaces";
 
 export type Port = { name: string; mac: string; address: string; mode?: "dhcp" | "static"; enabled?: boolean };
@@ -65,7 +65,11 @@ export function useGateway(enabled: boolean, savedText = "Saved.") {
     if (!g || locked || (!draftOnly && !(await confirmAction({ title: summary, body: "The gateway will restart. Active routed connections may briefly pause. Management stays separate.", action: "Apply" })))) return false;
     setSaving(true); fail(""); notify("");
     try {
-      await api.post(endpoint, { action: "configure-gateway", release: g.revision, routing: config });
+      const result = await api.post(endpoint, { action: "configure-gateway", release: g.revision, routing: config });
+      if (isPending(result)) {
+        notify("Waiting for another owner in Policy → Pending changes. The live gateway has not changed.");
+        return false;
+      }
       for (let i = 0; i < 42; i++) {
         await pause(1100);
         const m = await api.get<Maintenance>(endpoint);

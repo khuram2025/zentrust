@@ -351,10 +351,10 @@ export function Advanced({ canEdit, canRule }: { canEdit: boolean; canRule: bool
     <Part id="changes" title="Change approval" from={from}>{({ s, set, off }) => <>
         <label className="check">
           <input type="checkbox" disabled={off} checked={s.two_person_approval} onChange={(e) => set({ two_person_approval: e.target.checked })} />
-          Two-person approval: changes to firewall rules and health checks wait until a second owner or policy admin approves them
+          Require two people to approve firewall changes, health checks and route grants
         </label>
         <p className="muted small">
-          Needs at least two owners or policy admins. Turning it off also needs a second administrator's approval.
+          Enabling this requires two owners or policy admins. Owners and network admins review device routes. Publishing appliance routes requires two owners. Withdrawals remain immediate. Older tag rules need review before they can grant new routes. Turning this off requires a second reviewer.
         </p>
     </>}</Part>
 

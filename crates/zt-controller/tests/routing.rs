@@ -769,3 +769,193 @@ async fn the_path_to_an_address_is_explained() {
     );
     ctl.abort();
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn two_person_routes_require_an_independent_current_review() {
+    let Some(db) = testing::fresh_database().await else {
+        return;
+    };
+    let ctl = testing::controller(db.clone()).await;
+    let app = &ctl.app;
+    let mut cookies = Vec::new();
+    for role in ["owner", "network_admin", "policy_admin"] {
+        let id = zt_controller::create_user(&db, role, "correct horse 123", Some(role))
+            .await
+            .unwrap();
+        cookies.push(testing::session_cookie(app, id).await);
+    }
+    let call = |who: usize, m: &str, p: String, b: Option<Value>| {
+        let (cookie, m, ctl) = (cookies[who].clone(), m.to_string(), &ctl);
+        async move { testing::admin_call(ctl, &m, &p, Some(&cookie), b).await }
+    };
+
+    let mut settings = zt_controller::db::settings(&app.db).await.unwrap();
+    settings.two_person_approval = true;
+    zt_controller::db::save_settings(&app.db, &settings)
+        .await
+        .unwrap();
+    let prefix = "192.0.2.0/24";
+    let gateway = device(app, 1, "gateway", &[prefix, "10.1.0.0/16"], &[]).await;
+    let second = device(app, 2, "other", &["10.2.0.0/16"], &[]).await;
+    let approved = async |id: Uuid| -> Vec<String> {
+        sqlx::query_scalar("SELECT unnest(approved_routes) FROM devices WHERE id=$1 ORDER BY 1")
+            .bind(id)
+            .fetch_all(&app.db)
+            .await
+            .unwrap()
+    };
+    let pending = async |verb: &str, path: &str, body: Value| -> Uuid {
+        let (status, r) = call(1, verb, path.into(), Some(body)).await;
+        assert_eq!(status, 202, "{r}");
+        serde_json::from_value(r["pending"].clone()).unwrap()
+    };
+    let decide = |who, id, action: &str| {
+        call(
+            who,
+            "POST",
+            format!("/api/changes/{id}/{action}"),
+            Some(json!({"note":"reviewed"})),
+        )
+    };
+    let grant = "/api/route-approvals/approve";
+    let req = json!({"gateway":gateway,"prefix":prefix});
+    let id = pending("POST", grant, req.clone()).await;
+    assert_eq!(decide(1, id, "approve").await.0, 403);
+    assert_eq!(decide(2, id, "approve").await.0, 403);
+    assert!(approved(gateway).await.is_empty());
+    assert_eq!(decide(0, id, "reject").await.0, 204);
+    assert_eq!(decide(0, id, "approve").await.0, 409);
+    assert!(approved(gateway).await.is_empty());
+    let id = pending("POST", grant, req.clone()).await;
+    sqlx::query("UPDATE change_requests SET created_at=0 WHERE id=$1")
+        .bind(id)
+        .execute(&app.db)
+        .await
+        .unwrap();
+    assert_eq!(decide(0, id, "approve").await.0, 409);
+    assert_eq!(
+        call(0, "GET", "/api/pending".into(), None).await.1["changes"],
+        0
+    );
+    let id = pending("POST", grant, req.clone()).await;
+    sqlx::query("UPDATE devices SET tags='{router}' WHERE id=$1")
+        .bind(gateway)
+        .execute(&app.db)
+        .await
+        .unwrap();
+    assert_eq!(decide(0, id, "approve").await.0, 409);
+    assert!(approved(gateway).await.is_empty());
+    let id = pending("POST", grant, req.clone()).await;
+    let (a, b) = tokio::join!(decide(0, id, "approve"), decide(0, id, "approve"));
+    assert!(matches!((a.0, b.0), (200, 409) | (409, 200)), "{a:?} {b:?}");
+    assert_eq!(approved(gateway).await, [prefix]);
+
+    sqlx::query("INSERT INTO mesh_networks (id,name,created_at) VALUES ($1,'Lab',0)")
+        .bind(NET)
+        .execute(&app.db)
+        .await
+        .unwrap();
+    let path = "/api/routes/settings";
+    let id = pending(
+        "PUT",
+        path,
+        json!({"gateway":gateway,"prefix":prefix,"network":NET,"priority":10}),
+    )
+    .await;
+    assert_eq!(decide(0, id, "approve").await.0, 200);
+    let id = pending(
+        "PUT",
+        path,
+        json!({"gateway":gateway,"prefix":prefix,"check":{"address":"192.0.2.20","port":80}}),
+    )
+    .await;
+    assert_eq!(decide(0, id, "approve").await.0, 200);
+    let read = async || -> (Option<String>, i32, Option<String>) {
+        sqlx::query_as("SELECT network_id,priority,check_target FROM route_settings WHERE gateway_id=$1 AND prefix=$2").bind(gateway).bind(prefix).fetch_one(&app.db).await.unwrap()
+    };
+    let id = pending(
+        "PUT",
+        path,
+        json!({"gateway":gateway,"prefix":prefix,"network":null,"check":null}),
+    )
+    .await;
+    assert_eq!(
+        read().await,
+        (Some(NET.into()), 10, Some("192.0.2.20".into()))
+    );
+    assert_eq!(decide(0, id, "approve").await.0, 200);
+    assert_eq!(read().await, (None, 10, None));
+
+    let replace = format!("/api/devices/{gateway}/routes");
+    let id = pending("PUT", &replace, json!({"approved":[prefix,"10.1.0.0/16"]})).await;
+    assert_eq!(
+        call(1, "PUT", replace.clone(), Some(json!({"approved":[]})))
+            .await
+            .0,
+        204
+    );
+    assert_eq!(decide(0, id, "approve").await.0, 409);
+    assert!(approved(gateway).await.is_empty());
+
+    let trust = "/api/route-auto-approvals";
+    let id = pending("POST", trust, json!({"tag":"router","prefix":"10.0.0.0/8"})).await;
+    zt_controller::hub::recompute(app).await.unwrap();
+    assert!(approved(gateway).await.is_empty());
+    assert_eq!(decide(0, id, "approve").await.0, 200);
+    sqlx::query("UPDATE devices SET tags='{router}' WHERE id=$1")
+        .bind(second)
+        .execute(&app.db)
+        .await
+        .unwrap();
+    zt_controller::hub::recompute(app).await.unwrap();
+    assert_eq!(approved(gateway).await, ["10.1.0.0/16"]);
+    assert!(approved(second).await.is_empty());
+    assert_eq!(
+        call(1, "PUT", replace.clone(), Some(json!({"approved":[]})))
+            .await
+            .0,
+        204
+    );
+    zt_controller::hub::recompute(app).await.unwrap();
+    assert!(approved(gateway).await.is_empty());
+    // A failed device write cannot leave either a recorded approval or a
+    // partially applied grant. Retry the same request after the error clears.
+    let id = pending("PUT", &replace, json!({"approved":[prefix]})).await;
+    sqlx::query(
+        "ALTER TABLE devices ADD CONSTRAINT test_no_grant CHECK(cardinality(approved_routes)=0)",
+    )
+    .execute(&app.db)
+    .await
+    .unwrap();
+    let (status, _) = decide(0, id, "approve").await;
+    assert!(status >= 400);
+    assert!(approved(gateway).await.is_empty());
+    assert_eq!(
+        sqlx::query_scalar::<_, String>("SELECT state FROM change_requests WHERE id=$1")
+            .bind(id)
+            .fetch_one(&app.db)
+            .await
+            .unwrap(),
+        "pending"
+    );
+    sqlx::query("ALTER TABLE devices DROP CONSTRAINT test_no_grant")
+        .execute(&app.db)
+        .await
+        .unwrap();
+    assert_eq!(decide(0, id, "approve").await.0, 200);
+    assert_eq!(approved(gateway).await, [prefix]);
+    assert_eq!(
+        call(1, "PUT", replace.clone(), Some(json!({"approved":[]})))
+            .await
+            .0,
+        204
+    );
+
+    let id = pending("PUT", &replace, json!({"approved":[prefix]})).await;
+    sqlx::query("UPDATE users SET admin_role='auditor' WHERE username='network_admin'")
+        .execute(&app.db)
+        .await
+        .unwrap();
+    assert_eq!(decide(0, id, "approve").await.0, 409);
+    assert!(approved(gateway).await.is_empty());
+}

@@ -1129,7 +1129,7 @@ fn approval_items(all: &[RouteView], cx: &Ctx, overlay: Ipv4Net, pools: &[Ipv4Ne
 const APPLIANCE_STATE: &str = "/etc/zentrust/gateway-state.json";
 
 /// The appliance's bounded, non-sensitive gateway snapshot, if there is one.
-async fn appliance_state() -> Option<Value> {
+pub(crate) async fn appliance_state() -> Option<Value> {
     let meta = tokio::fs::metadata(APPLIANCE_STATE).await.ok()?;
     if meta.len() > 131_072 {
         return None;
@@ -1214,7 +1214,12 @@ async fn approvals(State(app): State<Arc<App>>, s: Session) -> ApiResult<Json<Va
     s.require(Perm::View)?;
     let l = load(&app).await?;
     let pools = pools(&app.db).await?;
-    let items = approval_items(&build_list(&l.cx()), &l.cx(), app.cfg.overlay_net, &pools);
+    let mut items = approval_items(&build_list(&l.cx()), &l.cx(), app.cfg.overlay_net, &pools);
+    if crate::changes::required(&app).await? {
+        for item in &mut items {
+            item["two_person"] = json!(true);
+        }
+    }
     Ok(Json(json!({"items":items})))
 }
 
@@ -1229,19 +1234,38 @@ async fn approve(
     State(app): State<Arc<App>>,
     s: Session,
     Json(r): Json<RouteRef>,
-) -> ApiResult<StatusCode> {
+) -> ApiResult<axum::response::Response> {
     // the same permission as PUT /devices/{id}/routes
     s.require(Perm::SetupKeys)?;
-    let mut tx = app.db.begin().await?;
+    crate::route_review::RouteEdit::Approve {
+        gateway: r.gateway,
+        prefix: r.prefix,
+    }
+    .submit(&app, &s)
+    .await
+}
+
+pub(crate) async fn approve_in(
+    app: &App,
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    actor: &audit::Actor,
+    gateway: Uuid,
+    prefix: &str,
+    check_only: bool,
+) -> ApiResult<()> {
+    let r = RouteRef {
+        gateway,
+        prefix: prefix.to_owned(),
+    };
     sqlx::query("LOCK TABLE mesh_networks IN SHARE MODE")
-        .execute(&mut *tx)
+        .execute(&mut **tx)
         .await?;
-    let pools = pools(&mut *tx).await?;
+    let pools = pools(&mut **tx).await?;
     let (advertised, mut approved): (Vec<String>, Vec<String>) = sqlx::query_as(
         "SELECT advertised_routes, approved_routes FROM devices WHERE id = $1 FOR UPDATE",
     )
     .bind(r.gateway)
-    .fetch_optional(&mut *tx)
+    .fetch_optional(&mut **tx)
     .await?
     .ok_or_else(ApiError::not_found)?;
     if !advertised.contains(&r.prefix) {
@@ -1256,10 +1280,13 @@ async fn approve(
     if approved.len() > 64 {
         return Err(ApiError::bad("at most 64 routes"));
     }
+    if check_only {
+        return Ok(());
+    }
     sqlx::query("UPDATE devices SET approved_routes = $2 WHERE id = $1")
         .bind(r.gateway)
         .bind(&approved)
-        .execute(&mut *tx)
+        .execute(&mut **tx)
         .await?;
     sqlx::query(
         "UPDATE route_settings SET rejected_at = NULL, updated_at = $3 WHERE gateway_id = $1 AND prefix = $2",
@@ -1267,19 +1294,17 @@ async fn approve(
     .bind(r.gateway)
     .bind(&r.prefix)
     .bind(now())
-    .execute(&mut *tx)
+    .execute(&mut **tx)
     .await?;
     audit::append(
-        &mut tx,
-        &s.actor(),
+        tx,
+        actor,
         "route.approve",
         &r.gateway.to_string(),
         json!({"prefix":r.prefix,"routes":approved}),
     )
     .await?;
-    tx.commit().await?;
-    app.hub.mark_dirty();
-    Ok(StatusCode::NO_CONTENT)
+    Ok(())
 }
 
 async fn reject(
@@ -1328,26 +1353,38 @@ async fn reject(
     Ok(StatusCode::NO_CONTENT)
 }
 
-#[derive(Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-struct SettingsReq {
-    gateway: Uuid,
+pub struct SettingsReq {
+    pub(crate) gateway: Uuid,
     prefix: String,
     /// 0 to 1000, lower preferred; null for the default; absent to keep
     /// the stored value.
-    #[serde(default, deserialize_with = "present")]
+    #[serde(
+        default,
+        deserialize_with = "present",
+        skip_serializing_if = "Option::is_none"
+    )]
     priority: Option<Option<i32>>,
     /// Limit a device's route to one network; null for global; absent to
     /// keep the stored value.
-    #[serde(default, deserialize_with = "present")]
+    #[serde(
+        default,
+        deserialize_with = "present",
+        skip_serializing_if = "Option::is_none"
+    )]
     network: Option<Option<String>>,
     /// What the gateway checks behind the route; null for nothing; absent
     /// to keep the stored value.
-    #[serde(default, deserialize_with = "present")]
+    #[serde(
+        default,
+        deserialize_with = "present",
+        skip_serializing_if = "Option::is_none"
+    )]
     check: Option<Option<CheckReq>>,
 }
 
-#[derive(Clone, Copy, Deserialize)]
+#[derive(Clone, Copy, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct CheckReq {
     address: std::net::Ipv4Addr,
@@ -1394,9 +1431,20 @@ async fn save_settings(
     State(app): State<Arc<App>>,
     s: Session,
     Json(r): Json<SettingsReq>,
-) -> ApiResult<StatusCode> {
+) -> ApiResult<axum::response::Response> {
     // choosing which gateway carries a network sits with approving routes
     s.require(Perm::SetupKeys)?;
+    crate::route_review::RouteEdit::Settings(r)
+        .submit(&app, &s)
+        .await
+}
+
+pub(crate) async fn settings_in(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    actor: &audit::Actor,
+    r: &SettingsReq,
+    check_only: bool,
+) -> ApiResult<()> {
     let net: Ipv4Net = r.prefix.parse().map_err(ApiError::bad)?;
     if net.to_string() != r.prefix {
         return Err(ApiError::bad(format!("use the network address {net}")));
@@ -1413,19 +1461,16 @@ async fn save_settings(
     if let Some(Some(c)) = r.check {
         checkable(c, net)?;
     }
-    let mut tx = app.db.begin().await?;
-    let exists: bool = sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM devices WHERE id = $1)")
+    sqlx::query("SELECT id FROM devices WHERE id=$1 FOR UPDATE")
         .bind(r.gateway)
-        .fetch_one(&mut *tx)
-        .await?;
-    if !exists {
-        return Err(ApiError::not_found());
-    }
+        .fetch_optional(&mut **tx)
+        .await?
+        .ok_or_else(ApiError::not_found)?;
     if let Some(Some(n)) = &r.network {
         let known: bool =
             sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM mesh_networks WHERE id = $1)")
                 .bind(n)
-                .fetch_one(&mut *tx)
+                .fetch_one(&mut **tx)
                 .await?;
         if !known {
             return Err(ApiError::bad("unknown network"));
@@ -1434,13 +1479,16 @@ async fn save_settings(
             "SELECT EXISTS (SELECT 1 FROM settings WHERE key = 'appliance_routes' AND value ? $1)",
         )
         .bind(r.gateway.to_string())
-        .fetch_one(&mut *tx)
+        .fetch_one(&mut **tx)
         .await?;
         if appliance {
             return Err(ApiError::conflict(
                 "Appliance routes take their network in the appliance routing table.",
             ));
         }
+    }
+    if check_only {
+        return Ok(());
     }
     // a field left out keeps what is stored; a new row starts from the
     // defaults (null) for it
@@ -1464,7 +1512,7 @@ async fn save_settings(
     .bind(r.check.flatten().map(|c| c.address.to_string()))
     .bind(r.check.flatten().and_then(|c| c.port).map(i32::from))
     .bind(r.check.is_some())
-    .execute(&mut *tx)
+    .execute(&mut **tx)
     .await?;
     let mut detail = json!({"prefix": r.prefix});
     if let Some(p) = r.priority {
@@ -1482,17 +1530,8 @@ async fn save_settings(
             .to_string()
         }));
     }
-    audit::append(
-        &mut tx,
-        &s.actor(),
-        "route.settings",
-        &r.gateway.to_string(),
-        detail,
-    )
-    .await?;
-    tx.commit().await?;
-    app.hub.mark_dirty();
-    Ok(StatusCode::NO_CONTENT)
+    audit::append(tx, actor, "route.settings", &r.gateway.to_string(), detail).await?;
+    Ok(())
 }
 
 #[cfg(test)]

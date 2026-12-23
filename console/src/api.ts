@@ -476,6 +476,7 @@ export interface NetworkRoute extends RouteView {
 
 export interface RouteApproval {
   id: string;
+  two_person?: boolean;
   title: string;
   destination: string;
   kind: string;

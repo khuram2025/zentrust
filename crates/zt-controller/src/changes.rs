@@ -100,6 +100,9 @@ pub enum Change {
         /// Saved access tests that fail with it.
         failing_tests: Vec<String>,
     },
+    Route {
+        route: crate::route_review::RouteEdit,
+    },
     /// Turns two-person approval off.
     ApprovalOff,
 }
@@ -122,6 +125,7 @@ impl Change {
             Change::RuleSetPut { network, .. } => {
                 network.clone().unwrap_or_else(|| "global".into())
             }
+            Change::Route { route } => route.target(),
             Change::ApprovalOff => "two_person_approval".into(),
         }
     }
@@ -130,13 +134,18 @@ impl Change {
     /// owners can ask to turn approval off (it is a setting), but a policy
     /// admin can approve that, so a site with one owner is never stuck.
     fn perm(&self) -> Perm {
-        Perm::Rules
+        if let Self::Route { route } = self {
+            route.perm()
+        } else {
+            Perm::Rules
+        }
     }
 }
 
 /// The current state of what a change replaces (None for something new).
 async fn current(app: &App, c: &Change) -> ApiResult<Option<Value>> {
     Ok(match c {
+        Change::Route { .. } => return Err(ApiError::bad("use route review")),
         Change::RuleUpdate { id, .. } | Change::RuleDelete { id } => admin_zt::rule_body(app, *id)
             .await?
             .map(|b| serde_json::to_value(b).unwrap_or_default()),
@@ -222,11 +231,11 @@ pub fn routes() -> Router<Arc<App>> {
 }
 
 #[derive(sqlx::FromRow)]
-struct Row {
-    id: Uuid,
+pub(crate) struct Row {
+    pub(crate) id: Uuid,
     change: Value,
-    before: Option<Value>,
-    requested_by: Uuid,
+    pub(crate) before: Option<Value>,
+    pub(crate) requested_by: Uuid,
     requested_via: Option<String>,
     created_at: i64,
     state: String,
@@ -373,6 +382,9 @@ async fn approve(
         return Err(ApiError::forbidden(
             "a second administrator must approve your change",
         ));
+    }
+    if let Change::Route { route } = &change {
+        return route.approve(&app, &s, &r, &note.note).await;
     }
     // the person who asked must still be allowed to make the change
     let requester = db::user(&app.db, r.requested_by).await?;

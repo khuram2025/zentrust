@@ -562,14 +562,14 @@ paths:
               properties:
                 action:
                   type: string
-                  enum: [check, backup, install-core, install-os, configure-routing, register-controller, refresh-registration, disconnect-controller, fetch-agent, prepare-managed, enroll-managed, start-tunnel, stop-tunnel, leave-managed, static-trial, static-confirm, static-cancel]
+                  enum: [check, backup, install-core, install-os, configure-routing, configure-gateway, register-controller, refresh-registration, disconnect-controller, fetch-agent, prepare-managed, enroll-managed, start-tunnel, stop-tunnel, leave-managed, static-trial, static-confirm, static-cancel]
                 profile: {type: object, writeOnly: true}
                 activation: {type: string, writeOnly: true, pattern: '^[a-fA-F0-9]{32}$'}
                 routing: {type: object}
                 release: {type: string}
                 backup: {type: string}
       responses:
-        '202': {description: Accepted for processing. Poll the maintenance snapshot for completion.}
+        '202': {description: With two-person approval a configure-gateway publication may return a pending change ID for another interactive owner to review. Otherwise poll the maintenance snapshot for completion.}
         '400': {description: Invalid request}
         '403': {description: MFA owner session required}
   /api/v1/appliance/local-access:
@@ -718,7 +718,8 @@ paths:
       tags: [Devices]
       summary: Approve networks a gateway advertises
       description: |
-        Each must be one the device advertises. Networks must be /8 or
+        With two-person approval additions and mixed edits wait for review.
+        Pure withdrawals apply immediately. Networks must be /8 or
         longer and outside the overlay, except `0.0.0.0/0`, which makes the
         device an exit gateway for internet traffic.
       x-zentrust-permission: setup_keys
@@ -733,6 +734,7 @@ paths:
               properties:
                 approved: { type: array, items: { type: string, examples: ["10.20.0.0/16", "0.0.0.0/0"] } }
       responses:
+        "202": { $ref: "#/components/responses/Pending" }
         "204": { description: Approved }
   /api/routes:
     get:
@@ -812,6 +814,7 @@ paths:
                     address: { type: string, format: ipv4, examples: ["10.20.0.1"], description: "Inside the route; a public address for the internet exit" }
                     port: { type: [integer, "null"], minimum: 1, maximum: 65535, description: "TCP port; without one the address is pinged" }
       responses:
+        "202": { $ref: "#/components/responses/Pending" }
         "204": { description: Saved; devices get new maps }
         "400": { description: "Invalid prefix, priority, network or check, or none given" }
         "409": { description: Appliance routes take their network on the appliance }
@@ -883,6 +886,7 @@ paths:
                 tag: { type: string, examples: [router] }
                 prefix: { type: string, examples: ["10.0.0.0/8"] }
       responses:
+        "202": { $ref: "#/components/responses/Pending" }
         "200": { description: "`{id, approved}`: how many waiting routes it approved", content: { application/json: { schema: { type: object } } } }
         "400": { description: Invalid tag or prefix }
         "409": { description: Already trusted }
@@ -907,8 +911,8 @@ paths:
       tags: [Routes]
       summary: Approve one route a gateway advertises
       description: |
-        The same checks as `PUT /api/devices/{id}/routes`. Route approval is
-        not subject to two-person approval.
+        The same checks as `PUT /api/devices/{id}/routes`. With two-person approval,
+        another owner or network administrator must approve this request.
       x-zentrust-permission: setup_keys
       requestBody:
         required: true
@@ -921,6 +925,7 @@ paths:
                 gateway: { type: string, format: uuid }
                 prefix: { type: string }
       responses:
+        "202": { $ref: "#/components/responses/Pending" }
         "204": { description: Approved }
         "409": { description: The gateway no longer offers the route }
   /api/route-approvals/reject:
@@ -1324,7 +1329,8 @@ paths:
         Console sessions only (not API tokens). Fails with 409, and marks the
         change failed, if what it changes has changed since it was asked
         for, if it no longer passes validation, or if the administrator who
-        asked may no longer make it.
+        asked may no longer make it. Route requests require setup_keys permission,
+        or admins for appliance publications, instead of rules.
       x-zentrust-permission: rules
       parameters: [{ $ref: "#/components/parameters/Id" }]
       requestBody: { content: { application/json: { schema: { type: object, properties: { note: { type: string, maxLength: 500 } } } } } }
@@ -1334,6 +1340,7 @@ paths:
     post:
       tags: [Two-person approval]
       summary: Reject a pending change
+      description: Route requests require setup_keys permission, or admins for appliance publications, instead of rules.
       x-zentrust-permission: rules
       parameters: [{ $ref: "#/components/parameters/Id" }]
       requestBody: { content: { application/json: { schema: { type: object, properties: { note: { type: string, maxLength: 500 } } } } } }

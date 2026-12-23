@@ -68,8 +68,8 @@ function CheckDialog({ r, close, saved }: { r: RouteView; close: () => void; sav
   const save = async (check: { address: string; port: number | null } | null) => {
     setBusy(true); setErr("");
     try {
-      await api.put("/routes/settings", { gateway: r.gateway, prefix: r.destination, check });
-      saved(check ? "The gateway starts checking within a few seconds." : "The check was removed.");
+      const result = await api.put("/routes/settings", { gateway: r.gateway, prefix: r.destination, check });
+      saved(isPending(result) ? "Waiting for review in Policy → Pending changes." : check ? "The gateway starts checking within a few seconds." : "The check was removed.");
       close();
     } catch (e) { setErr((e as Error).message); setBusy(false); }
   };
@@ -116,12 +116,16 @@ function RouteSettings({ r, nets, canEdit, saved, setErr }: {
       setBusy(true);
       setErr(null);
       try {
-        await api.put("/routes/settings", {
+        const result = await api.put("/routes/settings", {
           gateway: r.gateway, prefix: r.destination,
           ...(newPriority ? { priority: Number(priority) } : {}),
           ...(newScope ? { network: network || null } : {}),
         });
-        saved("Route settings saved. Devices get the change with their next map.");
+        if (isPending(result)) {
+          setPriority(String(r.priority));
+          setNetwork(r.network ?? "");
+        }
+        saved(isPending(result) ? "Waiting for review in Policy → Pending changes." : "Route settings saved. Devices get the change with their next map.");
       } catch (x) {
         setErr((x as Error).message);
       } finally {
@@ -227,7 +231,12 @@ export function RoutesPage({ canEdit, owner, fixed, exits = false }: { canEdit: 
   };
   const withdraw = async (gateway: string, prefix: string) => {
     if (await confirmAction({ title: "Withdraw " + prefix + "?", body: "Devices lose this route through the gateway at once" + (all.some((r) => r.gateway === gateway && r.destination === prefix && r.scope === "global") ? ", in every network" : "") + ". Firewall rules are kept.", action: "Withdraw route", danger: true }))
-      run(() => api.put("/devices/" + gateway + "/routes", { approved: all.filter((r) => r.gateway === gateway && r.approval === "approved" && r.destination !== prefix).map((r) => r.destination) }), "Route approval withdrawn.");
+      run(async () => {
+        // A network view omits approvals in other networks. Preserve those.
+        const d = (await api.get<Device[]>("/devices")).find((device) => device.id === gateway);
+        if (!d) throw new Error("Gateway unavailable. Refresh and try again.");
+        return api.put("/devices/" + gateway + "/routes", { approved: d.approved_routes.filter((p) => p !== prefix) });
+      }, "Route approval withdrawn.");
   };
 
   // the appliance's own routes are edited here; a route from Interfaces arrives as ?port=
@@ -317,7 +326,7 @@ export function RoutesPage({ canEdit, owner, fixed, exits = false }: { canEdit: 
                   <td><RouteSettings key={r.id + r.priority + r.network} r={r} nets={nets.data ?? []} canEdit={canEdit} saved={done} setErr={setErr} />
                     {r.managed_in === "appliance" && <div className="muted small">{r.network_name ? r.network_name + " only" : "All networks"} · set on the appliance</div>}</td>
                   <td className="row-actions">
-                    {canEdit && offered && <button disabled={!!blocked} onClick={() => approve(r)}>Approve</button>}
+                    {canEdit && offered && <button disabled={!!blocked} onClick={() => approve(r)}>{approvals.data?.items.some((a) => a.two_person && a.gateway === r.gateway && a.destination === r.destination) ? "Request approval" : "Approve"}</button>}
                     {canEdit && waiting(r) && <button className="ghost" onClick={() => decline(r)}>Decline</button>}
                     <RowMenu label={"More actions for " + r.destination + " on " + r.gateway_name}>
                       {canEdit && r.approval === "approved" && <button className="ghost" onClick={() => check(r)}>{r.check ? "Change the check" : "Check a target"}</button>}

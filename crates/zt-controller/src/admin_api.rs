@@ -1583,7 +1583,7 @@ async fn maintenance(
     State(app): State<Arc<App>>,
     s: Session,
     Json(req): Json<Maintenance>,
-) -> ApiResult<StatusCode> {
+) -> ApiResult<Response> {
     maintenance_owner(&s)?;
     if req.profile.is_some() != matches!(req.action.as_str(), "enroll-managed" | "static-trial")
         || req
@@ -1646,6 +1646,14 @@ async fn maintenance(
             ));
         }
     }
+    if req.action == "configure-gateway" {
+        return crate::route_review::RouteEdit::Appliance {
+            revision: req.release,
+            config: req.routing.expect("validated gateway"),
+        }
+        .submit(&app, &s)
+        .await;
+    }
     audit::record(
         &app.db,
         &s.actor(),
@@ -1655,7 +1663,32 @@ async fn maintenance(
     )
     .await?;
     send_maintenance(&req).await?;
-    Ok(StatusCode::ACCEPTED)
+    Ok(StatusCode::ACCEPTED.into_response())
+}
+
+pub(crate) async fn publish_gateway(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    actor: &audit::Actor,
+    revision: &str,
+    config: &serde_json::Value,
+) -> ApiResult<()> {
+    let req = Maintenance {
+        action: "configure-gateway".into(),
+        release: revision.to_owned(),
+        backup: String::new(),
+        routing: Some(config.clone()),
+        activation: None,
+        profile: None,
+    };
+    audit::append(
+        tx,
+        actor,
+        "appliance.request",
+        &req.action,
+        json!({"release":revision,"gateway":config}),
+    )
+    .await?;
+    send_maintenance(&req).await
 }
 
 #[cfg(unix)]
