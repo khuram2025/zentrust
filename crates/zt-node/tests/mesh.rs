@@ -156,6 +156,13 @@ fn ping(src: Ipv4Addr, dst: Ipv4Addr, payload: &[u8]) -> Vec<u8> {
     p
 }
 
+/// Return traffic must be an echo reply (type 0), never a new request.
+fn ping_reply(src: Ipv4Addr, dst: Ipv4Addr, payload: &[u8]) -> Vec<u8> {
+    let mut p = ping(src, dst, payload);
+    p[20] = 0;
+    p
+}
+
 /// A TCP SYN from `src` to `dst:port`.
 fn syn(src: Ipv4Addr, dst: Ipv4Addr, port: u16) -> Vec<u8> {
     let mut p = vec![0u8; 40];
@@ -245,7 +252,7 @@ async fn policy_decides_who_talks_and_on_what() {
     let p = ping(a.ip(), b.ip(), b"hi");
     a.h.from_os.send(p.clone()).await.unwrap();
     delivered(&mut b, &p).await;
-    let r = ping(b.ip(), a.ip(), b"reply");
+    let r = ping_reply(b.ip(), a.ip(), b"reply");
     b.h.from_os.send(r.clone()).await.unwrap();
     delivered(&mut a, &r).await;
 
@@ -256,7 +263,9 @@ async fn policy_decides_who_talks_and_on_what() {
     a.h.from_os.send(syn(a.ip(), b.ip(), 22)).await.unwrap();
     not_delivered(&mut b).await;
 
-    // b may not open anything towards a
+    // b may not open anything towards a, including a reverse ping.
+    b.h.from_os.send(ping(b.ip(), a.ip(), b"hi")).await.unwrap();
+    not_delivered(&mut a).await;
     b.h.from_os.send(syn(b.ip(), a.ip(), 5432)).await.unwrap();
     not_delivered(&mut a).await;
 
@@ -1149,7 +1158,7 @@ async fn gateway_round_trip(routed: bool) {
             matches!(timeout(Duration::from_secs(1),gw.h.to_os.recv()).await, Ok(Some(p)) if p[12..16]==member.octets() && p[16..20]==host.octets())
         }).await;
         gw.h.from_os
-            .send(ping(host, member, b"probe"))
+            .send(ping_reply(host, member, b"probe"))
             .await
             .unwrap();
         let p = timeout(Duration::from_secs(2), a.h.to_os.recv())
@@ -1176,7 +1185,7 @@ async fn gateway_round_trip(routed: bool) {
         reaches(&a, &mut gw, host).await
     })
     .await;
-    let reply = ping(host, a.ip(), b"probe");
+    let reply = ping_reply(host, a.ip(), b"probe");
     gw.h.from_os.send(reply.clone()).await.unwrap();
     delivered(&mut a, &reply).await;
     // other networks and other ports stay closed
@@ -1294,7 +1303,7 @@ async fn exit_gateway_carries_internet_traffic_only_for_who_chose_it() {
         reaches(&a, &mut x, internet).await
     })
     .await;
-    let reply = ping(internet, a.ip(), b"probe");
+    let reply = ping_reply(internet, a.ip(), b"probe");
     x.h.from_os.send(reply.clone()).await.unwrap();
     delivered(&mut a, &reply).await;
     // b did not choose an exit: its internet traffic stays off the mesh
