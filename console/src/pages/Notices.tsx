@@ -11,6 +11,11 @@ const KINDS: [NoticeKind, string][] = [
   ["rule_ending", "A firewall rule ends within a week, and again a day before"],
   ["access_ending", "A device's access ends within a week, a day before, and once it has ended"],
   ["license_ending", "The license ends within two weeks, three days before, and once it has ended"],
+  ["backup_failed", "The appliance's daily backup fails"],
+  ["backup_missed", "The appliance has made no backup for 26 hours"],
+  ["storage_low", "The appliance's storage is low, and again when it is almost full"],
+  ["update_expiring", "A signed update waits and expires within a week, a day before, and once it has expired"],
+  ["appliance_silent", "The appliance no longer reports how it is, so backups and storage are unknown"],
 ];
 
 interface Recent {
@@ -61,6 +66,7 @@ function Channels({ saved, reload, recent, again }: { saved: NoticeSettings; rel
       <fieldset>
         <legend>Notifications</legend>
         <p className="muted small">The controller says what needs an administrator, once for each matter, so nobody has to keep the console open.
+          Without a channel, the same is on <a href="/overview">Overview</a>, and the state of the machine is under <a href="/system?tab=appliance&section=upkeep">Appliance</a>.
           Links in the messages use the <a href="/system?tab=signin&section=console">console address</a>.</p>
         <label className="check">
           <input type="checkbox" checked={!!webhook} onChange={(e) => set({ webhook: e.target.checked ? saved.webhook ?? { url: "", ca_pem: null } : null })} />

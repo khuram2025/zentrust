@@ -388,7 +388,7 @@ async fn administrators_hear_of_what_needs_them() {
     let (_, r) = call("GET", set, None).await;
     assert!(!r.to_string().contains("s3cret"), "{r}");
     assert_eq!(r["email"]["has_password"], json!(true));
-    assert_eq!(r["kinds"].as_array().unwrap().len(), 6, "{r}");
+    assert_eq!(r["kinds"].as_array().unwrap().len(), 11, "{r}");
     // saving what is shown keeps the secrets
     let mut again = r.clone();
     again["webhook"].as_object_mut().unwrap().remove("host");
@@ -534,6 +534,248 @@ async fn administrators_hear_of_what_needs_them() {
     let (_, r) = call("GET", "/api/notices", None).await;
     assert!(r["notices"].to_string().contains("tablet waits"), "{r}");
     ctl.abort();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn administrators_hear_what_the_appliance_needs() {
+    let Some(db) = testing::fresh_database().await else {
+        return;
+    };
+    let ctl = testing::controller(db.clone()).await;
+    let app = &ctl.app;
+    let mut cookies = Vec::new();
+    for role in ["owner", "auditor"] {
+        let id = zt_controller::create_user(&db, role, "correct horse 123", Some(role))
+            .await
+            .unwrap();
+        cookies.push(testing::session_cookie(app, id).await);
+    }
+    let call = |who: usize, m: &str, p: &str, b: Option<Value>| {
+        let (cookie, m, p, ctl) = (cookies[who].clone(), m.to_string(), p.to_string(), &ctl);
+        async move { testing::admin_call(ctl, &m, &p, Some(&cookie), b).await }
+    };
+    let publish = |file: &str, v: &Value| {
+        std::fs::write(app.cfg.appliance_dir.join(file), v.to_string()).unwrap();
+    };
+    let t = zt_controller::util::now();
+    let mut seen = Offline::default();
+    // off an appliance there is nothing to say
+    notices::look(app, &mut seen, t).await.unwrap();
+    let (_, r) = call(1, "GET", "/api/v1/appliance", None).await;
+    assert_eq!(r, json!({"available": false, "upkeep": []}));
+
+    // settings from before these kinds existed: they are on all the same
+    let (hook, url, ca) = start_hook().await;
+    let old =
+        json!({"webhook": {"url": url, "ca_pem": ca}, "email": null, "kinds": ["license_ending"]});
+    sqlx::query("INSERT INTO settings (key, value) VALUES ('notices', $1)")
+        .bind(&old)
+        .execute(&app.db)
+        .await
+        .unwrap();
+    let kinds = notices::config(&app.db).await.unwrap().kinds;
+    assert_eq!(kinds.len(), 6, "{kinds:?}");
+    assert!(!kinds.contains(&notices::Kind::GatewayDown));
+
+    let gib: u64 = 1 << 30;
+    let mut health = json!({
+        "schema": 1, "time": t, "version": "0.0.60-1", "boot": t - 9 * DAY,
+        "backups": {"expected": true, "configured": true, "since": t - 90 * DAY, "timer": true,
+            "newest": t - 7200, "last": {"at": t - 7199, "ok": true, "result": "success"}},
+        "volumes": [{"name": "system", "free": 20 * gib, "total": 40 * gib, "low": 6 * gib, "critical": 2 * gib}],
+    });
+    let mut jobs = json!({"state": "ready", "checked": t, "core":
+        {"version": "0.0.61-1", "available": true, "expires": t + 7 * DAY + 3650}});
+    let mut cloud = json!({"until": t + 14 * DAY + 3650, "plan": "Trial", "seen": t});
+    let texts = || -> Vec<String> {
+        let mut got = hook.got.lock().unwrap();
+        got.drain(..)
+            .map(|v| v["text"].as_str().unwrap().to_string())
+            .collect()
+    };
+    // one look `at` seconds in, with a report that is as old as that
+    macro_rules! look {
+        ($at:expr) => {{
+            health["time"] = json!(t + $at);
+            publish("health.json", &health);
+            publish("maintenance.json", &jobs);
+            publish("directory-state.json", &cloud);
+            notices::look(app, &mut seen, t + $at).await.unwrap();
+            texts()
+        }};
+    }
+    assert!(look!(30).is_empty(), "all is well");
+
+    // a failed backup while the webhook is down: told once, when it is back
+    health["backups"]["last"] = json!({"at": t + 50, "ok": false, "result": "exit-code"});
+    *hook.down.lock().unwrap() = true;
+    assert!(look!(60).is_empty());
+    *hook.down.lock().unwrap() = false;
+    assert!(look!(90).is_empty(), "waits a minute after a failure");
+    let got = look!(120);
+    assert_eq!(got.len(), 1, "{got:?}");
+    assert!(got[0].contains("failed: it reported an error."), "{got:?}");
+    // the next run fails too, and it is still the same matter
+    health["backups"]["last"] = json!({"at": t + 140, "ok": false, "result": "timeout"});
+    assert!(look!(150).is_empty());
+    // it is on record and says what to do, for whoever may look
+    let (_, r) = call(1, "GET", "/api/v1/appliance", None).await;
+    let run = r["upkeep"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|i| i["id"] == "backup_run")
+        .unwrap()
+        .clone();
+    assert_eq!(run["state"], json!("critical"), "{r}");
+    assert!(run["fix"].as_str().unwrap().contains("journalctl"), "{r}");
+
+    // the report is damaged: unknown, which is neither well nor over
+    let file = app.cfg.appliance_dir.join("health.json");
+    for at in [180, 210] {
+        std::fs::write(&file, b"{").unwrap();
+        notices::look(app, &mut seen, t + at).await.unwrap();
+        assert!(texts().is_empty(), "it may be written right now");
+    }
+    notices::look(app, &mut seen, t + 300).await.unwrap();
+    let got = texts();
+    assert_eq!(got.len(), 1, "{got:?}");
+    assert!(got[0].contains("report cannot be read"), "{got:?}");
+    for at in [600, 1000] {
+        notices::look(app, &mut seen, t + at).await.unwrap();
+        assert!(texts().is_empty(), "the failed backup is not over");
+    }
+    let open: Vec<String> =
+        sqlx::query_scalar("SELECT kind FROM notices WHERE ended_at IS NULL ORDER BY kind")
+            .fetch_all(&app.db)
+            .await
+            .unwrap();
+    assert_eq!(open, ["appliance_silent", "backup_failed"]);
+
+    // it reports again, with a backup that worked: both are over, once
+    health["backups"]["newest"] = json!(t + 1020);
+    health["backups"]["last"] = json!({"at": t + 1021, "ok": true, "result": "success"});
+    assert!(look!(1030).is_empty());
+    let got = look!(1630);
+    assert_eq!(got.len(), 1, "{got:?}");
+    assert_eq!(got[0].matches("Over: ").count(), 2, "{got:?}");
+    assert!(look!(1660).is_empty());
+
+    // storage gets low, then critical, moves around the limit and recovers
+    let free = |n: u64, health: &mut Value| health["volumes"][0]["free"] = json!(n * gib);
+    free(5, &mut health);
+    let got = look!(1690);
+    assert!(
+        got[0].contains("Storage is low: 5.0 GiB of 40.0 GiB"),
+        "{got:?}"
+    );
+    free(1, &mut health);
+    let got = look!(1720);
+    assert!(got[0].contains("Storage is almost full"), "{got:?}");
+    for (at, n) in [(1750, 3), (2400, 7), (3000, 1), (3030, 20)] {
+        free(n, &mut health);
+        let got = look!(at);
+        assert!(got.is_empty(), "{n} GiB: {got:?}");
+    }
+    let got = look!(3640);
+    assert_eq!(got.len(), 1, "{got:?}");
+    assert_eq!(got[0].matches("Over: ").count(), 1, "{got:?}");
+    assert!(got[0].contains("Over: Storage is almost full"), "{got:?}");
+
+    // a missed schedule, and the license and the update that come closer
+    health["backups"]["newest"] = json!(t + 3700 - 27 * 3600);
+    let got = look!(3700);
+    assert_eq!(got.len(), 1, "{got:?}");
+    for part in [
+        "No backup was made in the last 26 hours.",
+        "The trial license ends on",
+        "The signed update 0.0.61-1 waits to be installed. It expires on",
+    ] {
+        assert!(got[0].contains(part), "{part} not in {got:?}");
+    }
+    // the next stage of an ending is told, and does not end the one before
+    let next = 11 * DAY + 3700;
+    health["backups"]["newest"] = json!(t + next);
+    let got = look!(next);
+    assert_eq!(got.len(), 1, "{got:?}");
+    assert!(got[0].contains("expired on"), "{got:?}");
+    assert!(got[0].contains("The trial license ends on"), "{got:?}");
+    let got = look!(next + 600);
+    assert_eq!(got.len(), 1, "{got:?}");
+    assert!(got[0].starts_with("Over: No backup was made"), "{got:?}");
+    assert!(
+        !got[0].contains("Renewed") && !got[0].contains("Installed"),
+        "{got:?}"
+    );
+    // renewed and installed
+    cloud["until"] = json!(t + 400 * DAY);
+    jobs["core"]["available"] = json!(false);
+    assert!(look!(next + 630).is_empty());
+    let got = look!(next + 1230);
+    assert_eq!(got.len(), 1, "{got:?}");
+    assert_eq!(got[0].matches("Renewed or changed: ").count(), 1, "{got:?}");
+    assert_eq!(
+        got[0].matches("Installed or replaced: ").count(),
+        1,
+        "{got:?}"
+    );
+
+    // what the services write beside these values goes nowhere
+    let (_, r) = call(1, "GET", "/api/notices", None).await;
+    assert!(
+        !r.to_string().contains("hooks") && !r.to_string().contains("s3cret"),
+        "{r}"
+    );
+
+    // a kind that is turned off stays off, and an older controller can
+    // still read what was saved
+    let set = "/api/notices/settings";
+    let (_, mut r) = call(0, "GET", set, None).await;
+    r["webhook"].as_object_mut().unwrap().remove("host");
+    r["kinds"] = json!(["gateway_down", "backup_failed"]);
+    assert_eq!(call(0, "PUT", set, Some(r)).await.0, 200);
+    let kinds = notices::config(&app.db).await.unwrap().kinds;
+    assert_eq!(
+        kinds.into_iter().collect::<Vec<_>>(),
+        [notices::Kind::GatewayDown, notices::Kind::BackupFailed]
+    );
+    let stored: Value = sqlx::query_scalar("SELECT value FROM settings WHERE key = 'notices'")
+        .fetch_one(&app.db)
+        .await
+        .unwrap();
+    assert_eq!(stored["kinds"], json!(["gateway_down"]));
+
+    // for monitoring from outside: values that are known, and no others
+    health["time"] = json!(zt_controller::util::now());
+    health["backups"]["last"] = Value::Null;
+    publish("health.json", &health);
+    let as_auditor = [("cookie", cookies[1].as_str())];
+    let (_, m) = testing::admin_raw(&ctl, "GET", "/metrics", &as_auditor, String::new()).await;
+    let m = String::from_utf8(m).unwrap();
+    assert!(
+        m.contains("zentrust_storage_free_bytes{volume=\"system\"}"),
+        "{m}"
+    );
+    assert!(
+        m.contains("zentrust_backup_newest_timestamp_seconds"),
+        "{m}"
+    );
+    assert!(!m.contains("zentrust_backup_last_run_ok"), "{m}");
+
+    // a monitor elsewhere needs no sign-in to see that the controller runs,
+    // and gets no answer once it has stopped
+    let (status, _) = testing::admin_call(&ctl, "GET", "/api/oidc/info", None, None).await;
+    assert_eq!(status, 200);
+    ctl.abort();
+    let mut answers = true;
+    for _ in 0..50 {
+        answers = tokio::net::TcpStream::connect(ctl.admin_addr).await.is_ok();
+        if !answers {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert!(!answers, "a stopped controller still answers");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

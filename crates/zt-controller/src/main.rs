@@ -297,6 +297,7 @@ async fn main() -> Result<()> {
                 overlay_net,
                 tpm: args.tpm,
                 release_keys: zt_wire::update::release_keys(),
+                appliance_dir: zt_controller::upkeep::DIR.into(),
             };
             let running = zt_controller::start(cfg).await?;
             shutdown_signal().await?;

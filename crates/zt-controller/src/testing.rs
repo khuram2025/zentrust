@@ -45,11 +45,13 @@ pub fn temp_dir(tag: &str) -> PathBuf {
     d
 }
 
-/// A controller with everything on 127.0.0.1 and an embedded edge.
+/// A controller with everything on 127.0.0.1 and an embedded edge. What an
+/// appliance's services would publish is read from an empty directory.
 pub async fn controller(database_url: String) -> Running {
     let cfg = Config {
         database_url,
         state_dir: temp_dir("ctl"),
+        appliance_dir: temp_dir("appliance"),
         device_listen: "127.0.0.1:0".parse().unwrap(),
         admin_listen: "127.0.0.1:0".parse().unwrap(),
         edge_listen: Some("127.0.0.1:0".parse().unwrap()),

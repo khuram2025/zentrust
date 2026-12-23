@@ -12,12 +12,33 @@
 | Rule ending | Seven days before a firewall rule ends, and one day before |
 | Access ending | Seven days before a device's access ends, one day before, and when it has ended |
 | License ending | Fourteen days before the license ends, three days before, and when it has ended |
+| Backup failed | The latest run of the appliance's daily backup failed |
+| Backup missed | No backup was made for 26 hours |
+| Storage low | Free space on a volume of the appliance falls below its limit, and again when it is almost full |
+| Update expiring | Seven days before a signed update that waits expires, one day before, and when it has expired |
+| Appliance silent | The appliance has not reported its state for ten minutes |
 
-The controller looks every 30 seconds and sends everything new in one message for each channel. Each matter is sent once. If it goes away and returns within ten minutes, it counts as the same matter and nothing more is sent. For a blocked device and a gateway, a second message says that it is over, ten minutes after it ended.
+The controller looks every 30 seconds and sends everything new in one message for each channel. Each matter is sent once. If it goes away and returns within ten minutes, it counts as the same matter and nothing more is sent. For a blocked device, a gateway, a backup, storage and a silent appliance, a second message says that it is over, ten minutes after it ended. For a license and an update, the second message says that it was renewed, installed or replaced.
 
 A channel that fails is tried again after one minute, then less often, up to every 30 minutes. The reason is shown beside the channel. **Recent notifications** lists what was recorded in the last 30 days, also when no channel is set up.
 
-The controller cannot report that it is down itself. Watch it from outside with [the metrics](monitoring.md).
+The controller cannot report that it is down itself. [Watch it from outside](monitoring.md#watch-the-controller-from-outside).
+
+### What the appliance needs
+
+**System, Appliance, Maintenance** shows the same matters with what to do about each, without any channel. **Overview** lists those that need someone. The controller judges a report that the appliance writes every minute:
+
+| What | When it needs someone |
+| --- | --- |
+| Latest backup run | It failed. It counts as failed until a newer backup exists, also after a restart. The reason is in `journalctl -u zentrust-backup` |
+| Daily backup | The newest file in `/var/backups/zentrust` is older than 26 hours. A new appliance has 26 hours for its first backup, and one that was off has an hour to catch up |
+| Free storage | Less than 15% or 10 GiB is free, whichever is less, and almost full below 5% or 3 GiB, whichever is less. It is almost full below 1 GiB in any case. It is over once a fifth more than the first limit is free |
+| License | As the cloud last said. After a day without contact, the date of the last contact is shown |
+| Signed update | As the latest check for updates found. A check counts for seven days |
+
+**Unknown** means that the appliance could not tell, for example because its report is missing, damaged, old or dated in the future. Unknown is not sent as a problem of its own, except that the appliance is silent. A matter that is open stays open while its state is unknown, so that silence never looks like a recovery.
+
+After an update, the kinds that are new are on, also when others were turned off before.
 
 ### Webhook
 
