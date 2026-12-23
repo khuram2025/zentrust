@@ -65,7 +65,7 @@ export const MOVED: Partial<Record<string, (q: URLSearchParams) => string>> = {
     return tab === "routing" ? withQuery("/routing", rest) : withQuery("/system?tab=" + encodeURIComponent(tab), rest);
   },
   // retired and renamed before that
-  "/security-assistant": to("/overview"),
+  "/security-assistant": to("/monitor?tab=assistant"),
   "/simulator": to("/policy"),
   "/firewall": to("/policy?tab=test"),
   "/access-rules": to("/policy"),

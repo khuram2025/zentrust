@@ -66,12 +66,26 @@ a rule from the network to `net:<CIDR>`. Verify OS forwarding, firewall
 isolation and the return path. Recheck Linux forwarding after withdrawing
 the last route. Keep the overlay and destination address ranges distinct.
 
-Inventory covers the Windows OS and machine-wide applications listed under
-the native and 32-bit Windows uninstall registry keys. Per-user installs and
-portable programs can be absent. Inventory reports arrive at startup and
-hourly. Configured health checks follow the controller interval. Connected
-devices receive signed policy updates and run changed checks immediately.
-These reports come from the device and cannot prove a compromised host is safe.
+Open **Devices → a Windows device → Software**. The supported Windows
+agent reads machine-wide uninstall entries from the native and 32-bit
+registry views. It excludes marked system components, deduplicates by
+display name and version and reads up to 4,096 entries. Per-user installs,
+portable applications, store apps and entries without a display name may
+be absent. Older uninstall records may outlive the program they describe.
+
+The client attempts to report at startup and hourly. The time shown is
+controller receipt time. A missing report, a failed lookup, an empty
+report and a stale report have distinct labels. After two hours, use the
+snapshot only for history. Wait for a fresh report before using **Create
+check** from an application row. Unknown versions cannot satisfy a minimum
+version. A presence-only check can still match the exact product name.
+
+Review **Health** for assigned checks. The agent samples inventory separately
+for software checks on the controller's policy schedule. A new software
+report by itself proves neither compliance nor current access. The two-hour
+display warning has no effect on enforcement. A compromised client can
+misreport data. Per-user collection and independent software attestation
+would each require additional work.
 
 Use **Installed apps** to remove ZenTrust. The protected identity directory
 remains so reinstalling can reuse it. Revoke retired devices in the console.
@@ -109,11 +123,19 @@ the software provider for both installation and enrollment.
 Logs: `C:\ProgramData\ZenTrust\node.log`. Mass deployment: the MSI is
 silent-install friendly (`/qn`) for Intune, SCCM or Group Policy.
 
-From 0.0.5 the MSI adds a Windows Firewall rule, "ZenTrust mesh client
-(UDP)", that lets only `zt-node.exe` receive UDP, and the client asks the
-router for a port mapping (PCP, NAT-PMP or UPnP) so peers can reach it
-directly. Where a policy forbids router port mappings, add
-`--port-mapping off` before `up` in `ZT_SERVICE_ARGS`.
+### Router port mapping
+
+The managed **ZenTrust Connect** Windows service starts its node with
+`up --port-mapping off`. It requests no PCP, NAT-PMP or UPnP router
+lease. A local Windows UDP firewall rule does not create a router mapping.
+Direct connections may still work using outbound traffic. Check
+**Monitor → Connections** for the reported direct or relay path.
+
+The standalone `zt-node up` command defaults to automatic mapping. For a
+manually configured node, use `zt-node up --port-mapping off` to disable
+it. The managed client has no controller switch to enable automatic mapping.
+An opt-in setting would need separate approval and router tests for lease
+renewal, fallback and cleanup at disconnect and uninstall.
 
 ### Exit gateway, kill switch and LAN lockdown
 

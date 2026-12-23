@@ -454,9 +454,13 @@ fn topic(question: &str, inferred: Option<char>) -> char {
         "cannot reach",
         "can't reach",
         "isolated",
+        "firewall",
+        "policy",
+        "rule",
     ]) {
         'A'
     } else if has(&[
+        "inventory",
         "software",
         "application",
         "apps",
@@ -473,6 +477,8 @@ fn topic(question: &str, inferred: Option<char>) -> char {
         "relay",
         "route",
         "routing",
+        "gateway",
+        "subnet",
         "path",
         "round trip",
         "speed",
@@ -525,6 +531,10 @@ mod tests {
         for (text, expected) in [
             ("Why is access blocked?", 'A'),
             ("Which software needs attention?", 'B'),
+            ("View inventory", 'B'),
+            ("Inspect policy", 'A'),
+            ("Show the gateways", 'C'),
+            ("Show rule history", 'E'),
             ("How is this peer connected?", 'C'),
             ("Which devices are failing checks?", 'D'),
             ("What changed recently?", 'E'),

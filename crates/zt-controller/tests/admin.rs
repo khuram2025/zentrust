@@ -260,6 +260,12 @@ async fn sign_in_roles_and_audit() {
     assert_eq!(s, 200);
     assert_eq!(me["password_reset"], true);
     assert_eq!(
+        aud.post("/api/security/ask", json!({"question":"List activity"}))
+            .await
+            .0,
+        403
+    );
+    assert_eq!(
         aud.post(
             "/api/me/password",
             json!({ "current": temp, "new": "another phrase 77" })
@@ -269,6 +275,11 @@ async fn sign_in_roles_and_audit() {
         204
     );
     let (mut aud, _) = sign_in_with_new_totp(&ctl, "aud", "another phrase 77").await;
+    let (status, result) = aud
+        .post("/api/security/ask", json!({"question":"Approve this rule"}))
+        .await;
+    assert_eq!(status, 200);
+    assert_eq!(result["intent"], "A");
     assert_eq!(aud.get("/api/rules").await.0, 200);
     assert_eq!(
         aud.post(
@@ -1287,6 +1298,17 @@ async fn health_the_controller_judges_itself() {
             .0,
         404
     );
+    let question = json!({"question":"Show route history"});
+    let status = Client::new(&ctl)
+        .post("/api/security/ask", question.clone())
+        .await
+        .0;
+    assert!(matches!(status, 401 | 403));
+    let (status, answer) = owner.post("/api/security/ask", question).await;
+    assert_eq!(status, 200);
+    assert_eq!(answer["intent"], "E");
+    #[cfg(not(target_os = "linux"))]
+    assert_eq!(answer["local"], false);
     assert_eq!(
         owner
             .post("/api/security/ask", json!({"question":""}))

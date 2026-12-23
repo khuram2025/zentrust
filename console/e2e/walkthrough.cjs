@@ -148,7 +148,7 @@ let failing; // the page to capture when a step fails
     ['/audit-trail?q=lab-laptop', '/monitor?tab=activity&q=lab-laptop', 'input[aria-label="Search activity"]'],
     ['/firewall?mode=devices&src=device:a&dst=device:b', '/policy?tab=test&mode=devices&src=device%3Aa&dst=device%3Ab', '.segment button[aria-pressed="true"]:text-is("Devices")'],
     ['/simulator?device=x', '/policy?device=x'],
-    ['/security-assistant?device=x', '/overview?device=x'],
+    ['/security-assistant?device=x', '/monitor?tab=assistant&device=x', 'input[aria-label="Question"]'],
     ['/recovery', '/devices?attention=1', 'label.check:has-text("Needs attention") input:checked'],
     ['/client-updates?keep=1', '/devices?tab=updates&keep=1', 'h2:text-is("Client updates")'],
     // Phase 2 addresses
@@ -1153,6 +1153,18 @@ let failing; // the page to capture when a step fails
   if (rawIds.length) throw new Error('activity shows raw identifiers: ' + rawIds.slice(0, 3).join(' | '));
   await p.screenshot({ path: S('31-activity'), fullPage: true });
   console.log('activity names ok');
+
+  await go('/monitor?tab=assistant');
+  for (const [prompt, href] of [
+    ['Check access', '/policy?tab=test'],
+    ['Inspect routes', '/routing?tab=path'],
+    ['Review health', '/policy?tab=health'],
+    ['Recent activity', '/monitor?tab=activity'],
+  ]) {
+    await p.getByRole('button', {name: prompt, exact: true}).click();
+    await p.waitForSelector('main [role="status"] a[href="' + href + '"]');
+  }
+  console.log('assistant evidence links ok');
 
   // a network created or deleted elsewhere shows in the list by its live event, without a reload
   await nav('Networks');

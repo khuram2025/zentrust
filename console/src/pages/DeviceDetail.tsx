@@ -1,6 +1,8 @@
 import { ReactNode, useEffect, useRef, useState } from "react";
 import { api, deadline, Device, PostureCheck, when } from "../api";
-import { act, Badge, Err, isPending, PendingNote, Search, splitList, Tabs, useLoad } from "../ui";
+import { act, Badge, Err, isPending, PendingNote, splitList, Tabs, useLoad } from "../ui";
+import { inventorySummary } from "./evidence";
+import { DataTable } from "../table";
 import { DeviceHealthPanel } from "./Health";
 import { EffectiveRoutes } from "./Routes";
 import { DevicePathsPanel } from "./Paths";
@@ -348,37 +350,20 @@ function Facts({rows}: {rows: [string, ReactNode][]}) {
 }
 
 function SoftwareTable({apps, create}: {apps: Software[]; create?: (target: Target) => void}) {
-  const [search,setSearch] = useState("");
-  const [order,setOrder] = useState<keyof Software>("name");
-  const [desc,setDesc] = useState(false);
-  const [page,setPage] = useState(0);
-  const size = 20;
-  const shown = apps.filter(a => [a.name,a.version,a.publisher,a.installed_on].join(" ").toLowerCase()
-    .includes(search.trim().toLowerCase())).sort((a,b) =>
-    (a[order] || "").localeCompare(b[order] || "",undefined,{numeric:true}) * (desc ? -1 : 1));
-  const offset = Math.min(page, Math.max(0,Math.ceil(shown.length/size)-1)) * size;
-  const cols: [keyof Software,string][] = [["name","Application"],["version","Version"],["publisher","Publisher"],["installed_on","Installed"]];
+  const paging = { pageSize: 100 };
   return <>
-    <div className="line"><h2>Software inventory</h2>
-      <Search label="Search software" value={search} onChange={v => {setSearch(v); setPage(0);}} /></div>
-    <p className="muted">{shown.length} of {apps.length} machine-wide Windows applications</p>
-    <div className="table-wrap"><table><thead><tr>
-      {cols.map(([key,title]) => <th key={key} aria-sort={order !== key ? "none" : desc ? "descending" : "ascending"}>
-        <button className="link" onClick={() => {setOrder(key); setDesc(order === key && !desc); setPage(0);}}>
-          {title}{order === key && (desc ? " ↓" : " ↑")}</button></th>)}
-      {create && <th>Health check</th>}</tr></thead>
-      <tbody>{shown.slice(offset,offset+size).map(a => <tr key={JSON.stringify([a.name,a.version])}>
-        <td><strong>{a.name}</strong></td><td className="version">{a.version || "Unknown"}</td>
-        <td>{a.publisher || "—"}</td><td>{a.installed_on || "—"}</td>
-        {create && <td><button className="link" onClick={() => create({...a,kind:"software"})}>Create check</button></td>}
-      </tr>)}</tbody>
-    </table></div>
-    {!shown.length && <p className="empty">{apps.length ? "No matching applications." : "No applications reported."}</p>}
-    {shown.length > size && <div className="line">
-      <button className="ghost" disabled={!offset} onClick={() => setPage(offset/size-1)}>Previous</button>
-      {offset+1}–{Math.min(offset+size,shown.length)} of {shown.length}
-      <button className="ghost" disabled={offset+size >= shown.length} onClick={() => setPage(offset/size+1)}>Next</button>
-    </div>}
+    <h2>Software inventory</h2>
+    <DataTable {...paging} id="software" label="Software" rows={apps}
+      rowKey={a => JSON.stringify([a.name, a.version])}
+      search={{ label:"Search software", text:a => [a.name,a.version,a.publisher,a.installed_on].join(" ") }}
+      columns={[
+        {id:"name", label:"Application", fixed:true, sort:a => a.name, cell:a => <strong>{a.name}</strong>},
+        {id:"version", label:"Version", sort:a => a.version, cell:a => a.version || "Unknown"},
+        {id:"publisher", label:"Publisher", sort:a => a.publisher, cell:a => a.publisher || "—"},
+        {id:"installed", label:"Installed", sort:a => a.installed_on, cell:a => a.installed_on || "—"}
+      ]}
+      actions={create ? a => <button className="link" onClick={() => create({...a,kind:"software"})}>Create check</button> : undefined}
+      empty={apps.length ? "No matching applications." : "No applications reported."} />
   </>;
 }
 
@@ -416,7 +401,7 @@ export default function DeviceDetail(props: DeviceProps & {canRule: boolean; err
   const [copied,setCopied] = useState("");
   const page = useRef<HTMLDivElement>(null);
   const path = "/devices/" + d.id;
-  const inventory = useLoad(() => api.get<Inventory | null>(path + "/inventory"), [path]);
+  const inventory = useLoad(async () => ({ report: await api.get<Inventory | null>(path + "/inventory") }), [path]);
   const access = useLoad(() => api.get<Access>(path + "/access"), [path,d.quarantine,d.approved_routes.join()]);
   const link = (id: string) => "/devices?device=" + d.id + (id === "overview" ? "" : "&tab=" + id);
   function navigate(id: string) {
@@ -439,7 +424,9 @@ export default function DeviceDetail(props: DeviceProps & {canRule: boolean; err
     return () => window.clearInterval(id);
   }, [onChange,access.reload,inventory.reload,tab]);
   useLive(["device_online", "device_offline", "approval_pending", "health_changed", "policy_changed"], refresh);
-  const inv = inventory.data;
+  const inv = inventory.error ? null : inventory.data?.report ?? null;
+  const summary = inventorySummary(inv);
+  const inventoryLabel = inventory.error ? "Unavailable" : !inventory.data ? "Loading…" : summary.label;
   const p = inv?.profile ?? {};
   const win = /windows/i.test(d.os);
   const checks = access.data?.health ?? [];
@@ -450,7 +437,7 @@ export default function DeviceDetail(props: DeviceProps & {canRule: boolean; err
   const build = p.build ? [p.build,p.revision].filter(v => v != null).join(".") : undefined;
   const os = p.caption || inv?.os || d.os;
   const osCheck = editable && win && <button className="link" onClick={() => setTarget({
-    kind:"os_version",name:"Windows build",version:String(p.build || "")
+    kind:"os_version",name:"Windows build",version:summary.fresh ? String(p.build || "") : ""
   })}>Check OS build</button>;
   const agentCheck = editable && <button className="link" onClick={() => setTarget({
     kind:"client_version",name:"ZenTrust client",version:d.client_version
@@ -487,11 +474,16 @@ export default function DeviceDetail(props: DeviceProps & {canRule: boolean; err
           {id === "health" && !!failures && <small className="count">{failures}</small>}</>])} />
         <PendingNote show={pending} />
         {notice && <div role="status" className="note">{notice}</div>}
+        {win && (tab === "overview" || tab === "software") && <div className={summary.fresh ? "caveat" : "note warn"}>
+          <strong>Inventory · {inventoryLabel}</strong>{inv && <> · Received {stamp(inv.collected_at)}</>}
+          {inv && !summary.fresh && <> · Historical snapshot. Verify versions before creating checks.</>}
+          {" "}· Reports expected at startup and hourly. Marked stale after two hours.
+        </div>}
         {tab === "overview" && <>
           <div className="card device-summary">
             {[
-              ["health","Health checks",checks.length ? passed + " of " + checks.length + " passed" : "No checks","posture"],
-              ["software","Applications",inv ? String(inv.software.length) : "No report","changes"],
+              ["health","Health checks",access.error ? "Unavailable" : !access.data ? "Loading…" : checks.length ? passed + " of " + checks.length + " passed" : "No checks","posture"],
+              ["software","Applications",win ? inventoryLabel : "Windows only","changes"],
               ["access","Allowed peers",String(access.data?.peers.length ?? "—"),"networks"]
             ].map(([id,title,value,icon]) => <button key={id} className="ghost" onClick={() => navigate(id)}>
               <Icon name={icon} size={21}/><span>{title}<strong className={id === "health" && failures ? "bad" : ""}>{value}</strong></span>
@@ -510,16 +502,15 @@ export default function DeviceDetail(props: DeviceProps & {canRule: boolean; err
             <Facts rows={[["Manufacturer",p.manufacturer],["Model",p.model],["Processor",p.processor],["Logical processors",p.processors]]} />
             <div className="meters"><Meter title="Memory" total={p.memory_total} free={p.memory_free}/>
               <Meter title="System drive" total={p.disk_total} free={p.disk_free}/></div>
-          </div> : <div className="card">Hardware details require a Windows client running 0.0.26 or later.</div>}
+          </div> : <div className="card">No hardware details available for this device.</div>}
         </>}
         {tab === "software" && <div className="card">
-          {inv ? <SoftwareTable apps={inv.software} create={editable && win ? setTarget : undefined}/> :
-            <><h2>Software inventory</h2><p>{win ? "No inventory reported yet. The Windows client reports at startup and hourly." :
-              "Application inventory is currently available on Windows."}</p></>}
-        </div>}
-        {(tab === "overview" || tab === "software") && inv && <div className="caveat">
-          Inventory reported {stamp(inv.collected_at)} · Updated hourly
-          {Date.now()/1000 - inv.collected_at > 7200 && <strong className="bad"> · Report overdue</strong>}
+          {win ? <>
+            <p>Windows reports up to 4,096 machine-wide uninstall entries. Per-user installations, portable apps and hidden system components may be absent.</p>
+            <p>Missing entries cannot prove absence. Unknown versions cannot satisfy a minimum version.
+              {" "}<a href={link("health")}>Review health checks</a> for compliance.</p>
+            {inv && <SoftwareTable apps={inv.software} create={editable && summary.fresh ? setTarget : undefined}/>}
+          </> : <p>Application inventory is available on Windows only.</p>}
         </div>}
         {tab === "health" && <div className="card"><DeviceHealthPanel id={d.id} /></div>}
         {tab === "health" && <div className="card">

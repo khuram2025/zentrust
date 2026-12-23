@@ -1,4 +1,27 @@
-# Optional local question classification
+# Security assistant
+
+Open **Monitor → Assistant** with a console role that can view controller
+records. The old `/security-assistant` address opens this tab. Choose a
+device in the selector, or keep **All devices**. Names in a question do
+not select a device. Ask again to refresh an answer. A result reflects the
+time of the lookup.
+
+| Question | Scope and next step |
+| --- | --- |
+| Check access | Inspect quarantine or restrictions and follow **Policy → Test access** for a specific connection. |
+| Show inventory | Select a device and review **Software** and **Health**. See [inventory limits](windows-and-macos-clients.md). |
+| Inspect routes | Review advertised and approved prefixes. Open **Routing → Test a path** to investigate delivery. |
+| Review health | Review the last client report and open assigned checks. Missing evidence does not establish compliance. |
+| Recent activity | See the latest controller-wide event and open **Monitor → Activity**. |
+| Preview a change | Go to **Test access** or **Pending changes**. Asking the question runs no simulation or change. |
+
+**Guided lookup** uses built-in topics when a model is absent or unavailable.
+The assistant reads permitted controller records through the current session.
+Every linked page independently checks permissions. A request to approve a
+rule or change routes can show links only. Hosted AI, automated remediation
+and additional data sources require separate review.
+
+## Optional local question classification
 
 The security assistant works with the admin API on the controller. To enable free-text intent classification on Linux, install llama-server with Unix socket support (tested with Ubuntu llama.cpp-tools build 8681). No hosted provider or API key is required.
 
@@ -32,7 +55,7 @@ Restart=on-failure
 WantedBy=multi-user.target
 ```
 
-The model receives only the question supplied by the operator. Never put secrets in the question. The response is restricted to one intent letter. Known prompts and phrases have deterministic routing. The browser renders evidence from the authenticated controller session, including the selected endpoints, policy, posture and audit data. The model cannot submit commands or change access. Review the question and selected devices before acting on guidance.
+The model receives only the question supplied by the operator. Never put secrets in the question. The classifier chooses one of seven topics. The controller returns the corresponding letter. Known prompts and phrases have deterministic routing. The browser retrieves evidence from the authenticated controller session and links to the applicable records. The model cannot submit commands or change access. Review the question and selected devices before acting on guidance.
 
 ## Related operations
 
