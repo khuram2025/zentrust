@@ -35,6 +35,7 @@ PREREQUISITES = {
     57: 38,  # schema 20 -> 23
     58: 39,  # schema 23 -> 25
     59: 40,  # schema 25 -> 26
+    60: 41,  # verified 0.0.61 baseline for device MFA
 }
 
 

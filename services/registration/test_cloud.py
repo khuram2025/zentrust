@@ -100,7 +100,7 @@ class Directory(unittest.IsolatedAsyncioTestCase):
         root = self.cloud.root
         self.cloud.archive = root / "prerequisites"
         for folder in ("controller-32", "controller-37", "controller-38",
-                       "controller-39", "controller-40", "stable"):
+                       "controller-39", "controller-40", "controller-41", "stable"):
             parent = (root if folder == "stable" else self.cloud.archive) / folder
             parent.mkdir(parents=True)
             for name in ("controller.deb", "release.json", "release.sig"):
@@ -112,7 +112,7 @@ class Directory(unittest.IsolatedAsyncioTestCase):
             ("0.0.39-1", 32), ("0.0.47-1", 32), ("0.0.52-1", 32),
             ("0.0.53-1", 37), ("0.0.55-2", 37), ("0.0.56-1", 37),
             ("0.0.57-1", 38), ("0.0.58-1", 39), ("0.0.59-1", 40),
-            ("0.0.60-1", None), ("0.0.61-1", None),
+            ("0.0.60-1", 41), ("0.0.61-1", None), ("0.0.62-1", None),
         ]:
             self.doc["version"] = version
             await self.pulse()
