@@ -81,7 +81,7 @@ type Installer = { version: string; size: number; sha256: string; lab_only: bool
 /** The controller's own copy of the Windows client, or the public download where there is none to offer. */
 export function WindowsDownload() {
   const { data } = useLoad(() => api.get<Installer | null>("/downloads/windows-x64"));
-  if (!data) return <a className="button" href="https://zentryc.com/ota/zentrust/downloads/windows/">Download Windows Connect</a>;
+  if (!data) return <a className="button" href="https://zentryc.com/zentrust/downloads/windows/">Download Windows Connect</a>;
   return (
     <div className="agent-download">
       <div className="small">

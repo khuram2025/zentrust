@@ -250,6 +250,7 @@ cat >"$n/DEBIAN/prerm" <<'EOF'
 set -e
 if [ -d /run/systemd/system ] && [ "$1" = remove ]; then
   systemctl disable --now zentrust-node.service >/dev/null || true
+  systemctl disable --now zentrust-update.path >/dev/null || true
   systemctl disable zentrust-killswitch.service >/dev/null || true
 fi
 if [ "$1" = remove ]; then

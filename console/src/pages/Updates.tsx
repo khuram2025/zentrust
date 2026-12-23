@@ -82,7 +82,7 @@ export function UpdateSummary({ data, canEdit, reload }: { data: UpdateFeed; can
         Windows restarts require a scheduled time.
       </p>
       {data.clients.some((c) => c.connection && !c.connection.enabled) && <p className="muted">
-        Older clients need a one-time upgrade. Get the signed Windows installer from the <a href="https://zentryc.com/ota/zentrust/" target="_blank" rel="noreferrer">release portal</a> and install it over the existing client.
+        Older clients need a one-time upgrade. Get the signed Windows installer from the <a href="https://zentryc.com/zentrust/downloads/windows/" target="_blank" rel="noreferrer">Windows download page</a> and install it over the existing client.
       </p>}
       <Err msg={err} />
       <h3>What devices run</h3>
