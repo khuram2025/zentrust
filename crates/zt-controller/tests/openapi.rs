@@ -17,6 +17,7 @@ const SOURCES: &[(&str, &str)] = &[
     ("ldap", include_str!("../src/ldap.rs")),
     ("saml", include_str!("../src/saml.rs")),
     ("routing", include_str!("../src/routing.rs")),
+    ("verification", include_str!("../src/verification.rs")),
     ("route_auto", include_str!("../src/route_auto.rs")),
     ("route_path", include_str!("../src/route_path.rs")),
     ("health_api", include_str!("../src/health_api.rs")),

@@ -638,6 +638,7 @@ async fn expired_map_fails_closed() {
         flows: None,
         route_checks: None,
         access_until: None,
+        verification: None,
     };
     let health = map.health.clone();
     h.control.send(Update::Map(Box::new(map))).await.unwrap();
@@ -706,6 +707,7 @@ async fn required_lockdown_is_reported_only_once_in_force() {
         flows: None,
         route_checks: None,
         access_until: None,
+        verification: None,
     };
     h.control
         .send(Update::Map(Box::new(map.clone())))

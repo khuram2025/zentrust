@@ -102,6 +102,17 @@ let failing; // the page to capture when a step fails
     });
   }
   console.log('local access walkthrough passed');
+  await p.goto(new URL('/system?tab=authentication',CONSOLE).href);
+  await p.getByRole('heading',{name:'Network authentication'}).waitFor();
+  await p.locator('label:has-text("Adaptive") input[type=radio]').check();
+  await p.getByText('Trusted · minutes',{exact:false}).first().waitFor();
+  await p.screenshot({path:S('device-mfa'),fullPage:true});
+  await p.getByRole('button',{name:'Discard',exact:true}).click();
+  await p.goto(new URL('/request-access?verify=device',CONSOLE).href);
+  await p.getByRole('heading',{name:'Verify a computer'}).waitFor();
+  await p.getByPlaceholder('16 characters').fill('1234');
+  if(await p.getByRole('button',{name:'Verify computer'}).isEnabled())throw new Error('short code accepted');
+  console.log('device MFA navigation and validation ok');
   await p.goto(CONSOLE);
   // Check the URL, selection and history against the controller's SPA fallback.
   const expectRoute = async path => {

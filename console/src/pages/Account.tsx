@@ -1,3 +1,4 @@
+import { VerifyDevice } from "./Authentication";
 import { RecordTable } from "../recordTable";
 import { useState } from "react";
 import { api, Me, Passkey, passkeyRegister, when } from "../api";
@@ -44,6 +45,7 @@ export default function Account({ me }: { me: Me }) {
         </tbody>
       </RecordTable>
       {data && data.length === 0 && <p className="muted">No passkeys yet.</p>}
+      {me.totp_enabled && <VerifyDevice recovery />}
       {!me.totp_enabled && <AddAuthenticator required={me.mfa_required} />}
     </Page>
   );

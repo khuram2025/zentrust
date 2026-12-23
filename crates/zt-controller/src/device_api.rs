@@ -178,6 +178,15 @@ pub async fn check_password(
     password: &str,
     totp: Option<&str>,
 ) -> ApiResult<(db::UserRow, bool)> {
+    password_login(app, username, password, totp, false).await
+}
+pub async fn password_login(
+    app: &App,
+    username: &str,
+    password: &str,
+    totp: Option<&str>,
+    allow_recovery: bool,
+) -> ApiResult<(db::UserRow, bool)> {
     let refuse = || ApiError::unauthorized("wrong username, password or code");
     let user = db::user_by_name(&app.db, username).await?;
     let ok = auth::verify_password(
@@ -202,6 +211,17 @@ pub async fn check_password(
                 db::record_mfa(&app.db, user.id).await?;
                 app.hub.mark_dirty();
                 mfa_ok = true;
+            }
+            _ if allow_recovery && totp.is_some_and(|v| v.starts_with("ZT-") && v.len() == 35) => {
+                let n = sqlx::query(
+                    "DELETE FROM authenticator_recovery WHERE user_id=$1 AND digest=$2",
+                )
+                .bind(user.id)
+                .bind(auth::sha256(totp.unwrap_or_default().as_bytes()))
+                .execute(&app.db)
+                .await?;
+                good = n.rows_affected() == 1;
+                mfa_ok = good;
             }
             _ => good = false,
         }

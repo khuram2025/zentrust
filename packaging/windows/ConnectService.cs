@@ -355,6 +355,12 @@ if($env:ZT_CONNECT_ROUTES){
                 if(long.TryParse(Field(state,"relay_rtt_us"),out relay)&&relay>=0)
                     view["relay"]=Math.Ceiling(relay/1000.0).ToString(System.Globalization.CultureInfo.InvariantCulture);
                 if(running && File.GetLastWriteTimeUtc(file)>DateTime.UtcNow.AddSeconds(-12)){
+                    object proof;
+                    if(state.TryGetValue("verification",out proof)&&proof is Dictionary<string,object> &&
+                       Convert.ToInt64(state["map_expires_at"])>DateTimeOffset.UtcNow.ToUnixTimeSeconds()){
+                        var v=(Dictionary<string,object>)proof;
+                        foreach(string k in new[]{"state","code","portal","until","code_until","method"})view["mfa_"+k]=Field(v,k);
+                    }
                     if(Field(state,"state")=="up" && nets!=null && nets.ContainsKey(network)){
                         bool valid=Convert.ToInt64(state["map_expires_at"])>DateTimeOffset.UtcNow.ToUnixTimeSeconds();
                         result="Syncing";
@@ -376,7 +382,8 @@ if($env:ZT_CONNECT_ROUTES){
                             }catch(InvalidDataException){view["notice"]="Invalid DNS policy.";}
                         }
                     }else if(Field(state,"state")=="access_ended"){
-                        result="Access ended";
+                        result=view.ContainsKey("mfa_state")&&view["mfa_state"]=="unassigned"?"Account required":
+                            view.ContainsKey("mfa_state")&&Array.IndexOf(new[]{"required","expired","revoked"},view["mfa_state"])>=0?"Verify identity":"Access ended";
                     }else if(Field(state,"state")=="pending_approval" || Field(state,"state")=="up"){
                         result="Awaiting approval";
                     }else result="Syncing";

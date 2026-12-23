@@ -28,6 +28,20 @@ class ViewTest {
                 f.DrawToBitmap(bmp,new Rectangle(Point.Empty,bmp.Size));
                 bmp.Save(Path.Combine(args[1],"preview.png"));
             }
+            var current=(System.Collections.Generic.Dictionary<string,string>)t.GetField("view",flags).GetValue(f);
+            var identity=(Label)t.GetField("verificationTitle",flags).GetValue(f);
+            var button=(Button)t.GetField("verifyDevice",flags).GetValue(f);
+            var apply=t.GetMethod("UpdateVerification",flags);
+            long now=DateTimeOffset.UtcNow.ToUnixTimeSeconds();
+            current["mfa_state"]="verified";current["mfa_code_until"]=(now+400).ToString();current["mfa_code"]=new string('A',16);
+            current["mfa_until"]=(now+7200).ToString();
+            apply.Invoke(f,new object[]{true});
+            if(!button.Enabled || identity.Text!="Identity verified")return 10;
+            current["mfa_state"]="unassigned";
+            apply.Invoke(f,new object[]{true});
+            if(button.Enabled||identity.Text!="Waiting for an account")return 11;
+            apply.Invoke(f,new object[]{false});
+            if(button.Enabled)return 12;
             settings.Opacity=0;
             settings.Show(f);
             Application.DoEvents();

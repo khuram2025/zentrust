@@ -396,6 +396,19 @@ pub struct NetworkMap {
     /// this time has passed and there are no peers. Absent: no end.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub access_until: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub verification: Option<Verification>,
+}
+
+/// User verification delivered only to the enrolled device inside its signed map.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Verification {
+    pub state: String,
+    pub portal: String,
+    pub code: String,
+    pub code_until: i64,
+    pub until: Option<i64>,
+    pub method: String,
 }
 
 /// What a gateway checks to tell whether it still reaches the networks it
@@ -1246,6 +1259,7 @@ mod tests {
             flows: None,
             route_checks: None,
             access_until: None,
+            verification: None,
         }
     }
 

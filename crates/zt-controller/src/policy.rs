@@ -349,6 +349,45 @@ pub fn build(snap: &Snapshot, posture_interval: u64, online: &BTreeSet<Uuid>, no
                 .min();
             next_change = earliest(next_change, ends);
         }
+        if let Some(minutes) = row.mfa_max_age_minutes
+            && snap.verification.enabled()
+        {
+            for device in &devices {
+                let Some(uid) = device.user else { continue };
+                if !device.active || !base.src.iter().any(|s| s.matches(device)) {
+                    continue;
+                }
+                let Some(proof) = snap.verification.decisions.get(&device.id) else {
+                    continue;
+                };
+                let (Some(at), Some(end)) = (proof.verified_at, proof.until) else {
+                    continue;
+                };
+                let mut end = end.min(at + i64::from(minutes) * 60);
+                if row.requestable {
+                    let Some(grant) = snap
+                        .grants
+                        .iter()
+                        .filter(|g| g.rule_id == row.id && g.user_id == uid)
+                        .map(|g| g.expires_at)
+                        .max()
+                    else {
+                        continue;
+                    };
+                    end = end.min(grant)
+                }
+                if end <= now {
+                    continue;
+                }
+                next_change = earliest(next_change, Some(end));
+                let mut r = base.clone();
+                r.src = vec![zt_policy::Selector::Device(device.id)];
+                r.for_user = Some(uid);
+                r.until = earliest(until, Some(end)).map(|t| t as u64);
+                rules.push(r);
+            }
+            continue;
+        }
         // when the user's MFA stops being recent enough for this rule; None
         // if it already has (or the user never did MFA)
         let mfa_end = |user: Uuid| -> Option<i64> {
@@ -594,6 +633,7 @@ mod tests {
             posture: checks,
             grants: vec![],
             mfa_at: BTreeMap::new(),
+            verification: Default::default(),
             control_peers: BTreeMap::new(),
             signals: BTreeMap::new(),
             networks: BTreeMap::new(),

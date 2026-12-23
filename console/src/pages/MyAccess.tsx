@@ -1,3 +1,4 @@
+import { VerifyDevice } from "./Authentication";
 import { RecordTable } from "../recordTable";
 import { useState } from "react";
 import { AccessRequest, api, Me, MfaRules, minutesText, Requestable, requestState, when } from "../api";
@@ -24,6 +25,7 @@ export default function MyAccess() {
 
   return (
     <Page title="Request access">
+      <VerifyDevice />
       <RecentMfa />
       <p className="muted">
         Some access opens only when you ask for it. Pick what you need, say why and for how long, and an administrator approves it. It

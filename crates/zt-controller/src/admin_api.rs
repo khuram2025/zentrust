@@ -11,7 +11,7 @@ use crate::App;
 use crate::audit::{self, Actor};
 use crate::auth;
 use crate::db::{self, DeviceRow, Settings, UserRow};
-use crate::device_api::check_password;
+use crate::device_api::password_login;
 use crate::error::{ApiError, ApiResult};
 use crate::server::RemoteAddr;
 use crate::util::{now, random, valid_display_name};
@@ -303,6 +303,7 @@ pub fn router(app: Arc<App>) -> Router {
         .merge(crate::path_history::routes())
         .merge(crate::path_tests::routes())
         .merge(crate::lifecycle::routes())
+        .merge(crate::verification::routes())
         .merge(crate::notices::routes())
         .merge(crate::overview_history::routes())
         .merge(crate::events::routes())
@@ -373,9 +374,26 @@ async fn login(
     if !app.login_limit.allow_ip(remote.ip()) {
         return Err(ApiError::too_many());
     }
-    let (user, mfa_ok) =
-        check_password(&app, &req.username, &req.password, req.totp.as_deref()).await?;
-    let cookie = start_session(&app, &user, mfa_ok, &remote.ip().to_string(), "password").await?;
+    let (user, mfa_ok) = password_login(
+        &app,
+        &req.username,
+        &req.password,
+        req.totp.as_deref(),
+        true,
+    )
+    .await?;
+    let cookie = start_session(
+        &app,
+        &user,
+        mfa_ok,
+        &remote.ip().to_string(),
+        if req.totp.as_deref().is_some_and(|c| c.starts_with("ZT-")) {
+            "recovery"
+        } else {
+            "password"
+        },
+    )
+    .await?;
     let st = db::settings(&app.db).await?;
     let mut res = Json(me_of(&user, mfa_ok, &st)).into_response();
     res.headers_mut().insert(
@@ -397,16 +415,17 @@ pub(crate) async fn start_session(
     let raw = random::<32>();
     let t = now();
     sqlx::query(
-        "INSERT INTO sessions (token_hash, user_id, mfa_ok, created_at, last_seen, expires_at) VALUES ($1, $2, $3, $4, $4, $5)",
+        "INSERT INTO sessions (token_hash, user_id, mfa_ok, created_at, last_seen, expires_at, factor_at, factor_method) VALUES ($1, $2, $3, $4, $4, $5, CASE WHEN $3 THEN $4 END, $6)",
     )
     .bind(auth::sha256(&raw))
     .bind(user.id)
     .bind(mfa_ok)
     .bind(t)
     .bind(t + settings.session_max_secs)
+    .bind(match how { "passkey" => "passkey", "password" => "totp", "recovery" => "recovery", _ => "sso" })
     .execute(&app.db)
     .await?;
-    if mfa_ok {
+    if mfa_ok && how != "recovery" {
         db::record_mfa(&app.db, user.id).await?;
         app.hub.mark_dirty();
     }
@@ -559,8 +578,8 @@ async fn totp_confirm(
     .bind(step)
     .execute(&app.db)
     .await?;
-    sqlx::query("UPDATE sessions SET mfa_ok = TRUE WHERE token_hash = $1")
-        .bind(&s.token_hash)
+    sqlx::query("UPDATE sessions SET mfa_ok = TRUE, factor_at = $2, factor_method = 'totp' WHERE token_hash = $1")
+        .bind(&s.token_hash).bind(now())
         .execute(&app.db)
         .await?;
     db::record_mfa(&app.db, s.user.id).await?;
@@ -620,8 +639,8 @@ async fn totp_verify(
             .execute(&app.db)
             .await?;
     }
-    sqlx::query("UPDATE sessions SET mfa_ok = TRUE WHERE token_hash = $1")
-        .bind(&s.token_hash)
+    sqlx::query("UPDATE sessions SET mfa_ok = TRUE, factor_at = $2, factor_method = 'totp' WHERE token_hash = $1")
+        .bind(&s.token_hash).bind(now())
         .execute(&app.db)
         .await?;
     db::record_mfa(&app.db, s.user.id).await?;

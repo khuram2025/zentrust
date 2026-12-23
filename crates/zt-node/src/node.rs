@@ -195,6 +195,8 @@ pub struct Status {
     /// When this device's access ends unless it is renewed (Unix seconds).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub access_until: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub verification: Option<zt_wire::control::Verification>,
     /// Packets dropped by the filter since start.
     pub filtered_packets: u64,
     /// WireGuard public key (base64).
@@ -1968,6 +1970,7 @@ impl Runtime {
             map_serial: self.map.as_ref().map(|m| m.serial),
             map_expires_at: self.map.as_ref().map(|m| m.expires_at),
             access_until: self.map.as_ref().and_then(|m| m.access_until),
+            verification: self.map.as_ref().and_then(|m| m.verification.clone()),
             filtered_packets: self.filtered,
             wg_key: self.wg_public.to_base64(),
             local_addr: self.sock.local_addr().ok(),

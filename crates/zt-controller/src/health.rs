@@ -1080,6 +1080,7 @@ mod policy_tests {
             posture: vec![check("disk"), check("patch")],
             grants: vec![],
             mfa_at: BTreeMap::new(),
+            verification: Default::default(),
             control_peers: BTreeMap::new(),
             signals: BTreeMap::new(),
             networks,

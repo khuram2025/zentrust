@@ -1,0 +1,28 @@
+.ztv{display:grid;gap:16px;min-width:0;margin-bottom:20px;color:var(--ink)}
+.ztv h2,.ztv h3,.ztv p{margin:0}
+.ztv p,.ztv small,.ztv-counts span{color:var(--text);line-height:1.55}
+.ztv .card{width:100%;max-width:none;display:grid;min-width:0;gap:16px;padding:20px;border:1px solid var(--line);border-radius:14px}
+.ztv-head,.ztv-bar,.ztv-line,.ztv-assign,.ztv-actions,.ztv-actions label{display:flex;align-items:center;gap:10px;flex-wrap:wrap}
+.ztv-head,.ztv-line{justify-content:space-between}
+.ztv-head input{width:min(300px,100%)}
+.ztv-options,.ztv-grid,.ztv-counts{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(180px,100%),1fr));gap:12px;align-items:end}
+.ztv-options,.ztv-counts{align-items:stretch}
+.ztv-options label,.ztv-counts div{display:grid;align-content:start;gap:6px;background:white;border:1px solid var(--line);padding:14px;border-radius:12px}
+.ztv-options label{cursor:pointer}
+.ztv-options label span{display:flex;align-items:center;font-weight:600;gap:7px}
+.ztv-options input,.ztv-actions input{width:auto;accent-color:var(--blue)}
+.ztv-options label.selected{background:#f4f9ff;border-color:var(--blue)}
+.ztv-counts strong{font-size:24px;font-weight:600}
+.ztv .ztv-grid label{display:flex;flex-direction:column;gap:7px;min-width:0}
+.ztv label input:not([type=radio],[type=checkbox]),.ztv label select{width:100%;min-width:0}
+.ztv-grid:has(small){align-items:start}
+.ztv-grid:has(small) button{align-self:center}
+.ztv-note{padding:14px 16px;background:#f0f6ff;border-radius:10px;line-height:1.65;color:#244971;overflow-wrap:anywhere}
+.ztv-bar,.ztv-line{border-top:1px solid var(--line);padding-top:14px}
+.ztv-bar span,.ztv-line span:first-child{margin-right:auto;overflow-wrap:anywhere}
+.ztv td small{display:block;font-size:12px;margin-top:4px}
+.ztv-state{display:inline-block;font-size:12px;border-radius:6px;padding:3px 8px;text-transform:capitalize;background:var(--field)}
+.ztv-state.verified{background:#e7f9f0;color:#12633d}
+.ztv-state.required,.ztv-state.unassigned,.ztv-state.expired{background:#fff3e1;color:#884708}
+.ztv-state.revoked{background:#ffedef;color:#982e36}
+@media(max-width:620px){.ztv .card{padding:12px}.ztv-counts,.ztv-options{grid-template-columns:repeat(2,minmax(0,1fr))}.ztv-options label,.ztv-counts div{padding:10px}.ztv-grid{grid-template-columns:1fr}.ztv-note code{font-size:11px;white-space:normal}}

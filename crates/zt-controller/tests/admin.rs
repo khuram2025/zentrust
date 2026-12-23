@@ -2186,3 +2186,107 @@ async fn a_connection_can_be_retired() {
         .unwrap()
         .unwrap();
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn device_verification_is_bound_and_consumed() {
+    use uuid::Uuid;
+    use zt_controller::{db, util::now, verification};
+    let Some(url) = testing::fresh_database().await else {
+        return;
+    };
+    let ctl = testing::controller(url.clone()).await;
+    let pool = &ctl.app.db;
+    let pw = Uuid::new_v4().to_string();
+    for (user, role) in [("lead", Some("owner")), ("member", None)] {
+        zt_controller::create_user(&url, user, &pw, role)
+            .await
+            .unwrap();
+    }
+    let (mut owner, _) = sign_in_with_new_totp(&ctl, "lead", &pw).await;
+    let (mut member, secret) = sign_in_with_new_totp(&ctl, "member", &pw).await;
+    let uid = db::user_by_name(pool, "member").await.unwrap().unwrap().id;
+    let ids = [Uuid::new_v4(), Uuid::new_v4(), Uuid::new_v4()];
+    for (i, id) in ids.iter().enumerate() {
+        sqlx::query("INSERT INTO devices(id,name,user_id,wg_key,disco_key,identity_key,overlay_ip,state,created_at,setup_key_id) VALUES($1,$2,$3,$4,$4,$5,$6,'approved',0,$7)")
+ .bind(id).bind(format!("station{i}")).bind((i<2).then_some(uid)).bind(vec![i as u8+1;32]).bind(vec![i as u8+10;32]).bind(0x64400010_i64+i as i64).bind((i==2).then(Uuid::new_v4)).execute(pool).await.unwrap();
+    }
+    assert_eq!(member.get("/api/device-mfa").await.0, 403);
+    assert_eq!(
+        owner
+            .call(
+                "PUT",
+                "/api/device-mfa",
+                Some(json!({"mode":"adaptive","minutes":0})),
+                true
+            )
+            .await
+            .0,
+        400
+    );
+    assert_eq!(
+        owner
+            .call(
+                "PUT",
+                "/api/device-mfa",
+                Some(json!({"mode":"adaptive","minutes":60})),
+                true
+            )
+            .await
+            .0,
+        200
+    );
+    assert_eq!(owner.get("/api/device-mfa").await.0, 200);
+    let snap = db::snapshot(pool).await.unwrap();
+    assert_eq!(snap.devices[&ids[0]].state, db::ENDED);
+    assert_eq!(snap.devices[&ids[2]].state, "approved");
+    let prompts = verification::challenges(
+        &ctl.app,
+        &snap,
+        &ids.into_iter().collect(),
+        "https://example.com",
+    )
+    .await
+    .unwrap();
+    assert_eq!(prompts.len(), 2);
+    let path = "/api/me/device-verification";
+    let c = json!({"code":prompts[&ids[0]].code});
+    let b = json!({"code":prompts[&ids[1]].code});
+    assert_eq!(owner.post(path, c.clone()).await.0, 403);
+    assert_eq!(member.post(path, c.clone()).await.0, 200);
+    assert_eq!(member.post(path, c).await.0, 403);
+    assert_eq!(member.post(path, b).await.0, 403);
+    let snap = db::snapshot(pool).await.unwrap();
+    assert_eq!(snap.devices[&ids[0]].state, "approved");
+    assert_eq!(snap.devices[&ids[1]].state, db::ENDED);
+    sqlx::query("UPDATE device_verifications SET expires_at=$1")
+        .bind(now() - 1)
+        .execute(pool)
+        .await
+        .unwrap();
+    assert_eq!(
+        db::snapshot(pool).await.unwrap().devices[&ids[0]].state,
+        db::ENDED
+    );
+    let revoke = format!("/api/device-mfa/{}/revoke", ids[0]);
+    assert_eq!(member.post(&revoke, json!({})).await.0, 403);
+    assert_eq!(owner.post(&revoke, json!({})).await.0, 200);
+    assert_eq!(
+        db::snapshot(pool).await.unwrap().verification.decisions[&ids[0]].state,
+        "revoked"
+    );
+    let codes = "/api/me/recovery-codes";
+    assert_eq!(member.post(codes, json!({})).await.0, 403);
+    assert_eq!(
+        member
+            .post("/api/me/totp/verify", json!({"code":code(&secret,1)}))
+            .await
+            .0,
+        200
+    );
+    let (st, r) = member.post(codes, json!({})).await;
+    assert_eq!(st, 200);
+    let login = json!({"username":"member","password":pw,"totp":r["codes"][0]});
+    assert_eq!(member.post("/api/login", login.clone()).await.0, 200);
+    assert_eq!(member.post(codes, json!({})).await.0, 403);
+    assert_eq!(member.post("/api/login", login).await.0, 401);
+}

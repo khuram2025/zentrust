@@ -23,6 +23,7 @@ import { Advanced, ApplianceTab, Integrations, SignIn } from "./Settings";
 import { UpdateSummary, type UpdateFeed } from "./Updates";
 import SetupKeys from "./SetupKeys";
 import Connections from "./Connections";
+import Authentication from "./Authentication";
 import LocalAccess from "./LocalAccess";
 import { HealthProfiles } from "./Health";
 import { Explain, FlowLog } from "./Firewall";
@@ -154,6 +155,7 @@ export function System({ me }: { me: Me }) {
     tabs={[
       { id: "appliance", label: "Appliance", render: () => <Appliance owner={owner} /> },
       { id: "access", label: "Local access", show: owner, render: () => <LocalAccess /> },
+      { id: "authentication", label: "Device MFA", show: owner, render: () => <Authentication /> },
       { id: "signin", label: "Sign-in", render: () => <SignIn canEdit={owner} /> },
       { id: "cloud", label: "Cloud and license", render: () => <ApplianceTab tab="cloud" title="Cloud and license" /> },
       { id: "updates", label: "Updates", render: () => <ApplianceTab tab="updates" title="Updates" /> },

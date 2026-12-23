@@ -254,6 +254,57 @@ sealed partial class ConnectClient : Form {
             else if(choice==DialogResult.Yes)Submit("--restart now");
         }
     }
+    readonly Button verifyDevice=new Button();
+    readonly Label verificationTitle=new Label(),verificationDetail=new Label();
+    string lastFactorNotice="";
+    void UpdateVerification(bool live){
+        string state=live?Value("mfa_state"):"";
+        bool visible=state!="";long end;long.TryParse(Value("mfa_until"),out end);
+        long now=DateTimeOffset.UtcNow.ToUnixTimeSeconds();
+        bool verified=state=="verified" && end>now;
+        bool linked=state!="unassigned";
+        bool soon=verified&&end-now<=1800;
+        verificationTitle.Text=!visible?"Device security":!linked?"Waiting for an account":verified?soon?"Verification expires soon":"Identity verified":state=="optional"?"Optional verification":state=="revoked"?"Session revoked":"Verification required";
+        verificationTitle.ForeColor=!visible?ink:verified&&!soon?green:Color.FromArgb(161,91,10);
+        verificationDetail.Text=!live?"Waiting for the service":!visible?"No verification request":!linked?"Ask the owner to link your account.":verified?"Valid until "+DateTimeOffset.FromUnixTimeSeconds(end).LocalDateTime.ToString("g"):state=="optional"?"Verify to use protected resources.":"Sign in to restore network access.";
+        long codeEnd;long.TryParse(Value("mfa_code_until"),out codeEnd);
+        verifyDevice.Enabled=visible&&linked&&codeEnd>now&&Regex.IsMatch(Value("mfa_code"),"^[0-9A-F]{16}$");
+        string kind=soon?"expiring":visible&&linked&&!verified&&state!="optional"?"required":"";
+        string key=Value("network")+kind+end;
+        if(kind!="" && key!=lastFactorNotice){
+            lastFactorNotice=key;
+            tray.ShowBalloonTip(5500,"ZenTrust · "+verificationTitle.Text,"Open status and choose Verify now. "+verificationDetail.Text,ToolTipIcon.Warning);
+        }
+    }
+    void OpenVerification(){
+        string code=Value("mfa_code"),url=Value("mfa_portal");
+        long end;if(!verifyDevice.Enabled||!long.TryParse(Value("mfa_code_until"),out end)||end<=DateTimeOffset.UtcNow.ToUnixTimeSeconds())return;
+        Uri target;bool valid=Uri.TryCreate(url,UriKind.Absolute,out target)&&target.Scheme==Uri.UriSchemeHttps&&target.UserInfo==""&&target.AbsolutePath=="/request-access"&&target.Query=="?verify=device"&&target.Fragment==""&&!url.Contains("\\");
+        string origin=valid?target.GetLeftPart(UriPartial.Authority):"your controller";
+        string display=code.Substring(0,4)+"  "+code.Substring(4,4)+"  "+code.Substring(8,4)+"  "+code.Substring(12,4);
+        using(var f=new Form()){
+            f.Text="Verify this computer";f.StartPosition=FormStartPosition.CenterParent;f.BackColor=Color.White;
+            f.FormBorderStyle=FormBorderStyle.FixedDialog;f.MaximizeBox=false;f.MinimizeBox=false;f.Font=Face(14);f.ClientSize=new Size(512,330);
+            Caption(f,"Verify this computer",24,16,464,36,21,ink,true);
+            Caption(f,"Sign in at "+origin+". Confirm the address before entering this device code under Request access.",24,57,464,65,14,muted);
+            var label=new Label();TextAt(f,label,display,24,124,464,48,24,blue,true);
+            Caption(f,"Valid until "+DateTimeOffset.FromUnixTimeSeconds(end).LocalDateTime.ToString("T")+". Only use the code on this computer. Never give it to someone else.",24,175,464,62,13,muted);
+            var copy=new Button();ActionAt(f,copy,"Copy code",24,254,116,40,false);
+            var open=new Button();ActionAt(f,open,"Open browser",150,254,178,40,true);
+            var done=new Button();ActionAt(f,done,"Done",344,254,144,40,false);
+            copy.Click+=delegate{if(end>DateTimeOffset.UtcNow.ToUnixTimeSeconds()){Clipboard.SetText(code);copy.Text="Copied";}};
+            open.Enabled=valid;
+            open.Click+=delegate{
+                try{Process.Start(new ProcessStartInfo(target.AbsoluteUri){UseShellExecute=true});}
+                catch(Exception){MessageBox.Show(f,"Open the controller in your browser and select Request access.");}
+            };
+            done.DialogResult=DialogResult.OK;f.CancelButton=done;
+            using(var tick=new System.Windows.Forms.Timer{Interval=1000}){
+                tick.Tick+=delegate{if(end<=DateTimeOffset.UtcNow.ToUnixTimeSeconds()||code!=Value("mfa_code"))f.Close();};
+                tick.Start();modalDepth++;try{f.ShowDialog(this);}finally{modalDepth--;}
+            }
+        }
+    }
     void RefreshState(){
         refreshing=true;
         try{
@@ -335,6 +386,7 @@ sealed partial class ConnectClient : Form {
             footer.Text=enrolled && (DateTime.UtcNow<until || !live || status=="Awaiting approval" || status=="Access ended" ||
                 Value("notice")!="" || dnsStatus.StartsWith("Could not apply"))?
                 note.Text:warning?health:"Closing this window keeps the service running.";
+            UpdateVerification(live&&enrolled&&!paused);
             footer.AutoEllipsis=true;
             footer.UseMnemonic=false;
             hints.SetToolTip(footer,health);
@@ -365,7 +417,7 @@ sealed partial class ConnectClient : Form {
         AutoScaleDimensions=new SizeF(96,96);AutoScaleMode=AutoScaleMode.Dpi;
         Text="ZenTrust Connect";StartPosition=FormStartPosition.CenterScreen;
         FormBorderStyle=FormBorderStyle.FixedSingle;MaximizeBox=false;BackColor=canvas;
-        ClientSize=new Size(594,378);Font=Face(14);AutoScroll=true;
+        ClientSize=new Size(594,460);Font=Face(14);AutoScroll=true;
         Icon=Icon.ExtractAssociatedIcon(Application.ExecutablePath);
         var logo=new PictureBox{Image=new Icon(Icon,40,40).ToBitmap(),SizeMode=PictureBoxSizeMode.Zoom,Bounds=new Rectangle(24,17,40,40)};
         Controls.Add(logo);
@@ -474,11 +526,17 @@ sealed partial class ConnectClient : Form {
         done.DialogResult=DialogResult.Cancel;settingsWindow.CancelButton=done;
         settingsWindow.ResumeLayout(true);
         BuildPeers();
-        TextAt(this,footer,"",24,317,368,54,13,muted);
-        var details=new Button();ActionAt(this,details,"Diagnostics and logs",405,327,167,34,false);
+        var identityCard=Section(320,72);
+        TextAt(identityCard,verificationTitle,"Device security",19,7,365,27,16,ink,true);
+        TextAt(identityCard,verificationDetail,"Waiting for status",19,34,365,25,13,muted);
+        ActionAt(identityCard,verifyDevice,"Verify now",391,17,140,38,true);
+        verifyDevice.Click+=delegate{OpenVerification();};
+        TextAt(this,footer,"",24,399,368,54,13,muted);
+        var details=new Button();ActionAt(this,details,"Diagnostics and logs",405,409,167,34,false);
         details.Click+=delegate{Diagnostics();};
         var menu=new ContextMenuStrip();
         menu.Items.Add("Open status",null,delegate{ShowStatus();});
+        menu.Items.Add("Verify identity",null,delegate{ShowStatus();RefreshState();OpenVerification();});
         menu.Items.Add("Change network",null,delegate{ShowStatus();OpenSettings();});
         menu.Items.Add("Peers",null,delegate{ShowStatus();ShowPeers();});
         menu.Items.Add("Connection details",null,delegate{ShowStatus();Diagnostics();});

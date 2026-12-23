@@ -308,6 +308,78 @@ paths:
                 RelayState: { type: string }
       responses:
         "303": { description: "Back to the console: signed in, or with ?sso_error=" }
+  /api/device-mfa:
+    get:
+      tags: [Devices]
+      summary: Review effective session limits and device ownership in the owner console
+      x-zentrust-permission: admins
+      responses:
+        "200": { description: Device verification policies and current session status }
+    put:
+      tags: [Devices]
+      summary: Replace the device verification policy from the owner console
+      x-zentrust-permission: admins
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [mode]
+              properties:
+                mode: { type: string, enum: [disabled, optional, required, adaptive] }
+                method: { type: string, enum: [any, totp, passkey, sso] }
+                minutes: { type: integer, minimum: 5, maximum: 10080 }
+                admin_minutes: { type: integer, minimum: 5, maximum: 10080 }
+                trusted_minutes: { type: integer, minimum: 5, maximum: 10080 }
+                trusted: { type: array, items: {type: string, format: uuid} }
+                networks: { type: object, additionalProperties: {type: integer} }
+                groups: { type: object, additionalProperties: {type: integer} }
+                devices: { type: object, additionalProperties: {type: integer} }
+      responses:
+        "200": { description: Saved }
+  /api/device-mfa/{id}/assign:
+    post:
+      tags: [Devices]
+      summary: Link an unassigned Network ID computer to an active user
+      x-zentrust-permission: admins
+      parameters: [{ $ref: "#/components/parameters/Id" }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {type: object, required: [user], properties: {user: {type: string, format: uuid}}}
+      responses:
+        "200": {description: Linked}
+        "409": {description: Ineligible device or user}
+  /api/device-mfa/{id}/revoke:
+    post:
+      tags: [Devices]
+      summary: End a verification and invalidate pending challenges
+      x-zentrust-permission: admins
+      parameters: [{ $ref: "#/components/parameters/Id" }]
+      responses:
+        "200": {description: Revoked}
+  /api/me/device-verification:
+    post:
+      tags: [Self-service]
+      summary: Bind a recent interactive second factor to the enrolled device
+      x-zentrust-permission: self
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {type: object, required: [code], properties: {code: {type: string}}}
+      responses:
+        "200": { description: Device verified with an absolute session expiry }
+        "403": { description: Another account or a missing or expired proof }
+  /api/me/recovery-codes:
+    post:
+      tags: [Self-service]
+      summary: Replace all recovery codes after a fresh factor
+      x-zentrust-permission: self
+      responses:
+        "200": {description: Eight one-use codes shown once}
   /api/me/devices:
     get:
       tags: [Self-service]

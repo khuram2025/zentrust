@@ -345,6 +345,7 @@ pub struct ActiveGrant {
 /// Everything policy compilation needs, read in one transaction.
 #[derive(Default)]
 pub struct Snapshot {
+    pub verification: crate::verification::Context,
     pub devices: BTreeMap<Uuid, DeviceRow>,
     pub groups_of: BTreeMap<Uuid, BTreeSet<String>>,
     pub rules: Vec<RuleRow>,
@@ -436,7 +437,6 @@ pub async fn snapshot(db: &PgPool) -> sqlx::Result<Snapshot> {
             .await?
             .into_iter()
             .collect();
-    tx.commit().await?;
     let mut signals = crate::signals::Signals::new();
     for (d, attribute, value, source, at) in signal_rows {
         signals.entry(d).or_default().push(crate::signals::Signal {
@@ -484,7 +484,8 @@ pub async fn snapshot(db: &PgPool) -> sqlx::Result<Snapshot> {
             networks.entry(id).or_default().insert(network, name);
         }
     }
-    Ok(Snapshot {
+    let mut snapshot = Snapshot {
+        verification: Default::default(),
         control_peers: BTreeMap::new(),
         split_dns,
         devices,
@@ -501,7 +502,10 @@ pub async fn snapshot(db: &PgPool) -> sqlx::Result<Snapshot> {
         health,
         members_reach,
         objects,
-    })
+    };
+    crate::verification::load(&mut tx, &mut snapshot).await?;
+    tx.commit().await?;
+    Ok(snapshot)
 }
 
 /// Records that the user has just completed MFA, so rules that need

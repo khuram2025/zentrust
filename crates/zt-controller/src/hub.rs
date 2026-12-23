@@ -549,6 +549,8 @@ pub async fn recompute(app: &App) -> anyhow::Result<Option<i64>> {
         .map(|(id, c)| (*id, c.heard))
         .collect();
     let online: BTreeSet<Uuid> = heard.keys().copied().collect();
+    let proofs =
+        crate::verification::challenges(app, &snap, &online, &settings.console_url).await?;
     // gateway health decides which gateway carries each route
     let health_change = crate::routing::track(app, &mut snap, &heard, now as i64);
     let inputs = policy::build(&snap, settings.posture_interval_secs, &online, now as i64);
@@ -715,7 +717,7 @@ pub async fn recompute(app: &App) -> anyhow::Result<Option<i64>> {
                     lockdowns.get(id),
                     &health,
                     (&flows, &route_checks),
-                    (dev.access_until, &dev.state),
+                    (dev.access_until, &dev.state, proofs.get(id)),
                 ))
                 .unwrap_or_default(),
             );
@@ -726,7 +728,20 @@ pub async fn recompute(app: &App) -> anyhow::Result<Option<i64>> {
         if fresh {
             continue;
         }
-        let expires_at = now + ttl;
+        let mut expires_at = now + ttl;
+        if snap.verification.enabled() {
+            for peer in view.peers.keys().chain(std::iter::once(id)) {
+                if let Some(until) = snap
+                    .verification
+                    .decisions
+                    .get(peer)
+                    .and_then(|d| d.until)
+                    .filter(|v| *v > now as i64)
+                {
+                    expires_at = expires_at.min(until as u64)
+                }
+            }
+        }
         let map = NetworkMap {
             serial: app.hub.next_serial(),
             issued_at: now,
@@ -750,6 +765,7 @@ pub async fn recompute(app: &App) -> anyhow::Result<Option<i64>> {
             flows: flows.clone(),
             route_checks,
             access_until: dev.access_until.and_then(|t| u64::try_from(t).ok()),
+            verification: proofs.get(id).cloned(),
         };
         let peer_ids: BTreeSet<Uuid> = map.peers.iter().map(|p| p.id).collect();
         let endpoints = ControllerMsg::Endpoints {

@@ -67,6 +67,7 @@ pub mod tokens;
 pub mod updates;
 pub mod upkeep;
 pub mod util;
+pub mod verification;
 pub mod webauthn;
 pub mod xmldsig;
 
