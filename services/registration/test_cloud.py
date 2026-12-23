@@ -95,3 +95,39 @@ class Directory(unittest.IsolatedAsyncioTestCase):
         await self.pulse()
         res=await self.client.post("/resolve",data=raw,headers=self.sign("/resolve",raw,device))
         self.assertEqual(res.status,403)
+
+    async def test_controller_upgrade_chain(self):
+        root = self.cloud.root
+        self.cloud.archive = root / "prerequisites"
+        for folder in ("controller-32", "controller-37", "controller-38",
+                       "controller-39", "controller-40", "stable"):
+            parent = (root if folder == "stable" else self.cloud.archive) / folder
+            parent.mkdir(parents=True)
+            for name in ("controller.deb", "release.json", "release.sig"):
+                (parent / name).write_text(folder)
+        path = "/feed/controller/stable/"
+        manifest = path + "release.json"
+        self.assertEqual((await self.client.get(manifest)).status, 403)
+        for version, expected in [
+            ("0.0.39-1", 32), ("0.0.47-1", 32), ("0.0.52-1", 32),
+            ("0.0.53-1", 37), ("0.0.55-2", 37), ("0.0.56-1", 37),
+            ("0.0.57-1", 38), ("0.0.58-1", 39), ("0.0.59-1", 40),
+            ("0.0.60-1", None), ("0.0.61-1", None),
+        ]:
+            self.doc["version"] = version
+            await self.pulse()
+            for name in ("controller.deb", "release.json", "release.sig"):
+                req = path + name
+                resp = await self.client.get(req+"?version=0.0.61-1", headers=self.sign(req))
+                self.assertEqual(resp.status, 200, version)
+                self.assertEqual(await resp.text(), f"controller-{expected}" if expected else "stable")
+        self.doc["version"] = "0.0.58-1"
+        await self.pulse()
+        (self.cloud.archive / "controller-39" / "release.json").unlink()
+        self.assertEqual((await self.client.get(manifest, headers=self.sign(manifest))).status, 404)
+        self.doc["version"] = "0.0.35-1"
+        await self.pulse()
+        self.assertEqual((await self.client.get(manifest, headers=self.sign(manifest))).status, 409)
+        with self.cloud.db:
+            self.cloud.db.execute("UPDATE tenants SET until=?", (now()-1,))
+        self.assertEqual((await self.client.get(manifest, headers=self.sign(manifest))).status, 403)

@@ -26,8 +26,32 @@ def require(ok):
 def valid(s, size=16):
     return isinstance(s,str) and len(s)==size and re.fullmatch("[a-f0-9]+",s)
 
+# The first supported standalone image in this chain was 0.0.39.
+# Keys are installed patch releases. Values name immutable signed prerequisite
+# directories, independent of the moving stable channel.
+PREREQUISITES = {
+    **dict.fromkeys(range(39, 53), 32),   # old updater -> 0.0.53
+    **dict.fromkeys(range(53, 57), 37),   # schema 17/20 -> 0.0.57
+    57: 38,  # schema 20 -> 23
+    58: 39,  # schema 23 -> 25
+    59: 40,  # schema 25 -> 26
+}
+
+
+def controller_folder(version, root, archive):
+    """Use only a signed-in controller's pulse, never a URL parameter."""
+    match = re.fullmatch(r"0\.0\.(0|[1-9][0-9]*)-[1-9][0-9]*", version or "")
+    if not match or int(match[1]) < 39:
+        raise web.HTTPConflict(text="Check the installed controller version and refresh registration.")
+    sequence = PREREQUISITES.get(int(match[1]))
+    if sequence is None:
+        return root / "stable"
+    return archive / f"controller-{sequence}"
+
+
 class Cloud:
-    def __init__(self, root=ROOT):
+    def __init__(self, root=ROOT, archive=Path(__file__).resolve().parent):
+        self.archive=archive
         self.root=root
         self.db=sqlite3.connect(root/"cloud.sqlite")
         self.db.row_factory=sqlite3.Row
@@ -229,11 +253,12 @@ class Cloud:
         return web.json_response({"ok":True})
 
     async def feed(self,r):
-        await self.auth(r)
+        _,controller,_=await self.auth(r)
         name=r.match_info["name"]
         if name not in ("release.json","release.sig","controller.deb"):
             raise web.HTTPNotFound()
-        path=self.root/"stable"/name
+        folder=controller_folder(controller["version"], self.root, self.archive)
+        path=folder/name
         if not path.is_file():
             raise web.HTTPNotFound()
         return web.FileResponse(path)

@@ -59,6 +59,17 @@ class MaintenanceTests(unittest.TestCase):
         else:
             (folder / name).write_bytes(b"fixture")
 
+    def test_cli_maintenance_lock_retries_without_replaying_work(self):
+        fake = SimpleNamespace(LOCK_EX=1, LOCK_NB=2, flock=unittest.mock.Mock(side_effect=[BlockingIOError(), None]))
+        with patch.object(jobs.op, "fcntl", fake), patch.object(jobs.op.time, "sleep"):
+            jobs.op.acquire_maintenance_lock(object())
+        self.assertEqual(fake.flock.call_count, 2)
+        fake.flock = unittest.mock.Mock(side_effect=BlockingIOError())
+        with patch.object(jobs.op, "fcntl", fake), patch.object(jobs.op.time, "monotonic", side_effect=[0, 6]):
+            with self.assertRaisesRegex(SystemExit, "busy"):
+                jobs.op.acquire_maintenance_lock(object())
+        self.assertEqual(fake.flock.call_count, 1)
+
     def test_independent_os_sequence(self):
         offer = jobs.offer("os", self.root / "first")
         self.assertTrue(offer["available"])

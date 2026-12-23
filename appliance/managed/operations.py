@@ -521,6 +521,19 @@ def setup():
     health()
 
 
+def acquire_maintenance_lock(lock):
+    """Wait out a short heartbeat, never retry an operation already started."""
+    deadline = time.monotonic() + 5
+    while True:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            return
+        except BlockingIOError:
+            if time.monotonic() >= deadline:
+                raise SystemExit("Appliance maintenance is busy. Try again shortly.") from None
+            time.sleep(0.1)
+
+
 if __name__ == "__main__":
     require(os.geteuid() == 0, "Maintenance privileges required")
     op = sys.argv[1]
@@ -529,7 +542,7 @@ if __name__ == "__main__":
         sys.exit(0)
     STATE.mkdir(mode=0o700, exist_ok=True)
     with (STATE/"lock").open("a") as lock:
-        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        acquire_maintenance_lock(lock)
         run("logger", "-t", "zt-maintenance", "--", op)
         {"backup create": lambda: backup(True), "backup verify": backup, "inventory": inventory,
          "setup": setup, "audit verify": audit, "update fetch": fetch, "update plan": verified, "update apply": apply,
