@@ -72,5 +72,7 @@ def update(action, publish):
     standalone.publish(state)
     publish(dict(cloud=True, connected=online, address=addr, paused=not online,
                  seen=int(time.time()), version=version, requested=len(networks),
+                 **{k:doc[k] for k in ("busy","available","limit","capacity_rejections")
+                    if type(doc.get(k)) is int},
                  **{k:doc[k] for k in ("id","status","started","until","plan","networks","ready","clients","traffic")}))
     return "Zentryc registration checked." if online else "Cloud access paused. Reconnect to resume."

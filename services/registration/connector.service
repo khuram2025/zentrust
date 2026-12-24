@@ -21,7 +21,7 @@ RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
 ProtectKernelTunables=yes
 ProtectControlGroups=yes
 CapabilityBoundingSet=
-MemoryMax=160M
-LimitNOFILE=160
+MemoryMax=256M
+LimitNOFILE=1024
 [Install]
 WantedBy=zentrust-controller.service

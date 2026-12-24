@@ -114,7 +114,7 @@ async def pipe_socket(ws):
         await writer.wait_closed()
 
 
-async def slot(cfg, ready):
+async def slot(cfg, ready, assigned=None):
     from websockets.asyncio.client import connect
 
     delay = 1
@@ -134,29 +134,59 @@ async def slot(cfg, ready):
             ) as ws:
                 delay = 1
                 if await ws.recv() == "agent" and ready.is_set():
+                    if assigned is not None:
+                        assigned.set()
                     await pipe_socket(ws)
+            if assigned is not None and assigned.is_set():
+                return
         except Exception as e:  # noqa: BLE001 - keep other slots live on transport failure
+            if assigned is not None and assigned.is_set():
+                return
             if delay == 1:
                 print("Agent channel reconnect", type(e).__name__, flush=True)
             await asyncio.sleep(delay + random.random())
             delay = min(delay * 2, 25)
 
 
+# A client may open several TLS streams. Keep spare connections for the next
+# burst, retire used ones and avoid leaving a high-water mark of idle sockets.
+CLOUD_RESERVE = 16
+CLOUD_LIMIT = 256
+
+
+async def cloud_pool(cfg, ready):
+    workers = {}
+    try:
+        while True:
+            for task in list(workers):
+                if task.done():
+                    workers.pop(task)
+                    if not task.cancelled():
+                        task.result()
+            spare = sum(not assigned.is_set() for assigned in workers.values())
+            count = min(CLOUD_LIMIT - len(workers), CLOUD_RESERVE - spare)
+            for _ in range(count):
+                assigned = asyncio.Event()
+                workers[asyncio.create_task(slot(cfg, ready, assigned))] = assigned
+            await asyncio.sleep(0.15)
+    finally:
+        for task in workers:
+            task.cancel()
+        await asyncio.gather(*workers, return_exceptions=True)
+
+
 async def serve(cfg):
     ready = asyncio.Event()
+    if cfg.get("cloud"):
+        # Only Zentryc can accept a slot during a valid signed heartbeat lease.
+        ready.set()
+        if cfg["mode"] == "nat":
+            await cloud_pool(cfg, ready)
+        return
     tasks = [
         asyncio.create_task(slot(cfg, ready))
         for _ in range(10 if cfg["mode"] == "nat" else 0)
     ]
-    if cfg.get("cloud"):
-        # Only Zentryc can accept a slot, and only during a valid signed heartbeat lease.
-        ready.set()
-        try:
-            await asyncio.gather(*tasks)
-        finally:
-            for task in tasks:
-                task.cancel()
-        return
     last = 0
     try:
         while True:

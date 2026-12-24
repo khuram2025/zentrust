@@ -9,6 +9,7 @@ type Directory = {
   id?: string; seen?: number; plan?: string; status?: string; started?: number;
   until?: number; version?: string; networks?: string[]; requested?: number;
   ready?: number; clients?: number; traffic?: number;
+  busy?: number; available?: number; limit?: number; capacity_rejections?: number;
 };
 type Snapshot = {
   state: string; ha?: boolean; message?: string; directory?: Directory;
@@ -50,10 +51,16 @@ export default function CloudSettings({tab}:{tab:string}){
       {d?.cloud&&<a href="/system?tab=cloud">Cloud connectivity</a>}</>}
     {tab==="cloud"&&d?.cloud&&<>
       {rows({"Service":"zentryc.com · outbound TCP 443","Client tunnel":active&&d.ready?"Connected · WSS":d.paused?"Paused":"Waiting for lease",
-        "Tunnel slots":live?d.ready||0:0,"Connected clients":live?d.clients||0:0,"Device API transfer":((d.traffic||0)/1048576).toFixed(2)+" MiB",
+        "Tunnel slots":live?d.ready||0:0,
+        ...(live && d.available!=null?{"In use":d.busy||0,"Available now":d.available,
+          "Capacity limits reached":d.capacity_rejections||0}:{}),"Connected clients":live?d.clients||0:0,"Device API transfer":((d.traffic||0)/1048576).toFixed(2)+" MiB",
         "Last heartbeat":date(d.seen),"Published networks":(d.networks?.length||0)+" / "+(d.requested||0)})}
       <p>{d.networks?.map(id=><code key={id}>{id} </code>)}</p>
       {live && (d.networks?.length||0)<(d.requested||0)&&<p role="alert">Some IDs are unavailable. Check the license and verify ownership before sharing an ID.</p>}
+      {live&&d.available!=null&&<>
+        <p>Each client can use several streams. The appliance maintains a reserve and adds tunnels as needed, up to {d.limit} streams. Counts reflect the last heartbeat. Rejections are counted since the gateway started.</p>
+        {d.available===0&&<p role="alert">No spare tunnels at the last heartbeat. Check the connection again to see if the reserve has recovered.</p>}
+      </>}
       <p>Discovery carries the encrypted device API. The management console stays private. Peer traffic follows the firewall rules.</p>
       <div className="row"><button disabled={locked} onClick={()=>command("refresh-registration")}>{d.paused?"Reconnect":"Check connection"}</button>
       {!d.paused&&<button className="ghost" disabled={locked} onClick={()=>command("disconnect-controller")}>Disconnect</button>}</div>

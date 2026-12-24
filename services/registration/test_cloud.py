@@ -17,7 +17,8 @@ class Directory(unittest.IsolatedAsyncioTestCase):
         root=Path(self.tmp.name)
         (root/"public").touch()
         self.cloud=Cloud(root)
-        self.client=TestClient(TestServer(self.cloud.app()))
+        from aiohttp import TCPConnector
+        self.client=TestClient(TestServer(self.cloud.app()),connector=TCPConnector(limit=650))
         await self.client.start_server()
         self.net=secrets.token_hex(8)
         self.setup_key("A")
@@ -131,3 +132,95 @@ class Directory(unittest.IsolatedAsyncioTestCase):
         with self.cloud.db:
             self.cloud.db.execute("UPDATE tenants SET until=?", (now()-1,))
         self.assertEqual((await self.client.get(manifest, headers=self.sign(manifest))).status, 403)
+
+    async def test_tunnel_burst_and_recovery(self):
+        import asyncio
+        import connector
+        from unittest.mock import patch
+        await self.pulse()
+        agents = set()
+
+        async def simulated_slot(config, ready, assigned):
+            async with self.client.ws_connect("/ready",headers=self.sign("/ready")) as sock:
+                agents.add(sock)
+                try:
+                    self.assertEqual(await sock.receive_str(),"agent")
+                    assigned.set()
+                    async for msg in sock:
+                        await sock.send_bytes(msg.data)
+                finally:
+                    agents.discard(sock)
+
+        async def settle(active):
+            for _ in range(130):
+                stats = self.cloud.availability(self.id)
+                if stats["available"] == connector.CLOUD_RESERVE and stats["busy"] == active:
+                    return
+                await asyncio.sleep(.05)
+            self.fail(str(stats))
+
+        async def open_session(device):
+            sock=await self.client.ws_connect("/session",headers=self.sign("/session",client=device))
+            msg=b"\x16\x03"+secrets.token_bytes(12)
+            await sock.send_bytes(msg)
+            self.assertEqual(await asyncio.wait_for(sock.receive_bytes(),5),msg)
+            return sock
+
+        with patch.object(connector,"slot",simulated_slot):
+            task=asyncio.create_task(connector.serve(dict(mode="nat",cloud=True)))
+            sessions=[]
+            try:
+                await settle(0)
+                for _ in range(14):
+                    response=await self.client.post("/join",json=dict(network=self.net,version="0.0.61"))
+                    device=await response.json()
+                    sessions.extend(await asyncio.gather(*(open_session(device) for _ in range(3))))
+                await settle(42)
+                row=await self.pulse()
+                self.assertEqual((row["clients"],row["busy"],row["capacity_rejections"]),(14,42,0))
+                self.assertEqual(row["available"],connector.CLOUD_RESERVE)
+                # 100 identities, two or three sessions per client.
+                for _ in range(86):
+                    dev=await (await self.client.post("/join",json={"network":self.net,"version":"0.0.62"})).json()
+                    sessions.extend(await asyncio.gather(open_session(dev),open_session(dev)))
+                await settle(214)
+                row=await self.pulse()
+                self.assertEqual((row["clients"],row["busy"],row["available"],row["capacity_rejections"]),
+                                 (100,214,16,0))
+                await asyncio.gather(*(ws.close() for ws in sessions))
+                await settle(0)
+                sessions=[await open_session(device)]
+                await settle(1)
+                self.doc["networks"]=[]
+                await asyncio.wait_for(asyncio.gather(self.pulse(),sessions[0].receive()),5)
+                self.assertTrue(sessions[0].closed)
+            finally:
+                for ws in sessions:
+                    await ws.close()
+                task.cancel()
+                await asyncio.gather(task,return_exceptions=True)
+
+    async def test_queued_session_stays_with_its_tenant(self):
+        import asyncio
+        await self.pulse()
+        agent=await self.client.ws_connect("/ready",headers=self.sign("/ready"))
+        client=await (await self.client.post("/join",json={"network":self.net,"version":"0.0.61"})).json()
+        await agent.close()
+        await asyncio.sleep(.05)
+        waiting=asyncio.ensure_future(self.client.ws_connect("/session",headers=self.sign("/session",client=client)))
+        try:
+            for _ in range(40):
+                if self.cloud.waiting.get(self.id):
+                    break
+                await asyncio.sleep(.025)
+            self.assertEqual(self.cloud.waiting.get(self.id),1)
+            self.doc["networks"]=[]
+            await self.pulse()
+            from aiohttp import WSServerHandshakeError
+            with self.assertRaises(WSServerHandshakeError) as ctx:
+                await waiting
+            self.assertEqual(ctx.exception.status,403)
+            self.assertFalse(self.cloud.waiting)
+        finally:
+            waiting.cancel()
+            await asyncio.gather(waiting,return_exceptions=True)

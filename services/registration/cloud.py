@@ -50,6 +50,12 @@ def controller_folder(version, root, archive):
     return archive / f"controller-{sequence}"
 
 
+MAX_TUNNELS = 256
+MAX_TOTAL_TUNNELS = 2500
+MAX_PENDING = 64
+MAX_OPEN_SOCKETS = 3500
+
+
 class Cloud:
     def __init__(self, root=ROOT, archive=Path(__file__).resolve().parent):
         self.archive=archive
@@ -73,6 +79,18 @@ class Cloud:
         self.pool={}
         self.sessions={}
         self.traffic={}
+        self.opening={}
+        self.waiting={}
+        self.rejected={}
+
+    def socket_count(self):
+        return sum(map(len,self.pool.values()))+sum(self.opening.values())+len(self.sessions)
+
+    def availability(self, tenant):
+        pool = self.pool.get(tenant, {})
+        return dict(available=sum(v is None and not w.closed for w,v in pool.items()),
+                    busy=sum(v is not None for v in pool.values()),
+                    limit=MAX_TUNNELS, capacity_rejections=self.rejected.get(tenant,0))
 
     def one(self,stmt,*args):
         return self.db.execute(stmt,args).fetchone()
@@ -139,7 +157,7 @@ class Cloud:
         await self.expire()
         return web.json_response(dict(id=tenant,plan=t["plan"],status=status,started=t["started"],until=t["until"],
             networks=published,ready=len(self.pool.get(tenant,{})),clients=len({s[2] for s in self.sessions.values() if s[0]==tenant}),
-            traffic=t["traffic"],expires=now()+130 if enabled else 0))
+            traffic=t["traffic"],expires=now()+130 if enabled else 0,**self.availability(tenant)))
 
     async def join(self,r):
         try:
@@ -170,10 +188,21 @@ class Cloud:
 
     async def ready(self,r):
         tenant,_,_=await self.auth(r)
-        peers=self.pool.setdefault(tenant,{})
-        require(len(peers)<12 and sum(map(len,self.pool.values()))<2500)
+        require(self.socket_count()<MAX_OPEN_SOCKETS)
+        require(len(self.pool.get(tenant,{}))+self.opening.get(tenant,0)<MAX_TUNNELS
+                and sum(map(len,self.pool.values()))+sum(self.opening.values())<MAX_TOTAL_TUNNELS)
         ws=web.WebSocketResponse(heartbeat=20,compress=False,max_msg_size=131072)
-        await ws.prepare(r)
+        self.opening[tenant]=self.opening.get(tenant,0)+1
+        try:
+            await ws.prepare(r)
+        finally:
+            self.opening[tenant]-=1
+            if not self.opening[tenant]:
+                del self.opening[tenant]
+        if not self.active(tenant):
+            await ws.close()
+            return ws
+        peers=self.pool.setdefault(tenant,{})
         peers[ws]=None
         try:
             async for msg in ws:
@@ -190,11 +219,28 @@ class Cloud:
 
     async def session(self,r):
         tenant,c,_=await self.auth(r,True)
-        pool=self.pool.get(tenant,{})
-        require(sum(s[2]==c["id"] for s in self.sessions.values())<6)
-        agent=next((w for w,v in pool.items() if v is None and not w.closed),None)
-        if agent is None:
-            raise web.HTTPServiceUnavailable()
+        # A burst can briefly exhaust the warm reserve. Bound waiting and
+        # re-check both network access and session limits after every yield.
+        deadline=time.monotonic()+4
+        while True:
+            pool=self.pool.get(tenant,{})
+            require(sum(s[2]==c["id"] for s in self.sessions.values())<6)
+            agent=next((w for w,v in pool.items() if v is None and not w.closed),None)
+            if agent is not None and self.socket_count()<MAX_OPEN_SOCKETS:
+                break
+            if (time.monotonic()>=deadline or self.waiting.get(tenant,0)>=MAX_PENDING
+                    or sum(self.waiting.values())>=256):
+                self.rejected[tenant]=self.rejected.get(tenant,0)+1
+                raise web.HTTPServiceUnavailable(headers={"Retry-After":"2"})
+            self.waiting[tenant]=self.waiting.get(tenant,0)+1
+            try:
+                await asyncio.sleep(0.10)
+            finally:
+                self.waiting[tenant]-=1
+                if not self.waiting[tenant]:
+                    del self.waiting[tenant]
+            require(self.active(tenant) and self.one(
+                "SELECT 1 FROM networks WHERE id=? AND tenant=? AND live=1",c["network"],tenant))
         ws=web.WebSocketResponse(heartbeat=20,compress=False,max_msg_size=131072)
         pool[agent]=ws
         self.sessions[ws]=(tenant,c["network"],c["id"])
@@ -294,7 +340,7 @@ class Cloud:
             versions=[x[0] for x in self.db.execute("SELECT DISTINCT c.version FROM clients c JOIN networks n ON n.id=c.network WHERE n.tenant=? AND c.seen>?",(tenant,now()-86400))]
             report=self.one("SELECT event,version FROM reports WHERE tenant=?",tenant)
             rows.append(dict(t,update=" ".join(report) if report else "",online=bool(self.active(tenant)),networks=networks,versions=versions,
-                             sockets=len(self.pool.get(tenant,{})),
+                             sockets=len(self.pool.get(tenant,{})),**self.availability(tenant),
                              clients=len({s[2] for s in self.sessions.values() if s[0]==tenant})))
         return web.json_response(rows)
 
@@ -317,6 +363,12 @@ class Cloud:
 
     def app(self):
         app=web.Application(client_max_size=8192)
+        async def drain(_app):
+            sockets=set(self.sessions)
+            for pool in self.pool.values():
+                sockets.update(pool)
+            await asyncio.gather(*(ws.close(code=1001) for ws in sockets),return_exceptions=True)
+        app.on_shutdown.append(drain)
         app.cleanup_ctx.extend([self.watch,self.admin_site])
         app.add_routes([web.post("/pulse",self.pulse),web.post("/report",self.report),web.post("/join",self.join),
             web.post("/resolve",self.resolve),web.get("/ready",self.ready),web.get("/session",self.session),
@@ -324,4 +376,4 @@ class Cloud:
         return app
 
 if __name__=="__main__":
-    web.run_app(Cloud().app(),path="/run/zt-cloud/service.sock",access_log=None)
+    web.run_app(Cloud().app(),path="/run/zt-cloud/service.sock",access_log=None,shutdown_timeout=4)
