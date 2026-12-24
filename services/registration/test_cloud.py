@@ -284,6 +284,15 @@ class Directory(unittest.IsolatedAsyncioTestCase):
             self.cloud.db.execute("UPDATE tenants SET until=?", (now()-1,))
         self.assertEqual((await self.client.get(manifest, headers=self.sign(manifest))).status, 403)
 
+    def test_reconnects_reuse_verified_tls_context(self):
+        import connector
+        import ssl
+        first=connector.gateway_tls()
+        self.assertEqual(first.verify_mode,ssl.CERT_REQUIRED)
+        self.assertTrue(first.check_hostname)
+        for _ in range(5000):
+            self.assertIs(connector.gateway_tls(),first)
+
     def test_trusted_regions(self):
         from connector import valid_regions
         primary="https://zentryc.com/zt-cloud/v1"

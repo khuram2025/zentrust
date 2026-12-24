@@ -2,6 +2,8 @@
 
 import asyncio
 import hashlib
+import functools
+import ssl
 import json
 import os
 import random
@@ -136,6 +138,13 @@ async def pipe_socket(ws):
         await writer.wait_closed()
 
 
+@functools.lru_cache(maxsize=1)
+def gateway_tls():
+    # One verified trust store per process. Rebuilding the OS CA store
+    # for each replacement connection increases RSS during reconnect bursts.
+    return ssl.create_default_context(ssl.Purpose.SERVER_AUTH)
+
+
 async def slot(cfg, ready, assigned=None):
     from websockets.asyncio.client import connect
 
@@ -147,6 +156,8 @@ async def slot(cfg, ready, assigned=None):
                 "wss://" + cfg["url"][8:] + "/ready",
                 additional_headers=headers(cfg, "/ready"),
                 proxy=None,
+                ssl=gateway_tls(),
+                max_queue=2,
                 max_size=131072,
                 compression=None,
                 open_timeout=10,
@@ -192,7 +203,7 @@ async def multiplex(cfg,ready):
         try:
             async with connect("wss://"+cfg["url"][8:]+"/multiplex",
                 additional_headers=headers(cfg,"/multiplex"),proxy=None,compression=None,
-                max_size=131072,open_timeout=10,close_timeout=2,ping_interval=18,
+                ssl=gateway_tls(),max_queue=2,max_size=131072,open_timeout=10,close_timeout=2,ping_interval=18,
                 ping_timeout=22) as ws:
                 link=Link(ws.send,False,pipe_socket)
                 try:
