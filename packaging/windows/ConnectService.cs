@@ -195,6 +195,20 @@ foreach($r in $entries){
  if(!($actual | Where-Object { $_.Namespace -contains $r.Name -and $_.Namespace -contains ('.'+$r.Name) -and ($_.NameServers -join ',') -eq $r.Value })){throw 'DNS readback failed'}
 }
 if($env:ZT_CONNECT_ROUTES){
+ if($env:ZT_CONNECT_ROUTES.StartsWith('{')){
+  $routes=ConvertFrom-Json -InputObject $env:ZT_CONNECT_ROUTES
+  $interfaces=@($routes.PSObject.Properties | ForEach-Object {$_})
+  if(!$interfaces.Count){exit 2}
+  foreach($r in $interfaces){
+   if($r.Name -notmatch '^zt-[a-f0-9]{12}$'){exit 2}
+   $local=Get-NetIPAddress -InterfaceAlias $r.Name -AddressFamily IPv4 -ErrorAction Stop
+   if(!$local -or $local.IPAddress -ne $r.Value.ip){exit 2}
+   $installed=@(Get-NetRoute -InterfaceAlias $r.Name -AddressFamily IPv4 -ErrorAction Stop | Where-Object Protocol -eq 'NetMgmt' | ForEach-Object {$_.DestinationPrefix})
+   foreach($prefix in $r.Value.prefixes){if($installed -notcontains $prefix){exit 2}}
+   foreach($prefix in $installed){if($r.Value.prefixes -notcontains $prefix){exit 2}}
+  }
+  exit 0
+ }
  $expected=@(ConvertFrom-Json -InputObject $env:ZT_CONNECT_ROUTES | ForEach-Object {$_})
  $installed=@(Get-NetRoute -InterfaceAlias ztp4 -AddressFamily IPv4 | Where-Object Protocol -eq 'NetMgmt' | ForEach-Object {$_.DestinationPrefix})
  foreach($prefix in $expected){if($installed -notcontains $prefix){exit 2}}
@@ -373,13 +387,35 @@ if($env:ZT_CONNECT_ROUTES){
                                 if(service.session!="" && service.session==received &&
                                     state.TryGetValue("connect_routes",out desired) && desired is System.Collections.IList){
                                     target=received;
+                                    object byInterface;
                                     routes=new JavaScriptSerializer().Serialize(desired);
+                                    if(state.TryGetValue("interface_routes",out byInterface)){
+                                        var bindings=byInterface as Dictionary<string,object>;
+                                        if(bindings==null||adapters==null||!adapters.ContainsKey(network)||bindings.Count!=adapters.Count)
+                                            throw new InvalidDataException();
+                                        var wanted=new HashSet<string>();
+                                        foreach(object p in (System.Collections.IList)desired)wanted.Add(p.ToString());
+                                        var readback=new Dictionary<string,object>();
+                                        foreach(var nic in adapters){
+                                            if(!Valid(nic.Key))throw new InvalidDataException();
+                                            string alias="zt-"+nic.Key.Substring(0,12);
+                                            var address=nic.Value as System.Collections.IList;
+                                            object assigned;
+                                            if(address==null||address.Count!=2||!bindings.TryGetValue(alias,out assigned)||!(assigned is System.Collections.IList))
+                                                throw new InvalidDataException();
+                                            foreach(object prefix in (System.Collections.IList)assigned)
+                                                if(!wanted.Remove(prefix.ToString()))throw new InvalidDataException();
+                                            readback.Add(alias,new {ip=address[0].ToString(),prefixes=assigned});
+                                        }
+                                        if(wanted.Count!=0)throw new InvalidDataException();
+                                        routes=new JavaScriptSerializer().Serialize(readback);
+                                    }
                                     view["routes"]=((System.Collections.IList)desired).Count.ToString();
                                     view["dns"]=new JavaScriptSerializer().Deserialize<Dictionary<string,string>>(plan).Count.ToString();
                                     if(Ready(service.session,received,service.appliedSession==received &&
                                         service.appliedRoutes==routes && service.lastDns==plan))result="Connected";
                                 }
-                            }catch(InvalidDataException){view["notice"]="Invalid DNS policy.";}
+                            }catch(InvalidDataException){view["notice"]="DNS or network route configuration incomplete.";}
                         }
                     }else if(Field(state,"state")=="access_ended"){
                         result=view.ContainsKey("mfa_state")&&view["mfa_state"]=="unassigned"?"Account required":
@@ -441,7 +477,8 @@ if($env:ZT_CONNECT_ROUTES){
         File.WriteAllBytes(Path.Combine(gateway,"link.bin"),ProtectedData.Protect(key,null,DataProtectionScope.LocalMachine));
         File.Delete(Path.Combine(gateway,"epoch"));
         File.WriteAllText(Path.Combine(gateway,"link.json"),serializer.Serialize(new {
-            id=cfg["id"],network=network,url=Cloud,direct="",listen=port.ToString(),pin=cfg["pin"]
+            id=cfg["id"],network=network,url=Cloud,direct="",listen=port.ToString(),pin=cfg["pin"],
+            controller=cfg.ContainsKey("controller") ? cfg["controller"] : ""
         }),utf);
         Progress("Verifying controller","Checking the controller certificate and sending the request…");
         Process bridge=Launch("ZenTrust.AgentLink.exe",Arguments(network));
@@ -629,7 +666,9 @@ if($env:ZT_CONNECT_ROUTES){
                     link=Launch("ZenTrust.AgentLink.exe",Arguments(active));
                     if(stop.WaitOne(850)||link.HasExited)continue;
                     uplink=null;session="";
-                    node=Launch("zt-node.exe","--state-dir \""+path+"\" --control-socket \\\\.\\pipe\\zt-connect up --tun-name ztp4 --port 41746 --port-mapping off --no-dns --no-auto-update");
+                    string selected=Network(path);
+                    string primary=Valid(selected) && Get("MembershipProfile")==selected ? " --primary-network "+selected : "";
+                    node=Launch("zt-node.exe","--state-dir \""+path+"\" --control-socket \\\\.\\pipe\\zt-connect up --tun-name ztp4 --port 41746 --port-mapping off --no-dns --no-auto-update"+primary);
                 }
                 while(!stop.WaitOne(0)){
                     bool running=node!=null&&!node.HasExited&&!link.HasExited;

@@ -141,7 +141,7 @@ impl Routes {
     }
 }
 
-fn addr_at(packet: &[u8], offset: usize) -> Option<Ipv4Addr> {
+pub(crate) fn addr_at(packet: &[u8], offset: usize) -> Option<Ipv4Addr> {
     Some(Ipv4Addr::from(
         <[u8; 4]>::try_from(packet.get(offset..offset + 4)?).ok()?,
     ))
@@ -164,7 +164,7 @@ fn adjust(field: &mut [u8], old: Ipv4Addr, new: Ipv4Addr, udp: bool) {
     field.copy_from_slice(&if udp && c == 0 { u16::MAX } else { c }.to_be_bytes());
 }
 
-fn rewrite(p: &mut [u8], at: usize, old: Ipv4Addr, new: Ipv4Addr, quoted: bool) -> bool {
+pub(crate) fn rewrite(p: &mut [u8], at: usize, old: Ipv4Addr, new: Ipv4Addr, quoted: bool) -> bool {
     if addr_at(p, at) != Some(old) || p.len() < 20 || p[0] >> 4 != 4 {
         return false;
     }

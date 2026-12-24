@@ -504,8 +504,31 @@ def no_trial():
     require(not trial, "A local access change is being tested. Confirm or revert it in the console, or wait 90 seconds")
 
 
+ADDRESS_CHANGED = ("The management IPv4 address no longer matches setup. Restore its DHCP "
+                   "reservation or correct management addressing before installing. No update was started.")
+CONSUMED = ("This update was already attempted and the installed version is older. "
+            "Check the rollback log and request a newer signed recovery release. Do not reset the counter.")
+
+
+def check_management_address():
+    """A configured gateway cannot restart if its source IP has disappeared."""
+    cfg = STATE/"gateway.json"
+    if (ETC/"ha-address").exists() or not (ETC/"standalone").exists() or not cfg.exists():
+        return
+    ports = json.loads(cfg.read_bytes())["ports"]
+    if not ports:
+        return
+    addr = read(ETC/"directory-enabled")
+    rows = json.loads(output("ip", "-j", "-4", "addr", "show", "up"))
+    candidates = [row["ifname"] for row in rows if row["ifname"] != "lo"
+                  and any(a.get("family") == "inet" and a.get("scope") == "global"
+                          and a.get("local") == addr for a in row.get("addr_info", []))]
+    require(len(candidates) == 1 and candidates[0] not in {p["name"] for p in ports}, ADDRESS_CHANGED)
+
+
 def apply():
     no_trial()
+    check_management_address()
     m, deb = verified()
     old = STATE/"current.deb"
     require(output("dpkg-deb", "-f", old, "Version") == output("dpkg-query", "-W", "-f=${Version}", "zentrust-controller"),
@@ -523,6 +546,7 @@ def apply():
         require(ok("systemctl", "is-active", "zentrust-controller"), "Controller must be healthy before upgrade")
         audit()
     with package_lock():
+        check_management_address()
         _install(m, deb, old, before, standby)
 
 

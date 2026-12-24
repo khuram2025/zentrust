@@ -2,6 +2,7 @@
 import asyncio
 import hashlib
 import hmac
+import ipaddress
 import json
 import os
 import re
@@ -82,13 +83,15 @@ class Cloud:
         self.opening={}
         self.waiting={}
         self.rejected={}
+        self.mux_enabled=os.getenv("ZT_H2_LINK")=="1"
+        self.carriers={}
 
     def socket_count(self):
         return sum(map(len,self.pool.values()))+sum(self.opening.values())+len(self.sessions)
 
     def availability(self, tenant):
         pool = self.pool.get(tenant, {})
-        return dict(available=sum(v is None and not w.closed for w,v in pool.items()),
+        return dict(multiplex_links=sum(t==tenant for t in self.carriers.values()),available=sum(v is None and not w.closed for w,v in pool.items()),
                     busy=sum(v is not None for v in pool.values()),
                     limit=MAX_TUNNELS, capacity_rejections=self.rejected.get(tenant,0))
 
@@ -174,15 +177,28 @@ class Cloud:
         who,key=secrets.token_hex(16),secrets.token_bytes(32)
         with self.db:
             self.db.execute("INSERT INTO clients VALUES(?,?,?,?,?)",(who,net,key,version,now()))
-        return web.json_response(dict(id=who,key=key.hex(),network=net,pin=t["pin"]))
+        return web.json_response(dict(id=who,key=key.hex(),network=net,pin=t["pin"],controller=t["id"]))
+
+    def approved_endpoint(self,tenant):
+        # Provisioned only at the directory, never taken from join requests,
+        # headers, the untrusted network ID, or the source address of a proxy.
+        try:
+            value=(self.root/("direct-"+tenant)).read_text(encoding="ascii").strip()
+            addr=ipaddress.IPv4Address(value)
+            if addr.is_global and not addr.is_multicast and not addr.is_reserved:
+                return f"https://{addr}:8443"
+        except (OSError,ValueError):
+            pass
+        return ""
 
     async def resolve(self,r):
         tenant,c,b=await self.auth(r,True)
         require(b.get("network")==c["network"])
         with self.db:
             self.db.execute("UPDATE clients SET seen=? WHERE id=?",(now(),c["id"]))
-        raw=json.dumps(dict(network=c["network"],mode="nat",endpoint="/session",epoch=1,expires=now()+100,
-            pin_digest=digest(self.active(tenant)["pin"].encode()))).encode()
+        raw=json.dumps(dict(network=c["network"],controller=tenant,mode="nat",endpoint="/session",epoch=1,expires=now()+100,
+            pin_digest=digest(self.active(tenant)["pin"].encode()),
+            candidate=self.approved_endpoint(tenant))).encode()
         mac=hmac.digest(c["secret"],b"ZT1-response\n"+r.headers["X-ZT-Nonce"].encode()+b"\n"+raw,"sha256")
         return web.Response(body=raw,content_type="application/json",headers={"X-ZT-Reply":mac.hex()})
 
@@ -217,6 +233,89 @@ class Cloud:
                 await client.close()
         return ws
 
+    async def multiplex(self,r):
+        tenant,_,_=await self.auth(r)
+        # Disabled on every gateway unless explicitly enabled by its operator.
+        if not self.mux_enabled:
+            raise web.HTTPNotFound()
+        from h2link import Link,WIDTH
+        require(self.socket_count()+WIDTH<=MAX_OPEN_SOCKETS)
+        require(len(self.pool.get(tenant,{}))+self.opening.get(tenant,0)+WIDTH<=MAX_TUNNELS
+                and sum(map(len,self.pool.values()))+sum(self.opening.values())+WIDTH<=MAX_TOTAL_TUNNELS)
+        carrier=web.WebSocketResponse(heartbeat=20,compress=False,max_msg_size=131072)
+        self.opening[tenant]=self.opening.get(tenant,0)+WIDTH
+        try:
+            await carrier.prepare(r)
+        finally:
+            self.opening[tenant]-=WIDTH
+            if not self.opening[tenant]:
+                del self.opening[tenant]
+        if not self.active(tenant):
+            await carrier.close()
+            return carrier
+        pool=self.pool.setdefault(tenant,{})
+        self.carriers[carrier]=tenant
+        link=Link(carrier.send_bytes,True)
+        traffic=self.traffic
+
+        class Channel:
+            def __init__(self):
+                self.closed=False
+                self.stream=None
+                self.down=None
+                pool[self]=None
+
+            async def send_str(self,value):
+                if self.closed or value!="agent":
+                    raise ConnectionError()
+                self.stream=await link.open()
+                self.down=asyncio.create_task(self.read(pool[self]))
+
+            async def read(self,client):
+                try:
+                    async for data in self.stream:
+                        traffic[tenant]=traffic.get(tenant,0)+len(data)
+                        await asyncio.wait_for(client.send_bytes(data),20)
+                except (OSError,asyncio.TimeoutError):
+                    pass
+                finally:
+                    await client.close()
+
+            async def send_bytes(self,data):
+                await self.stream.send_bytes(data)
+
+            async def close(self,**kwargs):
+                if self.closed:
+                    return
+                self.closed=True
+                client=pool.pop(self,None)
+                if self.down and self.down is not asyncio.current_task():
+                    self.down.cancel()
+                    await asyncio.gather(self.down,return_exceptions=True)
+                try:
+                    if self.stream:
+                        await self.stream.close()
+                finally:
+                    if not carrier.closed and not link.closed:
+                        channels.discard(self)
+                        channels.add(Channel())
+                    if client and not client.closed:
+                        await client.close()
+
+        channels=set()
+        try:
+            await link.start()
+            channels={Channel() for _ in range(WIDTH)}
+            async for msg in carrier:
+                if msg.type!=WSMsgType.BINARY:
+                    break
+                await link.receive(msg.data)
+        finally:
+            self.carriers.pop(carrier,None)
+            await link.stop()
+            await asyncio.gather(*(c.close() for c in list(channels)),return_exceptions=True)
+        return carrier
+
     async def session(self,r):
         tenant,c,_=await self.auth(r,True)
         # A burst can briefly exhaust the warm reserve. Bound waiting and
@@ -225,7 +324,8 @@ class Cloud:
         while True:
             pool=self.pool.get(tenant,{})
             require(sum(s[2]==c["id"] for s in self.sessions.values())<6)
-            agent=next((w for w,v in pool.items() if v is None and not w.closed),None)
+            available=[w for w,v in pool.items() if v is None and not w.closed]
+            agent=next((w for w in available if hasattr(w,"stream")),available[0] if available else None)
             if agent is not None and self.socket_count()<MAX_OPEN_SOCKETS:
                 break
             if (time.monotonic()>=deadline or self.waiting.get(tenant,0)>=MAX_PENDING
@@ -260,7 +360,7 @@ class Cloud:
         return ws
 
     async def expire(self):
-        dead=set()
+        dead={ws for ws,t in self.carriers.items() if not self.active(t)}
         for ws,(tenant,net,_) in list(self.sessions.items()):
             if not self.one("SELECT 1 FROM networks WHERE tenant=? AND id=? AND live=1",tenant,net):
                 dead.add(ws)
@@ -299,16 +399,49 @@ class Cloud:
                             (tenant,doc["event"],version,now()))
         return web.json_response({"ok":True})
 
+    def pilot_folder(self,tenant,version,default):
+        """Explicit per-controller test lane. The client still verifies every signature."""
+        policy=self.root/("pilot-"+tenant+".json")
+        if not policy.exists():
+            return default
+        try:
+            if policy.is_symlink() or policy.stat().st_size>2048:
+                raise ValueError()
+            item=json.loads(policy.read_bytes())
+            if not isinstance(item,dict) or item.get("tenant")!=tenant:
+                raise ValueError()
+            if item.get("from")!=version or item.get("paused") is not False:
+                return default
+            seq=item["sequence"]
+            if type(seq) is not int or not 1<=seq<=2147483647 or type(item["until"]) is not int:
+                raise ValueError()
+            if item["until"]<=now():
+                return default
+            folder=self.archive/f"controller-{seq}"
+            if folder.is_symlink() or any((folder/k).is_symlink() or not (folder/k).is_file()
+                    for k in ("release.json","release.sig","controller.deb")):
+                raise ValueError()
+            metadata=(folder/"release.json").read_bytes()
+            if digest(metadata)!=item["manifest_sha256"]:
+                raise ValueError()
+            record=json.loads(metadata)
+            if not isinstance(record,dict) or record.get("sequence")!=seq or record.get("channel")!="stable":
+                raise ValueError()
+            return folder
+        except (ValueError,KeyError,OSError):
+            raise web.HTTPServiceUnavailable(text="Pilot release unavailable.") from None
+
     async def feed(self,r):
-        _,controller,_=await self.auth(r)
+        tenant,controller,_=await self.auth(r)
         name=r.match_info["name"]
         if name not in ("release.json","release.sig","controller.deb"):
             raise web.HTTPNotFound()
-        folder=controller_folder(controller["version"], self.root, self.archive)
+        default=controller_folder(controller["version"], self.root, self.archive)
+        folder=self.pilot_folder(tenant,controller["version"],default)
         path=folder/name
         if not path.is_file():
             raise web.HTTPNotFound()
-        return web.FileResponse(path)
+        return web.FileResponse(path,headers={"Cache-Control":"private, no-store"})
 
     async def operator(self,r):
         # Separate AF_UNIX listener, private group, kernel-verified web worker UID.
@@ -364,14 +497,14 @@ class Cloud:
     def app(self):
         app=web.Application(client_max_size=8192)
         async def drain(_app):
-            sockets=set(self.sessions)
+            sockets=set(self.sessions)|set(self.carriers)
             for pool in self.pool.values():
                 sockets.update(pool)
             await asyncio.gather(*(ws.close(code=1001) for ws in sockets),return_exceptions=True)
         app.on_shutdown.append(drain)
         app.cleanup_ctx.extend([self.watch,self.admin_site])
         app.add_routes([web.post("/pulse",self.pulse),web.post("/report",self.report),web.post("/join",self.join),
-            web.post("/resolve",self.resolve),web.get("/ready",self.ready),web.get("/session",self.session),
+            web.post("/resolve",self.resolve),web.get("/ready",self.ready),web.get("/multiplex",self.multiplex),web.get("/session",self.session),
             web.get("/feed/controller/stable/{name}",self.feed)])
         return app
 

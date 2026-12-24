@@ -15,12 +15,34 @@ from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 
 
 def config():
-    return json.loads(
+    cfg = json.loads(
         (
             Path(os.environ.get("CREDENTIALS_DIRECTORY", "/etc/zentrust"))
             / "connector.json"
         ).read_bytes()
     )
+    # Stable automatic enrollment is immutable. The optional root-owned
+    # transport policy has no authority to change the key, origin or tenant.
+    policy=Path("/etc/zentrust/transport.json")
+    if cfg.get("cloud") and policy.is_file():
+        try:
+            options=json.loads(policy.read_bytes())
+            if isinstance(options,dict):
+                cfg["multiplex"]=options.get("multiplex") is True
+                regions=options.get("regions",[])
+                if valid_regions(regions,cfg["url"]):
+                    cfg["regions"]=regions
+        except (OSError,ValueError):
+            pass
+    return cfg
+
+
+def valid_regions(regions,primary):
+    import re
+    return (isinstance(regions,list) and len(regions)<=3 and
+            all(isinstance(u,str) and re.fullmatch(
+                r"https://[a-z][a-z0-9-]{0,30}[.]zentryc[.]com/zt-cloud/v1",u) for u in regions)
+            and len(set(regions+[primary]))==len(regions)+1)
 
 
 def headers(cfg, path, body=b"", method="GET"):
@@ -154,6 +176,40 @@ CLOUD_RESERVE = 16
 CLOUD_LIMIT = 256
 
 
+async def multiplex(cfg,ready):
+    """Optional parallel carriers. Legacy reserve remains available on failure."""
+    from websockets.asyncio.client import connect
+    # The systemd unit runs python -I. Load only the adjacent packaged file.
+    import importlib.util
+    spec=importlib.util.spec_from_file_location("h2link",Path(__file__).with_name("h2link.py"))
+    module=importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    Link=module.Link
+
+    delay=1
+    while True:
+        await ready.wait()
+        try:
+            async with connect("wss://"+cfg["url"][8:]+"/multiplex",
+                additional_headers=headers(cfg,"/multiplex"),proxy=None,compression=None,
+                max_size=131072,open_timeout=10,close_timeout=2,ping_interval=18,
+                ping_timeout=22) as ws:
+                link=Link(ws.send,False,pipe_socket)
+                try:
+                    await link.start()
+                    delay=1
+                    async for frame in ws:
+                        if not isinstance(frame,bytes):
+                            break
+                        await link.receive(frame)
+                finally:
+                    await link.stop()
+        except Exception:
+            pass
+        await asyncio.sleep(delay+random.random())
+        delay=min(delay*2,30)
+
+
 async def cloud_pool(cfg, ready):
     workers = {}
     try:
@@ -181,7 +237,23 @@ async def serve(cfg):
         # Only Zentryc can accept a slot during a valid signed heartbeat lease.
         ready.set()
         if cfg["mode"] == "nat":
-            await cloud_pool(cfg, ready)
+            # Only explicitly provisioned HTTPS gateways can carry this
+            # appliance. The controller credential never comes from discovery.
+            import importlib.util
+            regions=cfg.get("regions",[])
+            if not valid_regions(regions,cfg["url"]):
+                raise ValueError("invalid region configuration")
+            if regions:
+                async with asyncio.TaskGroup() as group:
+                    for url in [cfg["url"],*regions]:
+                        group.create_task(serve(dict(cfg,url=url,regions=[])))
+            elif cfg.get("multiplex") is True and importlib.util.find_spec("h2") is not None:
+                async with asyncio.TaskGroup() as group:
+                    for _ in range(3):
+                        group.create_task(multiplex(cfg, ready))
+                    group.create_task(cloud_pool(cfg,ready))
+            else:
+                await cloud_pool(cfg, ready)
         return
     tasks = [
         asyncio.create_task(slot(cfg, ready))

@@ -84,6 +84,34 @@ async fn join_opts(
     edge_udp_blocked: bool,
     plan: zt_node::routed::Routes,
 ) -> TestNode {
+    join_profile(
+        ctl,
+        name,
+        key,
+        relay_only,
+        routes,
+        updater,
+        exit_node,
+        edge_udp_blocked,
+        plan,
+        None,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn join_profile(
+    ctl: &zt_controller::Running,
+    name: &str,
+    key: &str,
+    relay_only: bool,
+    routes: Vec<zt_policy::Ipv4Net>,
+    updater: Option<zt_node::updater::UpdaterConfig>,
+    exit_node: Option<&str>,
+    edge_udp_blocked: bool,
+    plan: zt_node::routed::Routes,
+    primary: Option<String>,
+) -> TestNode {
     let keys = DeviceKeys::generate();
     let url = format!("https://localhost:{}", ctl.device_addr.port());
     let enr = control::enrol(
@@ -97,7 +125,7 @@ async fn join_opts(
     )
     .await
     .expect("enrolment");
-    let h = node::spawn_gateway(
+    let h = node::spawn_profile(
         NodeConfig {
             name: name.into(),
             listen: "127.0.0.1:0".parse().unwrap(),
@@ -113,6 +141,7 @@ async fn join_opts(
             lockdown: Vec::new(),
         },
         plan,
+        primary,
     )
     .await
     .unwrap();
@@ -627,6 +656,7 @@ async fn expired_map_fails_closed() {
         networks: Default::default(),
         split_dns: Default::default(),
         adapters: Default::default(),
+        route_scopes: Default::default(),
         posture_interval_secs: 300,
         dns: None,
         update: None,
@@ -707,6 +737,7 @@ async fn required_lockdown_is_reported_only_once_in_force() {
         networks: Default::default(),
         split_dns: Default::default(),
         adapters: Default::default(),
+        route_scopes: Default::default(),
         posture_interval_secs: 300,
         dns: None,
         update: None,
@@ -1047,15 +1078,20 @@ async fn verified_membership_is_scoped_and_withdraws_the_adapter() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn gateway_reaches_networks_behind_it() {
-    gateway_round_trip(false).await;
+    gateway_round_trip(false, false).await;
 }
 
 #[tokio::test]
 async fn routed_gateway_uses_approved_member_address() {
-    gateway_round_trip(true).await;
+    gateway_round_trip(true, false).await;
 }
 
-async fn gateway_round_trip(routed: bool) {
+#[tokio::test]
+async fn member_only_gateway_returns_to_the_correct_interface() {
+    gateway_round_trip(true, true).await;
+}
+
+async fn gateway_round_trip(routed: bool, native: bool) {
     logs();
     let Some(db) = testing::fresh_database().await else {
         return;
@@ -1077,7 +1113,19 @@ async fn gateway_round_trip(routed: bool) {
     )
     .await;
     let lan: zt_policy::Ipv4Net = "10.9.0.0/24".parse().unwrap();
-    let mut a = join(&ctl, "a", &ck, false).await;
+    let mut a = join_profile(
+        &ctl,
+        "a",
+        &ck,
+        false,
+        vec![],
+        None,
+        None,
+        false,
+        Default::default(),
+        native.then(|| id.to_string()),
+    )
+    .await;
     let plan = if routed {
         sql(
             &ctl,
@@ -1153,8 +1201,17 @@ async fn gateway_round_trip(routed: bool) {
     // a reaches a host behind the gateway, and the host's reply comes back
     if routed {
         let member: Ipv4Addr = "10.201.0.8".parse().unwrap();
+        let source = if native { member } else { a.ip() };
+        if native {
+            assert_eq!(a.h.membership.borrow().prefixes(id), vec![lan]);
+            a.h.from_os
+                .send(ping(a.ip(), host, b"spoof"))
+                .await
+                .unwrap();
+            not_delivered(&mut gw).await;
+        }
         eventually("member IP on LAN",async || {
-            a.h.from_os.send(ping(a.ip(),host,b"probe")).await.unwrap();
+            a.h.from_os.send(ping(source,host,b"probe")).await.unwrap();
             matches!(timeout(Duration::from_secs(1),gw.h.to_os.recv()).await, Ok(Some(p)) if p[12..16]==member.octets() && p[16..20]==host.octets())
         }).await;
         gw.h.from_os
@@ -1166,7 +1223,7 @@ async fn gateway_round_trip(routed: bool) {
             .unwrap()
             .unwrap();
         assert_eq!(p[12..16], host.octets());
-        assert_eq!(p[16..20], a.ip().octets());
+        assert_eq!(p[16..20], source.octets());
         sql(
             &ctl,
             &format!("DELETE FROM mesh_members WHERE network_id='{id}'"),
@@ -1174,7 +1231,7 @@ async fn gateway_round_trip(routed: bool) {
         .await;
         wait_status(&a.h, "membership removed", |s| !s.networks.contains_key(id)).await;
         a.h.from_os
-            .send(ping(a.ip(), host, b"probe"))
+            .send(ping(source, host, b"probe"))
             .await
             .unwrap();
         not_delivered(&mut gw).await;

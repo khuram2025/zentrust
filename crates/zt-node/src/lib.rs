@@ -25,6 +25,7 @@ pub mod flows;
 pub mod ipc;
 pub mod keys;
 pub mod lockdown;
+pub mod membership;
 pub mod netcheck;
 pub mod node;
 pub mod os;

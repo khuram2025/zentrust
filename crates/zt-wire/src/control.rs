@@ -355,6 +355,11 @@ pub struct NetworkMap {
     /// Approved virtual adapters keyed by network ID. Address and subnet.
     #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
     pub adapters: std::collections::BTreeMap<String, (Ipv4Addr, Ipv4Net)>,
+    /// Effective gateway prefixes and their network constraint for this recipient.
+    /// An empty constraint is an inherited route. Missing means no authorization
+    /// to install the prefix on a membership interface.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub route_scopes: std::collections::BTreeMap<Ipv4Net, String>,
     /// Posture checks to run and report.
     #[serde(default)]
     pub posture: Vec<PostureCheck>,
@@ -1250,6 +1255,7 @@ mod tests {
             networks: Default::default(),
             split_dns: Default::default(),
             adapters: Default::default(),
+            route_scopes: Default::default(),
             posture_interval_secs: 300,
             dns: None,
             update: None,

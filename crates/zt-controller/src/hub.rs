@@ -669,6 +669,35 @@ pub async fn recompute(app: &App) -> anyhow::Result<Option<i64>> {
                 path_policy: crate::paths::pair_policy(&path_policies, &snap.networks, *id, p.id),
             });
         }
+        // Publish only routes already assigned to this recipient by the policy
+        // compiler. Never infer scope from the address of the gateway.
+        let mut route_scopes = std::collections::BTreeMap::new();
+        let mut ambiguous = BTreeSet::new();
+        if snap.adapters.contains_key(id)
+            && zt_wire::update::compare_versions(&dev.client_version, "0.0.63")
+                .is_some_and(|v| !v.is_lt())
+        {
+            for peer in &peers {
+                for net in &peer.allowed_ips {
+                    if net.prefix_len() == 0
+                        || net.overlaps(&app.cfg.overlay_net)
+                        || snap.adapters[id]
+                            .values()
+                            .any(|(_, pool)| pool.overlaps(net))
+                        || !peer.outbound.iter().any(|g| g.net.overlaps(net))
+                    {
+                        continue;
+                    }
+                    if let Some(scope) = crate::fabric::scope_of(&snap, peer.id, &net.to_string())
+                        && (scope.is_empty() || snap.adapters[id].contains_key(scope))
+                        && route_scopes.insert(*net, scope.to_owned()).is_some()
+                    {
+                        ambiguous.insert(*net);
+                    }
+                }
+            }
+            route_scopes.retain(|net, _| !ambiguous.contains(net));
+        }
         let split_dns = if conn.connect_updates && !inputs.quarantine.contains_key(id) {
             snap.networks
                 .get(id)
@@ -707,7 +736,7 @@ pub async fn recompute(app: &App) -> anyhow::Result<Option<i64>> {
                     dev.ip(),
                     &app.cfg.edges,
                     snap.networks.get(id),
-                    snap.adapters.get(id),
+                    (snap.adapters.get(id), &route_scopes),
                     &posture,
                     settings.posture_interval_secs,
                     &dns,
@@ -753,6 +782,7 @@ pub async fn recompute(app: &App) -> anyhow::Result<Option<i64>> {
             edges: app.cfg.edges.clone(),
             relay_token: RelayToken::issue(&app.keys.map_key, &dev.wg(), expires_at),
             adapters: snap.adapters.get(id).cloned().unwrap_or_default(),
+            route_scopes,
             networks: snap.networks.get(id).cloned().unwrap_or_default(),
             posture,
             posture_interval_secs: settings.posture_interval_secs,

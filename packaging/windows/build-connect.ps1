@@ -58,7 +58,7 @@ Copy-Item "$here\connect.rtf" "$dist\notice.rtf" -Force
 $common=@('/nologo','/optimize+','/platform:x64','/codepage:65001','/target:winexe','/r:System.Web.Extensions.dll','/r:System.Security.dll')
 & $compiler @common /r:System.ServiceProcess.dll "/out:$dist\ConnectService.exe" "$out\BuildInfo.cs" "$here\ConnectService.cs" "$here\ConnectUpdates.cs" "$here\TrayUpgrade.cs"
 if($LASTEXITCODE){throw 'Service compilation failed'}
-& $compiler @common "/out:$dist\ZenTrust.AgentLink.exe" "$out\BuildInfo.cs" "$here\..\..\services\registration\AgentLink.cs"
+& $compiler @common /define:CONNECT_PACKAGE "/out:$dist\ZenTrust.AgentLink.exe" "$out\BuildInfo.cs" "$here\..\..\services\registration\AgentLink.cs"
 if($LASTEXITCODE){throw 'Discovery compilation failed'}
 & $compiler @common /r:System.Windows.Forms.dll /r:System.Drawing.dll "/win32manifest:$out\app.manifest" "/win32icon:$dist\ZenTrust.ico" "/out:$dist\ZenTrustConnect.exe" "$out\BuildInfo.cs" "$here\ConnectClient.cs" "$here\ConnectExperience.cs" "$here\ConnectPeers.cs"
 if($LASTEXITCODE){throw 'Client compilation failed'}

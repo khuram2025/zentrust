@@ -188,6 +188,9 @@ pub struct Status {
     /// Expected gateway routes, after filtering grants and network locks.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub connect_routes: Option<Vec<String>>,
+    /// Expected Windows routes per adapter in membership mode.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub interface_routes: Option<std::collections::BTreeMap<String, Vec<Ipv4Net>>>,
     /// Serial of the map in use.
     pub map_serial: Option<u64>,
     /// When the map in use expires (Unix seconds).
@@ -251,6 +254,8 @@ pub struct NodeHandle {
     /// Networks outside the overlay that peers route for this device. The
     /// binary points operating system routes at the tunnel for these.
     pub routes: watch::Receiver<Vec<Ipv4Net>>,
+    /// Per-interface route ownership for an explicitly selected profile.
+    pub membership: watch::Receiver<crate::membership::Plan>,
     /// The virtual adapters the latest map grants: network id, address and
     /// network. The binary opens and closes them.
     pub adapters: watch::Receiver<std::collections::BTreeMap<String, crate::deliver::Lease>>,
@@ -427,6 +432,8 @@ struct Runtime {
     cand_tx: watch::Sender<Vec<SocketAddr>>,
     status_tx: watch::Sender<Status>,
     routes_tx: watch::Sender<Vec<Ipv4Net>>,
+    primary: Option<String>,
+    membership: watch::Sender<crate::membership::Plan>,
     adapters_tx: watch::Sender<std::collections::BTreeMap<String, crate::deliver::Lease>>,
     dns_tx: watch::Sender<Option<String>>,
     lockdown_tx: watch::Sender<Option<zt_wire::control::Lockdown>>,
@@ -458,6 +465,16 @@ pub async fn spawn(cfg: NodeConfig) -> Result<NodeHandle> {
 
 /// Start the managed gateway with its locally validated subnet scopes.
 pub async fn spawn_gateway(cfg: NodeConfig, routed: crate::routed::Routes) -> Result<NodeHandle> {
+    spawn_profile(cfg, routed, None).await
+}
+/// Start a service profile. A primary network is opt-in, never inferred
+/// from membership order or a global controller setting.
+pub async fn spawn_profile(
+    cfg: NodeConfig,
+    routed: crate::routed::Routes,
+    primary: Option<String>,
+) -> Result<NodeHandle> {
+    let (membership, plan) = watch::channel(Default::default());
     let sock = UdpSocket::bind(cfg.listen)
         .await
         .with_context(|| format!("binding UDP {}", cfg.listen))?;
@@ -550,6 +567,8 @@ pub async fn spawn_gateway(cfg: NodeConfig, routed: crate::routed::Routes) -> Re
         cand_tx,
         status_tx,
         routes_tx,
+        primary,
+        membership,
         adapters_tx,
         dns_tx,
         lockdown_tx,
@@ -575,6 +594,7 @@ pub async fn spawn_gateway(cfg: NodeConfig, routed: crate::routed::Routes) -> Re
         candidates: cand_rx,
         control: ctl_tx,
         routes: routes_rx,
+        membership: plan,
         adapters: adapters_rx,
         dns_domain: dns_rx,
         map_lockdown: lockdown_rx,
@@ -1341,6 +1361,12 @@ impl Runtime {
                                 self.filtered += 1;
                                 return;
                             }
+                            if self.primary.is_some()
+                                && !self.membership.borrow().inbound(&mut packet)
+                            {
+                                self.filtered += 1;
+                                return;
+                            }
                             let _ = self.to_os.send(packet).await;
                         }
                         Err(why) => {
@@ -1366,7 +1392,9 @@ impl Runtime {
             debug!("a packet of the tunnel itself was routed into the tunnel; dropped");
             return;
         }
-        if !self.routed.to_peer(&self.returns, &mut pkt) {
+        if (self.primary.is_some() && !self.membership.borrow().outbound(&mut pkt))
+            || !self.routed.to_peer(&self.returns, &mut pkt)
+        {
             self.filtered += 1;
             return;
         }
@@ -1499,6 +1527,7 @@ impl Runtime {
         self.filter.set_acls(HashMap::new());
         self.next_grant_end = None;
         self.routes_tx.send_replace(Vec::new());
+        self.membership.send_replace(Default::default());
         self.dns_tx.send_replace(None);
     }
 
@@ -1718,6 +1747,16 @@ impl Runtime {
         self.next_grant_end = next_end;
         extra_routes.sort();
         extra_routes.dedup();
+        if let Some(primary) = &self.primary {
+            let plan = crate::membership::Plan::build(primary, &map, &extra_routes);
+            self.membership.send_if_modified(|old| {
+                if old == &plan {
+                    return false;
+                }
+                *old = plan;
+                true
+            });
+        }
         self.routes_tx.send_if_modified(|r| {
             let changed = *r != extra_routes;
             *r = extra_routes;
@@ -1942,11 +1981,16 @@ impl Runtime {
             name: self.cfg.name.clone(),
             state: self.state,
             overlay_ip: self.map.as_ref().map(|m| m.overlay_ip),
-            adapters: self
-                .map
-                .as_ref()
-                .map(|m| m.adapters.clone())
-                .unwrap_or_default(),
+            adapters: if self.primary.is_some() {
+                // Publish only validated leases. The delivery task also closes
+                // existing adapters on loss of the primary or on conflicts.
+                self.membership.borrow().leases.clone()
+            } else {
+                self.map
+                    .as_ref()
+                    .map(|m| m.adapters.clone())
+                    .unwrap_or_default()
+            },
             relay_selected: self.edge(),
             relay_rtt_us: net.relay_rtt_us,
             networks: self
@@ -1960,6 +2004,10 @@ impl Runtime {
                 .map(|m| m.split_dns.clone())
                 .unwrap_or_default(),
             connect_session: self.connect_session,
+            interface_routes: self
+                .primary
+                .as_ref()
+                .map(|_| self.membership.borrow().by_interface()),
             connect_routes: self.connect_session.map(|_| {
                 self.routes_tx
                     .borrow()

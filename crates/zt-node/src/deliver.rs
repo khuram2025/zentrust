@@ -42,6 +42,16 @@ pub trait Port: Send + Sync + 'static {
     }
 }
 
+// Never fall through to another membership while its destination adapter is absent.
+impl<P: Port> Port for Option<P> {
+    async fn send(&self, pkt: &[u8]) -> std::io::Result<()> {
+        match self {
+            Some(port) => port.send(pkt).await,
+            None => Ok(()),
+        }
+    }
+}
+
 /// The first of `routes` that `net` would take traffic from. A default route
 /// is no conflict.
 pub fn conflict(net: Ipv4Net, routes: impl IntoIterator<Item = Ipv4Net>) -> Option<Ipv4Net> {

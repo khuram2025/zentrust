@@ -112,7 +112,7 @@ def offer(product, folder):
     old = installed(pkg)
     pending = op.ok("dpkg", "--compare-versions", m["version"], "gt", old)
     if pending:
-        op.require(m["sequence"] > int(op.read(seq, "0")), "Sequence replay")
+        op.require(m["sequence"] > int(op.read(seq, "0")), op.CONSUMED if core else "Sequence replay")
     return {
         "package": pkg,
         "installed": old,
@@ -252,6 +252,9 @@ def perform(req, s, tmp):
         return
     if action == "check":
         s["interfaces"] = op.network_status()["interfaces"]
+        # Clear stale install buttons even if a subsequent check cannot finish.
+        s.pop("core", None)
+        s.pop("os", None)
         s.update(
             core=offer("controller", tmp / "controller"), os=offer("os", tmp / "os")
         )
@@ -295,6 +298,7 @@ def perform(req, s, tmp):
             "HA needs rolling maintenance",
         )
     if core:
+        op.check_management_address()
         op.fetch()
         actual, _ = op.verified()
         op.require(
@@ -410,7 +414,8 @@ def main():
             save(
                 s,
                 "failed",
-                "Maintenance stopped. Check the release, backup and service journal before retrying.",
+                str(exc) if isinstance(exc, SystemExit) and str(exc) in (op.ADDRESS_CHANGED, op.CONSUMED)
+                else "Maintenance stopped. Check the release, backup and service journal before retrying.",
             )
             print(
                 "Maintenance stopped",

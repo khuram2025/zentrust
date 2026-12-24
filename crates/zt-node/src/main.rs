@@ -88,6 +88,9 @@ enum Cmd {
         /// TUN interface name (macOS: utunN, or empty for the next free one).
         #[arg(long, default_value = DEFAULT_TUN)]
         tun_name: String,
+        /// Bind Windows Connect to the approved membership NICs only.
+        #[arg(long)]
+        primary_network: Option<String>,
         /// Status JSON written every second. Defaults to status.json in the
         /// state directory.
         #[arg(long)]
@@ -260,6 +263,7 @@ fn os_description() -> String {
 }
 
 struct UpOpts {
+    primary_network: Option<String>,
     port: u16,
     tun_name: String,
     status_file: Option<PathBuf>,
@@ -283,6 +287,89 @@ const NEEDS: &str = if cfg!(windows) {
 } else {
     "needs ip, nft and CAP_NET_ADMIN"
 };
+
+// A name alone cannot prove that an adapter belongs to this running node.
+// Hold its native handle during route reconciliation, never between passes.
+type OwnedAdapters =
+    Arc<std::sync::Mutex<std::collections::BTreeMap<String, std::sync::Weak<tun_rs::AsyncDevice>>>>;
+type NicRoutes = std::collections::BTreeMap<String, Vec<zt_policy::Ipv4Net>>;
+
+#[cfg(windows)]
+fn reconcile_memberships(
+    owned: &OwnedAdapters,
+    mut actual: NicRoutes,
+    goal: NicRoutes,
+) -> NicRoutes {
+    let Ok(mut handles) = owned.lock() else {
+        return actual;
+    };
+    handles.retain(|_, dev| dev.strong_count() > 0);
+    let live: std::collections::BTreeMap<_, _> = handles
+        .iter()
+        .filter_map(|(name, ptr)| {
+            let dev = ptr.upgrade()?;
+            let index = dev.if_index().ok()?;
+            Some((name.clone(), (dev, index)))
+        })
+        .collect();
+    drop(handles);
+    let Ok(table) = zt_winsys::net::routes(false) else {
+        return actual;
+    };
+    // An adapter that disappeared also lost its active-store routes.
+    // Remove withdrawals before assigning a prefix to a different interface.
+    actual.retain(|name, prefixes| {
+        let Some((_, index)) = live.get(name) else {
+            return false;
+        };
+        prefixes.retain(|net| {
+            table.iter().any(|r| {
+                r.if_index == *index
+                    && r.prefix_len == net.prefix_len()
+                    && r.prefix == std::net::IpAddr::V4(net.addr())
+            })
+        });
+        let keep: Vec<_> = prefixes
+            .iter()
+            .copied()
+            .filter(|p| goal.get(name).is_some_and(|ns| ns.contains(p)))
+            .collect();
+        if keep != *prefixes {
+            *prefixes = os::sync_routes(&index.to_string(), prefixes, &keep);
+        }
+        goal.contains_key(name) || !prefixes.is_empty()
+    });
+    for (name, prefixes) in goal {
+        let Some((_, index)) = live.get(&name) else {
+            continue;
+        };
+        let wanted: Vec<_> = prefixes
+            .into_iter()
+            .filter(|net| {
+                !table.iter().any(|r| {
+                    if r.if_index == *index || r.prefix_len == 0 {
+                        return false;
+                    }
+                    match r.prefix {
+                        std::net::IpAddr::V4(addr) => zt_policy::Ipv4Net::new(addr, r.prefix_len)
+                            .is_some_and(|other| net.overlaps(&other)),
+                        _ => false,
+                    }
+                })
+            })
+            .collect();
+        let installed = actual.entry(name).or_default();
+        if *installed != wanted {
+            *installed = os::sync_routes(&index.to_string(), installed, &wanted);
+        }
+    }
+    actual
+}
+
+#[cfg(not(windows))]
+fn reconcile_memberships(_: &OwnedAdapters, _: NicRoutes, _: NicRoutes) -> NicRoutes {
+    NicRoutes::new()
+}
 
 /// The mesh interface, or the virtual adapter of one network.
 struct Adapter {
@@ -325,6 +412,8 @@ async fn open_adapter(
     id: String,
     (addr, net): zt_node::deliver::Lease,
     uplink: tokio::sync::mpsc::Sender<Vec<u8>>,
+    native: bool,
+    owned: OwnedAdapters,
 ) -> Result<Adapter> {
     anyhow::ensure!(
         net.contains(addr)
@@ -354,6 +443,15 @@ async fn open_adapter(
     })
     .await??;
     let device = Arc::new(device);
+    if native {
+        owned
+            .lock()
+            .map_err(|_| anyhow::anyhow!("adapter registry unavailable"))?
+            .insert(
+                format!("{}{}", node::ADAPTER_PREFIX, &id[..12]),
+                Arc::downgrade(&device),
+            );
+    }
     let input = device.clone();
     let reader = tokio::spawn(async move {
         let mut buf = vec![0u8; 65536];
@@ -361,7 +459,8 @@ async fn open_adapter(
             if n < 20
                 || buf[0] >> 4 != 4
                 || buf[12..16] != addr.octets()
-                || !net.contains(std::net::Ipv4Addr::new(buf[16], buf[17], buf[18], buf[19]))
+                || (!native
+                    && !net.contains(std::net::Ipv4Addr::new(buf[16], buf[17], buf[18], buf[19])))
             {
                 continue;
             }
@@ -378,6 +477,7 @@ async fn open_adapter(
 
 async fn run_up(args: &Args, o: UpOpts, stop: impl std::future::Future<Output = ()>) -> Result<()> {
     let UpOpts {
+        primary_network,
         port,
         tun_name,
         status_file,
@@ -419,25 +519,48 @@ async fn run_up(args: &Args, o: UpOpts, stop: impl std::future::Future<Output = 
         // administrator requires it, so a restart opens no gap.
         lockdown::KillSwitch::load(&state_dir)
     };
-    let mut builder = tun_rs::DeviceBuilder::new();
-    if !tun_name.is_empty() {
-        builder = builder.name(&tun_name);
+    let native = primary_network.is_some();
+    if let Some(id) = primary_network.as_deref() {
+        anyhow::ensure!(
+            cfg!(windows)
+                && id.len() == 16
+                && id.bytes().all(|b| b.is_ascii_hexdigit())
+                && !lan_lockdown
+                && !kill_switch
+                && kill.is_none()
+                && no_dns
+                && exit_node.is_none()
+                && advertise_routes.is_empty(),
+            "membership mode requires a Windows Connect endpoint without gateway or lockdown settings"
+        );
     }
-    let dev = builder
-        .ipv4(enr.overlay_ip, enr.overlay_net.prefix_len(), None)
-        .mtu(OVERLAY_MTU)
-        .build_async()
-        .context("creating TUN device (needs root or CAP_NET_ADMIN)")?;
-    let tun_name = dev.name().unwrap_or(tun_name);
+    let dev = if native {
+        None
+    } else {
+        let mut builder = tun_rs::DeviceBuilder::new();
+        if !tun_name.is_empty() {
+            builder = builder.name(&tun_name);
+        }
+        let dev = builder
+            .ipv4(enr.overlay_ip, enr.overlay_net.prefix_len(), None)
+            .mtu(OVERLAY_MTU)
+            .build_async()
+            .context("creating TUN device (needs root or CAP_NET_ADMIN)")?;
+        Some(Arc::new(dev))
+    };
+    let tun_name = dev.as_ref().and_then(|d| d.name().ok()).unwrap_or(tun_name);
     let tun_name = tun_name.as_str();
     zt_node::probe::set_tunnel(tun_name);
-    let dev = Arc::new(dev);
-    info!(name = %tun_name, ip = %enr.overlay_ip, "TUN device up");
+    if !native {
+        info!(name = %tun_name, ip = %enr.overlay_ip, "TUN device up");
+    }
     // Windows: pin the node's own sockets to the physical network before it
     // opens them, and follow the default route as it moves (see `bypass`).
     #[cfg(windows)]
     let bypass_task = if exit_node.is_some() {
         let index = dev
+            .as_ref()
+            .context("exit requires mesh interface")?
             .if_index()
             .context("reading the tunnel's interface index")?;
         if !zt_node::bypass::start(index) {
@@ -481,7 +604,7 @@ async fn run_up(args: &Args, o: UpOpts, stop: impl std::future::Future<Output = 
             "could not configure gateway forwarding or return routes"
         );
     }
-    let handle = node::spawn_gateway(cfg, plan).await?;
+    let handle = node::spawn_profile(cfg, plan, primary_network).await?;
     let udp_port = handle.status.borrow().local_addr.map_or(port, |a| a.port());
     if lan_lockdown {
         if !lockdown::lan_on(tun_name, udp_port) {
@@ -536,6 +659,7 @@ async fn run_up(args: &Args, o: UpOpts, stop: impl std::future::Future<Output = 
     }
     // keep operating system routes and split DNS in step with the map
     let mut routes_rx = handle.routes.clone();
+    let mut native_routes = handle.membership.clone();
     let mut dns_rx = handle.dns_domain.clone();
     let mut lockdown_rx = handle.map_lockdown.clone();
     let tun_os = tun_name.to_string();
@@ -565,8 +689,11 @@ async fn run_up(args: &Args, o: UpOpts, stop: impl std::future::Future<Output = 
     // that is half done (a blocking call cannot be aborted)
     let (os_stop_tx, mut os_stop_rx) = tokio::sync::watch::channel(false);
     let offered = advertise_routes.clone();
+    let owned = OwnedAdapters::default();
+    let route_handles = owned.clone();
     let os_task = tokio::spawn(async move {
         let mut current: Vec<zt_policy::Ipv4Net> = Vec::new();
+        let mut by_nic = std::collections::BTreeMap::<String, Vec<zt_policy::Ipv4Net>>::new();
         let mut domain: Option<String> = None;
         loop {
             let want = os::mesh_routes(&routes_rx.borrow_and_update(), &offered);
@@ -589,7 +716,24 @@ async fn run_up(args: &Args, o: UpOpts, stop: impl std::future::Future<Output = 
                 *v = now;
                 changed
             });
-            if want != current {
+            if native {
+                let desired = native_routes.borrow_and_update().by_interface();
+                let goal = desired.clone();
+                let handles = route_handles.clone();
+                let Ok(updated) = tokio::task::spawn_blocking(move || {
+                    reconcile_memberships(&handles, by_nic, goal)
+                })
+                .await
+                else {
+                    break;
+                };
+                by_nic = updated;
+                if by_nic == desired {
+                    current = want.clone()
+                } else {
+                    current.clear()
+                }
+            } else if want != current {
                 let (t, old, new) = (tun_os.clone(), current.clone(), want.clone());
                 if let Ok(applied) =
                     tokio::task::spawn_blocking(move || os::sync_routes(&t, &old, &new)).await
@@ -608,45 +752,47 @@ async fn run_up(args: &Args, o: UpOpts, stop: impl std::future::Future<Output = 
                 domain = d;
             }
             tokio::select! {
+                r = native_routes.changed(), if native => if r.is_err() { break },
                 r = routes_rx.changed() => if r.is_err() { break },
                 r = dns_rx.changed() => if r.is_err() { break },
                 r = lockdown_rx.changed() => if r.is_err() { break },
                 _ = tokio::time::sleep(LOCKDOWN_RETRY), if retry => {}
-                _ = tokio::time::sleep(std::time::Duration::from_secs(2)), if current != want => {}
+                _ = tokio::time::sleep(std::time::Duration::from_secs(2)), if native || current != want => {}
                 _ = os_stop_rx.changed() => break,
             }
         }
     });
 
-    let reader = dev.clone();
-    let from_os = handle.from_os.clone();
-    tokio::spawn(async move {
-        let mut buf = vec![0u8; 65536];
-        loop {
-            match reader.recv(&mut buf).await {
-                Ok(n) => {
-                    if from_os.send(buf[..n].to_vec()).await.is_err() {
+    if let Some(reader) = dev.clone() {
+        let from_os = handle.from_os.clone();
+        tokio::spawn(async move {
+            let mut buf = vec![0u8; 65536];
+            loop {
+                match reader.recv(&mut buf).await {
+                    Ok(n) => {
+                        if from_os.send(buf[..n].to_vec()).await.is_err() {
+                            return;
+                        }
+                    }
+                    Err(e) => {
+                        warn!(error = %e, "TUN read failed");
                         return;
                     }
                 }
-                Err(e) => {
-                    warn!(error = %e, "TUN read failed");
-                    return;
-                }
             }
-        }
-    });
-    let mesh = Adapter {
-        device: dev.clone(),
+        });
+    }
+    let mesh = dev.map(|device| Adapter {
+        device,
         reader: None,
-    };
+    });
     let uplink = handle.from_os.clone();
     // Keep ownership of each adapter only during its signed lease.
     tokio::spawn(zt_node::deliver::run(
         handle.to_os,
         handle.adapters.clone(),
         mesh,
-        move |id, lease| open_adapter(id, lease, uplink.clone()),
+        move |id, lease| open_adapter(id, lease, uplink.clone(), native, owned.clone()),
     ));
 
     let result = tokio::select! {
@@ -703,6 +849,7 @@ fn log_filter() -> tracing_subscriber::EnvFilter {
 fn up_opts(cmd: &Cmd) -> Option<UpOpts> {
     match cmd {
         Cmd::Up {
+            primary_network,
             port,
             tun_name,
             status_file,
@@ -717,6 +864,7 @@ fn up_opts(cmd: &Cmd) -> Option<UpOpts> {
             kill_switch,
             windows_service: _,
         } => Some(UpOpts {
+            primary_network: primary_network.clone(),
             port: *port,
             tun_name: tun_name.clone(),
             status_file: status_file.clone(),

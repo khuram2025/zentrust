@@ -12,7 +12,16 @@ function Add-DnsClientNrptRule($Namespace,$NameServers,$Comment) {
  }
 }
 function Remove-DnsClientNrptRule($Name,[switch]$Force) { throw 'Unexpected delete' }
+function Get-NetIPAddress($InterfaceAlias,$AddressFamily) {
+ if ($InterfaceAlias -ne 'zt-0123456789ab'){throw 'Wrong membership adapter'}
+ [pscustomobject]@{IPAddress=if($env:ZT_TEST_FAULT -eq 'native-ip'){'10.2.1.3'}else{'10.2.1.2'}}
+}
 function Get-NetRoute($InterfaceAlias,$AddressFamily) {
+ if($env:ZT_TEST_FAULT -like 'native*'){
+  if($InterfaceAlias -ne 'zt-0123456789ab'){throw 'Wrong route interface'}
+  if($env:ZT_TEST_FAULT -ne 'native-missing'){[pscustomobject]@{Protocol='NetMgmt';DestinationPrefix='192.0.2.0/28'}}
+  return
+ }
  if($InterfaceAlias -ne 'ztp4' -or $AddressFamily -ne 'IPv4'){throw 'Wrong adapter'}
  [pscustomobject]@{Protocol='Local';DestinationPrefix='224.0.0.0/4'}
  if($env:ZT_TEST_FAULT -ne 'missing'){
@@ -29,6 +38,7 @@ function Test-Readback([string]$Fault,[int]$Expected){
  $start.EnvironmentVariables['ZT_TEST_FAULT']=$Fault
  $start.EnvironmentVariables['ZT_DNS_PLAN']='{"corp.example":"192.0.2.1"}'
  $start.EnvironmentVariables['ZT_CONNECT_ROUTES']=if($Fault -eq 'stale'){'[]'}else{'["192.0.2.0/28"]'}
+ if($Fault -like 'native*'){$start.EnvironmentVariables['ZT_CONNECT_ROUTES']='{"zt-0123456789ab":{"ip":"10.2.1.2","prefixes":["192.0.2.0/28"]}}'}
  $code=$mock+[Environment]::NewLine+$match.Groups[1].Value
  $start.Arguments='-NoProfile -NonInteractive -EncodedCommand '+[Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($code))
  $child=[Diagnostics.Process]::Start($start)
@@ -42,4 +52,8 @@ Test-Readback 'matched' 0
 Test-Readback 'missing' 2
 Test-Readback 'stale' 2
 Test-Readback 'dns' 1
+Test-Readback 'native' 0
+Test-Readback 'native-ip' 2
+Test-Readback 'native-missing' 2
+Write-Output 'Passed membership address and interface route checks'
 Write-Output 'Passed matching routes, missing route, stale route and DNS readback failure'

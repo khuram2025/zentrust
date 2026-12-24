@@ -95,7 +95,7 @@ install -D -m 0644 "$root/appliance/apparmor/usr.bin.zt-controller" "$c/etc/appa
 install -D -m 0644 "$root/appliance/controller.env" "$c/usr/share/zentrust/controller.env.example"
 install -D -m 0644 "$root/README.md" "$c/usr/share/doc/zentrust-controller/README.md"
 cp -r "$root/appliance" "$c/usr/share/zentrust/appliance"
-for file in connector.py connector.service check_feed.py zt-feed-check.service zt-feed-check.timer; do
+for file in connector.py h2link.py connector.service check_feed.py zt-feed-check.service zt-feed-check.timer; do
   install -m 0644 "$root/services/registration/$file" "$c/usr/share/zentrust/appliance/managed/$file"
 done
 for file in connector.service zt-feed-check.service zt-feed-check.timer; do

@@ -19,6 +19,40 @@ def load():
     return module
 
 
+class ManagementPreflight(unittest.TestCase):
+    def setUp(self):
+        self.op = load()
+        self.root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self.op.ETC = self.op.STATE = self.root
+        (self.root/"standalone").touch()
+        (self.root/"directory-enabled").write_text("192.0.2.9")
+        (self.root/"gateway.json").write_text('{"ports":[{"name":"ens32"}]}')
+        self.op.no_trial = lambda: None
+
+    def link(self, name, addr):
+        return dict(ifname=name, addr_info=[dict(family="inet", scope="global", local=addr)])
+
+    def test_drift_never_reaches_install_or_sequence_reservation(self):
+        for rows in ([], [self.link("ens160","192.0.2.10")], [self.link("ens32","192.0.2.9")],
+                     [self.link("ens160","192.0.2.9"),self.link("ens192","192.0.2.9")]):
+            self.op.output = lambda *a: self.op.json.dumps(rows)
+            with patch.object(self.op, "verified") as verify, self.assertRaises(SystemExit) as exc:
+                self.op.apply()
+            verify.assert_not_called()
+            self.assertEqual(str(exc.exception), self.op.ADDRESS_CHANGED)
+            self.assertFalse((self.root/"sequence").exists())
+
+    def test_dhcp_reservation_static_and_ha(self):
+        self.op.output = lambda *a: self.op.json.dumps([self.link("ens160","192.0.2.9")])
+        self.op.check_management_address()
+        self.op.output = lambda *a: "[]"
+        (self.root/"ha-address").touch()
+        self.op.check_management_address()
+        (self.root/"ha-address").unlink()
+        (self.root/"gateway.json").write_text('{"ports":[]}')
+        self.op.check_management_address()
+
+
 class Atomic(unittest.TestCase):
     def setUp(self):
         self.op = load()

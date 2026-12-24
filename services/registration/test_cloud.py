@@ -75,6 +75,122 @@ class Directory(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(response.status,403)
         self.assertEqual((await self.client.get("/ready")).status,403)
 
+    async def test_h2_multiplex_and_fallback(self):
+        import asyncio
+        from h2link import Link, WIDTH
+        from aiohttp import WSServerHandshakeError
+        await self.pulse()
+        with self.assertRaises(WSServerHandshakeError):
+            await self.client.ws_connect("/multiplex",headers=self.sign("/multiplex"))
+        self.cloud.mux_enabled=True
+        carrier=await self.client.ws_connect("/multiplex",headers=self.sign("/multiplex"))
+
+        async def echo(stream):
+            async for data in stream:
+                await stream.send_bytes(data)
+
+        link=Link(carrier.send_bytes,False,echo)
+        await link.start()
+        async def pump():
+            try:
+                async for msg in carrier:
+                    await link.receive(msg.data)
+            finally:
+                await link.stop()
+        pump_task=asyncio.create_task(pump())
+        agents=[]
+        try:
+            for _ in range(WIDTH//3):
+                r=await self.client.post("/join",json=dict(network=self.net,version="0.0.63"))
+                device=await r.json()
+                for _ in range(3):
+                    agents.append(await self.client.ws_connect("/session",headers=self.sign("/session",client=device)))
+            async def exchange(pair):
+                i,ws=pair
+                message=b"\x16\x03"+i.to_bytes(2,"big")+secrets.token_bytes(82000)
+                await ws.send_bytes(message)
+                payload=bytearray()
+                while len(payload)<len(message):
+                    payload.extend(await asyncio.wait_for(ws.receive_bytes(),10))
+                self.assertEqual(payload,message)
+            await asyncio.gather(*(exchange(a) for a in enumerate(agents)))
+            stats=self.cloud.availability(self.id)
+            self.assertEqual((stats["multiplex_links"],stats["busy"]),(1,WIDTH))
+            await agents[0].close()
+            await exchange((1,agents[1]))
+            legacy=await self.client.ws_connect("/ready",headers=self.sign("/ready"))
+            await carrier.close()
+            await pump_task
+            await asyncio.gather(*(ws.close() for ws in agents))
+            b=await self.client.ws_connect("/session",headers=self.sign("/session",client=device))
+            self.assertEqual(await asyncio.wait_for(legacy.receive_str(),4),"agent")
+            await b.send_bytes(b"\x16\x03fallback")
+            self.assertEqual(await legacy.receive_bytes(),b"\x16\x03fallback")
+            await b.close()
+            await legacy.close()
+        finally:
+            await carrier.close()
+            await asyncio.gather(pump_task,*(ws.close() for ws in agents),return_exceptions=True)
+
+    async def test_two_isolated_gateways_share_identity_not_streams(self):
+        import asyncio
+        from aiohttp import WSServerHandshakeError
+        await self.pulse()
+        other=Cloud(self.cloud.root)
+        async with TestClient(TestServer(other.app())) as region:
+            a=await self.client.ws_connect("/ready",headers=self.sign("/ready"))
+            b=await region.ws_connect("/ready",headers=self.sign("/ready"))
+            device=await (await self.client.post("/join",json=dict(network=self.net,version="0.0.63"))).json()
+            self.assertEqual(device["controller"],self.id)
+            raw=json.dumps(dict(network=self.net)).encode()
+            try:
+                for gate in [self.client,region]:
+                    res=await gate.post("/resolve",data=raw,headers=self.sign("/resolve",raw,device))
+                    doc=await res.json()
+                    self.assertEqual(doc["controller"],self.id)
+                    self.assertEqual(doc["pin_digest"],digest(device["pin"].encode()))
+                await a.close()
+                # Issue the session on the other gateway without a new join.
+                c=await region.ws_connect("/session",headers=self.sign("/session",client=device))
+                self.assertEqual(await asyncio.wait_for(b.receive_str(),4),"agent")
+                await c.send_bytes(b"\x16\x03change-region")
+                self.assertEqual(await b.receive_bytes(),b"\x16\x03change-region")
+                self.doc["networks"]=[]
+                await self.pulse()
+                await other.expire()
+                with self.assertRaises(WSServerHandshakeError):
+                    await region.ws_connect("/session",headers=self.sign("/session",client=device))
+                self.assertEqual(len(self.cloud.sessions),0)
+                await c.close()
+            finally:
+                await a.close()
+                await b.close()
+        other.db.close()
+
+    async def test_direct_candidate_is_scoped_authenticated_and_optional(self):
+        await self.pulse()
+        ready=await self.client.ws_connect("/ready",headers=self.sign("/ready"))
+        self.addAsyncCleanup(ready.close)
+        device=await (await self.client.post("/join",json=dict(network=self.net,version="0.0.63"))).json()
+        path=self.cloud.root/("direct-"+self.id)
+        (self.cloud.root/("direct-"+"a"*32)).write_text("8.8.8.8")
+        for ip,expected in [(None,""),("127.0.0.1",""),("169.254.169.254",""),
+                ("10.0.0.1",""),("8.8.8.8:9443",""),("224.0.0.1",""),
+                ("8.8.8.8","https://8.8.8.8:8443"),("","")]:
+            if ip is not None:
+                path.write_text(ip)
+            raw=json.dumps(dict(network=self.net)).encode()
+            headers=self.sign("/resolve",raw,device)
+            response=await self.client.post("/resolve",data=raw,headers=headers)
+            body=await response.read()
+            tag=hmac.digest(bytes.fromhex(device["key"]),b"ZT1-response\n"+
+                         headers["X-ZT-Nonce"].encode()+b"\n"+body,"sha256").hex()
+            self.assertEqual(tag,response.headers["X-ZT-Reply"])
+            doc=json.loads(body)
+            self.assertEqual(doc["candidate"],expected)
+            self.assertEqual(doc["controller"],self.id)
+            self.assertEqual(doc["endpoint"],"/session")
+
     async def test_transport(self):
         await self.pulse()
         a=await self.client.ws_connect("/ready",headers=self.sign("/ready"))
@@ -96,6 +212,41 @@ class Directory(unittest.IsolatedAsyncioTestCase):
         await self.pulse()
         res=await self.client.post("/resolve",data=raw,headers=self.sign("/resolve",raw,device))
         self.assertEqual(res.status,403)
+
+    async def test_pilot_is_pinned_to_an_authenticated_controller_and_base(self):
+        self.doc["version"]="0.0.58-1"
+        await self.pulse()
+        self.cloud.archive=self.cloud.root/"archive"
+        old=self.cloud.archive/"controller-39"
+        trial=self.cloud.archive/"controller-99"
+        for folder in [old,trial]:
+            folder.mkdir(parents=True)
+            for name in ("release.json","release.sig","controller.deb"):
+                (folder/name).write_text("old" if folder==old else "new")
+        meta=json.dumps(dict(sequence=99,channel="stable")).encode()
+        (trial/"release.json").write_bytes(meta)
+        path="/feed/controller/stable/controller.deb"
+        policy=self.cloud.root/("pilot-"+self.id+".json")
+        item={"from":self.doc["version"],"tenant":self.id,"paused":False,"until":now()+100,
+              "sequence":99,"manifest_sha256":digest(meta)}
+        async def get():
+            return await self.client.get(path+"?sequence=99",headers=self.sign(path))
+        for override in [dict(paused=True),dict(until=now()-5),{"from":"0.0.62-1"}]:
+            policy.write_text(json.dumps({**item,**override}))
+            self.assertEqual(await (await get()).text(),"old")
+        policy.write_text(json.dumps(item))
+        response=await get()
+        self.assertEqual(await response.text(),"new")
+        self.assertEqual(response.headers["Cache-Control"],"private, no-store")
+        self.net=secrets.token_hex(8)
+        self.setup_key("B")
+        self.doc["version"]="0.0.58-1"
+        await self.pulse()
+        self.assertEqual(await (await get()).text(),"old")
+        other=self.cloud.root/("pilot-"+self.id+".json")
+        other.write_text(json.dumps({**item,"tenant":self.id}))
+        (trial/"release.json").write_text("{}")
+        self.assertEqual((await get()).status,503)
 
     async def test_controller_upgrade_chain(self):
         root = self.cloud.root
@@ -133,6 +284,15 @@ class Directory(unittest.IsolatedAsyncioTestCase):
             self.cloud.db.execute("UPDATE tenants SET until=?", (now()-1,))
         self.assertEqual((await self.client.get(manifest, headers=self.sign(manifest))).status, 403)
 
+    def test_trusted_regions(self):
+        from connector import valid_regions
+        primary="https://zentryc.com/zt-cloud/v1"
+        secondary="https://west.zentryc.com/zt-cloud/v1"
+        self.assertTrue(valid_regions([secondary],primary))
+        for invalid in [None,[{}],[secondary,secondary],[primary],[secondary+"?redirect=1"],
+                        [secondary.replace(".com/",".com.example.org/")]]:
+            self.assertFalse(valid_regions(invalid,primary))
+
     async def test_tunnel_burst_and_recovery(self):
         import asyncio
         import connector
@@ -167,7 +327,7 @@ class Directory(unittest.IsolatedAsyncioTestCase):
             return sock
 
         with patch.object(connector,"slot",simulated_slot):
-            task=asyncio.create_task(connector.serve(dict(mode="nat",cloud=True)))
+            task=asyncio.create_task(connector.serve(dict(mode="nat",cloud=True,url="https://unit.invalid")))
             sessions=[]
             try:
                 await settle(0)
