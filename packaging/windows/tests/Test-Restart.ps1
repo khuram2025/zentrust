@@ -13,7 +13,7 @@ try{
  $experience="$PSScriptRoot\..\ConnectExperience.cs"
  [IO.File]::WriteAllText("$dir\Client.cs",$code)
  $compiler="$env:windir\Microsoft.NET\Framework64\v4.0.30319\csc.exe"
- & $compiler /nologo /platform:x64 /codepage:65001 /main:RestartTest /r:System.Drawing.dll /r:System.Windows.Forms.dll /r:System.Web.Extensions.dll "/out:$dir\RestartTest.exe" "$dir\Client.cs" $experience "$PSScriptRoot\RestartTest.cs"
+ & $compiler /nologo /platform:x64 /codepage:65001 /main:RestartTest /r:System.Drawing.dll /r:System.Windows.Forms.dll /r:System.Web.Extensions.dll "/out:$dir\RestartTest.exe" "$dir\Client.cs" $experience "$PSScriptRoot\..\ConnectPeers.cs" "$PSScriptRoot\RestartTest.cs"
  if($LASTEXITCODE){throw 'UI harness build failed'}
  & "$dir\RestartTest.exe"
  if($LASTEXITCODE){throw "UI restart test failed ($LASTEXITCODE)"}

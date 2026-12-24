@@ -48,7 +48,7 @@ pub const OVERLAY_MTU: u16 = 1280;
 /// of the network id follow.
 pub const ADAPTER_PREFIX: &str = "zt-";
 const TICK: Duration = Duration::from_millis(200);
-const STUN_EVERY: Duration = Duration::from_secs(10);
+const STUN_EVERY: Duration = Duration::from_secs(2);
 // Keep a warm second path when the signed map supplies multiple relays.
 const MULTI_EDGE_PROBE: Duration = Duration::from_secs(2);
 const RELAY_REGISTER_EVERY: Duration = Duration::from_secs(10);
@@ -62,7 +62,7 @@ const HELD_UP: Duration = Duration::from_millis(250);
 const HELD_UP_LOG_EVERY: Duration = Duration::from_secs(10);
 /// No STUN answer from the edge for this long means UDP to it is blocked:
 /// relay over the controller's TLS listener instead (see [`StreamEvent`]).
-const UDP_SILENT: Duration = Duration::from_secs(25);
+const UDP_SILENT: Duration = Duration::from_secs(6);
 const KEEPALIVE_SECS: u16 = 25;
 /// A new post-quantum pre-shared key with each peer this often.
 const PQ_REKEY: Duration = Duration::from_secs(300);

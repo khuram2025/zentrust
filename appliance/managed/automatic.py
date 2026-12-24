@@ -3,6 +3,7 @@ import hashlib
 import json
 import secrets
 import time
+from pathlib import Path
 
 import operations as op
 import standalone
@@ -33,6 +34,52 @@ def configure():
     return cfg
 
 
+def gateways(client,cfg,payload):
+    """A failed region cannot overwrite the primary's plan or override revocation."""
+    from concurrent.futures import ThreadPoolExecutor
+    def pulse(url):
+        start=time.monotonic()
+        doc=None
+        try:
+            with client.request(dict(cfg,url=url,regional=url!=URL),"/pulse",payload) as response:
+                reply=response.json()
+            if reply["id"]==cfg["id"] and all(k in reply for k in
+                    ("plan","status","started","until","networks","ready","clients","traffic","expires")):
+                doc=reply
+        except Exception:
+            pass
+        elapsed=int((time.monotonic()-start)*1000)
+        return url,doc,elapsed
+    cached=client.discovered(URL)
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        results={u:(v,ms) for u,v,ms in pool.map(pulse,[URL,*cached])}
+        primary=results[URL][0]
+        regions=cached
+        if primary is not None:
+            regions=primary.get("regions",[])
+            if (primary["status"]!="Active" or not payload["online"] or
+                not client.valid_regions(regions,URL) or any(not u.startswith("https://gw-") for u in regions)):
+                regions=[]
+            if regions!=cached:
+                folder=Path("/run/zt-directory-public")
+                folder.mkdir(mode=0o755,exist_ok=True)
+                folder.chmod(0o755)
+                op.atomic(folder/"gateways.json",json.dumps(regions).encode(),0o644)
+                for u,v,ms in pool.map(pulse,[u for u in regions if u not in results]):
+                    results[u]=(v,ms)
+    rows=[]
+    fallback=None
+    for url in [URL,*regions]:
+        doc,ms=results[url]
+        live=bool(doc and doc["status"]=="Active" and doc["expires"]>time.time())
+        rows.append(dict(host=url.split("/")[2],primary=url==URL,online=live,
+                         latency_ms=ms if doc else None,ready=doc["ready"] if live else 0,
+                         clients=doc["clients"] if live else 0))
+        if live and fallback is None:
+            fallback=doc
+    return primary or fallback,rows
+
+
 def update(action, publish):
     op.require(MODE.exists() and not (op.ETC / "ha-address").exists(), "Standalone only")
     op.require(action in ("refresh-registration", "disconnect-controller", "heartbeat"), "Unknown action")
@@ -55,9 +102,11 @@ def update(action, publish):
     payload = dict(public=cfg["public"], pin=op.read(op.STATE / "device.pin"),
                    networks=networks, version=version, online=online)
     try:
-        with client.request(cfg, "/pulse", payload) as response:
-            doc = response.json()
-        op.require(doc["id"] == cfg["id"], "Unexpected tenant")
+        doc,rows=gateways(client,cfg,payload)
+        if not doc:
+            publish(dict(view,cloud=True,address=addr,connected=False,paused=not online,
+                         ready=0,clients=0,version=version,gateways=rows))
+            return "No verified gateway lease. Retrying automatically."
     except Exception:
         publish(dict(view, cloud=True, address=addr, connected=False, paused=not online, ready=0,
                      version=version, clients=0))
@@ -67,10 +116,12 @@ def update(action, publish):
         op.run("systemctl", "enable", "--now", standalone.LINK)
     elif not active and op.ok("systemctl","is-active","--quiet",standalone.LINK):
         op.run("systemctl", "disable", "--now", standalone.LINK)
+    if active:
+        doc["ready"]=sum(row["ready"] for row in rows)
     state = standalone.context()
     state.update(enrolled=active, tenant=cfg["id"], tunnel=active, lease=doc["expires"])
     standalone.publish(state)
-    publish(dict(cloud=True, connected=online, address=addr, paused=not online,
+    publish(dict(cloud=True, connected=online, gateways=rows, address=addr, paused=not online,
                  seen=int(time.time()), version=version, requested=len(networks),
                  **{k:doc[k] for k in ("busy","available","limit","capacity_rejections")
                     if type(doc.get(k)) is int},

@@ -23,11 +23,37 @@ class AgentLink {
     static string id, network, pin, baseUri, directAddress;
     static int listen;
     static string controller;
-    static string[] directories;
+    static volatile string[] directories;
     static long directRetry;
 
-    // Additional gateways are provisioned locally, never learned from a
-    // remote redirect. The controller and individual terminal key stay pinned.
+    // Only an authenticated primary reply can update this cache. Regional
+    // requests use a different, origin-bound station credential.
+    static bool automatic;
+    static string CachePath(){return Path.Combine(dir,"regions.json");}
+    internal static string[] ValidateRegions(string[] urls){
+        if(urls==null || urls.Length>3)throw new InvalidDataException();
+        var list=new List<string>();
+        foreach(var u in urls){
+            if(!TrustedRegion(u)||!u.StartsWith("https://gw-",StringComparison.Ordinal)||list.Contains(u))
+                throw new InvalidDataException();
+            list.Add(u);
+        }
+        return list.ToArray();
+    }
+    static void ApplyRegions(string[] urls,bool save){
+        var targets=new List<string>{baseUri};
+        targets.AddRange(ValidateRegions(urls));
+        lock(monitor){
+            if(save && directories!=null && String.Join(",",directories)==String.Join(",",targets))return;
+            directories=targets.ToArray();
+            if(save)try{
+                var cache=CachePath();
+                File.WriteAllText(cache+".new",new JavaScriptSerializer().Serialize(urls),utf);
+                if(File.Exists(cache))File.Replace(cache+".new",cache,null);
+                else File.Move(cache+".new",cache);
+            }catch(IOException){}
+        }
+    }
     internal static bool TrustedRegion(string url){
         return url!=null && System.Text.RegularExpressions.Regex.IsMatch(url,
             @"\Ahttps://[a-z][a-z0-9-]{0,30}\.zentryc\.com/zt-cloud/v1\z");
@@ -38,8 +64,16 @@ class AgentLink {
         public PathChoice(string address,string mode){Directory=address;Mode=mode;}
     }
     static bool preferDirect;
+    static readonly Dictionary<string,long> retryAt=new Dictionary<string,long>();
     static async Task<PathChoice> CheckedDirectory(string endpoint){
-        try {return await Resolve(endpoint);}
+        // Race every usable route. A responding directory with a broken
+        // session path gets a short penalty, but remains a last resort.
+        try {
+            long until;
+            lock(monitor)retryAt.TryGetValue(endpoint,out until);
+            if(until>Now())await Task.Delay(900);
+            return await Resolve(endpoint);
+        }
         catch(Exception){return null;}
     }
     internal static async Task<PathChoice> FirstVerified(List<Task<PathChoice>> waiting){
@@ -77,12 +111,18 @@ class AgentLink {
     static readonly object monitor = new object();
     static string Hex(byte[] v) { return BitConverter.ToString(v).Replace("-","").ToLowerInvariant(); }
     static string Hash(string s) { using(var sha=SHA256.Create()) return Hex(sha.ComputeHash(utf.GetBytes(s))); }
-    static string Mac(string s) { using(var mac=new HMACSHA256(key))return Hex(mac.ComputeHash(utf.GetBytes(s))); }
+    static string Mac(string endpoint,string s) {
+        byte[] used=key;
+        if(automatic && endpoint!=baseUri){
+            using(var derive=new HMACSHA256(key))used=derive.ComputeHash(utf.GetBytes("ZT-REGION-1\n"+endpoint));
+        }
+        using(var mac=new HMACSHA256(used))return Hex(mac.ComputeHash(utf.GetBytes(s)));
+    }
     static long Now() { return (long)(DateTime.UtcNow - new DateTime(1970,1,1)).TotalSeconds; }
-    static Dictionary<string,string> Headers(string method,string path,string body) {
+    static Dictionary<string,string> Headers(string endpoint,string method,string path,string body) {
         string nonce=Guid.NewGuid().ToString("N"), stamp=Now().ToString();
         string msg=String.Join("\n","ZT1",id,stamp,nonce,method,path,Hash(body));
-        return new Dictionary<string,string>{{"X-ZT-ID",id},{"X-ZT-Time",stamp},{"X-ZT-Nonce",nonce},{"X-ZT-Proof",Mac(msg)}};
+        return new Dictionary<string,string>{{"X-ZT-ID",id},{"X-ZT-Time",stamp},{"X-ZT-Nonce",nonce},{"X-ZT-Proof",Mac(endpoint,msg)}};
     }
     static bool Equal(string a,string b) {
         if(a==null || b==null || a.Length!=b.Length)return false;
@@ -108,7 +148,7 @@ class AgentLink {
     }
     static async Task<PathChoice> Resolve(string directory) {
         string body="{\"network\":\""+network+"\"}";
-        var headers=Headers("POST","/resolve",body);
+        var headers=Headers(directory,"POST","/resolve",body);
         var request=(HttpWebRequest)WebRequest.Create(directory+"/resolve");
         request.Method="POST";request.ContentType="application/json";
         request.AllowAutoRedirect=false;request.Proxy=null;
@@ -121,7 +161,7 @@ class AgentLink {
                 if(response.StatusCode!=HttpStatusCode.OK||response.ContentLength>4096)throw new InvalidDataException();
                 string data;
                 using(var reader=new StreamReader(response.GetResponseStream(),utf))data=await reader.ReadToEndAsync();
-                if(data.Length>4096||!Equal(Mac("ZT1-response\n"+headers["X-ZT-Nonce"]+"\n"+data),response.Headers["X-ZT-Reply"]))throw new InvalidDataException();
+                if(data.Length>4096||!Equal(Mac(directory,"ZT1-response\n"+headers["X-ZT-Nonce"]+"\n"+data),response.Headers["X-ZT-Reply"]))throw new InvalidDataException();
                 var m=new JavaScriptSerializer().Deserialize<Dictionary<string,object>>(data);
                 long expiry=Convert.ToInt64(m["expires"]), epoch=Convert.ToInt64(m["epoch"]);
                 if((string)m["network"]!=network||(string)m["pin_digest"]!=pin||expiry<=Now()||expiry>Now()+210)throw new InvalidDataException();
@@ -131,6 +171,14 @@ class AgentLink {
                     if(epoch>high) {
                         File.WriteAllText(Path.Combine(dir,"epoch"),epoch.ToString(),utf);
                         high=epoch;
+                    }
+                }
+                if(automatic&&directory==baseUri&&m.ContainsKey("regions")){
+                    var entries=m["regions"] as System.Collections.IEnumerable;
+                    if(entries!=null){
+                        var list=new List<string>();
+                        foreach(object item in entries)list.Add(item as string);
+                        ApplyRegions(list.ToArray(),true);
                     }
                 }
                 if((string)m["mode"]=="nat"&&(string)m["endpoint"]=="/session"){
@@ -189,10 +237,10 @@ class AgentLink {
                 }
                 using(var ws=new ClientWebSocket())using(var cancel=new CancellationTokenSource()) {
                     ws.Options.KeepAliveInterval=TimeSpan.FromSeconds(15);
-                    foreach(var h in Headers("GET","/session",""))ws.Options.SetRequestHeader(h.Key,h.Value);
-                    cancel.CancelAfter(9000);
+                    foreach(var h in Headers(route.Directory,"GET","/session",""))ws.Options.SetRequestHeader(h.Key,h.Value);
+                    cancel.CancelAfter(choices.Count>0 ? 2500 : 9000);
                     try{await ws.ConnectAsync(new Uri("wss://"+route.Directory.Substring(8)+"/session"),cancel.Token);}
-                    catch(Exception){if(choices.Count==0)throw;continue;}
+                    catch(Exception){lock(monitor)retryAt[route.Directory]=Now()+15;if(choices.Count==0)throw;continue;}
                     cancel.CancelAfter(Timeout.Infinite);
                     Record("nat");
                     var up=Pump(stream,ws,true,cancel.Token);
@@ -250,6 +298,17 @@ class AgentLink {
                 }
             }
             directories=targets.ToArray();
+            // Existing enrolled profiles may use a versioned path on the same
+            // fixed Zentryc origin. Only an authenticated reply there can add regions.
+            automatic=targets.Count==1 && !String.IsNullOrEmpty(controller) &&
+                (baseUri=="https://zentryc.com/zt-cloud/v1" ||
+                 (cfg.ContainsKey("regional") && baseUri.StartsWith("https://zentryc.com/",StringComparison.Ordinal)));
+            if(automatic){
+                try{
+                    if(File.Exists(CachePath()))ApplyRegions(new JavaScriptSerializer().Deserialize<string[]>(File.ReadAllText(CachePath())),false);
+                    else if(cfg.ContainsKey("regional")&&!String.IsNullOrEmpty(cfg["regional"]))ApplyRegions(cfg["regional"].Split(','),false);
+                }catch(Exception){directories=targets.ToArray();}
+            }
             key=ProtectedData.Unprotect(File.ReadAllBytes(Path.Combine(dir,"link.bin")),null,DataProtectionScope.LocalMachine);
             high=File.Exists(Path.Combine(dir,"epoch"))?long.Parse(File.ReadAllText(Path.Combine(dir,"epoch"))):1;
             if(args.Length==1&&args[0]=="check"){Console.WriteLine("Verified "+FirstVerified(Candidates()).GetAwaiter().GetResult().Mode);return 0;}

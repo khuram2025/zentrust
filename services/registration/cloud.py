@@ -14,6 +14,15 @@ from aiohttp import web, WSMsgType
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
 
 ROOT = Path(os.getenv("ZT_CLOUD_STATE", "/var/lib/zt-cloud"))
+def valid_region(url):
+    return isinstance(url,str) and re.fullmatch(r"https://gw-[a-z0-9-]{1,27}\.zentryc\.com/zt-cloud/v1",url)
+
+def region_key(secret,url):
+    return hmac.digest(secret,("ZT-REGION-1\n"+url).encode(),"sha256")
+
+def sync_challenge(tenant,url,stamp,nonce):
+    return "\n".join(("ZT-SYNC-1",tenant,url,stamp,nonce)).encode()
+
 def now():
     return int(time.time())
 
@@ -77,6 +86,19 @@ class Cloud:
         CREATE INDEX IF NOT EXISTS owner ON networks(tenant);
         CREATE INDEX IF NOT EXISTS members ON clients(network);
         """)
+        self.replica=None
+        if (root/"replica.json").is_file():
+            cfg=json.loads((root/"replica.json").read_bytes())
+            require(valid(cfg["tenant"],32) and valid(cfg["key"],64) and valid_region(cfg["url"]))
+            require(cfg["origin"]=="https://zentryc.com/zt-cloud/v1")
+            self.replica=cfg
+            self.db.executescript("""
+              CREATE TABLE IF NOT EXISTS last_pulse(id TEXT PRIMARY KEY);
+              CREATE TABLE IF NOT EXISTS sync_state(id INT PRIMARY KEY,paid_until INT,issued INT);
+            """)
+            # Reboot requires fresh authority and a fresh independent heartbeat.
+            with self.db:
+                self.db.execute("UPDATE tenants SET seen=0,until=0")
         self.pool={}
         self.sessions={}
         self.traffic={}
@@ -85,6 +107,116 @@ class Cloud:
         self.rejected={}
         self.mux_enabled=os.getenv("ZT_H2_LINK")=="1"
         self.carriers={}
+
+    # Both roles are opt-in. A replica cannot mint a trial, add a network,
+    # renew its own authorization, or obtain primary station credentials.
+    def region_policy(self,tenant):
+        if self.replica or not valid(tenant,32):
+            return None
+        try:
+            item=json.loads((self.root/("region-"+tenant)).read_bytes())
+            if valid_region(item["url"]) and valid(item["key"],64):
+                return item
+        except (OSError,ValueError,TypeError,KeyError):
+            pass
+        return None
+
+    def regions(self,tenant):
+        policy=self.region_policy(tenant)
+        return [policy["url"]] if policy else []
+
+    async def snapshot(self,r):
+        tenant=r.headers.get("X-ZT-ID","")
+        item=self.region_policy(tenant)
+        require(item)
+        key=bytes.fromhex(item["key"])
+        challenge=r.headers.get("X-ZT-Nonce","")
+        stamp=r.headers.get("X-ZT-Time","")
+        require(valid(challenge,32) and re.fullmatch("[0-9]{10}",stamp) and abs(now()-int(stamp))<=60)
+        challenge_bytes=sync_challenge(tenant,item["url"],stamp,challenge)
+        proof=r.headers.get("X-ZT-Proof","")
+        require(valid(proof,64) and hmac.compare_digest(proof,hmac.digest(key,challenge_bytes,"sha256").hex()))
+        with self.db:
+            require(self.db.execute("INSERT OR IGNORE INTO proofs VALUES(?,?,?)",(tenant,challenge,now()+190)).rowcount==1)
+            row=self.one("SELECT id,public,pin,started,until,plan,revoked FROM tenants WHERE id=?",tenant)
+            require(row)
+            networks=[x[0] for x in self.db.execute("SELECT id FROM networks WHERE tenant=? AND live=1",(tenant,))]
+            clients=[]
+            for c in self.db.execute("SELECT c.* FROM clients c JOIN networks n ON c.network=n.id WHERE n.tenant=? AND n.live=1 LIMIT 4097",(tenant,)):
+                require(len(clients)<4096)
+                clients.append([c["id"],c["network"],region_key(c["secret"],item["url"]).hex(),c["version"],c["seen"]])
+        raw=json.dumps(dict(tenant=dict(row),issued=now(),networks=networks,clients=clients),separators=(",",":")).encode()
+        signature=hmac.digest(key,b"ZT-SNAPSHOT-1\n"+challenge_bytes+raw,"sha256")
+        return web.Response(body=raw,content_type="application/json",headers={"Cache-Control":"no-store, no-transform","X-ZT-Reply":signature.hex()})
+
+    def apply_snapshot(self,raw,challenge,signature):
+        cfg=self.replica
+        mac=hmac.digest(bytes.fromhex(cfg["key"]),b"ZT-SNAPSHOT-1\n"+challenge+raw,"sha256")
+        require(valid(signature,64) and hmac.compare_digest(mac.hex(),signature))
+        data=json.loads(raw)
+        t=data["tenant"]
+        tenant=cfg["tenant"]
+        require(t["id"]==tenant and t["pin"]==cfg["pin"] and digest(bytes.fromhex(t["public"]))[:32]==tenant)
+        require(abs(now()-data["issued"])<=65)
+        previous=self.one("SELECT issued FROM sync_state WHERE id=1")
+        require(not previous or data["issued"]>=previous[0])
+        require(len(data["networks"])<=256 and len(data["clients"])<=4096)
+        with self.db:
+            # Never reuse a database prepared for another site.
+            require(not self.one("SELECT 1 FROM tenants WHERE id<>?",tenant))
+            until=min(t["until"],data["issued"]+300)
+            self.db.execute("""INSERT INTO tenants(id,public,pin,started,until,plan,revoked)
+                VALUES(?,?,?,?,?,?,?) ON CONFLICT(id) DO UPDATE SET
+                until=excluded.until,plan=excluded.plan,revoked=excluded.revoked""",
+                (tenant,t["public"],t["pin"],t["started"],until,t["plan"],t["revoked"]))
+            self.db.execute("DELETE FROM clients")
+            self.db.execute("DELETE FROM networks")
+            for net in data["networks"]:
+                require(valid(net))
+                self.db.execute("INSERT INTO networks VALUES(?,?,0)",(net,tenant))
+            for who,net,secret,version,seen in data["clients"]:
+                require(valid(who,32) and net in data["networks"] and valid(secret,64))
+                self.db.execute("INSERT INTO clients VALUES(?,?,?,?,?)",(who,net,bytes.fromhex(secret),version,seen))
+            self.db.execute("UPDATE networks SET live=1 WHERE id IN (SELECT id FROM last_pulse)")
+            self.db.execute("INSERT OR REPLACE INTO sync_state VALUES(1,?,?)",(t["until"],data["issued"]))
+
+    async def sync_once(self,session):
+        c=self.replica
+        stamp=str(now())
+        nonce=secrets.token_hex(16)
+        msg=sync_challenge(c["tenant"],c["url"],stamp,nonce)
+        proof=hmac.digest(bytes.fromhex(c["key"]),msg,"sha256").hex()
+        headers={"X-ZT-ID":c["tenant"],"X-ZT-Time":stamp,"X-ZT-Nonce":nonce,"X-ZT-Proof":proof,"Accept-Encoding":"identity"}
+        async with session.post(c["origin"]+"/snapshot",headers=headers,allow_redirects=False) as resp:
+            require(resp.status==200 and resp.headers.get("Content-Encoding","identity")=="identity")
+            require(resp.content_length is None or 0<resp.content_length<1048576)
+            raw=bytearray()
+            async for chunk in resp.content.iter_chunked(16384):
+                require(len(raw)+len(chunk)<1048576)
+                raw.extend(chunk)
+            self.apply_snapshot(bytes(raw),msg,resp.headers.get("X-ZT-Reply",""))
+        await self.expire()
+
+    async def replicate(self,app):
+        if not self.replica:
+            yield
+            return
+        from aiohttp import ClientSession,ClientTimeout
+        async with ClientSession(timeout=ClientTimeout(total=8),trust_env=False,auto_decompress=False) as session:
+            async def refresh():
+                while True:
+                    try:
+                        await self.sync_once(session)
+                    except Exception:
+                        # An unreachable primary must not extend a cached lease.
+                        pass
+                    await asyncio.sleep(15)
+            task=asyncio.create_task(refresh())
+            try:
+                yield
+            finally:
+                task.cancel()
+                await asyncio.gather(task,return_exceptions=True)
 
     def socket_count(self):
         return sum(map(len,self.pool.values()))+sum(self.opening.values())+len(self.sessions)
@@ -104,6 +236,9 @@ class Cloud:
         who,stamp,nonce,sig=[h.get("X-ZT-"+name,"") for name in ("ID","Time","Nonce","Proof")]
         require(valid(who,32) and valid(nonce,32) and stamp.isdigit() and len(stamp)==10 and abs(now()-int(stamp))<=90)
         msg="\n".join(("ZT1",who,stamp,nonce,r.method,r.path,digest(raw))).encode()
+        if self.replica and not station:
+            require(who==self.replica["tenant"] and r.path in ("/pulse","/ready","/multiplex"))
+            msg=b"ZT-REGION-1\n"+self.replica["url"].encode()+b"\n"+msg
         try:
             body=json.loads(raw or b"{}")
             require(isinstance(body,dict))
@@ -130,6 +265,8 @@ class Cloud:
 
     async def pulse(self,r):
         tenant,t,b=await self.auth(r)
+        if self.replica:
+            require(t and t["until"]>now())
         nets=b.get("networks")
         pin=b.get("pin")
         version=b.get("version")
@@ -148,7 +285,12 @@ class Cloud:
             enabled=status=="Active" and b.get("online") is True
             self.db.execute("UPDATE tenants SET seen=?,version=? WHERE id=?",(now() if enabled else 0,version,tenant))
             self.db.execute("UPDATE networks SET live=0 WHERE tenant=?",(tenant,))
-            if enabled:
+            if self.replica:
+                self.db.execute("DELETE FROM last_pulse")
+                if enabled:
+                    self.db.executemany("INSERT OR IGNORE INTO last_pulse VALUES(?)",[(n,) for n in nets])
+                    self.db.execute("UPDATE networks SET live=1 WHERE id IN (SELECT id FROM last_pulse)")
+            elif enabled:
                 capacity=4096-self.one("SELECT count(*) FROM networks WHERE tenant=?",tenant)[0]
                 for n in set(nets):
                     if not self.one("SELECT 1 FROM networks WHERE id=?",n):
@@ -158,11 +300,13 @@ class Cloud:
                     self.db.execute("INSERT INTO networks VALUES(?,?,1) ON CONFLICT(id) DO UPDATE SET live=1 WHERE tenant=excluded.tenant",(n,tenant))
             published=[x[0] for x in self.db.execute("SELECT id FROM networks WHERE tenant=? AND live=1",(tenant,))]
         await self.expire()
-        return web.json_response(dict(id=tenant,plan=t["plan"],status=status,started=t["started"],until=t["until"],
-            networks=published,ready=len(self.pool.get(tenant,{})),clients=len({s[2] for s in self.sessions.values() if s[0]==tenant}),
-            traffic=t["traffic"],expires=now()+130 if enabled else 0,**self.availability(tenant)))
+        paid_until=self.one("SELECT paid_until FROM sync_state WHERE id=1")[0] if self.replica else t["until"]
+        return web.json_response(dict(id=tenant,plan=t["plan"],status=status,started=t["started"],until=paid_until,
+            regions=self.regions(tenant),networks=published,ready=len(self.pool.get(tenant,{})),clients=len({s[2] for s in self.sessions.values() if s[0]==tenant}),
+            traffic=t["traffic"],expires=min(now()+130,t["until"]) if enabled else 0,**self.availability(tenant)))
 
     async def join(self,r):
+        require(not self.replica)
         try:
             b=await r.json()
             net=b["network"]
@@ -177,7 +321,7 @@ class Cloud:
         who,key=secrets.token_hex(16),secrets.token_bytes(32)
         with self.db:
             self.db.execute("INSERT INTO clients VALUES(?,?,?,?,?)",(who,net,key,version,now()))
-        return web.json_response(dict(id=who,key=key.hex(),network=net,pin=t["pin"],controller=t["id"]))
+        return web.json_response(dict(id=who,key=key.hex(),network=net,pin=t["pin"],controller=t["id"],regions=",".join(self.regions(t["id"]))))
 
     def approved_endpoint(self,tenant):
         # Provisioned only at the directory, never taken from join requests,
@@ -198,7 +342,7 @@ class Cloud:
             self.db.execute("UPDATE clients SET seen=? WHERE id=?",(now(),c["id"]))
         raw=json.dumps(dict(network=c["network"],controller=tenant,mode="nat",endpoint="/session",epoch=1,expires=now()+100,
             pin_digest=digest(self.active(tenant)["pin"].encode()),
-            candidate=self.approved_endpoint(tenant))).encode()
+            regions=self.regions(tenant),candidate=self.approved_endpoint(tenant))).encode()
         mac=hmac.digest(c["secret"],b"ZT1-response\n"+r.headers["X-ZT-Nonce"].encode()+b"\n"+raw,"sha256")
         return web.Response(body=raw,content_type="application/json",headers={"X-ZT-Reply":mac.hex()})
 
@@ -340,7 +484,7 @@ class Cloud:
                 if not self.waiting[tenant]:
                     del self.waiting[tenant]
             require(self.active(tenant) and self.one(
-                "SELECT 1 FROM networks WHERE id=? AND tenant=? AND live=1",c["network"],tenant))
+                "SELECT 1 FROM networks n JOIN clients x ON n.id=x.network WHERE n.id=? AND n.tenant=? AND n.live=1 AND x.id=? AND x.secret=?",c["network"],tenant,c["id"],c["secret"]))
         ws=web.WebSocketResponse(heartbeat=20,compress=False,max_msg_size=131072)
         pool[agent]=ws
         self.sessions[ws]=(tenant,c["network"],c["id"])
@@ -361,8 +505,8 @@ class Cloud:
 
     async def expire(self):
         dead={ws for ws,t in self.carriers.items() if not self.active(t)}
-        for ws,(tenant,net,_) in list(self.sessions.items()):
-            if not self.one("SELECT 1 FROM networks WHERE tenant=? AND id=? AND live=1",tenant,net):
+        for ws,(tenant,net,who) in list(self.sessions.items()):
+            if not self.active(tenant) or not self.one("SELECT 1 FROM networks n JOIN clients c ON c.network=n.id WHERE n.tenant=? AND n.id=? AND n.live=1 AND c.id=?",tenant,net,who):
                 dead.add(ws)
         for tenant,peers in list(self.pool.items()):
             if not self.active(tenant):
@@ -502,8 +646,8 @@ class Cloud:
                 sockets.update(pool)
             await asyncio.gather(*(ws.close(code=1001) for ws in sockets),return_exceptions=True)
         app.on_shutdown.append(drain)
-        app.cleanup_ctx.extend([self.watch,self.admin_site])
-        app.add_routes([web.post("/pulse",self.pulse),web.post("/report",self.report),web.post("/join",self.join),
+        app.cleanup_ctx.extend([self.watch,self.admin_site,self.replicate])
+        app.add_routes([web.post("/snapshot",self.snapshot),web.post("/pulse",self.pulse),web.post("/report",self.report),web.post("/join",self.join),
             web.post("/resolve",self.resolve),web.get("/ready",self.ready),web.get("/multiplex",self.multiplex),web.get("/session",self.session),
             web.get("/feed/controller/stable/{name}",self.feed)])
         return app

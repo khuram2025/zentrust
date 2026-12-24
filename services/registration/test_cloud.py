@@ -51,6 +51,76 @@ class Directory(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(replay.status,403)
         return await result.json()
 
+    async def test_independent_replica(self):
+        import asyncio
+        from cloud import sync_challenge,region_key
+        from connector import headers
+        from cryptography.hazmat.primitives.serialization import PrivateFormat,NoEncryption
+        url="https://gw-us01.zentryc.com/zt-cloud/v1"
+        secret=secrets.token_bytes(32)
+        policy=dict(url=url,key=secret.hex())
+        (self.cloud.root/("region-"+self.id)).write_text(json.dumps(policy))
+        cfg=dict(id=self.id,url=url,regional=True,key=self.key.private_bytes(Encoding.Raw,PrivateFormat.Raw,NoEncryption()).hex())
+        self.assertEqual((await self.pulse())["regions"],[url])
+        with tempfile.TemporaryDirectory() as tmp:
+            root=Path(tmp)
+            (root/"replica.json").write_text(json.dumps(dict(policy,tenant=self.id,pin=self.doc["pin"],origin="https://zentryc.com/zt-cloud/v1")))
+            secondary=Cloud(root)
+            # Drive synchronization explicitly without any external requests.
+            app=secondary.app()
+            app.cleanup_ctx.remove(secondary.replicate)
+            async with TestClient(TestServer(app)) as region:
+                raw=json.dumps(self.doc).encode()
+                async def pulse():
+                    return await region.post("/pulse",data=raw,headers=headers(cfg,"/pulse",raw,"POST"))
+                self.assertEqual((await pulse()).status,403)
+                async def sync():
+                    stamp=str(now())
+                    nonce=secrets.token_hex(16)
+                    msg=sync_challenge(self.id,url,stamp,nonce)
+                    h={"X-ZT-ID":self.id,"X-ZT-Nonce":nonce,"X-ZT-Time":stamp,
+                       "X-ZT-Proof":hmac.digest(secret,msg,"sha256").hex()}
+                    resp=await self.client.post("/snapshot",headers=h)
+                    self.assertEqual(resp.status,200)
+                    data=await resp.read()
+                    self.assertEqual((await self.client.post("/snapshot",headers=h)).status,403)
+                    from aiohttp.web import HTTPForbidden
+                    with self.assertRaises(HTTPForbidden):
+                        secondary.apply_snapshot(data+b" ",msg,resp.headers["X-ZT-Reply"])
+                    secondary.apply_snapshot(data,msg,resp.headers["X-ZT-Reply"])
+                    await secondary.expire()
+                a=await self.client.ws_connect("/ready",headers=self.sign("/ready"))
+                station=await (await self.client.post("/join",json=dict(network=self.net,version="0.0.64"))).json()
+                self.assertEqual(station["regions"],url)
+                await sync()
+                self.assertEqual((await region.post("/pulse",data=raw,headers=self.sign("/pulse",raw))).status,403)
+                self.assertEqual((await pulse()).status,200)
+                self.assertEqual((await region.post("/join",json=dict(network=self.net,version="0.0.64"))).status,403)
+                station2=dict(station,key=region_key(bytes.fromhex(station["key"]),url).hex())
+                buf=json.dumps(dict(network=self.net)).encode()
+                async def resolve(st):
+                    return await region.post("/resolve",data=buf,headers=self.sign("/resolve",buf,st))
+                self.assertEqual((await resolve(station)).status,403)
+                self.assertEqual((await resolve(station2)).status,200)
+                self.assertEqual((await self.client.post("/resolve",data=buf,headers=self.sign("/resolve",buf,station2))).status,403)
+                b=await region.ws_connect("/ready",headers=headers(cfg,"/ready"))
+                await a.close()
+                c=await region.ws_connect("/session",headers=self.sign("/session",client=station2))
+                self.assertEqual(await asyncio.wait_for(b.receive_str(),4),"agent")
+                await c.send_bytes(b"\x16\x03test")
+                self.assertEqual(await b.receive_bytes(),b"\x16\x03test")
+                self.cloud.db.execute("DELETE FROM clients")
+                await sync()
+                self.assertEqual((await resolve(station2)).status,403)
+                await c.close()
+                await b.close()
+                self.cloud.db.execute("UPDATE tenants SET revoked=1")
+                await sync()
+                self.assertFalse(secondary.active(self.id))
+                self.assertEqual((await (await pulse()).json())["status"],"Revoked")
+                secondary.db.execute("UPDATE tenants SET until=0,revoked=0")
+                self.assertEqual((await pulse()).status,403)
+
     async def test_entitlement(self):
         a=await self.pulse()
         self.assertEqual(a["until"]-a["started"],15*86400)

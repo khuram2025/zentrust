@@ -9,6 +9,7 @@ type Directory = {
   id?: string; seen?: number; plan?: string; status?: string; started?: number;
   until?: number; version?: string; networks?: string[]; requested?: number;
   ready?: number; clients?: number; traffic?: number;
+  gateways?: { host:string; primary:boolean; online:boolean; latency_ms:number|null; ready:number; clients:number }[];
   busy?: number; available?: number; limit?: number; capacity_rejections?: number;
 };
 type Snapshot = {
@@ -53,8 +54,20 @@ export default function CloudSettings({tab}:{tab:string}){
       {rows({"Service":"zentryc.com · outbound TCP 443","Client tunnel":active&&d.ready?"Connected · WSS":d.paused?"Paused":"Waiting for lease",
         "Tunnel slots":live?d.ready||0:0,
         ...(live && d.available!=null?{"In use":d.busy||0,"Available now":d.available,
-          "Capacity limits reached":d.capacity_rejections||0}:{}),"Connected clients":live?d.clients||0:0,"Device API transfer":((d.traffic||0)/1048576).toFixed(2)+" MiB",
+          "Capacity limits reached":d.capacity_rejections||0}:{}),"Reporting gateway clients":live?d.clients||0:0,"Device API transfer":((d.traffic||0)/1048576).toFixed(2)+" MiB",
         "Last heartbeat":date(d.seen),"Published networks":(d.networks?.length||0)+" / "+(d.requested||0)})}
+      {d.gateways?.length ? <section aria-label="Gateway health" className="stack">
+        <h3>Gateway health</h3>
+        {d.gateways.map(g=><div className="card stack" key={g.host}>
+          <header><strong>{g.host}</strong>
+            <span className={"badge "+(live&&g.online&&g.ready?"approved":"")}>
+              {d.paused?"Paused":!live?"Stale":!g.online?"Offline":g.ready?"Connected":"Waiting for tunnel"}
+            </span></header>
+          {rows({"Role":g.primary?"Primary":"Regional","Heartbeat latency":live&&g.latency_ms!=null?g.latency_ms+" ms":"—",
+            "Tunnel slots":live?g.ready:0,"Connected clients":live?g.clients:0})}
+        </div>)}
+        <p>Each gateway checks in independently. A client can use more than one gateway.</p>
+      </section>:null}
       <p>{d.networks?.map(id=><code key={id}>{id} </code>)}</p>
       {live && (d.networks?.length||0)<(d.requested||0)&&<p role="alert">Some IDs are unavailable. Check the license and verify ownership before sharing an ID.</p>}
       {live&&d.available!=null&&<>

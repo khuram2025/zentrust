@@ -806,8 +806,8 @@ fn flow_interval(cfg: Option<&zt_wire::control::FlowReporting>) -> Duration {
 /// (the controller pings every 25 seconds).
 const CONTROL_IDLE: Duration = Duration::from_secs(70);
 /// Keepalive on the relay over TLS, and how long it may stay silent.
-const RELAY_PING: Duration = Duration::from_secs(20);
-const RELAY_IDLE: Duration = Duration::from_secs(60);
+const RELAY_PING: Duration = Duration::from_secs(5);
+const RELAY_IDLE: Duration = Duration::from_secs(15);
 
 /// Keeps the relay-over-TLS connection (a WebSocket to the controller's
 /// device listener, `/v1/relay`) up while the runtime asks for it, that is
@@ -828,7 +828,7 @@ pub async fn relay_stream(
                 return;
             }
         }
-        let connected = async {
+        let connected = tokio::time::timeout(Duration::from_secs(12), async {
             let (host, port) = parse_url(&enr.controller)?;
             let tls = tls_connect(&enr.controller, &enr.pin, &identity).await?;
             let url = format!("wss://{host}:{port}/v1/relay");
@@ -836,14 +836,15 @@ pub async fn relay_stream(
                 .await
                 .context("relay stream handshake")?;
             anyhow::Ok(ws)
-        }
-        .await;
+        })
+        .await
+        .unwrap_or_else(|_| Err(anyhow::anyhow!("relay dial timed out")));
         let ws = match connected {
             Ok(ws) => ws,
             Err(e) => {
                 warn!(error = %e, "relay over TLS unavailable; retrying in {}s", backoff.as_secs());
                 tokio::time::sleep(backoff).await;
-                backoff = (backoff * 2).min(Duration::from_secs(30));
+                backoff = (backoff * 2).min(Duration::from_secs(5));
                 continue;
             }
         };

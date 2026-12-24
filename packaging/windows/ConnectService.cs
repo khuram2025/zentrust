@@ -476,8 +476,10 @@ if($env:ZT_CONNECT_ROUTES){
         for(int i=0;i<32;i++)key[i]=Convert.ToByte(cfg["key"].Substring(i*2,2),16);
         File.WriteAllBytes(Path.Combine(gateway,"link.bin"),ProtectedData.Protect(key,null,DataProtectionScope.LocalMachine));
         File.Delete(Path.Combine(gateway,"epoch"));
+        File.Delete(Path.Combine(gateway,"regions.json"));
         File.WriteAllText(Path.Combine(gateway,"link.json"),serializer.Serialize(new {
             id=cfg["id"],network=network,url=Cloud,direct="",listen=port.ToString(),pin=cfg["pin"],
+            regional=cfg.ContainsKey("regions") ? cfg["regions"] : "",
             controller=cfg.ContainsKey("controller") ? cfg["controller"] : ""
         }),utf);
         Progress("Verifying controller","Checking the controller certificate and sending the request…");

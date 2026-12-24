@@ -85,6 +85,8 @@ done
 for unit in zt-routing.service zt-routing-refresh.timer zt-maintenance.socket zt-maintenance@.service zt-gateway.service zt-lease@.service zt-interfaces.timer zt-interfaces.service; do
   install -D -m 0644 "$root/appliance/managed/$unit" "$c/usr/lib/systemd/system/$unit"
 done
+mkdir -p "$c/usr/lib/systemd/system/zt-directory.service.d"
+printf '[Service]\nRuntimeDirectory=zt-directory-public\nRuntimeDirectoryMode=0755\nRuntimeDirectoryPreserve=yes\n' >"$c/usr/lib/systemd/system/zt-directory.service.d/gateways.conf"
 mkdir -p "$c/usr/share/zentrust"
 cp -r "$root/console/dist" "$c/usr/share/zentrust/console"
 find "$c/usr/share/zentrust/console" -type d -exec chmod 0755 {} + -o -type f -exec chmod 0644 {} +

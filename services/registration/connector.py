@@ -36,8 +36,19 @@ def config():
                     cfg["regions"]=regions
         except (OSError,ValueError):
             pass
+    if cfg.get("cloud"):
+        cfg["discovered"]=discovered(cfg["url"])
     return cfg
 
+
+def discovered(primary):
+    try:
+        data=json.loads(Path("/run/zt-directory-public/gateways.json").read_bytes())
+        if valid_regions(data,primary) and all(url.startswith("https://gw-") for url in data):
+            return data
+    except (ValueError,OSError):
+        pass
+    return []
 
 def valid_regions(regions,primary):
     import re
@@ -53,6 +64,8 @@ def headers(cfg, path, body=b"", method="GET"):
     msg = "\n".join(
         ("ZT1", cfg["id"], stamp, nonce, method, path, hashlib.sha256(body).hexdigest())
     ).encode()
+    if cfg.get("regional"):
+        msg=b"ZT-REGION-1\n"+cfg["url"].encode()+b"\n"+msg
     proof = (
         Ed25519PrivateKey.from_private_bytes(bytes.fromhex(cfg["key"])).sign(msg).hex()
     )
@@ -79,7 +92,7 @@ def request(cfg, path, doc=None, stream=False):
             cfg["url"] + path,
             headers=hdr,
             data=body,
-            timeout=(8, 40),
+            timeout=(3, 6) if path=="/pulse" else (8, 40),
             stream=stream,
             allow_redirects=False,
         )
@@ -307,4 +320,26 @@ async def serve(cfg):
 
 
 if __name__ == "__main__":
-    asyncio.run(serve(config()))
+    async def monitor(cfg):
+        if not cfg.get("cloud") or cfg["mode"]!="nat" or cfg.get("regions"):
+            return await serve(cfg)
+        # Reconcile extra pools without dropping primary or unrelated sessions.
+        pools={}
+        try:
+            while True:
+                targets={cfg["url"],*discovered(cfg["url"])}
+                for url in set(pools)-targets:
+                    old=pools.pop(url)
+                    old.cancel()
+                    await asyncio.gather(old,return_exceptions=True)
+                for url in targets:
+                    if url in pools and pools[url].done():
+                        pools.pop(url).result()
+                    if url not in pools:
+                        pools[url]=asyncio.create_task(serve(dict(cfg,url=url,regions=[],regional=url!=cfg["url"])))
+                await asyncio.sleep(3)
+        finally:
+            for task in pools.values():
+                task.cancel()
+            await asyncio.gather(*pools.values(),return_exceptions=True)
+    asyncio.run(monitor(config()))
