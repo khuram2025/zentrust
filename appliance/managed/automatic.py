@@ -74,17 +74,40 @@ def gateways(client,cfg,payload):
         live=bool(doc and doc["status"]=="Active" and doc["expires"]>time.time())
         rows.append(dict(host=url.split("/")[2],primary=url==URL,online=live,
                          latency_ms=ms if doc else None,ready=doc["ready"] if live else 0,
-                         clients=doc["clients"] if live else 0))
+                         clients=doc["clients"] if live else 0,
+                         **{k:doc[k] for k in ("busy","available","limit","capacity_rejections")
+                            if live and type(doc.get(k)) is int}))
         if live and fallback is None:
             fallback=doc
     return primary or fallback,rows
+
+
+def current_address(configured, ports, route):
+    """The address devices reach this appliance on: the one chosen at setup while a port of
+    the host has it, else the address of the port with the default route (a new DHCP lease)."""
+    here = [a.split("/")[0] for p in ports if p["up"] for a in p["addresses"]]
+    if configured in here or not here:
+        return configured
+    dev = next((r.get("dev") for r in route), None)
+    return next((p["addresses"][0].split("/")[0] for p in ports
+                 if p["name"] == dev and p["up"] and p["addresses"]), configured)
+
+
+def address():
+    configured = op.read(op.ETC / "directory-enabled")
+    try:
+        import local_access
+        route = json.loads(op.output("ip", "-j", "-4", "route", "show", "default"))
+        return current_address(configured, local_access.interfaces(), route)
+    except Exception:
+        return configured
 
 
 def update(action, publish):
     op.require(MODE.exists() and not (op.ETC / "ha-address").exists(), "Standalone only")
     op.require(action in ("refresh-registration", "disconnect-controller", "heartbeat"), "Unknown action")
     cfg = configure()
-    addr = op.read(op.ETC / "directory-enabled")
+    addr = address()
     view = json.loads(op.read(op.ETC / "directory-state.json", "{}"))
     if action == "disconnect-controller":
         op.atomic(MODE, b"paused")
@@ -117,7 +140,15 @@ def update(action, publish):
     elif not active and op.ok("systemctl","is-active","--quiet",standalone.LINK):
         op.run("systemctl", "disable", "--now", standalone.LINK)
     if active:
+        # A tunnel belongs to one gateway, so tunnels add up. A client can
+        # have connections on several, so its largest count on any one is all
+        # that is certain. The controller itself knows its devices exactly.
         doc["ready"]=sum(row["ready"] for row in rows)
+        doc["clients"]=max((row["clients"] for row in rows),default=0)
+        tunnels=("busy","available","limit","capacity_rejections")
+        live=[row for row in rows if row["online"]]
+        if live and all(type(row.get(k)) is int for row in live for k in tunnels):
+            doc.update({k:sum(row[k] for row in live) for k in tunnels})
     state = standalone.context()
     state.update(enrolled=active, tenant=cfg["id"], tunnel=active, lease=doc["expires"])
     standalone.publish(state)
