@@ -84,6 +84,10 @@ answering router's own private address over plain HTTP. Shared address
 space (100.64.0.0/10) is never advertised. `zt-node up --port-mapping off`
 turns it off; `pcp`, `nat-pmp` or `upnp` limits it to one protocol.
 
+The controller can ask its router for a TCP port to the device API in the
+same way. That is off by default and separate from the node's mapping
+(8.3.1).
+
 ## 5. Discovery messages
 
 Plaintext, before sealing:
@@ -246,6 +250,44 @@ frames tagged by `type`:
 
 The controller pings every 25 s; a device that hears nothing for 70 s
 reconnects with exponential backoff (1 s to 30 s, with jitter).
+A controller from 0.0.65 closes the connection of a device that has sent
+nothing, not even an answer to a ping, for 90 s.
+
+#### 8.3.1 Direct and carried connections
+
+A Windows Connect device is enrolled with a loopback address, behind which
+a bridge carries the TLS connection to a gateway. From 0.0.65 the map may
+carry `controller_endpoints`: up to four `{kind, addr}` with `kind` `lan` or
+`wan`, the addresses of the device API itself. The field is absent when
+there are none, and only approved devices with client 0.0.65 or later get
+it. A device uses an entry only while that map is valid, only if a `lan`
+address is private (RFC 1918) and a `wan` address is public, and not if the
+address or the route to it lies in one of its own overlay networks.
+
+The device starts with `lan`, adds `wan` after 250 ms and the bridge after
+800 ms, and uses the first connection on which the pinned TLS 1.3 handshake
+succeeds. Every attempt is a new handshake with the same controller pin and
+device certificate. No bytes of one connection are sent on another. Keepalive
+is every 4 s (silent for 13 s: dead) on a direct connection and every 6 s
+(20 s) through the bridge. While a better path exists the device checks it
+every 10 s with a TLS handshake and `GET /v1/health`. It moves after three
+successes in a row, or after one if that address never failed before. It
+completes the WebSocket upgrade of the new connection before it stops using
+the old one, sends `hello` only then, and closes the old one when the new one
+has answered. A failed address waits 15 s to 2 min, one that broke within two
+minutes of use 30 s to 15 min, and one with another key 5 min to 1 h, twice
+as long each time. A change of the local network clears these waits. A new
+or withdrawn address is acted on after a random time of up to 3 s, an expired
+one at once.
+
+The relay over TLS (4.1) uses the way of the control connection, or the
+bridge where that way accepts no new connection, and follows when the control
+connection moves.
+
+The device reports its path in `links` as `control`: `{path, gateway, rtt_us,
+since, fallback}`. The controller also judges the path itself, from the
+address of its own socket: a loopback peer came through the gateway
+connector. `GET /api/v1/connectivity` returns both.
 
 ### 8.4 Network map
 

@@ -24,6 +24,10 @@ On a fresh VM review the package reduction with `sudo bash appliance/managed/bas
 - Changes appear in **Activity** as requested, being tested, saved, reverted, expired or refused.
 - Locked out all the same, for example after the management network was renumbered: at the VM console, run `sudo zt network stage` with the new network, then `sudo zt network confirm`.
 
+## Direct device access
+
+Devices on the appliance's network connect to its device API on TCP 8443 directly and use the gateways when they cannot. While cloud access is on, the appliance tells them its present private address, also after a new DHCP lease. See [How devices reach the controller](direct-access.md) for approved public addresses, the router port and how to turn it off.
+
 ## Product releases
 
 Use an independent Ed25519 signing key off the appliance. Install the verified public PEM at `/etc/zentrust/release.pub` and a single channel name in `/etc/zentrust/channel`. Keep the exact currently installed package as root-only `/var/lib/zt-maintenance/current.deb`. The pilot uses a single pinned key. Changing that key requires a trusted maintenance session.

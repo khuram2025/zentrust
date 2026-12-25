@@ -63,8 +63,9 @@ working, and fail safe, while the controller is unreachable.
 
 ## Control source and tunnels
 
-In Devices, open a device and inspect Control source. The same observation
-appears in `GET /api/devices` under `control_source`. A `socket` value means
+In Devices, open a device and choose Network access. **Controller
+connection** shows how it reaches the controller and, for a direct one,
+the address it connects from. The same observation appears in `GET /api/devices` under `control_source`. A `socket` value means
 the controller observed that IP on an authenticated control connection.
 The address can be a shared NAT or a remote proxy. Only allow such an
 address when every client behind it may satisfy the network check.
@@ -76,7 +77,12 @@ cannot distinguish the connector from a local client. Both show as
 would require authenticated evidence tied to that specific connection.
 Forwarded headers, advertised peer addresses and database history are
 never used. A disconnect removes the observation. A new session replaces
-the previous one. A session silent for 90 seconds becomes `stale`.
+the previous one. A session silent for 90 seconds is closed and the device
+counts as offline (from 0.0.65; before, it only became `stale`).
+
+From 0.0.65 a Windows device prefers a direct connection and falls back to
+a gateway, so the same device can pass `source_network` at one moment and
+fail it at another. See [direct access](../operations/direct-access.md).
 
 Only a current `socket` value can pass `source_network`, even for a
 catch-all network. Test in reporting mode before requiring this check.

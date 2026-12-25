@@ -1,5 +1,7 @@
 # How devices connect, and why one is on the relay
 
+This page is about paths between devices. For the connection between a device and its controller, see [How devices reach the controller](direct-access.md).
+
 **Monitor, Connections** lists every pair of devices that rules let talk. A pair is direct, relayed, offline, or without a report when neither client sends one. **Map** draws the same pairs: a solid line is direct, a dashed line is relayed, a dotted line is offline. The map holds up to 40 devices, so choose a network or a device in a larger installation.
 
 ## Why a pair is relayed

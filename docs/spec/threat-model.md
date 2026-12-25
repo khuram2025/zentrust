@@ -75,6 +75,9 @@ stands in this repository today.
 | T35 | Exit gateway used to reach private networks, or to spoof replies | `0.0.0.0/0` grants and routes cover public addresses only (never RFC 1918, the overlay, loopback, link-local, multicast or reserved), in the policy filter on both ends and again in the gateway's nftables rules; clients fail closed if the exit goes away | Done (Phase 4) |
 | T36 | A router port mapping exposes the client to the internet | The mapped port reaches only the WireGuard socket, which answers nothing but sealed discovery messages from known peer keys and WireGuard handshakes (cookie-protected); the lease lasts two hours and a clean stop removes it; UPnP is followed only to the answering router's own private address; on Windows the firewall rule covers `zt-node.exe` and UDP only; `--port-mapping off` for networks that forbid it | Done (0.0.5) |
 | T36 | A device on a UDP-blocking network is cut off, or the relay over TLS is abused | The relay over TLS uses the device listener's pinned, mutually authenticated, post-quantum TLS; a connection may register only the WireGuard key of the device that authenticated it, one key per connection, with a valid relay token; revoked devices are refused and dropped within 30 s; the stream carries the same opaque WireGuard and sealed discovery frames, queue-bounded (excess dropped) | Done (lab candidate). Load and abuse limits per connection to be measured |
+| T37 | A forged or stale controller address sends devices to an impostor, or makes them connect to chosen hosts | Direct addresses come only from the signed map and end with it (the bridge may in addition use one public address that the operator entered in the authenticated directory). At most four; private, public and overlay ranges are checked again on the device. The pinned handshake must succeed before the device sends its certificate or any data; a wrong key is held back for at least five minutes on the same network. Tests cover an impostor, another map key, an expired map and unsafe addresses | Done (0.0.65) |
+| T38 | A direct path is used to get around policy, or losing it stops enforcement | The path changes neither identity nor policy: the same certificate, approval, map signature, posture and revocation apply, and a device that cannot connect fails closed when its map expires. Direct addresses are withheld when the registration or license has ended | Done (0.0.65) |
+| T39 | A router port for the controller exposes it to the internet | Off by default, set by an owner and audited; only the device API port, never the console; UPnP only from the default gateway; given back when switched off, and by the end of the two-hour lease after a stop (a UPnP router with only permanent leases keeps it); not announced behind a second router or shared address space. The listener needs the hybrid TLS group and rate limits enrolment and sign-in per address | Done (0.0.65). The port is as reachable as one forwarded by hand |
 
 ## Residual risks
 
@@ -94,6 +97,9 @@ stands in this repository today.
   signed devices.
 - T27: client posture is only as trustworthy as the device that reports
   it; only `source_network` and `external` checks are judged without it.
+- T37 and T38: someone who can drop traffic between a device and its
+  controller can force the connection through a gateway. That changes the
+  carrier, not the protection. A `source_network` check then fails.
 - T28 and T26 rest on OIDC and WebAuthn verification written for ZenTrust
   rather than a widely used library (ADR 0005); it is tested against
   fixtures and a browser's virtual authenticator, but needs an external
