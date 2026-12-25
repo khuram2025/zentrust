@@ -78,6 +78,7 @@ EOF
 c="$work/zentrust-controller"
 install -D -m 0755 "$bin/zt-controller" "$c/usr/bin/zt-controller"
 install -D -m 0755 "$bin/zt-node" "$c/usr/lib/zentrust/gateway-node"
+strip --strip-unneeded --remove-section=.comment --remove-section=.note "$c/usr/lib/zentrust/gateway-node"
 rustc --edition 2024 -O "$root/appliance/managed/zt.rs" -o "$c/usr/bin/zt"
 for unit in service timer; do
   install -D -m 0644 "$root/appliance/managed/zentrust-health.$unit" "$c/usr/lib/systemd/system/zentrust-health.$unit"
