@@ -7,6 +7,8 @@ import { act, Badge, confirmAction, Err, FilterGroup, Page, Panel, RowMenu, Sear
 
 import { AccessBadge, accessEndsSoon, accessText } from "./DeviceAccess";
 import DeviceDetail from "./DeviceDetail";
+import { ControlFact, ControlText, useConnectivity, type Reading } from "./Connectivity";
+import { controlLine } from "./controlPath";
 import { useParams } from "./security";
 import { useLive } from "../live";
 import { ago } from "../words";
@@ -51,13 +53,14 @@ export function DeviceHealth({ d }: { d: Device }) {
 }
 
 /** One device beside the list: what it is, how it does, and the ways into its own page. */
-function Peek({ d, close, actions }: { d: Device; close: () => void; actions: ReactNode }) {
+function Peek({ d, reach, close, actions }: { d: Device; reach: Reading; close: () => void; actions: ReactNode }) {
   const checks = results(d);
   const page = (tab: string) => "/devices?device=" + d.id + (tab && "&tab=" + tab);
   return <Panel title={d.name} sub={<Badge kind={d.state}>{d.state}</Badge>} onClose={close}>
     <div className="line"><a className="button" href={page("")}>Open device</a><div className="actions row-actions">{actions}</div></div>
     <dl className="facts">
       <dt>Status</dt><dd><span className={d.online ? "dot on" : "dot"} />{d.online ? "Online" : "Offline, last seen " + ago(d.last_seen)}</dd>
+      {reach.view !== null && <><dt>Controller connection</dt><dd className="words"><ControlFact d={d} from={reach} /></dd></>}
       <dt>Health</dt><dd><DeviceHealth d={d} />{d.quarantine && <div className="small">{d.quarantine}</div>}</dd>
       <dt>System</dt><dd>{d.os}</dd>
       <dt>Client</dt><dd>{d.client_version || "—"}</dd>
@@ -110,6 +113,9 @@ export default function Devices({ canEdit, canTag, canRule, canUpdate }: { canUp
   const ticked = (g: string) => (params.get(g.toLowerCase()) ?? (g === "Health" && params.get("attention") === "1" ? "attention" : "")).split(",").filter(Boolean);
   const picked: Record<string, string[]> = { Status: ticked("Status"), State: ticked("State"), Health: ticked("Health") };
   const feed = useLoad(() => api.get<UpdateFeed>("/updates"));
+  const reach = useConnectivity();
+  // undefined until known, and from a controller that does not say
+  const controlOf = (d: Device) => (reach.view ? controlLine(reach.view, d) : undefined);
   const [sending,send] = useState("");
   const [chosen,choose] = useState<string[]>([]);
   const [requests,setRequests] = useState<Record<string,{version:string;at:number}>>({});
@@ -177,7 +183,7 @@ export default function Devices({ canEdit, canTag, canRule, canUpdate }: { canUp
     if (!selected) return <Page title="Device"><a href="/devices">All devices</a>
       <Err msg={error} />{!error && <p>{data ? "Device not found." : "Loading device…"}</p>}</Page>;
     return <DeviceDetail key={selected.id} d={selected} canEdit={canEdit} canTag={canTag}
-      canRule={canRule} onChange={reload} error={error} />;
+      canRule={canRule} onChange={reload} error={error} reach={reach} />;
   }
 
   const actions = (d: Device) => {
@@ -223,7 +229,7 @@ export default function Devices({ canEdit, canTag, canRule, canUpdate }: { canUp
           ))}
         </>
       }
-      panel={peek && <Peek key={peek.id} d={peek} close={() => change({ peek: "" }, true)} actions={actions(peek)} />}
+      panel={peek && <Peek key={peek.id} d={peek} reach={reach} close={() => change({ peek: "" }, true)} actions={actions(peek)} />}
     >
       <Err msg={error ?? err ?? feed.error} />
       {data && <DataTable id="devices" label="Devices" rows={shown} rowKey={(d) => d.id} open={peek?.id} onOpen={(d) => change({ peek: d.id }, true)}
@@ -247,6 +253,7 @@ export default function Devices({ canEdit, canTag, canRule, canUpdate }: { canUp
           { id: "status", label: "Status", sort: (d) => (d.online ? Infinity : d.last_seen), cell: (d) => <span className="nowrap" title={d.online ? undefined : "Last seen " + when(d.last_seen)}>
             <span className={d.online?"dot on":"dot"} />{d.online ? "Online" : <>Offline{d.last_seen && <span className="muted small"> · {ago(d.last_seen)}</span>}</>}</span> },
           { id: "health", label: "Health", sort: (d) => healthOf(d)[0], cell: (d) => <DeviceHealth d={d} /> },
+          { id: "controller", label: "Controller connection", off: true, sort: (d) => controlOf(d)?.text, cell: (d) => { const line = controlOf(d); return line ? <ControlText line={line} /> : <span className="muted">—</span>; } },
           { id: "state", label: "State", off: true, sort: (d) => d.state, cell: (d) => <Badge kind={d.state}>{d.state}</Badge> },
           { id: "owner", label: "Owner or tags", sort: (d) => d.user ?? d.tags.join(), cell: (d) => d.user ?? d.tags.map((t) => <Badge key={t} kind="tag">tag:{t}</Badge>) },
           { id: "ip", label: "Address", sort: (d) => d.ip, cell: (d) => <code>{d.ip}</code> },

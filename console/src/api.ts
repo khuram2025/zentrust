@@ -594,6 +594,67 @@ export interface DevicePaths {
   }[];
 }
 
+// ---- how devices reach the controller ----------------------------------------
+// The control connection only. How devices reach each other is in `Paths`.
+
+/** What a device says about its connection to the controller, from client 0.0.65. */
+export interface ControlReport {
+  /** `enrolled`: at the address it was enrolled with. A newer client may send another word, also as `fallback`. */
+  path: string;
+  gateway?: string;
+  rtt_us?: number;
+  since?: number;
+  /** Why it uses no direct path. */
+  fallback?: string;
+}
+
+/** Where devices may look for the controller before they use a gateway. */
+export interface DirectAccess {
+  lan: boolean;
+  private: string[];
+  public: string[];
+  /** Ask the router for a public port; absent where the controller cannot. */
+  router_port?: boolean;
+}
+
+export interface RouterPort {
+  state: "off" | "asking" | "mapped" | "not_public" | "refused";
+  addr?: string;
+}
+
+export interface Connectivity {
+  settings: DirectAccess;
+  /** What devices are told now, preferred first. */
+  endpoints: { kind: "lan" | "wan"; addr: string }[];
+  /** Why they are told nothing: `off`, `no_address`, `not_registered`, `license_ended`, `unreadable`. */
+  withheld: string | null;
+  router_port?: RouterPort;
+  /** Connected devices, each once. */
+  clients: { connected: number; lan: number; wan: number; gateway: number };
+  /** By device id: `path` and `address` as the controller sees them, `reported` as the device says. */
+  devices: Record<string, { path: "lan" | "wan" | "gateway" | "unknown"; address: string | null; heard: number; reported: ControlReport | null }>;
+}
+
+const CONNECTIVITY = "/v1/connectivity";
+
+/** How devices reach the controller; null from one that does not say, before 0.0.65. */
+export async function readConnectivity(): Promise<Connectivity | null> {
+  try {
+    // such a controller answers an address it does not know with a 404 or with the console's own page
+    const view = await api.get<Partial<Connectivity>>(CONNECTIVITY);
+    return view.clients ? (view as Connectivity) : null;
+  } catch (e) {
+    if (e instanceof ApiError && e.status === 404) return null;
+    throw e;
+  }
+}
+
+/** Saves what `change` makes of the present settings, which someone else may have changed meanwhile. */
+export async function saveDirectAccess(change: (now: DirectAccess) => DirectAccess): Promise<Connectivity> {
+  const now = await api.get<Connectivity>(CONNECTIVITY);
+  return api.put<Connectivity>(CONNECTIVITY, change(now.settings));
+}
+
 export type CheckSpec =
   | { kind: "software"; name: string; min?: string | null }
   | { kind: "client_version"; min: string }

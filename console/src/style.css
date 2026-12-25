@@ -312,6 +312,7 @@ dialog:has(.dialog-body) form > .error { margin: 0 18px 12px; }
 .facts { display: grid; grid-template-columns: 140px 1fr; gap: 8px 16px; padding: 13px 15px; margin: 0; }
 .facts dt { color: var(--muted); }
 .facts dd { margin: 0; color: var(--ink); word-break: break-all; }
+.facts dd.words { word-break: normal; overflow-wrap: anywhere; }
 .secret { border-color: #5b9fe6; padding: 12px 15px; margin: 10px 0; }
 .copy { display: block; padding: 7px 10px; background: var(--field); border-radius: 4px; word-break: break-all; user-select: all; }
 .facts .copy { margin: -3px 0; }

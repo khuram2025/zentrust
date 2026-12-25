@@ -6,6 +6,7 @@ import { DataTable } from "../table";
 import { DeviceHealthPanel } from "./Health";
 import { EffectiveRoutes } from "./Routes";
 import { DevicePathsPanel } from "./Paths";
+import { ControlFact, ControllerConnection, type Reading } from "./Connectivity";
 import { Icon } from "../icons";
 import { useLive } from "../live";
 import { navigate as go, useLocation } from "../nav";
@@ -51,6 +52,7 @@ function grants(gs: Grant[], peerIp: string): string {
     .join("; ");
 }
 
+/** All that a controller before 0.0.65 says about a device's connection to it. */
 function controlSource(d: Device) {
   const source = d.control_source;
   switch (source?.kind) {
@@ -391,8 +393,8 @@ const tabs = [
   ["overview","Overview","overview"],["software","Software","changes"],["health","Health","posture"],
   ["access","Network access","networks"],["settings","Settings","settings"]
 ];
-export default function DeviceDetail(props: DeviceProps & {canRule: boolean; error: string | null}) {
-  const {d,canRule,onChange} = props;
+export default function DeviceDetail(props: DeviceProps & {canRule: boolean; error: string | null; reach: Reading}) {
+  const {d,canRule,onChange,reach} = props;
   const linked = useLocation().params.get("tab");
   const tab = tabs.find(([id]) => id === linked)?.[0] ?? "overview";
   const [target,setTarget] = useState<Target | null>(null);
@@ -458,7 +460,8 @@ export default function DeviceDetail(props: DeviceProps & {canRule: boolean; err
         </div>
         <Facts rows={[
           ["Network IP",<code>{d.ip}</code>],["DNS name",d.dns_name],["Client",d.client_version],
-          ["Control source",controlSource(d)],
+          reach.view === null ? ["Control source",controlSource(d)]
+            : ["Controller connection",<ControlFact d={d} from={reach} more={link("access")} />],
           ["Last seen",d.online ? "Now" : when(d.last_seen)],["Owner",d.user],["Tags",d.tags.join(", ")],
           ["Networks",networks.join(", ")],["Access",accessText(d)],["Enrolled",new Date(d.created_at*1000).toLocaleDateString()]
         ]} />
@@ -520,6 +523,7 @@ export default function DeviceDetail(props: DeviceProps & {canRule: boolean; err
           <Signals d={d}/>
         </div>}
         {tab === "access" && access.data && <div className="card table-wrap"><Connections {...props} data={access.data}/></div>}
+        {tab === "access" && <div className="card"><ControllerConnection d={d} from={reach} /></div>}
         {tab === "access" && <div className="card table-wrap"><DevicePathsPanel id={d.id} /></div>}
         {tab === "access" && <div className="card table-wrap"><EffectiveRoutes id={d.id} /></div>}
         {tab === "settings" && <div className="card"><h2>Device settings</h2><Settings {...props}/></div>}

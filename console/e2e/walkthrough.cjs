@@ -26,7 +26,7 @@ let failing; // the page to capture when a step fails
   const simulated = [];
   const errs=[]; p.on('console', m=>{
     if (m.type() !== 'error') return;
-    if (m.location().url === new URL('/api/v1/appliance/local-access', CONSOLE).href) {
+    if (['/api/v1/appliance/local-access', '/api/v1/connectivity'].some((path) => m.location().url === new URL(path, CONSOLE).href)) {
       const i = simulated.findIndex(reason => m.text().includes(reason));
       if (i !== -1) { simulated.splice(i, 1); return; }
     }
@@ -89,6 +89,9 @@ let failing; // the page to capture when a step fails
 
   await require('./local-access.cjs')(p, new URL(CONSOLE).origin, undefined, reason => simulated.push(reason));
   simulated.length = 0;
+  await require('./connectivity.cjs')(p, new URL(CONSOLE).origin, undefined, reason => simulated.push(reason));
+  simulated.length = 0;
+  console.log('connectivity walkthrough passed');
   // The loopback Windows controller has no Linux maintenance socket. Verify
   // the specific read-only refusal when visiting the actual system tab.
   const standaloneReads = [];

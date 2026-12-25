@@ -1,6 +1,8 @@
 import { useEffect, useState } from "react";
-import { api } from "../api";
-import { useLoad, Err, confirmAction, useSection } from "../ui";
+import { api, type Connectivity } from "../api";
+import { useLoad, Err, confirmAction, Page, useSection } from "../ui";
+import { DeviceConnections, DirectAccessCard, useConnectivity, type Reading } from "./Connectivity";
+import { countedOn, namedBy, tunnelsOf, type GatewayRow } from "./controlPath";
 import Maintenance from "./Maintenance";
 
 const endpoint="/v1/appliance/maintenance";
@@ -9,7 +11,7 @@ type Directory = {
   id?: string; seen?: number; plan?: string; status?: string; started?: number;
   until?: number; version?: string; networks?: string[]; requested?: number;
   ready?: number; clients?: number; traffic?: number;
-  gateways?: { host:string; primary:boolean; online:boolean; latency_ms:number|null; ready:number; clients:number }[];
+  gateways?: GatewayRow[];
   busy?: number; available?: number; limit?: number; capacity_rejections?: number;
 };
 type Snapshot = {
@@ -17,7 +19,18 @@ type Snapshot = {
   managed?: {enrolled?:boolean; tunnel?:boolean; lease?:number};
 };
 const date=(seconds?:number)=>seconds?new Date(seconds*1000).toLocaleString():"Waiting for registration";
-export default function CloudSettings({tab}:{tab:string}){
+/** System, Cloud and license: how devices reach the controller, for every role; its registration and gateways, for owners. */
+export function CloudTab({owner}:{owner:boolean}){
+  const from=useConnectivity();
+  useSection(from.view);
+  return <Page title="Cloud and license">
+    <DeviceConnections from={from}/>
+    <DirectAccessCard from={from} canEdit={owner}/>
+    {owner?<CloudSettings tab="cloud" from={from}/>:<>{from.view===null&&<p className="muted">This controller does not say how devices reach it.</p>}
+      <p className="muted">Owners also see the registration, the gateways and the license here.</p></>}
+  </Page>;
+}
+export default function CloudSettings({tab,from}:{tab:string;from?:Reading}){
   const {data,error,reload}=useLoad(()=>api.get<Snapshot>(endpoint));
   const [busy,setBusy]=useState(false);
   const [problem,setProblem]=useState("");
@@ -37,6 +50,14 @@ export default function CloudSettings({tab}:{tab:string}){
     catch{setProblem("Could not start the action. Check your owner session and try again.")}
     finally{setBusy(false)}
   }
+  const t=tunnelsOf(d??{});
+  const reach=from?.view;
+  // a controller that does not count its devices leaves the count of one gateway, which is no total
+  const counted=countedOn(d??{});
+  function named(from:Connectivity,host:string){
+    const n=namedBy(from,host);
+    return n.count==null?"Not reported":n.count+(n.silent?" · "+n.silent+" more did not say":"");
+  }
   function rows(fields:Record<string,string|number>){
     return <dl className="pairs">{Object.entries(fields).map(([k,v])=><div key={k}><dt>{k}</dt><dd>{v}</dd></div>)}</dl>;
   }
@@ -52,9 +73,10 @@ export default function CloudSettings({tab}:{tab:string}){
       {d?.cloud&&<a href="/system?tab=cloud">Cloud connectivity</a>}</>}
     {tab==="cloud"&&d?.cloud&&<>
       {rows({"Service":"zentryc.com · outbound TCP 443","Client tunnel":active&&d.ready?"Connected · WSS":d.paused?"Paused":"Waiting for lease",
-        "Tunnel slots":live?d.ready||0:0,
-        ...(live && d.available!=null?{"In use":d.busy||0,"Available now":d.available,
-          "Capacity limits reached":d.capacity_rejections||0}:{}),"Reporting gateway clients":live?d.clients||0:0,"Device API transfer":((d.traffic||0)/1048576).toFixed(2)+" MiB",
+        "Open tunnels, all gateways":live?t.open:0,
+        ...(live && t.waiting!=null?{["Warm, waiting for a device"+(t.of&&" · "+t.of)]:t.waiting,["In use"+(t.of&&" · "+t.of)]:t.busy||0,
+          ["Capacity limits reached"+(t.of&&" · "+t.of)]:t.rejected||0}:{}),
+        ...(reach===null?{["Clients on "+(counted??"one gateway")+" only"]:live?d.clients||0:0}:{}),"Device API transfer":((d.traffic||0)/1048576).toFixed(2)+" MiB",
         "Last heartbeat":date(d.seen),"Published networks":(d.networks?.length||0)+" / "+(d.requested||0)})}
       {d.gateways?.length ? <section aria-label="Gateway health" className="stack">
         <h3>Gateway health</h3>
@@ -64,15 +86,17 @@ export default function CloudSettings({tab}:{tab:string}){
               {d.paused?"Paused":!live?"Stale":!g.online?"Offline":g.ready?"Connected":"Waiting for tunnel"}
             </span></header>
           {rows({"Role":g.primary?"Primary":"Regional","Heartbeat latency":live&&g.latency_ms!=null?g.latency_ms+" ms":"—",
-            "Tunnel slots":live?g.ready:0,"Connected clients":live?g.clients:0})}
+            "Warm tunnels":!live?0:g.available!=null?g.available+" waiting · "+(g.busy||0)+" in use":g.ready,
+            "Clients at its last check-in":live?g.clients:0,...(reach?{"Devices reporting it now":named(reach,g.host)}:{})})}
         </div>)}
-        <p>Each gateway checks in independently. A client can use more than one gateway.</p>
+        <p>The appliance opens warm tunnels in advance, so that a device connects at once. They are not devices. No devices on a gateway is normal while they use another one or connect directly.</p>
+        <p>Each gateway checks in and counts on its own. A device can use more than one, so these counts cannot be added together.{reach&&" The total is under Device connections."}</p>
       </section>:null}
       <p>{d.networks?.map(id=><code key={id}>{id} </code>)}</p>
       {live && (d.networks?.length||0)<(d.requested||0)&&<p role="alert">Some IDs are unavailable. Check the license and verify ownership before sharing an ID.</p>}
-      {live&&d.available!=null&&<>
-        <p>Each client can use several streams. The appliance maintains a reserve and adds tunnels as needed, up to {d.limit} streams. Counts reflect the last heartbeat. Rejections are counted since the gateway started.</p>
-        {d.available===0&&<p role="alert">No spare tunnels at the last heartbeat. Check the connection again to see if the reserve has recovered.</p>}
+      {live&&t.waiting!=null&&<>
+        <p>Each client can use several streams. The appliance maintains a reserve and adds tunnels as needed, up to {t.limit} streams on each gateway. Counts reflect the last heartbeat. Rejections are counted since the gateway started.</p>
+        {!!t.dry.length&&<p role="alert">No spare tunnels on {t.dry.join(" and ")} at the last heartbeat. Check the connection again to see if the reserve has recovered.</p>}
       </>}
       <p>Discovery carries the encrypted device API. The management console stays private. Peer traffic follows the firewall rules.</p>
       <div className="row"><button disabled={locked} onClick={()=>command("refresh-registration")}>{d.paused?"Reconnect":"Check connection"}</button>

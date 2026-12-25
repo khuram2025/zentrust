@@ -41,7 +41,7 @@ function newOidc(): OidcConfig {
   };
 }
 
-/** A System tab served by the appliance services: cloud and license, updates. */
+/** A System tab served by the appliance services: updates. */
 export function ApplianceTab({ tab, title }: { tab: string; title: string }) {
   return <Page title={title}><CloudSettings tab={tab} /></Page>;
 }
