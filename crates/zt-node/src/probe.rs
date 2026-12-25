@@ -84,8 +84,9 @@ fn socket(
 ) -> std::io::Result<socket2::Socket> {
     let s = socket2::Socket::new(socket2::Domain::IPV4, ty, Some(proto))?;
     crate::bypass::exclude(socket2::SockRef::from(&s), Some(IpAddr::V4(target)));
+    // loopback never leaves by an interface of the route table
     #[cfg(target_os = "linux")]
-    {
+    if !target.is_loopback() {
         let table = std::fs::read_to_string("/proc/net/route").unwrap_or_default();
         let tunnel = TUNNEL.get().map_or("", String::as_str);
         match interface(&table, target, tunnel) {
