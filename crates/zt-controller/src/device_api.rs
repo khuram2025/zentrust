@@ -15,6 +15,7 @@ use axum::{Extension, Json, Router};
 use futures_util::{SinkExt, StreamExt};
 use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
+use std::sync::atomic::Ordering;
 use std::time::Duration;
 use tokio::sync::mpsc;
 use tracing::{debug, info, warn};
@@ -930,8 +931,13 @@ async fn session(app: Arc<App>, id: Uuid, remote: std::net::IpAddr, socket: WebS
         app.hub.enable_path_tests(id, conn).await;
     }
     db::touch_device(&app.db, id).await;
-    let mut ping = tokio::time::interval(Duration::from_secs(25));
+    // Every client answers pings. One that lost its power or network says
+    // nothing, and over a direct connection TCP can take many minutes to
+    // notice. Until then it would count as connected.
+    let silence = Duration::from_millis(app.device_silence.load(Ordering::Relaxed));
+    let mut ping = tokio::time::interval(silence * 5 / 18);
     ping.tick().await;
+    let mut deadline = tokio::time::Instant::now() + silence;
     loop {
         tokio::select! {
             out = rx.recv() => {
@@ -948,6 +954,7 @@ async fn session(app: Arc<App>, id: Uuid, remote: std::net::IpAddr, socket: WebS
             incoming = stream.next() => {
                 // the heartbeat that keeps a gateway eligible for its routes
                 if matches!(incoming, Some(Ok(_))) {
+                    deadline = tokio::time::Instant::now() + silence;
                     app.hub.heard(id, conn).await;
                 }
                 match incoming {
@@ -1007,10 +1014,15 @@ async fn session(app: Arc<App>, id: Uuid, remote: std::net::IpAddr, socket: WebS
                     break;
                 }
             }
+            _ = tokio::time::sleep_until(deadline) => {
+                debug!(device = %id, "device silent; closing");
+                break;
+            }
         }
     }
-    let _ = sink.close().await;
     app.hub.unregister(id, conn).await;
+    // a peer that is gone does not take part in closing
+    let _ = tokio::time::timeout(Duration::from_secs(2), sink.close()).await;
     db::touch_device(&app.db, id).await;
     debug!(device = %id, "device disconnected");
 }

@@ -33,6 +33,10 @@ enum Net {
     Broken,
     /// Accepts and then nothing arrives any more, also on open connections.
     Silent,
+    /// Open connections go on, new ones are closed at once.
+    Closed,
+    /// Every connection breaks a moment after it was made.
+    Brief,
 }
 
 /// A network path to `target`.
@@ -94,9 +98,10 @@ impl Path {
 }
 
 async fn carry(mut c: TcpStream, target: SocketAddr, mut net: watch::Receiver<Net>) {
-    if *net.borrow_and_update() == Net::Broken {
+    if matches!(*net.borrow_and_update(), Net::Broken | Net::Closed) {
         return;
     }
+    let brief = tokio::time::Instant::now() + Duration::from_millis(120);
     let Ok(mut t) = TcpStream::connect(target).await else {
         return;
     };
@@ -110,7 +115,8 @@ async fn carry(mut c: TcpStream, target: SocketAddr, mut net: watch::Receiver<Ne
                     return;
                 }
             }
-            Net::Up => tokio::select! {
+            Net::Up | Net::Closed | Net::Brief => tokio::select! {
+                () = tokio::time::sleep_until(brief), if now == Net::Brief => return,
                 r = net.changed() => if r.is_err() { return },
                 r = c.read(&mut a) => match r {
                     Ok(n) if n > 0 => if t.write_all(&a[..n]).await.is_err() { return },
@@ -133,6 +139,7 @@ fn quick() -> Timing {
         wan_delay: ms(50),
         direct: ms(900),
         check_every: ms(150),
+        spread: ms(100),
         sustain: 3,
         stable: ms(1500),
         hold: (ms(200), ms(400)),
@@ -149,6 +156,9 @@ struct Device {
     keys: DeviceKeys,
     dir: PathBuf,
     task: tokio::task::JoinHandle<()>,
+    reach: Arc<Reach>,
+    /// What Windows Connect says about the network, if the test uses that.
+    network: watch::Sender<Option<uuid::Uuid>>,
 }
 
 impl Device {
@@ -168,10 +178,15 @@ impl Device {
         .await
         .expect("enrolment through the bridge");
         let dir = testing::temp_dir("reach");
-        Self::start(enr, keys, dir).await
+        Self::start(enr, keys, dir, None).await
     }
 
-    async fn start(enr: Enrolment, keys: DeviceKeys, dir: PathBuf) -> Self {
+    async fn start(
+        enr: Enrolment,
+        keys: DeviceKeys,
+        dir: PathBuf,
+        network: Option<uuid::Uuid>,
+    ) -> Self {
         let h = node::spawn(NodeConfig {
             name: enr.name.clone(),
             listen: "127.0.0.1:0".parse().unwrap(),
@@ -179,7 +194,8 @@ impl Device {
             disco_secret: keys.disco_secret,
             advertise_local: true,
             relay_only: false,
-            edge_udp_blocked: false,
+            // relayed packets have only the way over TLS, when asked for
+            edge_udp_blocked: true,
             status_file: None,
             lock_file: None,
             exit_node: None,
@@ -189,7 +205,8 @@ impl Device {
         .await
         .unwrap();
         let reach = Arc::new(Reach::bridged(quick()).allow_loopback());
-        let run = control::run_with_flows(
+        let (tx, rx) = watch::channel(network);
+        let run = control::run_on(
             enr.clone(),
             keys.identity_secret,
             h.candidates.clone(),
@@ -199,7 +216,8 @@ impl Device {
             Some(dir.join("map.json")),
             vec![],
             None,
-            reach,
+            reach.clone(),
+            network.map(|_| rx),
         );
         let task = tokio::spawn(async move {
             run.await;
@@ -210,14 +228,32 @@ impl Device {
             keys,
             dir,
             task,
+            reach,
+            network: tx,
         }
+    }
+
+    /// Relays over TLS from now on.
+    fn relay(&self) -> tokio::task::JoinHandle<()> {
+        tokio::spawn(control::relay_stream(
+            self.enr.clone(),
+            self.keys.identity_secret,
+            self.h.want_stream.clone(),
+            self.h.stream.clone(),
+            self.reach.clone(),
+        ))
     }
 
     /// Stops and starts again with what is on disk.
     async fn restart(self) -> Self {
+        let network = *self.network.borrow();
+        self.restart_on(network).await
+    }
+
+    async fn restart_on(self, network: Option<uuid::Uuid>) -> Self {
         self.task.abort();
         self.h.abort();
-        Self::start(self.enr, self.keys, self.dir).await
+        Self::start(self.enr, self.keys, self.dir, network).await
     }
 
     fn control(&self) -> ControlStatus {
@@ -525,5 +561,259 @@ async fn private_before_public_before_gateway() {
     wan.set(Net::Broken);
     sleep(Duration::from_millis(300)).await;
     assert_eq!(d.control().path, Some(ControlPath::Lan));
+    ctl.abort();
+}
+
+/// A direct connection has no gateway that closes it. When the device loses
+/// its power, nothing ends the connection at the controller either.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_device_that_went_silent_is_not_counted_as_connected() {
+    let Some(db) = testing::fresh_database().await else {
+        return;
+    };
+    let ctl = testing::controller(db.clone()).await;
+    testing::device_silence(&ctl.app, Duration::from_millis(1200));
+    let (gateway, lan) = (
+        Path::to(ctl.device_addr).await,
+        Path::to(ctl.device_addr).await,
+    );
+    testing::publish_endpoints(&ctl.app, vec![lan.at(EndpointKind::Lan)]);
+    let d = Device::join(&ctl, &gateway, "laptop").await;
+    d.on(ControlPath::Lan).await;
+    let owner = zt_controller::create_user(&db, "owner", "correct horse 123", Some("owner"))
+        .await
+        .unwrap();
+    let cookie = testing::session_cookie(&ctl.app, owner).await;
+    let clients = || async {
+        let url = "/api/v1/connectivity";
+        let (code, v) = testing::admin_call(&ctl, "GET", url, Some(&cookie), None).await;
+        assert_eq!(code, 200);
+        v["clients"]["connected"].clone()
+    };
+    // it answers, so it stays much longer than that
+    sleep(Duration::from_millis(2500)).await;
+    assert_eq!(clients().await, 1);
+    gateway.set(Net::Broken);
+    lan.set(Net::Silent);
+    sleep(Duration::from_millis(400)).await;
+    assert_eq!(clients().await, 1);
+    sleep(Duration::from_millis(1600)).await;
+    assert!(lan.live() > 0, "the connection itself is still open");
+    assert_eq!(clients().await, 0);
+    ctl.abort();
+}
+
+/// The relay over TLS follows the control channel, but where that way is
+/// closed to new connections it has to work through the gateway.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_relay_that_cannot_go_directly_stays_on_the_gateway() {
+    let Some(ctl) = controller().await else {
+        return;
+    };
+    let (gateway, lan) = (
+        Path::to(ctl.device_addr).await,
+        Path::to(ctl.device_addr).await,
+    );
+    testing::publish_endpoints(&ctl.app, vec![lan.at(EndpointKind::Lan)]);
+    let d = Device::join(&ctl, &gateway, "laptop").await;
+    d.on(ControlPath::Lan).await;
+    eventually("the gateway is idle", || gateway.live() == 0).await;
+    let before = gateway.seen();
+    lan.set(Net::Closed);
+    let relay = d.relay();
+    let tls = |s: &Status| s.relay_transport.as_deref() == Some("tcp");
+    d.until("the relay over TLS", tls).await;
+    sleep(Duration::from_millis(1500)).await;
+    assert!(tls(&d.h.status.borrow()));
+    assert_eq!(d.control().path, Some(ControlPath::Lan));
+    assert_eq!((gateway.seen(), gateway.live()), (before + 1, 1));
+
+    // the control channel moves to the gateway: the relay is there already
+    lan.set(Net::Broken);
+    d.on(ControlPath::Gateway).await;
+    eventually("both on the gateway", || gateway.live() == 2).await;
+    // and back: both go directly again
+    lan.set(Net::Up);
+    d.on(ControlPath::Lan).await;
+    eventually("both on the direct path", || {
+        (lan.live(), gateway.live()) == (2, 0)
+    })
+    .await;
+
+    // Withdrawn while the gateway is away: nothing of it stays in use, also
+    // not by the relay.
+    gateway.set(Net::Broken);
+    testing::publish_endpoints(&ctl.app, vec![]);
+    eventually("the withdrawn address is left", || lan.live() == 0).await;
+    relay.abort();
+    ctl.abort();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_direct_path_that_keeps_breaking_is_not_dialled_in_a_loop() {
+    let Some(ctl) = controller().await else {
+        return;
+    };
+    let (gateway, lan) = (
+        Path::to(ctl.device_addr).await,
+        Path::to(ctl.device_addr).await,
+    );
+    testing::publish_endpoints(&ctl.app, vec![lan.at(EndpointKind::Lan)]);
+    let d = Device::join(&ctl, &gateway, "laptop").await;
+    d.on(ControlPath::Lan).await;
+    gateway.set(Net::Broken);
+    lan.set(Net::Brief);
+    let before = lan.seen();
+    sleep(Duration::from_millis(4500)).await;
+    let n = lan.seen() - before;
+    assert!((1..=6).contains(&n), "{n} connections in 4.5 s");
+    lan.set(Net::Up);
+    d.on(ControlPath::Lan).await;
+    ctl.abort();
+}
+
+/// The controller's TLS and its health answer say little about whether it can
+/// carry a session now, for example while its database is away.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_working_gateway_is_left_only_for_an_accepted_channel() {
+    let Some(ctl) = controller().await else {
+        return;
+    };
+    let keys = &ctl.app.keys;
+    let cfg = zt_tls::device_server_config(keys.device_chain.clone(), keys.device_key.clone_key())
+        .unwrap();
+    let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = l.local_addr().unwrap();
+    let (healthy, refused) = (Arc::<AtomicUsize>::default(), Arc::<AtomicUsize>::default());
+    let (h, r) = (healthy.clone(), refused.clone());
+    tokio::spawn(async move {
+        let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(cfg));
+        while let Ok((tcp, _)) = l.accept().await {
+            let Ok(mut tls) = acceptor.accept(tcp).await else {
+                continue;
+            };
+            let mut b = [0; 4096];
+            let n = tls.read(&mut b).await.unwrap_or(0);
+            let answer: &[u8] = if b[..n].starts_with(b"GET /v1/health ") {
+                h.fetch_add(1, Ordering::SeqCst);
+                b"HTTP/1.1 200 OK\r\ncontent-length: 2\r\n\r\nok"
+            } else {
+                r.fetch_add(1, Ordering::SeqCst);
+                b"HTTP/1.1 500 Internal Server Error\r\ncontent-length: 0\r\n\r\n"
+            };
+            let _ = tls.write_all(answer).await;
+            let _ = tls.shutdown().await;
+        }
+    });
+    let gateway = Path::to(ctl.device_addr).await;
+    let d = Device::join(&ctl, &gateway, "laptop").await;
+    d.on(ControlPath::Gateway).await;
+    let (before, since) = (gateway.seen(), d.control().since);
+    testing::publish_endpoints(
+        &ctl.app,
+        vec![ControllerEndpoint {
+            kind: EndpointKind::Lan,
+            addr,
+        }],
+    );
+    eventually("two attempts to move", || {
+        refused.load(Ordering::SeqCst) >= 2
+    })
+    .await;
+    assert!(healthy.load(Ordering::SeqCst) >= 2);
+    let c = d.control();
+    assert_eq!((c.connected, c.path), (true, Some(ControlPath::Gateway)));
+    assert_eq!((gateway.seen(), c.since), (before, since), "it never left");
+    assert_eq!(c.fallback, Some(FallbackReason::Failed));
+
+    // what was proving itself is withdrawn: no progress is shown any more
+    testing::publish_endpoints(&ctl.app, vec![]);
+    d.until("no address and no progress", |s| {
+        s.control
+            .as_ref()
+            .is_some_and(|c| c.fallback == Some(FallbackReason::NoAddress) && c.recovery.is_none())
+    })
+    .await;
+    sleep(Duration::from_millis(400)).await;
+    assert_eq!(d.control().recovery, None);
+    ctl.abort();
+}
+
+/// Windows Connect often notices a new network after the connections of the
+/// old one broke, while the device pauses between two attempts.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_new_network_gives_every_address_a_new_chance() {
+    let Some(ctl) = controller().await else {
+        return;
+    };
+    let (gateway, lan) = (
+        Path::to(ctl.device_addr).await,
+        Path::to(ctl.device_addr).await,
+    );
+    // on this network something else has the controller's address
+    let (pem, key) = zt_tls::controller_identity(vec!["localhost".into()]).unwrap();
+    use zt_tls::rustls::pki_types::{CertificateDer, PrivateKeyDer, pem::PemObject};
+    let cfg = zt_tls::device_server_config(
+        vec![CertificateDer::from_pem_slice(pem.as_bytes()).unwrap()],
+        PrivateKeyDer::from_pem_slice(key.as_bytes()).unwrap(),
+    )
+    .unwrap();
+    let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = l.local_addr().unwrap();
+    let (office, target) = (watch::Sender::new(false), ctl.device_addr);
+    let (at_office, dialled) = (office.subscribe(), Arc::<AtomicUsize>::default());
+    let count = dialled.clone();
+    tokio::spawn(async move {
+        let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(cfg));
+        while let Ok((mut tcp, _)) = l.accept().await {
+            count.fetch_add(1, Ordering::SeqCst);
+            if *at_office.borrow() {
+                tokio::spawn(async move {
+                    let mut t = TcpStream::connect(target).await.unwrap();
+                    let _ = tokio::io::copy_bidirectional(&mut tcp, &mut t).await;
+                });
+            } else {
+                let _ = acceptor.accept(tcp).await;
+            }
+        }
+    });
+    let id = |n: u128| Some(uuid::Uuid::from_u128(n));
+    testing::publish_endpoints(&ctl.app, vec![lan.at(EndpointKind::Lan)]);
+    let d = Device::join(&ctl, &gateway, "laptop").await;
+    let d = d.restart_on(id(1)).await;
+    d.on(ControlPath::Lan).await;
+    lan.set(Net::Broken);
+    testing::publish_endpoints(
+        &ctl.app,
+        vec![ControllerEndpoint {
+            kind: EndpointKind::Lan,
+            addr,
+        }],
+    );
+    d.until("another device at the address", |s| {
+        s.control
+            .as_ref()
+            .is_some_and(|c| c.connected && c.fallback == Some(FallbackReason::WrongIdentity))
+    })
+    .await;
+    // the gateway is lost, and the device pauses for ever longer times
+    gateway.set(Net::Broken);
+    d.until("no connection", |s| {
+        s.control.as_ref().is_some_and(|c| !c.connected)
+    })
+    .await;
+    sleep(Duration::from_millis(2500)).await;
+    let before = dialled.load(Ordering::SeqCst);
+    office.send_replace(true);
+    d.network.send_replace(None);
+    sleep(Duration::from_millis(50)).await;
+    assert_eq!(
+        dialled.load(Ordering::SeqCst),
+        before,
+        "nothing without a network"
+    );
+    d.network.send_replace(id(2));
+    let took = d.on(ControlPath::Lan).await;
+    assert!(took < Duration::from_secs(2), "{took:?}");
     ctl.abort();
 }

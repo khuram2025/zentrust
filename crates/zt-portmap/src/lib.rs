@@ -103,6 +103,17 @@ pub struct Mapping {
     pub lifetime: Duration,
 }
 
+/// The router's own address cannot be reached from the internet: another
+/// router or the provider translates once more. No port is held then.
+#[derive(Clone, Copy, Debug)]
+struct NotPublic(SocketAddrV4);
+impl std::fmt::Display for NotPublic {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "the router's address {} is not public", self.0.ip())
+    }
+}
+impl std::error::Error for NotPublic {}
+
 const LIFETIME: u32 = 7200;
 const PCP_PORT: u16 = 5351;
 const RETRY: Duration = Duration::from_secs(300);
@@ -117,7 +128,8 @@ struct Held {
 }
 
 /// Keeps a mapping for `internal_port` while `tx` has receivers, and
-/// publishes it (or `None`) there.
+/// publishes it (or `None`) there. For TCP, a mapping without a lifetime says
+/// that the router would forward the port but has no public address itself.
 pub fn spawn(
     mode: PortMapping,
     transport: Transport,
@@ -146,7 +158,15 @@ pub fn spawn(
                     } else {
                         debug!(error = %e, "no router port mapping");
                     }
-                    tx.send_replace(None);
+                    let private = match transport {
+                        Transport::Tcp => e.downcast_ref::<NotPublic>(),
+                        Transport::Udp => None,
+                    };
+                    tx.send_replace(private.map(|n| Mapping {
+                        external: n.0,
+                        protocol: "none",
+                        lifetime: Duration::ZERO,
+                    }));
                     RETRY
                 }
             };
@@ -154,7 +174,10 @@ pub fn spawn(
                 _ = tokio::time::sleep(wait) => {}
                 _ = tx.closed() => {
                     if let Some(m) = held.last.take() {
-                        let _ = timeout(Duration::from_secs(3), unmap(&m, transport, internal_port, &held)).await;
+                        let _ = timeout(Duration::from_secs(3), async {
+                            let gw = default_gateway().await;
+                            unmap(&m, gw, transport, internal_port, &held).await;
+                        }).await;
                     }
                     return;
                 }
@@ -188,8 +211,21 @@ async fn map_once(
         order.insert(0, p);
     }
     let gw = default_gateway().await;
+    map_by(&order, gw, transport, port, want, held).await
+}
+
+async fn map_by(
+    order: &[&str],
+    gw: Option<Ipv4Addr>,
+    transport: Transport,
+    port: u16,
+    want: u16,
+    held: &mut Held,
+) -> Result<Mapping> {
     let mut errors = Vec::new();
+    let mut private = None;
     for proto in order {
+        let proto = *proto;
         let r = match proto {
             "pcp" => match gw {
                 Some(g) => {
@@ -209,18 +245,33 @@ async fn map_once(
             _ => upnp_map(transport, port, want, &mut held.upnp).await,
         };
         match r {
-            Ok(m) if usable(*m.external.ip()) => return Ok(m),
-            Ok(m) => errors.push(format!("{proto}: unusable public address {}", m.external)),
-            Err(e) => errors.push(format!("{proto}: {e:#}")),
+            Ok(m) if usable(*m.external.ip(), transport) => return Ok(m),
+            Ok(m) => {
+                // granted all the same; nobody would ever give it back
+                let back = unmap(&m, gw, transport, port, held);
+                let _ = timeout(Duration::from_secs(3), back).await;
+                private = Some(NotPublic(m.external));
+                errors.push(format!("{proto}: unusable public address {}", m.external));
+            }
+            Err(e) => {
+                private = private.or(e.downcast_ref().copied());
+                errors.push(format!("{proto}: {e:#}"));
+            }
         }
     }
-    bail!("{}", errors.join("; "))
+    let errors = errors.join("; ");
+    Err(match private {
+        Some(n) => anyhow::Error::new(n).context(errors),
+        None => anyhow!(errors),
+    })
 }
 
 /// A public address worth advertising. Shared address space (100.64/10) is
-/// both carrier-grade NAT and the overlay range.
-fn usable(ip: Ipv4Addr) -> bool {
+/// both carrier-grade NAT and the overlay range. A peer in the same building
+/// can use a private one, but nobody else.
+fn usable(ip: Ipv4Addr, transport: Transport) -> bool {
     !(ip.is_unspecified()
+        || (transport == Transport::Tcp && ip.is_private())
         || ip.is_loopback()
         || ip.is_link_local()
         || ip.is_multicast()
@@ -228,8 +279,7 @@ fn usable(ip: Ipv4Addr) -> bool {
         || (ip.octets()[0] == 100 && (ip.octets()[1] & 0xC0) == 64))
 }
 
-async fn unmap(m: &Mapping, transport: Transport, port: u16, held: &Held) {
-    let gw = default_gateway().await;
+async fn unmap(m: &Mapping, gw: Option<Ipv4Addr>, transport: Transport, port: u16, held: &Held) {
     let r = match (m.protocol, gw) {
         ("pcp", Some(g)) => match held.nonce {
             Some(n) => pcp_map(g, transport, port, m.external.port(), 0, n)
@@ -305,7 +355,7 @@ pub async fn probe() -> Vec<(&'static str, std::result::Result<String, String>)>
         }
     }
     .await;
-    let upnp = discover()
+    let upnp = discover(Transport::Udp)
         .await
         .map(|igd| format!("router {}, {}", igd.host, igd.service))
         .map_err(|e| format!("{e:#}"));
@@ -318,7 +368,11 @@ pub async fn probe() -> Vec<(&'static str, std::result::Result<String, String>)>
 pub async fn default_gateway() -> Option<Ipv4Addr> {
     #[cfg(target_os = "linux")]
     {
-        let table = tokio::fs::read_to_string("/proc/net/route").await.ok()?;
+        // /proc/net is a link to this, which a service that sees only
+        // processes in /proc (ProcSubset=pid) does not have
+        let table = tokio::fs::read_to_string("/proc/self/net/route")
+            .await
+            .ok()?;
         parse_proc_route(&table)
     }
     #[cfg(not(target_os = "linux"))]
@@ -594,7 +648,7 @@ async fn upnp_map(
     igd: &mut Option<Igd>,
 ) -> Result<Mapping> {
     if igd.is_none() {
-        *igd = Some(discover().await?);
+        *igd = Some(discover(transport).await?);
     }
     let Some(dev) = igd.clone() else {
         bail!("no UPnP router")
@@ -609,24 +663,41 @@ async fn upnp_map(
     }
 }
 
-/// Finds the router with SSDP and reads its description.
-async fn discover() -> Result<Igd> {
+/// Finds the router with SSDP and reads its description. For TCP, whose
+/// public address is told to every device, only the default gateway counts:
+/// anything on the network can answer the search.
+async fn discover(transport: Transport) -> Result<Igd> {
     let sock = marked_udp().await?;
     let search = "M-SEARCH * HTTP/1.1\r\nHOST: 239.255.255.250:1900\r\nMAN: \"ssdp:discover\"\r\nMX: 2\r\nST: urn:schemas-upnp-org:device:InternetGatewayDevice:1\r\n\r\n";
     sock.send_to(search.as_bytes(), SSDP).await?;
     // Asked directly as well: a host firewall that only lets answers in does
     // not recognise one to a multicast.
-    if let Some(gw) = default_gateway().await {
+    let gw = default_gateway().await;
+    if let Some(gw) = gw {
         let _ = sock.send_to(search.as_bytes(), (gw, SSDP.port())).await;
+    }
+    if transport == Transport::Tcp && gw.is_none() {
+        bail!("no default gateway");
     }
     let mut buf = [0u8; 2048];
     let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
     loop {
         let (n, from) = match tokio::time::timeout_at(deadline, sock.recv_from(&mut buf)).await {
-            Ok(r) => r?,
+            Ok(Ok(r)) => r,
+            // Windows reports here that nothing listened at the gateway;
+            // the answer to the multicast can still come
+            Ok(Err(e)) => {
+                debug!(error = %e, "waiting for UPnP answers");
+                tokio::time::sleep(Duration::from_millis(20)).await;
+                continue;
+            }
             Err(_) => bail!("no UPnP router answered"),
         };
         let SocketAddr::V4(from) = from else { continue };
+        if !answers_for(gw, *from.ip(), transport) {
+            debug!(%from, "UPnP answer that is not from the default gateway; ignored");
+            continue;
+        }
         let text = String::from_utf8_lossy(&buf[..n]);
         let Some(location) = header(&text, "location") else {
             continue;
@@ -673,6 +744,10 @@ async fn discover() -> Result<Igd> {
     }
 }
 
+fn answers_for(gw: Option<Ipv4Addr>, from: Ipv4Addr, transport: Transport) -> bool {
+    transport == Transport::Udp || gw == Some(from)
+}
+
 impl Igd {
     async fn soap(&self, action: &str, args: &str) -> Result<String> {
         let body = format!(
@@ -705,6 +780,9 @@ impl Igd {
         )
         .and_then(|s| s.trim().parse().ok())
         .ok_or_else(|| anyhow!("router has no external address"))?;
+        if !usable(ip, transport) {
+            bail!(NotPublic(SocketAddrV4::new(ip, want)));
+        }
         let mut ext = want;
         let mut lease = LIFETIME;
         for _ in 0..4 {
@@ -962,10 +1040,63 @@ mod tests {
 
     #[test]
     fn usable_addresses() {
-        assert!(usable(Ipv4Addr::new(203, 0, 113, 11)));
-        assert!(usable(Ipv4Addr::new(192, 168, 0, 2))); // double NAT: still a candidate
-        assert!(!usable(Ipv4Addr::new(100, 64, 1, 1)));
-        assert!(!usable(Ipv4Addr::UNSPECIFIED));
+        for t in [Transport::Tcp, Transport::Udp] {
+            assert!(usable(Ipv4Addr::new(203, 0, 113, 11), t));
+            assert!(!usable(Ipv4Addr::new(100, 64, 1, 1), t));
+            assert!(!usable(Ipv4Addr::UNSPECIFIED, t));
+        }
+        // double NAT: still a candidate between peers, of no use to others
+        assert!(usable(Ipv4Addr::new(192, 168, 0, 2), Transport::Udp));
+        assert!(!usable(Ipv4Addr::new(192, 168, 0, 2), Transport::Tcp));
+    }
+
+    #[test]
+    fn only_the_default_gateway_may_name_a_public_address() {
+        let (gw, other) = (Ipv4Addr::new(10, 0, 0, 1), Ipv4Addr::new(10, 0, 0, 9));
+        assert!(answers_for(Some(gw), gw, Transport::Tcp));
+        assert!(!answers_for(Some(gw), other, Transport::Tcp));
+        assert!(!answers_for(None, other, Transport::Tcp));
+        // peers check each other's candidates themselves
+        assert!(answers_for(Some(gw), other, Transport::Udp));
+    }
+
+    /// A router behind the provider's NAT grants the port with an address
+    /// that nobody can reach. That is told, and the port is given back.
+    #[tokio::test]
+    async fn a_port_behind_provider_nat_is_given_back() {
+        let router = UdpSocket::bind((Ipv4Addr::LOCALHOST, PCP_PORT))
+            .await
+            .unwrap();
+        let task = tokio::spawn(async move {
+            let (mut lifetimes, mut buf) = (Vec::new(), [0u8; 64]);
+            while lifetimes.last() != Some(&0) {
+                let (n, from) = router.recv_from(&mut buf).await.unwrap();
+                let mut b = vec![0, 128 + buf[1], 0, 0, 0, 0, 0, 1];
+                if n == 2 {
+                    b.extend([100, 64, 7, 7]);
+                } else {
+                    let life = u32::from_be_bytes([buf[8], buf[9], buf[10], buf[11]]);
+                    b.extend(&buf[4..8]);
+                    b.extend(life.to_be_bytes());
+                    lifetimes.push(life);
+                }
+                router.send_to(&b, from).await.unwrap();
+            }
+            lifetimes
+        });
+        let e = map_by(
+            &["nat-pmp"],
+            Some(Ipv4Addr::LOCALHOST),
+            Transport::Tcp,
+            8443,
+            8443,
+            &mut Held::default(),
+        )
+        .await
+        .unwrap_err();
+        let n = e.downcast_ref::<NotPublic>().expect("says why");
+        assert_eq!(n.0, "100.64.7.7:8443".parse().unwrap());
+        assert_eq!(task.await.unwrap(), [LIFETIME, 0]);
     }
 
     /// Router answers come from any host on the local network, so every

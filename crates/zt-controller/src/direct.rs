@@ -249,6 +249,7 @@ impl RouterPort {
     fn of(m: Option<&zt_portmap::Mapping>) -> Self {
         match m {
             None => Self::Refused,
+            // without a public address of its own no port is held
             Some(m) if zt_wire::control::is_public(*m.external.ip()) => {
                 Self::Mapped { addr: m.external }
             }

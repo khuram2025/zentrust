@@ -118,6 +118,14 @@ pub fn publish_endpoints(app: &crate::App, e: Vec<zt_wire::control::ControllerEn
     app.hub.mark_dirty();
 }
 
+/// Shortens how long a device may be silent, for connections from now on.
+pub fn device_silence(app: &crate::App, limit: std::time::Duration) {
+    app.device_silence.store(
+        limit.as_millis() as u64,
+        std::sync::atomic::Ordering::Relaxed,
+    );
+}
+
 /// Records the present state of every connected pair in the path history.
 pub async fn sample_paths(app: &crate::App, at: i64) {
     crate::path_history::sample(app, at)

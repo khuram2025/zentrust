@@ -148,6 +148,8 @@ pub struct App {
     pub firewall: firewall::State,
     /// Port of the device API as bound.
     pub(crate) device_port: u16,
+    /// A device that says nothing for this many milliseconds is gone.
+    pub(crate) device_silence: std::sync::atomic::AtomicU64,
     /// The port the router forwards to the device API, if wanted.
     pub(crate) router_port: tokio::sync::watch::Sender<direct::RouterPort>,
     /// The owner changed the direct access settings.
@@ -283,6 +285,7 @@ async fn start_inner(cfg: Config, bound_edge: Option<UdpSocket>) -> Result<Runni
         channels: Default::default(),
         firewall: firewall::State::default(),
         device_port: device_addr.port(),
+        device_silence: 90_000.into(),
         router_port: Default::default(),
         direct_changed: Default::default(),
         test_endpoints: Default::default(),

@@ -649,7 +649,7 @@ paths:
       description: >-
         An address only tells devices where to look. A device uses it after the pinned TLS handshake with this
         controller succeeded there, and keeps the gateway for when it does not. `router_port` asks the router for a
-        public port to the device API with PCP, NAT-PMP or UPnP; it is off unless an administrator turns it on.
+        public port to the device API with PCP, NAT-PMP or UPnP; it is off unless an owner turns it on.
       x-zentrust-permission: admins
       requestBody:
         required: true
@@ -3300,8 +3300,7 @@ components:
               kind: { type: string, enum: [lan, wan] }
               addr: { type: string }
         withheld:
-          type: string
-          nullable: true
+          type: [string, "null"]
           enum: ["off", no_address, not_registered, license_ended, unreadable, null]
           description: Why devices are told no address
         router_port:
@@ -3324,11 +3323,10 @@ components:
             type: object
             properties:
               path: { type: string, enum: [lan, wan, gateway, unknown], description: What this controller sees }
-              address: { type: string, nullable: true, description: Where a direct connection came from }
+              address: { type: [string, "null"], description: Where a direct connection came from }
               heard: { type: integer, description: When the device was last heard (Unix seconds) }
               reported:
-                type: object
-                nullable: true
+                type: [object, "null"]
                 description: What the device says about its connection, from version 0.0.65
                 properties:
                   path: { type: string }

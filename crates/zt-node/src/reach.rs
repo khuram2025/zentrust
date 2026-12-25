@@ -19,6 +19,8 @@
 //!   sent again on another.
 //! * After a direct path broke, the device returns to it only when several
 //!   checks in a row succeed, and waits longer each time it breaks early.
+//! * A working connection is left only for one on which the controller
+//!   already accepted the control channel.
 //!
 //! This is about the control channel only. Traffic between devices takes
 //! its own paths ([`crate::path`]) and does not depend on this choice.
@@ -59,6 +61,9 @@ pub struct Timing {
     pub direct: Duration,
     /// Time between checks of a better path.
     pub check_every: Duration,
+    /// All devices learn of a new or withdrawn address at once. Each acts on
+    /// it at some moment within this time.
+    pub spread: Duration,
     /// Checks in a row that must succeed before the device moves to it.
     pub sustain: u8,
     /// A direct connection that lasted this long was a good one.
@@ -83,6 +88,7 @@ impl Default for Timing {
             wan_delay: Duration::from_millis(250),
             direct: s(3),
             check_every: s(10),
+            spread: s(3),
             sustain: 3,
             stable: s(120),
             hold: (s(15), s(120)),
@@ -113,6 +119,22 @@ pub(crate) struct Opened {
     pub route: Route,
 }
 
+/// The connection for a session.
+pub(crate) enum Link {
+    Tls(Box<Tls>),
+    /// The controller has already accepted a control channel on it.
+    Channel(Box<control::Ws>),
+}
+
+/// How a session that ended with an error had done.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Loss {
+    /// It never worked, or it did not go directly.
+    Plain,
+    /// A direct one that worked. Another path is worth trying at once.
+    Direct,
+}
+
 /// Why a working connection is given up.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Move {
@@ -120,6 +142,8 @@ pub(crate) enum Move {
     Better,
     /// The address in use is no longer in a valid map.
     Withdrawn,
+    /// The map that named the address is no longer valid.
+    Expired,
 }
 
 /// Checks of a direct path while the device uses another one.
@@ -211,12 +235,21 @@ struct Live {
     port: u16,
     /// When the controller first answered.
     answered: Option<Instant>,
+    /// A working connection was left for this one.
+    moved: bool,
+}
+
+/// A control channel opened to move to.
+struct Ready {
+    to: ControllerEndpoint,
+    channel: Box<control::Ws>,
+    at: Instant,
 }
 
 #[derive(Default)]
 struct Memory {
     tracks: HashMap<SocketAddr, Track>,
-    ready: Option<(Opened, Instant)>,
+    ready: Option<Ready>,
     live: Option<Live>,
 }
 
@@ -358,6 +391,11 @@ impl Reach {
         }
     }
 
+    /// A session that lasted this long was a good one.
+    pub(crate) fn good(&self) -> Duration {
+        self.timing.stable
+    }
+
     /// Longest wait before the next attempt when no path works.
     pub(crate) fn longest_wait(&self) -> Duration {
         Duration::from_secs(if self.bridge { 8 } else { 30 })
@@ -458,23 +496,24 @@ impl Reach {
         Carrier::parse(all.get(port.to_string())?.as_str()?)
     }
 
-    /// A session ended with an error. True if it was a direct one that worked,
-    /// so that another path is worth trying without a pause.
-    pub(crate) fn broke(&self, route: Route, error: &anyhow::Error) -> bool {
+    /// A session ended with an error.
+    pub(crate) fn broke(&self, route: Route, error: &anyhow::Error) -> Loss {
         let Route::Direct(e) = route else {
-            return false;
+            return Loss::Plain;
         };
         let why = classify(error);
         let mut m = self.memory();
         let lived = m
             .live
             .filter(|l| l.route == route)
-            .and_then(|l| l.answered)
+            // checks succeeded and then the session did not: as bad as one
+            // that broke, and a working connection was given up for it
+            .and_then(|l| l.answered.or(l.moved.then(Instant::now)))
             .map(|t| t.elapsed());
         let Some(lived) = lived else {
             drop(m);
             self.failed(&e, why);
-            return false;
+            return Loss::Plain;
         };
         let t = m.tracks.entry(e.addr).or_default();
         t.doubt = true;
@@ -488,7 +527,7 @@ impl Reach {
             t.why = Some(why);
         }
         info!(address = %e.addr, ?why, lived = lived.as_secs(), "direct path to the controller lost");
-        true
+        Loss::Direct
     }
 
     /// No session: neither shown as connected nor followed by others.
@@ -502,16 +541,33 @@ impl Reach {
         });
     }
 
-    /// Returns when the session has moved to another way than `route`. While
-    /// there is no session nothing moves.
-    pub(crate) async fn left(&self, route: Route) {
-        let mut now = self.route.subscribe();
-        if now
-            .wait_for(|r| r.is_some_and(|r| r != route))
-            .await
-            .is_err()
-        {
-            std::future::pending::<()>().await;
+    /// The way of the session from now on, for [`Self::left`].
+    pub(crate) fn follow(&self) -> watch::Receiver<Option<Route>> {
+        self.route.subscribe()
+    }
+
+    /// Returns when a connection on `used` should go: the session has moved
+    /// to another way since `session` was made, or the address in use is no
+    /// longer in a valid map. While there is no session nothing moves. One
+    /// that could not use the way of the session stays where it works.
+    pub(crate) async fn left(&self, used: Route, mut session: watch::Receiver<Option<Route>>) {
+        let mut known = self.known.subscribe();
+        loop {
+            let left = known.borrow_and_update().until.saturating_sub(unix_now());
+            if let Route::Direct(e) = used
+                && !self.valid(&e)
+            {
+                return;
+            }
+            tokio::select! {
+                Ok(()) = session.changed() => {
+                    if session.borrow_and_update().is_some_and(|r| r != used) {
+                        return;
+                    }
+                }
+                Ok(()) = known.changed() => {}
+                () = sleep(Duration::from_secs(left.clamp(1, 60))) => {}
+            }
         }
     }
 
@@ -607,23 +663,35 @@ impl Reach {
     }
 
     /// Opens the best path that works and makes it the present one.
-    pub(crate) async fn connect(&self, enr: &Enrolment, identity: &[u8; 32]) -> Result<Opened> {
-        let opened = self.choose(enr, identity).await?;
+    pub(crate) async fn connect(
+        &self,
+        enr: &Enrolment,
+        identity: &[u8; 32],
+    ) -> Result<(Link, Route)> {
+        let (link, route, port, moved) = match self.take_ready() {
+            Some(r) => {
+                let port = r.channel.get_ref().get_ref().0.local_addr()?.port();
+                (Link::Channel(r.channel), Route::Direct(r.to), port, true)
+            }
+            None => {
+                let o = self.choose(enr, identity).await?;
+                let port = o.tls.get_ref().0.local_addr()?.port();
+                (Link::Tls(Box::new(o.tls)), o.route, port, false)
+            }
+        };
         self.memory().live = Some(Live {
-            route: opened.route,
-            port: opened.tls.get_ref().0.local_addr()?.port(),
+            route,
+            port,
             answered: None,
+            moved,
         });
-        Ok(opened)
+        Ok((link, route))
     }
 
     /// Tries private addresses, shortly after them public ones, and the
     /// gateway when these had a fair chance. The first verified connection
     /// wins; on the others nothing but a handshake was sent.
     async fn choose(&self, enr: &Enrolment, identity: &[u8; 32]) -> Result<Opened> {
-        if let Some(ready) = self.take_ready() {
-            return Ok(ready);
-        }
         let (open, held) = self.candidates();
         if open.is_empty() && held.is_empty() {
             return self.home(enr, identity).await;
@@ -690,13 +758,13 @@ impl Reach {
     }
 
     /// The connection opened to move to, if it is still fresh.
-    fn take_ready(&self) -> Option<Opened> {
-        let (ready, at) = self.memory().ready.take()?;
-        let good = match ready.route {
-            Route::Direct(e) => self.valid(&e),
-            Route::Home => true,
-        };
-        (good && at.elapsed() < self.timing.direct).then_some(ready)
+    fn take_ready(&self) -> Option<Ready> {
+        let ready = self.memory().ready.take()?;
+        (self.valid(&ready.to) && ready.at.elapsed() < self.timing.direct).then_some(ready)
+    }
+
+    fn some_of_spread(&self) -> Duration {
+        self.timing.spread.mul_f64(rand::random())
     }
 
     /// Whether the controller itself answers at `e`, not only its TLS.
@@ -733,20 +801,36 @@ impl Reach {
         let mut known = self.known.subscribe();
         let mut passed: HashMap<SocketAddr, u8> = HashMap::new();
         let mut next = Instant::now() + self.timing.check_every;
+        let (mut gone, mut soon) = (None, None);
         loop {
             let left = known.borrow_and_update().until.saturating_sub(unix_now());
             if let Route::Direct(e) = now
                 && !self.valid(&e)
             {
-                return Move::Withdrawn;
+                if left == 0 {
+                    return Move::Expired;
+                }
+                let at = *gone.get_or_insert_with(|| Instant::now() + self.some_of_spread());
+                tokio::select! {
+                    Ok(()) = known.changed() => continue,
+                    () = sleep_until(at) => return Move::Withdrawn,
+                }
             }
+            gone = None;
             let mut wanted = self.candidates().0;
             wanted.retain(better);
             passed.retain(|a, _| wanted.iter().any(|e| e.addr == *a));
             // an address that never failed here needs no waiting
             let fresh = |e: &ControllerEndpoint| !passed.contains_key(&e.addr) && !self.doubted(e);
             if wanted.iter().any(fresh) {
-                next = Instant::now();
+                let at = *soon.get_or_insert_with(|| Instant::now() + self.some_of_spread());
+                next = next.min(at);
+            } else {
+                soon = None;
+            }
+            // what was proving itself may no longer be offered
+            if passed.is_empty() {
+                self.tell(|s| s.recovery = None);
             }
             tokio::select! {
                 changed = known.changed() => {
@@ -792,10 +876,22 @@ impl Reach {
             let Some((e, _)) = best.filter(|(_, n)| *n >= needed) else {
                 continue;
             };
-            match self.direct(&e, enr, identity).await {
-                Ok(tls) => {
-                    let route = Route::Direct(e);
-                    self.memory().ready = Some((Opened { tls, route }, Instant::now()));
+            // The controller accepts the channel before the present one is
+            // left. It starts with the first message, which only the new
+            // session sends.
+            let channel = async {
+                let tls = self.direct(&e, enr, identity).await?;
+                control::channel(tls, &enr.controller, self.timing.direct)
+                    .await
+                    .map_err(|e| classify(&e))
+            };
+            match channel.await {
+                Ok(ws) => {
+                    self.memory().ready = Some(Ready {
+                        to: e,
+                        channel: Box::new(ws),
+                        at: Instant::now(),
+                    });
                     return Move::Better;
                 }
                 Err(why) => {
@@ -1009,6 +1105,7 @@ mod tests {
                 route: Route::Direct(e),
                 port: 1,
                 answered: None,
+                moved: false,
             });
             r.answered(Route::Direct(e), None);
             Duration::from_secs(lived)
@@ -1016,7 +1113,7 @@ mod tests {
         let gone = anyhow!("closed");
         for secs in [30, 60, 120, 240, 480, 900, 900] {
             tokio::time::advance(session(5)).await;
-            assert!(r.broke(Route::Direct(e), &gone));
+            assert_eq!(r.broke(Route::Direct(e), &gone), Loss::Direct);
             r.lost();
             assert_eq!(r.reason(), Some(FallbackReason::Unstable));
             tokio::time::advance(Duration::from_secs(secs - 1)).await;
@@ -1026,13 +1123,30 @@ mod tests {
         }
         // one that lasted may be used again at once, after it proved itself
         tokio::time::advance(session(600)).await;
-        assert!(r.broke(Route::Direct(e), &gone));
+        assert_eq!(r.broke(Route::Direct(e), &gone), Loss::Direct);
         assert_eq!(r.candidates().0, vec![e]);
         assert!(r.doubted(&e));
         // one on which the controller never answered did not work at all
         r.lost();
-        assert!(!r.broke(Route::Direct(e), &gone));
+        assert_eq!(r.broke(Route::Direct(e), &gone), Loss::Plain);
         assert_eq!(r.candidates().0, vec![]);
+        // unless a working connection was given up for it: that is as bad
+        // as one that broke early
+        r.network_changed();
+        for secs in [30, 60, 120] {
+            r.memory().live = Some(Live {
+                route: Route::Direct(e),
+                port: 1,
+                answered: None,
+                moved: true,
+            });
+            assert_eq!(r.broke(Route::Direct(e), &gone), Loss::Direct);
+            r.lost();
+            tokio::time::advance(Duration::from_secs(secs - 1)).await;
+            assert_eq!(r.candidates().0, vec![]);
+            tokio::time::advance(Duration::from_secs(1)).await;
+            assert_eq!(r.candidates().0, vec![e]);
+        }
     }
 
     #[test]
