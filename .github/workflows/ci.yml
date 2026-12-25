@@ -134,6 +134,23 @@ jobs:
       - run: npm ci
       - run: npm audit --audit-level=high
       - run: npm run build
+      - run: node --test e2e/control-path.mjs e2e/evidence.mjs
+
+  connect:
+    name: Windows Connect (service, bridge, window)
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      # Each compiles the sources with the compiler that Windows brings and
+      # keeps to a folder and registry key of its own.
+      - shell: powershell
+        run: |
+          foreach ($t in 'Control', 'Bridge', 'Restart', 'Sync', 'TrayUpgrade') {
+            powershell -NoProfile -ExecutionPolicy Bypass -File "packaging\windows\tests\Test-$t.ps1"
+            if ($LASTEXITCODE -ne 0) { throw "Test-$t failed" }
+          }
 
   console-e2e:
     name: console end to end (Chromium)
