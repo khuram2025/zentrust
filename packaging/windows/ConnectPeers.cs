@@ -11,7 +11,7 @@ sealed partial class ConnectClient {
     readonly Form peersWindow=new Form();
     readonly ListView peerList=new ListView();
     readonly Label peerSummary=new Label(),peerAdvice=new Label();
-    string shownPeers="";
+    string shownPeers="",peerCount="";
     static readonly Dictionary<string,string[]> relayWords=new Dictionary<string,string[]>{
         {"policy_relay_only",new[]{"Set by the network","This network allows only the relay. Only its administrator can change that."}},
         {"local_relay_only",new[]{"Set on this computer","This computer was set to use only the relay."}},
@@ -92,6 +92,9 @@ sealed partial class ConnectClient {
         peerSummary.Text=rows.Count==0?"No device this computer may reach.":
             direct+" direct · "+relayed+" relayed · "+(rows.Count-direct-relayed)+" not answering"+
             (relay==""?"":"     Round trip to the relay: "+relay+" ms");
+        // The same rows as in this window: devices that are away do not count.
+        peerCount=rows.Count==0?"None":(direct+relayed)+" of "+rows.Count+" connected";
+        deviceNote.Text=direct+relayed==0?"":direct+" direct, "+relayed+" relayed";
         AdvisePeer();
     }
 }

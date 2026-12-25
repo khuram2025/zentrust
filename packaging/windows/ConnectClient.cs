@@ -327,19 +327,22 @@ sealed partial class ConnectClient : Form {
             bool busy=status=="Discovering network"||status=="Switching network"||status=="Verifying controller";
             lamp.ForeColor=connected?green:(busy||status=="Syncing")?blue:Color.FromArgb(195,124,15);
             statusCode=status;
-            string health=connected?Value("health"):"";
-            bool warning=health!=""&&health!="Healthy";
+            // Without the controller the last signed policy still applies.
+            bool usable=connected||Offline;
+            string health=usable?Value("health"):"";
+            bool warning=health!=""&&health!="Healthy"&&(connected||!health.StartsWith("Health warning"));
             state.Text=warning?health.Split('·')[0].Trim():status;
             if(warning)lamp.ForeColor=state.Text=="Health warning"?Color.DarkOrange:Color.IndianRed;
             string name=Value("name");
             active.Text=enrolled?Value("name","Selected network"):"Open Settings to enter your network ID.";
             activeId.Text=enrolled?Value("name","Network")+"   ·   "+Value("network"):"Join a network";
-            ip.Text=connected?Value("address","—"):"—";path.Text=connected?Value("route","—"):"—";
-            peers.Text=connected?Value("peers","0"):"—";
-            viewPeers.Enabled=connected;
-            FillPeers(connected);
+            ip.Text=usable?Value("address","—"):"—";
+            ShowPath(live);
+            viewPeers.Enabled=usable;
+            FillPeers(usable);
+            peers.Text=!usable?"—":Value("paths")==""?Value("peers","0"):peerCount;
             string tip="ZenTrust Connect · "+state.Text;
-            if(connected&&enrolled){
+            if(usable&&enrolled){
                 // NotifyIcon on .NET Framework is limited to 63 characters.
                 string label=name!=""&&name.Length+tip.Length+3<=63?name:Value("network");
                 tip="ZenTrust Connect · "+label+" · "+state.Text;
@@ -384,7 +387,7 @@ sealed partial class ConnectClient : Form {
             string dnsStatus=Read("DnsStatus");
             if(dnsStatus.StartsWith("Could not apply"))note.Text=dnsStatus;
             footer.Text=enrolled && (DateTime.UtcNow<until || !live || status=="Awaiting approval" || status=="Access ended" ||
-                Value("notice")!="" || dnsStatus.StartsWith("Could not apply"))?
+                Value("notice")!=""&&!(warning&&Offline) || dnsStatus.StartsWith("Could not apply"))?
                 note.Text:warning?health:"Closing this window keeps the service running.";
             UpdateVerification(live&&enrolled&&!paused);
             footer.AutoEllipsis=true;
@@ -417,7 +420,7 @@ sealed partial class ConnectClient : Form {
         AutoScaleDimensions=new SizeF(96,96);AutoScaleMode=AutoScaleMode.Dpi;
         Text="ZenTrust Connect";StartPosition=FormStartPosition.CenterScreen;
         FormBorderStyle=FormBorderStyle.FixedSingle;MaximizeBox=false;BackColor=canvas;
-        ClientSize=new Size(594,460);Font=Face(14);AutoScroll=true;
+        ClientSize=new Size(594,490);Font=Face(14);AutoScroll=true;
         Icon=Icon.ExtractAssociatedIcon(Application.ExecutablePath);
         var logo=new PictureBox{Image=new Icon(Icon,40,40).ToBitmap(),SizeMode=PictureBoxSizeMode.Zoom,Bounds=new Rectangle(24,17,40,40)};
         Controls.Add(logo);
@@ -425,7 +428,7 @@ sealed partial class ConnectClient : Form {
         Caption(this,"v"+BuildInfo.Version,363,19,91,36,14,muted);
         ActionAt(this,settingsButton,"Settings",459,19,112,36,false);
         settingsButton.Click+=delegate{OpenSettings();};
-        welcome=Section(70,242);
+        welcome=Section(66,282);
         Caption(welcome,"Join your network",22,14,500,36,22,ink,true);
         Caption(welcome,"Enter the 16-character ID from your network administrator.",22,51,510,28,15,muted);
         Caption(welcome,"Network ID",22,88,220,25,14,ink,true);
@@ -441,38 +444,39 @@ sealed partial class ConnectClient : Form {
         };
         firstJoin.EnabledChanged+=delegate{firstJoin.BackColor=firstJoin.Enabled?blue:line;};
         TextAt(welcome,firstNote,"",22,169,504,54,14,muted);
-        overview=Section(70,242);
-        TextAt(overview,lamp,"●",18,10,27,36,21,green);
-        TextAt(overview,state,"Checking status",46,8,258,40,21,ink,true);
-        ActionAt(overview,disconnect,"Disconnect",306,13,108,32,false);
-        ActionAt(overview,reconnect,"Reconnect",420,13,112,32,false);
+        overview=Section(66,282);
+        TextAt(overview,lamp,"●",18,8,27,36,21,green);
+        TextAt(overview,state,"Checking status",46,6,258,38,21,ink,true);
+        ActionAt(overview,disconnect,"Disconnect",306,10,108,32,false);
+        ActionAt(overview,reconnect,"Reconnect",420,10,112,32,false);
         disconnect.Click+=delegate{
             if(MessageBox.Show(this,"Disconnect this computer until you reconnect? Private routes and split DNS will be removed. Other network connections may still carry traffic.",
                 "Disconnect",MessageBoxButtons.YesNo,MessageBoxIcon.Question,MessageBoxDefaultButton.Button2)==DialogResult.Yes)Submit("--disconnect");
         };
         reconnect.Click+=delegate{if(Value("network")=="")OpenSettings();else Submit("--reconnect");};
-        TextAt(overview,active,"",19,53,512,29,17,ink,true);
-        overview.Controls.Add(new Panel{BackColor=line,Bounds=new Rectangle(20,94,510,1)});
-        Caption(overview,"Virtual IP",19,100,150,22,13,muted);
-        TextAt(overview,ip,"—",19,123,136,27,15,ink,true);
-        ActionAt(overview,copyIp,"Copy IP",156,121,88,29,false);
+        TextAt(overview,active,"",19,45,512,28,17,ink,true);
+        overview.Controls.Add(new Panel{BackColor=line,Bounds=new Rectangle(20,80,510,1)});
+        BuildPath(overview,85);
+        overview.Controls.Add(new Panel{BackColor=line,Bounds=new Rectangle(20,158,510,1)});
+        Caption(overview,"Virtual IP",19,163,136,19,13,muted);
+        TextAt(overview,ip,"—",19,184,136,27,15,ink,true);
+        ActionAt(overview,copyIp,"Copy IP",156,182,88,29,false);
         copyIp.Click+=delegate{CopyValue(ip.Text);};
-        Caption(overview,"Connection",261,100,170,22,13,muted);
-        TextAt(overview,path,"—",261,123,175,27,15,ink,true);
-        Caption(overview,"Peers",440,100,91,22,13,muted);
-        TextAt(overview,peers,"—",440,123,30,27,15,ink,true);
-        ActionAt(overview,viewPeers,"View",471,121,61,29,false);
+        Caption(overview,"Devices",261,163,70,19,13,muted);
+        TextAt(overview,deviceNote,"",332,163,200,19,13,muted);deviceNote.TextAlign=ContentAlignment.MiddleRight;
+        TextAt(overview,peers,"—",261,184,208,27,15,ink,true);
+        ActionAt(overview,viewPeers,"View",471,182,61,29,false);
         viewPeers.AccessibleName="View peers";
         viewPeers.Click+=delegate{ShowPeers();};
-        overview.Controls.Add(new Panel{BackColor=line,Bounds=new Rectangle(20,162,510,1)});
-        Caption(overview,"Duration",19,171,119,22,13,muted);
-        Caption(overview,"Best direct RTT",146,171,128,22,13,muted);
-        Caption(overview,"DNS",285,171,120,22,13,muted);
-        Caption(overview,"Routes",414,171,119,22,13,muted);
-        TextAt(overview,duration,"—",19,195,119,28,15,ink,true);
-        TextAt(overview,latency,"—",146,195,128,28,15,ink,true);
-        TextAt(overview,dns,"—",285,195,120,28,15,ink,true);
-        TextAt(overview,routes,"—",414,195,119,28,15,ink,true);
+        overview.Controls.Add(new Panel{BackColor=line,Bounds=new Rectangle(20,220,510,1)});
+        Caption(overview,"Duration",19,225,119,20,13,muted);
+        Caption(overview,"Device latency",146,225,128,20,13,muted);
+        Caption(overview,"DNS",285,225,120,20,13,muted);
+        Caption(overview,"Routes",414,225,119,20,13,muted);
+        TextAt(overview,duration,"—",19,246,119,27,15,ink,true);
+        TextAt(overview,latency,"—",146,246,128,27,15,ink,true);
+        TextAt(overview,dns,"—",285,246,120,27,15,ink,true);
+        TextAt(overview,routes,"—",414,246,119,27,15,ink,true);
         settingsWindow.SuspendLayout();
         settingsWindow.AutoScaleDimensions=new SizeF(96,96);
         settingsWindow.AutoScaleMode=AutoScaleMode.Dpi;
@@ -526,13 +530,13 @@ sealed partial class ConnectClient : Form {
         done.DialogResult=DialogResult.Cancel;settingsWindow.CancelButton=done;
         settingsWindow.ResumeLayout(true);
         BuildPeers();
-        var identityCard=Section(320,72);
-        TextAt(identityCard,verificationTitle,"Device security",19,7,365,27,16,ink,true);
-        TextAt(identityCard,verificationDetail,"Waiting for status",19,34,365,25,13,muted);
-        ActionAt(identityCard,verifyDevice,"Verify now",391,17,140,38,true);
+        var identityCard=Section(356,68);
+        TextAt(identityCard,verificationTitle,"Device security",19,6,365,27,16,ink,true);
+        TextAt(identityCard,verificationDetail,"Waiting for status",19,33,365,25,13,muted);
+        ActionAt(identityCard,verifyDevice,"Verify now",391,15,140,38,true);
         verifyDevice.Click+=delegate{OpenVerification();};
-        TextAt(this,footer,"",24,399,368,54,13,muted);
-        var details=new Button();ActionAt(this,details,"Diagnostics and logs",405,409,167,34,false);
+        TextAt(this,footer,"",24,429,368,56,13,muted);
+        var details=new Button();ActionAt(this,details,"Diagnostics and logs",405,440,167,34,false);
         details.Click+=delegate{Diagnostics();};
         var menu=new ContextMenuStrip();
         menu.Items.Add("Open status",null,delegate{ShowStatus();});
@@ -544,7 +548,7 @@ sealed partial class ConnectClient : Form {
         menu.Items.Add("Exit tray",null,delegate{quit=true;Application.Exit();});
         tray.Icon=Icon;tray.ContextMenuStrip=menu;tray.Text=Text;tray.Visible=true;
         join.EnabledChanged+=delegate{join.BackColor=join.Enabled?blue:line;join.Cursor=join.Enabled?Cursors.Hand:Cursors.Default;};
-        hints.SetToolTip(latency,"Lowest measured direct peer round trip. Relay paths have no direct sample.");
+        hints.SetToolTip(latency,"Lowest measured direct round trip to another device. Relayed devices have no direct sample.");
         hints.SetToolTip(routes,"Client routes verified in Windows. This does not test a destination.");
         tray.MouseClick+=delegate(object sender,MouseEventArgs e){if(e.Button==MouseButtons.Left)ShowStatus();};
         FormClosing+=delegate(object sender,FormClosingEventArgs e){
@@ -561,6 +565,14 @@ sealed partial class ConnectClient : Form {
         RefreshState();
         settingsWindow.ActiveControl=network;
         settingsWindow.ShowDialog(this);
+    }
+    // A small screen at a high scale scrolls the window instead of cutting it.
+    protected override void OnLoad(EventArgs e){
+        base.OnLoad(e);
+        int over=Height-Screen.FromControl(this).WorkingArea.Height;
+        if(over<=0)return;
+        ClientSize=new Size(ClientSize.Width+SystemInformation.VerticalScrollBarWidth,ClientSize.Height-over);
+        CenterToScreen();
     }
     protected override void Dispose(bool disposing){
         if(disposing){timer.Dispose();hints.Dispose();settingsWindow.Dispose();peersWindow.Dispose();tray.Visible=false;tray.Dispose();}

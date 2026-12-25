@@ -302,6 +302,83 @@ if($env:ZT_CONNECT_ROUTES){
     internal static bool Ready(string current,string received,bool applied){
         return current!="" && current==received && applied;
     }
+    // A JSON number only. Text, fractions and other values count as missing.
+    static long Whole(Dictionary<string,object> data,string key,long max){
+        object raw;
+        if(data==null || !data.TryGetValue(key,out raw) || !(raw is int || raw is long))return -1;
+        long n=Convert.ToInt64(raw);
+        return n>=0 && n<=max?n:-1;
+    }
+    static string Word(Dictionary<string,object> data,string key,string pattern){
+        object raw;
+        string text=data!=null && data.TryGetValue(key,out raw)?raw as string:null;
+        return text!=null && text.Length<=253 && System.Text.RegularExpressions.Regex.IsMatch(text,pattern)?text:"";
+    }
+    const long LastDate=253402300799L;
+    // The last label starts with a letter, so an IP address is no name.
+    const string HostName=@"\A(?:[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?\.)*[A-Za-z](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?\z";
+    // How this computer reaches the controller, for the client window. Any
+    // user can read it, so the controller's own address stays here. Without
+    // a fresh status nothing may look connected.
+    internal static Dictionary<string,string> ControlView(Dictionary<string,object> state,bool fresh,long now){
+        Func<long,string> number=delegate(long n){
+            return n>0?n.ToString(System.Globalization.CultureInfo.InvariantCulture):"";
+        };
+        var view=new Dictionary<string,string>{{"policy_until",number(PolicyEnd(state))}};
+        object raw;
+        var control=state!=null && state.TryGetValue("control",out raw)?raw as Dictionary<string,object>:null;
+        if(control==null)return view;
+        bool connected=fresh && control.TryGetValue("connected",out raw) && raw is bool && (bool)raw;
+        const string code=@"\A[a-z_]{1,32}\z";
+        long us=connected?Whole(control,"rtt_us",3600000000L):-1;
+        view["control_connected"]=connected?"1":"";
+        view["control_path"]=fresh?Word(control,"path",code):"";
+        view["control_gateway"]=fresh?Word(control,"gateway",HostName).ToLowerInvariant():"";
+        view["control_rtt"]=us<0?"":us<1000?"<1":number((us+999)/1000);
+        // A time ahead of the clock says nothing.
+        view["control_since"]=connected?number(Whole(control,"since",now+60)):"";
+        view["control_checked"]=number(Whole(control,"answered_at",now+60));
+        view["control_direct_checked"]=fresh?number(Whole(control,"direct_checked_at",now+60)):"";
+        view["control_reason"]=fresh?Word(control,"fallback",code):"";
+        var proof=connected && control.TryGetValue("recovery",out raw)?raw as Dictionary<string,object>:null;
+        long needed=Whole(proof,"needed",255),passed=Whole(proof,"passed",needed);
+        view["control_recovery"]=needed>0 && passed>=0?passed+"/"+needed:"";
+        return view;
+    }
+    // Access ends with the signed policy, or earlier if this device was only
+    // let in until then.
+    static long PolicyEnd(Dictionary<string,object> state){
+        long map=Whole(state,"map_expires_at",LastDate),access=Whole(state,"access_until",LastDate);
+        return map>0 && access>0?Math.Min(map,access):map;
+    }
+    // Reconnects and policy updates normally take less than this.
+    const double Grace=10;
+    // What the signed policy still allows while the controller is silent.
+    // zt-node enforces it: from the expiry on no traffic flows.
+    internal static string Standing(Dictionary<string,object> state,long now,double silent){
+        string mesh=Field(state,"state");
+        long until=Whole(state,"map_expires_at",LastDate);
+        if(mesh=="map_expired" || mesh=="up" && until>0 && until<=now)return "Policy expired";
+        return mesh=="up" && until>now && silent>=Grace?"Working offline":"";
+    }
+    internal static string PolicyNotice(string standing,long until,bool answers=false){
+        return standing==""?"The controller cannot be reached and no valid policy is stored. ZenTrust keeps trying.":
+            standing=="Policy expired"?answers?
+            "The last signed policy has expired and no newer one was accepted. Access is paused. Check the date and time of this computer.":
+            "The last signed policy has expired. Access is paused until the controller is reached. ZenTrust keeps trying.":
+            "The controller cannot be reached. Allowed devices stay reachable under the last signed policy until "+
+            DateTimeOffset.FromUnixTimeSeconds(until).LocalDateTime.ToString("g")+". ZenTrust keeps trying.";
+    }
+    // What an earlier zt-node wrote says nothing about the present one.
+    DateTime launched=DateTime.MinValue;
+    readonly Stopwatch silent=new Stopwatch();
+    string silentOn="",keptRoutes="";
+    // Seconds since the controller was last heard. A new uplink starts anew.
+    double Silent(bool heard){
+        if(heard || silentOn!=session || !silent.IsRunning)silent.Restart();
+        silentOn=session;
+        return silent.Elapsed.TotalSeconds;
+    }
     void SyncDns(string plan,string target="",string routes="") {
         if(plan==lastDns && appliedSession==target && appliedRoutes==routes &&
             (target=="" || DateTime.UtcNow<recheck))return;
@@ -330,7 +407,7 @@ if($env:ZT_CONNECT_ROUTES){
         }
     }
     static void Publish(bool running,ConnectService service=null){
-        string plan="{}",target="",routes="";
+        string plan="{}",target="",routes="",policy="";
         var path=Profile(active);
         string network=Enrolled(path)?Network(path):"";
         string result=network==""?"Ready to join":"Connecting";
@@ -354,6 +431,17 @@ if($env:ZT_CONNECT_ROUTES){
                 view["last"]=route[0];
                 var file=Path.Combine(path,"status.json");
                 var state=Read(file);
+                var written=File.GetLastWriteTimeUtc(file);
+                bool fresh=running && written>DateTime.UtcNow.AddSeconds(-12) && (service==null || written>=service.launched);
+                long now=DateTimeOffset.UtcNow.ToUnixTimeSeconds();
+                foreach(var item in ControlView(state,fresh,now))view[item.Key]=item.Value;
+                if(view.ContainsKey("control_path")){
+                    // An older tray shows these two until it is replaced.
+                    string way=view["control_connected"]==""?"":view["control_path"];
+                    view["route"]=way=="lan"||way=="wan"||way=="enrolled"?"Direct TLS":way=="gateway"?"Through a gateway":"";
+                    if(view["control_since"]!="")
+                        view["last"]=DateTimeOffset.FromUnixTimeSeconds(Int64.Parse(view["control_since"])).UtcDateTime.ToString("o");
+                }
                 var nets=state["networks"] as Dictionary<string,object>;
                 var adapters=state["adapters"] as Dictionary<string,object>;
                 if(nets!=null && nets.ContainsKey(network))view["name"]=Field(nets,network);
@@ -368,7 +456,7 @@ if($env:ZT_CONNECT_ROUTES){
                 long relay;
                 if(long.TryParse(Field(state,"relay_rtt_us"),out relay)&&relay>=0)
                     view["relay"]=Math.Ceiling(relay/1000.0).ToString(System.Globalization.CultureInfo.InvariantCulture);
-                if(running && File.GetLastWriteTimeUtc(file)>DateTime.UtcNow.AddSeconds(-12)){
+                if(fresh){
                     object proof;
                     if(state.TryGetValue("verification",out proof)&&proof is Dictionary<string,object> &&
                        Convert.ToInt64(state["map_expires_at"])>DateTimeOffset.UtcNow.ToUnixTimeSeconds()){
@@ -412,8 +500,12 @@ if($env:ZT_CONNECT_ROUTES){
                                     }
                                     view["routes"]=((System.Collections.IList)desired).Count.ToString();
                                     view["dns"]=new JavaScriptSerializer().Deserialize<Dictionary<string,string>>(plan).Count.ToString();
+                                    service.keptRoutes="";
                                     if(Ready(service.session,received,service.appliedSession==received &&
-                                        service.appliedRoutes==routes && service.lastDns==plan))result="Connected";
+                                        service.appliedRoutes==routes && service.lastDns==plan)){
+                                        result="Connected";
+                                        service.keptRoutes=view["routes"];
+                                    }
                                 }
                             }catch(InvalidDataException){view["notice"]="DNS or network route configuration incomplete.";}
                         }
@@ -423,6 +515,23 @@ if($env:ZT_CONNECT_ROUTES){
                     }else if(Field(state,"state")=="pending_approval" || Field(state,"state")=="up"){
                         result="Awaiting approval";
                     }else result="Syncing";
+                    if(service!=null){
+                        // A controller that answers may still be sending the policy.
+                        bool answers=view.ContainsKey("control_connected")&&view["control_connected"]!="" ||
+                            service.session!="" && service.session==Field(state,"connect_session");
+                        double quiet=service.Silent(answers);
+                        string standing=result=="Syncing"?Standing(state,now,quiet):"";
+                        if(standing!="")result=standing;
+                        if(standing=="Policy expired")service.keptRoutes="";
+                        if(standing!="" || quiet>=Grace && view.ContainsKey("control_connected") && Field(state,"state")=="waiting_for_map")
+                            policy=PolicyNotice(standing,PolicyEnd(state),answers);
+                        if(standing=="Working offline"){
+                            // Verified on the last session, and still in force.
+                            if(service.keptRoutes!="")view["routes"]=service.keptRoutes;
+                            if(service.lastDns==plan)
+                                view["dns"]=new JavaScriptSerializer().Deserialize<Dictionary<string,string>>(plan).Count.ToString();
+                        }
+                    }
                 }
             }catch(Exception){
                 if(running)result="Syncing";
@@ -440,7 +549,8 @@ if($env:ZT_CONNECT_ROUTES){
                 view["duration"]=((long)service.connectedFor.Elapsed.TotalSeconds).ToString();
             }else service.connectedFor.Reset();
         }
-        if(result=="Syncing")view["notice"]="Checking the latest network settings and applying DNS and routes…";
+        if(result=="Syncing"||result=="Working offline"||result=="Policy expired")
+            view["notice"]=policy!=""?policy:"Checking the latest network settings and applying DNS and routes…";
         view["status"]=phase!=""?phase:result;
         Put("View",new JavaScriptSerializer().Serialize(view));
         // Publish Syncing before any blocking Windows operation. The next
@@ -667,9 +777,10 @@ if($env:ZT_CONNECT_ROUTES){
                 if(!paused && Enrolled(path)){
                     link=Launch("ZenTrust.AgentLink.exe",Arguments(active));
                     if(stop.WaitOne(850)||link.HasExited)continue;
-                    uplink=null;session="";
+                    uplink=null;session="";keptRoutes="";
                     string selected=Network(path);
                     string primary=Valid(selected) && Get("MembershipProfile")==selected ? " --primary-network "+selected : "";
+                    launched=DateTime.UtcNow;
                     node=Launch("zt-node.exe","--state-dir \""+path+"\" --control-socket \\\\.\\pipe\\zt-connect up --tun-name ztp4 --port 41746 --port-mapping off --no-dns --no-auto-update"+primary);
                 }
                 while(!stop.WaitOne(0)){

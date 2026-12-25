@@ -16,6 +16,37 @@ class ReleaseTest {
         }
         throw new Exception("Invalid release accepted");
     }
+    // How the controller is reached, and what its last signed policy allows
+    // while it is silent. Test-Control.ps1 checks more without a signed build.
+    static void CheckControl(Type service,BindingFlags flags){
+        long now=DateTimeOffset.UtcNow.ToUnixTimeSeconds();
+        var shown=service.GetMethod("ControlView",flags);
+        var control=new Dictionary<string,object>{{"connected",true},{"path","gateway"},{"gateway","gw-example.net"},{"remote","192.0.2.77:41640"},
+            {"rtt_us",38400},{"answered_at",now-2},{"since",now-60},{"fallback","timed_out"},
+            {"recovery",new Dictionary<string,object>{{"passed",2},{"needed",3}}}};
+        var state=new Dictionary<string,object>{{"state","up"},{"map_expires_at",now+600}};
+        Func<bool,Dictionary<string,string>> view=fresh=>(Dictionary<string,string>)shown.Invoke(null,new object[]{state,fresh,now});
+        if(view(true).ContainsKey("control_path"))throw new Exception("Older status without control data");
+        state["control"]=control;
+        var live=view(true);
+        if(live["control_connected"]!="1"||live["control_path"]!="gateway"||live["control_gateway"]!="gw-example.net"||live["control_rtt"]!="39"||
+           live["control_reason"]!="timed_out"||live["control_recovery"]!="2/3"||live["policy_until"]!=(now+600).ToString())throw new Exception("Control path");
+        if(String.Join(" ",live.Values).Contains("192.0.2.77"))throw new Exception("Controller address published");
+        var stale=view(false);
+        if(stale["control_connected"]!=""||stale["control_path"]!=""||stale["control_rtt"]!=""||stale["control_checked"]!=(now-2).ToString())
+            throw new Exception("A stale status looks connected");
+        control["gateway"]="<b>gw</b>";control["path"]="lan\n";control["rtt_us"]="1";control["recovery"]=7;
+        live=view(true);
+        if(live["control_gateway"]+live["control_path"]+live["control_rtt"]+live["control_recovery"]!="")throw new Exception("Unchecked control data");
+        var standing=service.GetMethod("Standing",flags);
+        Func<double,string> says=silent=>(string)standing.Invoke(null,new object[]{state,now,silent});
+        if(says(3)!=""||says(30)!="Working offline")throw new Exception("Offline grace");
+        state["map_expires_at"]=now;
+        if(says(3)!="Policy expired")throw new Exception("Expired policy");
+        state["state"]="revoked";
+        if(says(30)!="")throw new Exception("Revoked device shown as offline");
+        Console.WriteLine("Verified control path without addresses, stale status, offline grace and expired policy");
+    }
     static void Main(string[] args){
         string dir=args[0];
         var raw=File.ReadAllBytes(Path.Combine(dir,"release.json"));
@@ -75,6 +106,7 @@ class ReleaseTest {
             throw new Exception("Peer list "+listed);
         if((string)peerRows.Invoke(null,new object[]{null})!="[]")throw new Exception("Missing peers");
         Console.WriteLine("Verified peer list without addresses");
+        CheckControl(service,flags);
         var failure=service.GetMethod("UpdateFailure",flags);
         var reason=(string)failure.Invoke(null,new object[]{new IOException("private path",new InvalidDataException("private response"))});
         if(reason.Contains("private")||!reason.Contains("verification"))throw new Exception("Update failure classification");

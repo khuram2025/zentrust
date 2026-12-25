@@ -36,7 +36,7 @@ function Build-TrayFixture($source,$version){
        !$code.Contains('key.SetValue("Observed"')){throw 'Unexpected fixture source'}
     [IO.File]::WriteAllText("$dir\Client.cs",$code+'static class BuildInfo {public const string Version="'+$version+'";}')
     $extra = @()
-    if($source.Contains('sealed partial class ConnectClient')){$extra+=("$PSScriptRoot\..\ConnectExperience.cs")}
+    if($source.Contains('sealed partial class ConnectClient')){$extra+=@("$PSScriptRoot\..\ConnectExperience.cs","$PSScriptRoot\..\ConnectPath.cs")}
     if($source.Contains("FillPeers(")){$extra+=("$PSScriptRoot\..\ConnectPeers.cs")}
     & $compiler /nologo /target:winexe /platform:x64 /codepage:65001 /r:System.Drawing.dll /r:System.Windows.Forms.dll /r:System.Web.Extensions.dll "/out:$dir\$version.exe" "$dir\Client.cs" @extra
     if($LASTEXITCODE){throw "Build failed for $version"}
