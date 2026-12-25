@@ -157,6 +157,7 @@ mod tests {
             split_dns: Default::default(),
             adapters: Default::default(),
             route_scopes: Default::default(),
+            controller_endpoints: vec![],
             posture_interval_secs: 300,
             dns: None,
             update: None,

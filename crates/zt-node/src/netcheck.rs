@@ -17,7 +17,7 @@ use std::net::SocketAddr;
 use std::path::Path;
 use std::time::{Duration, Instant};
 use tokio::net::UdpSocket;
-use zt_wire::control::SignedMap;
+use zt_wire::control::{NetworkMap, SignedMap};
 
 /// How one check came out.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -109,15 +109,18 @@ pub fn nat_verdict(local_port: u16, public: SocketAddr, local_ips: &[std::net::I
     }
 }
 
+/// The last network map, if its signature and time are good.
+fn cached_map(state_dir: &Path, enr: &Enrolment, now: u64) -> Option<NetworkMap> {
+    let raw = std::fs::read(state_dir.join("map.json")).ok()?;
+    let signed: SignedMap = serde_json::from_slice(&raw).ok()?;
+    signed.verify(&enr.map_key, enr.device_id, None, now).ok()
+}
+
 /// The edge to ask: the first one in the cached map, else the controller's
 /// host on the default STUN port.
 fn edge(state_dir: &Path, enr: &Enrolment, now: u64) -> Option<(SocketAddr, &'static str)> {
-    let cached = std::fs::read(state_dir.join("map.json"))
-        .ok()
-        .and_then(|b| serde_json::from_slice::<SignedMap>(&b).ok())
-        .and_then(|m| m.verify(&enr.map_key, enr.device_id, None, now).ok())
-        .and_then(|m| m.edges.first().copied());
-    if let Some(e) = cached {
+    let cached = cached_map(state_dir, enr, now);
+    if let Some(e) = cached.and_then(|m| m.edges.first().copied()) {
         return Some((e, "from the network map"));
     }
     let (host, _) = parse_url(&enr.controller).ok()?;
@@ -214,10 +217,40 @@ pub async fn run(state_dir: &Path, status: Option<crate::Status>) -> Vec<Finding
         }
     }
 
-    // UDP to the edge
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |d| d.as_secs());
+
+    // the addresses the controller named in the signed map: anything else
+    // on the network is not asked
+    let reach = crate::reach::Reach::enrolled();
+    if let Some(map) = cached_map(state_dir, &enr, now) {
+        reach.learn(&map);
+        let mut identity = [0u8; 32];
+        rand::rngs::OsRng.fill_bytes(&mut identity);
+        for (e, result) in reach.probe(&enr, &identity).await {
+            let (outcome, said) = match result {
+                Ok(t) => (
+                    Outcome::Ok,
+                    format!(
+                        "the controller answers in {} ms with the pinned key",
+                        t.as_millis()
+                    ),
+                ),
+                Err(why) => (
+                    Outcome::Warn,
+                    crate::report::no_direct_path(why).to_string(),
+                ),
+            };
+            out.push(finding(
+                "direct path",
+                outcome,
+                format!("{}: {said}", e.addr),
+            ));
+        }
+    }
+
+    // UDP to the edge
     match edge(state_dir, &enr, now) {
         None => out.push(finding(
             "edge (UDP)",

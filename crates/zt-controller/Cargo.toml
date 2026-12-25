@@ -56,6 +56,7 @@ uuid.workspace = true
 zt-edge.workspace = true
 zt-keystore.workspace = true
 zt-policy.workspace = true
+zt-portmap.workspace = true
 zt-tls.workspace = true
 zt-wire.workspace = true
 

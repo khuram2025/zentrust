@@ -196,6 +196,7 @@ async fn responder(
         keys.identity_secret,
         h.want_stream.clone(),
         h.stream.clone(),
+        Arc::new(zt_node::reach::Reach::enrolled()),
     ));
     tokio::spawn(control::run(
         enr.clone(),

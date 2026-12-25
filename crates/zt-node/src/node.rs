@@ -185,6 +185,9 @@ pub struct Status {
     /// A cached map never acknowledges a network change.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub connect_session: Option<Uuid>,
+    /// How this device reaches the controller. Peer paths are in `peers`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub control: Option<crate::reach::ControlStatus>,
     /// Expected gateway routes, after filtering grants and network locks.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub connect_routes: Option<Vec<String>>,
@@ -306,6 +309,8 @@ pub enum Update {
     ConnectMap(Uuid, Box<NetworkMap>),
     /// The controller channel dropped. Keep valid policy, clear readiness.
     ConnectLost,
+    /// How the controller is reached now. Changes no policy.
+    Control(Box<crate::reach::ControlStatus>),
     /// Peer candidate addresses.
     Endpoints(Vec<PeerEndpoints>),
     /// Test the connection to a peer and send what it found, with the
@@ -407,6 +412,7 @@ struct Runtime {
     filter: PacketFilter<Key32>,
     filtered: u64,
     map: Option<NetworkMap>,
+    control: Option<crate::reach::ControlStatus>,
     connect_session: Option<Uuid>,
     state: MeshState,
     to_os: mpsc::Sender<Vec<u8>>,
@@ -550,6 +556,7 @@ pub async fn spawn_profile(
         filtered: 0,
         map: None,
         connect_session: None,
+        control: None,
         state: MeshState::WaitingForMap,
         to_os: to_os_tx,
         reflexive: None,
@@ -1569,6 +1576,15 @@ impl Runtime {
                 self.connect_session = None;
                 self.publish_status(Instant::now());
             }
+            Update::Control(c) => {
+                let look =
+                    |c: &crate::reach::ControlStatus| (c.connected, c.path, c.fallback, c.recovery);
+                let news = self.control.as_ref().map(look) != Some(look(&c));
+                self.control = Some(*c);
+                if news {
+                    self.publish_status(Instant::now());
+                }
+            }
             Update::Endpoints(eps) => {
                 if self.cfg.relay_only {
                     return;
@@ -2004,6 +2020,7 @@ impl Runtime {
                 .map(|m| m.split_dns.clone())
                 .unwrap_or_default(),
             connect_session: self.connect_session,
+            control: self.control.clone(),
             interface_routes: self
                 .primary
                 .as_ref()

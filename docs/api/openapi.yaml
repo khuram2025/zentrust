@@ -633,6 +633,30 @@ paths:
                         link: { type: string, description: Path in the console }
         '403':
           description: Insufficient permissions
+  /api/v1/connectivity:
+    get:
+      tags: [Settings]
+      summary: How devices reach this controller, and the direct addresses they are told
+      description: >-
+        Each connected device counts once, by the address its connection came from. This is the control
+        connection only; how devices reach each other is under `/api/paths`.
+      x-zentrust-permission: view
+      responses:
+        "200": { description: Connectivity, content: { application/json: { schema: { $ref: "#/components/schemas/Connectivity" } } } }
+    put:
+      tags: [Settings]
+      summary: Choose the addresses devices may try before a gateway
+      description: >-
+        An address only tells devices where to look. A device uses it after the pinned TLS handshake with this
+        controller succeeded there, and keeps the gateway for when it does not. `router_port` asks the router for a
+        public port to the device API with PCP, NAT-PMP or UPnP; it is off unless an administrator turns it on.
+      x-zentrust-permission: admins
+      requestBody:
+        required: true
+        content: { application/json: { schema: { $ref: "#/components/schemas/DirectAccess" } } }
+      responses:
+        "200": { description: Saved, content: { application/json: { schema: { $ref: "#/components/schemas/Connectivity" } } } }
+        "400": { description: An address that no device would use }
   /api/v1/appliance/maintenance:
     get:
       summary: Read maintenance, routing and directory status with an interactive MFA session
@@ -3255,6 +3279,63 @@ components:
         decided_by: { type: [string, "null"] }
         decided_at: { type: [integer, "null"] }
         note: { type: string }
+    DirectAccess:
+      type: object
+      additionalProperties: false
+      properties:
+        lan: { type: boolean, default: true, description: Devices may use the appliance's own private address }
+        private: { type: array, maxItems: 2, items: { type: string }, description: "More private addresses, such as `10.9.0.5:8443`" }
+        public: { type: array, maxItems: 2, items: { type: string }, description: Approved public addresses with a port }
+        router_port: { type: boolean, default: false, description: Ask the router to forward a public port to the device API }
+    Connectivity:
+      type: object
+      properties:
+        settings: { $ref: "#/components/schemas/DirectAccess" }
+        endpoints:
+          type: array
+          description: What approved devices are told now, preferred first
+          items:
+            type: object
+            properties:
+              kind: { type: string, enum: [lan, wan] }
+              addr: { type: string }
+        withheld:
+          type: string
+          nullable: true
+          enum: ["off", no_address, not_registered, license_ended, unreadable, null]
+          description: Why devices are told no address
+        router_port:
+          type: object
+          properties:
+            state: { type: string, enum: ["off", asking, mapped, not_public, refused] }
+            addr: { type: string, description: The public address while `mapped` }
+        clients:
+          type: object
+          description: Connected devices, each counted once
+          properties:
+            connected: { type: integer }
+            lan: { type: integer }
+            wan: { type: integer }
+            gateway: { type: integer }
+        devices:
+          type: object
+          description: By device ID
+          additionalProperties:
+            type: object
+            properties:
+              path: { type: string, enum: [lan, wan, gateway, unknown], description: What this controller sees }
+              address: { type: string, nullable: true, description: Where a direct connection came from }
+              heard: { type: integer, description: When the device was last heard (Unix seconds) }
+              reported:
+                type: object
+                nullable: true
+                description: What the device says about its connection, from version 0.0.65
+                properties:
+                  path: { type: string }
+                  gateway: { type: string }
+                  rtt_us: { type: integer }
+                  since: { type: integer }
+                  fallback: { type: string, description: Why it does not use a direct path }
     Settings:
       type: object
       properties:

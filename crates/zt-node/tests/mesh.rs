@@ -145,11 +145,13 @@ async fn join_profile(
     )
     .await
     .unwrap();
+    let reach = std::sync::Arc::new(zt_node::reach::Reach::enrolled());
     tokio::spawn(control::relay_stream(
         enr.clone(),
         keys.identity_secret,
         h.want_stream.clone(),
         h.stream.clone(),
+        reach.clone(),
     ));
     tokio::spawn(control::run_with_flows(
         enr.clone(),
@@ -161,6 +163,7 @@ async fn join_profile(
         None,
         routes,
         updater,
+        reach,
     ));
     TestNode {
         h,
@@ -657,6 +660,7 @@ async fn expired_map_fails_closed() {
         split_dns: Default::default(),
         adapters: Default::default(),
         route_scopes: Default::default(),
+        controller_endpoints: vec![],
         posture_interval_secs: 300,
         dns: None,
         update: None,
@@ -738,6 +742,7 @@ async fn required_lockdown_is_reported_only_once_in_force() {
         split_dns: Default::default(),
         adapters: Default::default(),
         route_scopes: Default::default(),
+        controller_endpoints: vec![],
         posture_interval_secs: 300,
         dns: None,
         update: None,
@@ -1663,10 +1668,12 @@ async fn portal_update_roundtrip() {
         vec![],
         None,
     ));
-    timeout(Duration::from_secs(10), rx.recv())
-        .await
-        .unwrap()
-        .unwrap();
+    timeout(Duration::from_secs(10), async {
+        // the state of the control channel is reported before the first map
+        while !matches!(rx.recv().await.unwrap(), node::Update::Map(_)) {}
+    })
+    .await
+    .unwrap();
     let (code, list) = testing::admin_call(&ctl, "GET", "/api/updates", Some(&cookie), None).await;
     assert_eq!(code, 200);
     assert_eq!(list["accepts_updates"], false);

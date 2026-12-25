@@ -65,6 +65,8 @@ profile zt-controller /usr/bin/zt-controller flags=(enforce, attach_disconnected
   @{PROC}/@{pid}/cgroup r,
   @{PROC}/@{pid}/mountinfo r,
   @{PROC}/sys/kernel/random/uuid r,
+  # the default route: which router to ask for a port, if an owner wants that
+  @{PROC}/@{pid}/net/route r,
   /sys/fs/cgroup/** r,
   /sys/devices/system/cpu/** r,
 

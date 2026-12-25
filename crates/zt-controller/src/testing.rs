@@ -110,6 +110,14 @@ pub async fn add_rule(app: &crate::App, src: &[&str], dst: &[&str], ports: &[&st
     id
 }
 
+/// Tells devices these addresses of the device API, whatever the settings
+/// and the appliance say. Tests listen on loopback, which is never published
+/// otherwise.
+pub fn publish_endpoints(app: &crate::App, e: Vec<zt_wire::control::ControllerEndpoint>) {
+    *app.test_endpoints.lock().unwrap() = Some(e);
+    app.hub.mark_dirty();
+}
+
 /// Records the present state of every connected pair in the path history.
 pub async fn sample_paths(app: &crate::App, at: i64) {
     crate::path_history::sample(app, at)

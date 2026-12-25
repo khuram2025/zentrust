@@ -15,6 +15,7 @@
 //!   [`winlock`] doing the same on Windows through the filtering platform.
 //! - [`report`]: readable status and peer tables for the CLI.
 //! - [`netcheck`]: connectivity diagnostics (`zt-node netcheck`).
+//! - [`reach`]: choosing between direct paths to the controller and a gateway.
 //! - [`tray`]: what the Windows tray icon (`zt-tray`) shows.
 
 pub mod bypass;
@@ -33,6 +34,7 @@ pub mod path;
 pub mod portmap;
 pub mod posture;
 pub mod probe;
+pub mod reach;
 pub mod report;
 pub mod routed;
 pub mod tray;

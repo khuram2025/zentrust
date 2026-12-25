@@ -27,6 +27,7 @@ struct Observation {
     at: i64,
     samples: Vec<zt_wire::control::LinkSample>,
     net: Option<zt_wire::control::NetReport>,
+    control: Option<zt_wire::control::ControlReport>,
     pending: Option<(Uuid, i64)>,
     completed: Option<(Uuid, i64)>,
 }
@@ -249,6 +250,55 @@ impl Hub {
             c.observation.net = net;
             c.observation.at = now;
         }
+    }
+
+    /// What the device says about its control channel. Text from a device is
+    /// kept only if it can be a host name.
+    pub(crate) async fn observe_control(
+        &self,
+        id: Uuid,
+        conn: u64,
+        control: Option<zt_wire::control::ControlReport>,
+    ) {
+        let control = control.map(|mut c| {
+            c.gateway = c.gateway.filter(|g| {
+                (1..=253).contains(&g.len())
+                    && g.bytes().all(|b| {
+                        b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'.' || b == b'-'
+                    })
+            });
+            c
+        });
+        if let Some(c) = self
+            .conns
+            .lock()
+            .await
+            .get_mut(&id)
+            .filter(|c| c.conn_id == conn)
+        {
+            c.observation.control = control;
+        }
+    }
+
+    /// How each connected device reaches this controller: the path by the
+    /// address its connection came from, and what the device adds to that.
+    /// There is one connection per device, so counting them counts devices.
+    pub(crate) async fn control_paths(&self) -> BTreeMap<Uuid, serde_json::Value> {
+        let all = self.conns.lock().await;
+        all.iter()
+            .map(|(id, c)| {
+                (
+                    *id,
+                    serde_json::json!({
+                        "path": crate::direct::path_of(c.remote),
+                        "address": c.remote.map(|ip| ip.to_canonical())
+                            .filter(|ip| !ip.is_loopback()),
+                        "heard": c.heard,
+                        "reported": c.observation.control,
+                    }),
+                )
+            })
+            .collect()
     }
 
     pub(crate) async fn observations(&self) -> BTreeMap<Uuid, serde_json::Value> {
@@ -577,6 +627,7 @@ pub async fn recompute(app: &App) -> anyhow::Result<Option<i64>> {
     let offers = crate::updates::offered(&app.db).await?;
     let lock_chain = crate::lock::chain(&app.db).await?;
     let path_policies = crate::paths::policies(&app.db).await?;
+    let direct = crate::direct::endpoints(app).await?.unwrap_or_default();
 
     let lockdowns: HashMap<Uuid, zt_wire::control::Lockdown> = inputs
         .devices
@@ -726,6 +777,14 @@ pub async fn recompute(app: &App) -> anyhow::Result<Option<i64>> {
             ),
         });
         let route_checks = crate::route_checks::for_map(&snap, dev);
+        let controller_endpoints = if dev.state == "approved"
+            && zt_wire::update::compare_versions(&dev.client_version, crate::direct::SINCE)
+                .is_some_and(|v| !v.is_lt())
+        {
+            direct.clone()
+        } else {
+            Vec::new()
+        };
         // Everything that goes into the map below must be in this hash, or a
         // change to it waits until the current map is half expired.
         let content = {
@@ -747,6 +806,7 @@ pub async fn recompute(app: &App) -> anyhow::Result<Option<i64>> {
                     &health,
                     (&flows, &route_checks),
                     (dev.access_until, &dev.state, proofs.get(id)),
+                    &controller_endpoints,
                 ))
                 .unwrap_or_default(),
             );
@@ -796,6 +856,7 @@ pub async fn recompute(app: &App) -> anyhow::Result<Option<i64>> {
             route_checks,
             access_until: dev.access_until.and_then(|t| u64::try_from(t).ok()),
             verification: proofs.get(id).cloned(),
+            controller_endpoints,
         };
         let peer_ids: BTreeSet<Uuid> = map.peers.iter().map(|p| p.id).collect();
         let endpoints = ControllerMsg::Endpoints {

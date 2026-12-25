@@ -494,8 +494,13 @@ async fn run_up(args: &Args, o: UpOpts, stop: impl std::future::Future<Output = 
     let enr = Enrolment::load(&args.state_dir)?;
     let overlay_net = enr.overlay_net;
     let keys = load_keys(&args.state_dir.join("node.key"), args.tpm.as_deref())?;
+    let reach = Arc::new(zt_node::reach::Reach::for_enrolment(&enr, &args.state_dir));
     #[cfg(windows)]
-    tokio::spawn(control::report_inventory(enr.clone(), keys.identity_secret));
+    tokio::spawn(control::report_inventory(
+        enr.clone(),
+        keys.identity_secret,
+        reach.clone(),
+    ));
     if (lan_lockdown || kill_switch) && !cfg!(any(target_os = "linux", windows)) {
         anyhow::bail!("--lan-lockdown and --kill-switch are only supported on Linux and Windows");
     }
@@ -631,6 +636,7 @@ async fn run_up(args: &Args, o: UpOpts, stop: impl std::future::Future<Output = 
         keys.identity_secret,
         handle.want_stream.clone(),
         handle.stream.clone(),
+        reach.clone(),
     ));
     // copies an earlier update left for its installer (Windows)
     zt_node::updater::tidy(&args.state_dir.join("updates"));
@@ -646,6 +652,7 @@ async fn run_up(args: &Args, o: UpOpts, stop: impl std::future::Future<Output = 
         (!no_auto_update).then(|| {
             zt_node::updater::UpdaterConfig::for_this_build(args.state_dir.join("updates"))
         }),
+        reach,
     ));
 
     if exit_node.is_some() && !os::set_exit(tun_name, true) {

@@ -20,6 +20,7 @@ pub mod backup;
 pub mod changes;
 pub mod db;
 pub mod device_api;
+pub mod direct;
 pub mod error;
 pub mod events;
 pub mod fabric;
@@ -145,6 +146,14 @@ pub struct App {
     pub channels: notices::Channels,
     /// Flow reports: the policy they are attributed to, rate limits.
     pub firewall: firewall::State,
+    /// Port of the device API as bound.
+    pub(crate) device_port: u16,
+    /// The port the router forwards to the device API, if wanted.
+    pub(crate) router_port: tokio::sync::watch::Sender<direct::RouterPort>,
+    /// The owner changed the direct access settings.
+    pub(crate) direct_changed: tokio::sync::Notify,
+    /// Only [`testing::publish_endpoints`] sets this.
+    pub(crate) test_endpoints: std::sync::Mutex<Option<Vec<zt_wire::control::ControllerEndpoint>>>,
 }
 
 /// A running controller.
@@ -273,9 +282,14 @@ async fn start_inner(cfg: Config, bound_edge: Option<UdpSocket>) -> Result<Runni
         path_tests: Default::default(),
         channels: Default::default(),
         firewall: firewall::State::default(),
+        device_port: device_addr.port(),
+        router_port: Default::default(),
+        direct_changed: Default::default(),
+        test_endpoints: Default::default(),
     });
     let mut tasks = vec![
         tokio::spawn(hub::run(app.clone())),
+        tokio::spawn(direct::run(app.clone())),
         tokio::spawn(events::run(app.clone())),
         tokio::spawn(siem::run(app.clone())),
         tokio::spawn(ldap::run_loop(app.clone())),

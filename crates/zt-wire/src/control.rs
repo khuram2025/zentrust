@@ -403,6 +403,133 @@ pub struct NetworkMap {
     pub access_until: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub verification: Option<Verification>,
+    /// Where this device may reach the controller's device API without a
+    /// gateway. Valid as long as the map. An address here is only a place to
+    /// look: the device uses it after the pinned TLS handshake succeeds.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub controller_endpoints: Vec<ControllerEndpoint>,
+}
+
+/// Most controller addresses a device tries.
+pub const MAX_CONTROLLER_ENDPOINTS: usize = 4;
+
+/// How a device reaches the controller at a [`ControllerEndpoint`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum EndpointKind {
+    /// A private address on the same network or behind a private route.
+    Lan,
+    /// A public address an administrator approved.
+    Wan,
+    /// From a newer controller; not used.
+    #[serde(other)]
+    Unknown,
+}
+
+/// An address of the controller's device API, literal so that no name
+/// service can redirect it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+pub struct ControllerEndpoint {
+    /// How it is reached. Lower kinds are preferred.
+    pub kind: EndpointKind,
+    /// IPv4 address and port.
+    pub addr: SocketAddr,
+}
+
+impl ControllerEndpoint {
+    /// Whether the address is one the kind allows. Both ends check: the
+    /// controller before it publishes, the device before it connects.
+    pub fn is_safe(&self) -> bool {
+        let SocketAddr::V4(a) = self.addr else {
+            return false;
+        };
+        a.port() != 0
+            && match self.kind {
+                EndpointKind::Lan => a.ip().is_private(),
+                EndpointKind::Wan => is_public(*a.ip()),
+                EndpointKind::Unknown => false,
+            }
+    }
+}
+
+/// How a device reaches the controller. This is about the control channel
+/// only; how it reaches each peer is in [`LinkSample`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ControlPath {
+    /// Directly, at a private address.
+    Lan,
+    /// Directly, at an approved public address.
+    Wan,
+    /// Through a gateway that carries the encrypted connection.
+    Gateway,
+    /// At the address the device was enrolled with.
+    Enrolled,
+    /// From a newer client.
+    #[serde(other)]
+    Unknown,
+}
+
+/// Why a device does not use a direct path to the controller.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FallbackReason {
+    /// The controller published no direct address.
+    NoAddress,
+    /// Nothing listens there.
+    Refused,
+    /// No route there.
+    Unreachable,
+    /// No answer in time.
+    TimedOut,
+    /// Something answered that does not hold the controller's key.
+    WrongIdentity,
+    /// The way there leads through the mesh itself.
+    InsideTunnel,
+    /// It answered but did not complete the connection.
+    Failed,
+    /// It kept breaking, so it has to prove itself first.
+    Unstable,
+    /// From a newer client.
+    #[serde(other)]
+    Unknown,
+}
+
+/// What a device says about its control channel. Informational: the
+/// controller sees for itself from which address a device connects.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ControlReport {
+    /// The path in use.
+    pub path: ControlPath,
+    /// Host name of the gateway, when it goes through one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gateway: Option<String>,
+    /// Round trip to the controller on this path.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rtt_us: Option<u64>,
+    /// Since when (Unix seconds).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub since: Option<u64>,
+    /// Why it is not a direct one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fallback: Option<FallbackReason>,
+}
+
+/// Whether `ip` is reachable over the internet: not private, shared
+/// (100.64.0.0/10, which the overlay uses), loopback, link-local,
+/// documentation, benchmarking, relay anycast, multicast or reserved.
+pub fn is_public(ip: Ipv4Addr) -> bool {
+    let [a, b, c, _] = ip.octets();
+    !(ip.is_private()
+        || ip.is_loopback()
+        || ip.is_link_local()
+        || ip.is_documentation()
+        || a == 0
+        || a >= 224
+        || (a == 100 && (64..128).contains(&b))
+        || (a == 192 && b == 0 && c == 0)
+        || (a == 192 && b == 88 && c == 99)
+        || (a == 198 && (b == 18 || b == 19)))
 }
 
 /// User verification delivered only to the enrolled device inside its signed map.
@@ -1054,6 +1181,9 @@ pub enum DeviceMsg {
         /// The client's own network situation. Absent from older clients.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         net: Option<NetReport>,
+        /// How the client reaches the controller. Absent from older clients.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        control: Option<ControlReport>,
     },
     /// Attributed response to an immediate health request.
     Rechecked {
@@ -1266,7 +1396,99 @@ mod tests {
             route_checks: None,
             access_until: None,
             verification: None,
+            controller_endpoints: vec![],
         }
+    }
+
+    #[test]
+    fn controller_endpoints_are_additive_signed_and_checked() {
+        let k = key(1);
+        let device = Uuid::from_u128(1);
+        let mut m = map(1, 1000, device, &k);
+        assert!(
+            json_of(&m).get("controller_endpoints").is_none(),
+            "maps without them keep their old shape"
+        );
+        let at = |kind, addr: &str| ControllerEndpoint {
+            kind,
+            addr: addr.parse().unwrap(),
+        };
+        m.controller_endpoints = vec![
+            at(EndpointKind::Lan, "192.168.1.95:8443"),
+            at(EndpointKind::Wan, "8.8.4.4:8443"),
+        ];
+        let signed = SignedMap::sign(&m, &k);
+        let pinned = public_key(&k);
+        let back = signed.verify(&pinned, device, None, 500).unwrap();
+        assert_eq!(back.controller_endpoints, m.controller_endpoints);
+
+        // an address nobody signed, one signed by another controller, one
+        // for another device and one whose map expired are all refused
+        let mut forged = m.clone();
+        forged.controller_endpoints[0].addr = "192.168.1.66:8443".parse().unwrap();
+        let mut spliced = signed.clone();
+        spliced.body = STANDARD.encode(serde_json::to_vec(&forged).unwrap());
+        assert_eq!(
+            spliced.verify(&pinned, device, None, 500),
+            Err(VerifyError::BadSignature)
+        );
+        assert_eq!(
+            SignedMap::sign(&forged, &key(2)).verify(&pinned, device, None, 500),
+            Err(VerifyError::BadSignature)
+        );
+        assert_eq!(
+            signed.verify(&pinned, Uuid::from_u128(9), None, 500),
+            Err(VerifyError::WrongDevice)
+        );
+        assert_eq!(
+            signed.verify(&pinned, device, None, 1000),
+            Err(VerifyError::Expired)
+        );
+
+        // a kind from a newer controller does not spoil the map
+        let mut j = json_of(&m);
+        j["controller_endpoints"][0]["kind"] = "satellite".into();
+        let later: NetworkMap = serde_json::from_value(j).unwrap();
+        assert_eq!(later.controller_endpoints[0].kind, EndpointKind::Unknown);
+        assert!(!later.controller_endpoints[0].is_safe());
+    }
+
+    #[test]
+    fn unsafe_controller_endpoints_are_recognised() {
+        let safe = |kind, addr: &str| {
+            ControllerEndpoint {
+                kind,
+                addr: addr.parse().unwrap(),
+            }
+            .is_safe()
+        };
+        for a in ["10.0.0.5:8443", "172.16.3.4:8443", "192.168.1.95:8443"] {
+            assert!(safe(EndpointKind::Lan, a), "{a}");
+            assert!(!safe(EndpointKind::Wan, a), "{a} is not public");
+        }
+        for a in [
+            "127.0.0.1:8443",
+            "0.0.0.0:8443",
+            "169.254.169.254:8443",
+            "100.64.0.1:8443",
+            "100.100.100.100:8443",
+            "224.0.0.1:8443",
+            "255.255.255.255:8443",
+            "192.0.0.8:8443",
+            "192.0.2.1:8443",
+            "192.88.99.1:8443",
+            "198.18.0.1:8443",
+            "203.0.113.4:8443",
+            "[fd00::1]:8443",
+            "[::1]:8443",
+        ] {
+            assert!(!safe(EndpointKind::Lan, a), "{a}");
+            assert!(!safe(EndpointKind::Wan, a), "{a}");
+        }
+        assert!(safe(EndpointKind::Wan, "8.8.4.4:8443"));
+        assert!(!safe(EndpointKind::Lan, "8.8.4.4:8443"));
+        assert!(!safe(EndpointKind::Lan, "192.168.1.95:0"));
+        assert!(!safe(EndpointKind::Unknown, "192.168.1.95:8443"));
     }
 
     #[test]
@@ -1590,6 +1812,7 @@ mod tests {
                 public_family: Some(IpFamily::Ipv6),
                 relay_rtt_us: Some(21_000),
             }),
+            control: None,
         };
         let text = serde_json::to_string(&msg).unwrap();
         assert!(text.contains(r#""relay_reason":"no_response""#), "{text}");
@@ -1600,7 +1823,7 @@ mod tests {
         // an older client sends neither the reason nor the net report
         let old = r#"{"type":"links","samples":[{"peer":"00000000-0000-0000-0000-000000000002","direct":true,"rtt_us":900,"handshake_secs":1,"tx":1,"rx":2}]}"#;
         match serde_json::from_str::<DeviceMsg>(old).unwrap() {
-            DeviceMsg::Links { samples, net } => {
+            DeviceMsg::Links { samples, net, .. } => {
                 assert!(net.is_none());
                 assert_eq!(samples[0].relay_reason, None);
                 assert_eq!(samples[0].policy, None);
