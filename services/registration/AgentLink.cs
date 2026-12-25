@@ -31,6 +31,8 @@ partial class AgentLink {
     // Only the test program has a body for this, to put stand-ins on loopback
     // in the place of gateways. Without one the compiler leaves out the calls.
     static partial void Reach(ref string address);
+    // The same for the limit of an attempt, once its connection is open.
+    static partial void Reached(CancellationTokenSource limit);
 
     // Only an authenticated primary reply can update this cache. Regional
     // requests use a different, origin-bound station credential.
@@ -461,16 +463,20 @@ partial class AgentLink {
                         return;
                     }
                 }
-                using(var ws=new ClientWebSocket())using(var cancel=new CancellationTokenSource()) {
+                // The limit for the attempt has a source of its own. On a busy
+                // computer it can fire late, and must not end a stream that
+                // is open by then.
+                using(var ws=new ClientWebSocket())using(var attempt=new CancellationTokenSource())
+                using(var cancel=new CancellationTokenSource()) {
                     long at=Tick();
                     ws.Options.KeepAliveInterval=TimeSpan.FromSeconds(15);
                     foreach(var h in Headers(route.Directory,"GET","/session",""))ws.Options.SetRequestHeader(h.Key,h.Value);
-                    cancel.CancelAfter(choices.Count>0 ? 2500 : 9000);
+                    attempt.CancelAfter(choices.Count>0 ? 2500 : 9000);
                     string address="wss://"+route.Directory.Substring(8)+"/session";
                     Reach(ref address);
-                    try{await ws.ConnectAsync(new Uri(address),cancel.Token);}
+                    try{await ws.ConnectAsync(new Uri(address),attempt.Token);}
                     catch(Exception){Penalise(route.Directory,at);if(choices.Count==0)throw;continue;}
-                    cancel.CancelAfter(Timeout.Infinite);
+                    Reached(attempt);
                     var flow=new Flow(port,route.Directory,new Uri(route.Directory).Host);
                     await Carry(flow,"nat",stream,
                         (data,n)=>ws.SendAsync(new ArraySegment<byte>(data,0,n),WebSocketMessageType.Binary,true,cancel.Token),

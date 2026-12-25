@@ -18,7 +18,7 @@ try{
  foreach($file in 'Shipped.exe','Alone.exe'){
   $type=[Reflection.Assembly]::Load([IO.File]::ReadAllBytes("$dir\$file")).GetType('AgentLink')
   $names=@($type.GetMethods([Reflection.BindingFlags]'NonPublic,Public,Static')|ForEach-Object Name)
-  if($names -notcontains 'OpenDirect' -or $names -contains 'Reach'){throw "Unexpected address mapping in $file"}
+  if($names -notcontains 'OpenDirect' -or $names -contains 'Reach' -or $names -contains 'Reached'){throw "Test code in $file"}
  }
  & $compiler @common /main:BridgeTest "/out:$dir\BridgeTest.exe" $bridge "$PSScriptRoot\DiscoveryChecks.cs" "$PSScriptRoot\BridgeTest.cs"
  if($LASTEXITCODE){throw 'Bridge harness build failed'}

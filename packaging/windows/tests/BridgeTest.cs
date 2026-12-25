@@ -207,6 +207,9 @@ partial class AgentLink {
         var uri=new Uri(address);
         lock(places)address=(uri.Scheme=="wss" ? "ws" : "http")+"://127.0.0.1:"+places[uri.Host]+uri.AbsolutePath;
     }
+    // A limit that fires late, as on a busy computer.
+    static volatile bool late;
+    static partial void Reached(CancellationTokenSource limit){if(late)limit.Cancel();}
     internal static byte[] StationKey {get{return key;}}
     internal static Dictionary<string,object> Reply(){
         return new Dictionary<string,object>{{"network",Network},{"controller",Tenant},{"mode","nat"},{"endpoint","/session"},
@@ -294,6 +297,26 @@ partial class AgentLink {
         Closed(next);
         Idle();
     }
+    // As zt-node does it: on threads of its own. The bridge needs the shared
+    // ones, and a computer with few cores has few of them.
+    static void Each(int count,Action<int> work){
+        Exception bad=null;
+        var threads=Enumerable.Range(0,count).Select(i=>new Thread(()=>{try{work(i);}catch(Exception e){bad=e;}})).ToList();
+        foreach(var t in threads)t.Start();
+        foreach(var t in threads)t.Join();
+        if(bad!=null)throw bad;
+    }
+    static void OutlivesLateLimit(){
+        late=true;
+        try{
+            using(var a=Dial()){
+                Need(a.Echo(Hello()),"The limit of the attempt ended an open stream");
+                Need(a.Echo(Hello(100000))&&Carrier(a)=="zentryc.com","The stream did not last");
+            }
+            Idle();
+            Need(Held(home)==null,"The gateway was blamed");
+        }finally{late=false;}
+    }
     static void ManyAtOnce(){
         var sent=new List<byte[]>();
         var all=new List<Caller>();
@@ -311,7 +334,7 @@ partial class AgentLink {
         reader.Start();
         try{
             for(int i=0;i<8;i++){all.Add(Dial());sent.Add(Hello(100000));}
-            Task.WaitAll(all.Select((c,i)=>Task.Run(()=>Need(c.Echo(sent[i]),"Bytes were lost"))).ToArray());
+            Each(8,i=>Need(all[i].Echo(sent[i]),"Bytes were lost"));
             Need(slots.CurrentCount==0,"Slots");
             using(var more=Dial())Need(more.Read(1,3000)==null,"A ninth stream was accepted");
             Until(()=>all.All(c=>Carrier(c)=="zentryc.com"),3000,"Not every stream is named");
@@ -325,6 +348,8 @@ partial class AgentLink {
         Need(got.Count==8&&sent.All(s=>got.Count(g=>g.SequenceEqual(s))==1)&&west.Taken().Count==0,"Bytes were changed or repeated");
     }
     static void WorksWithoutTheFile(){
+        // Not while the streams of a test before this one are still ending.
+        Idle();
         Caller a;
         using(new FileStream(Path.Combine(dir,"streams.json"),FileMode.Open,FileAccess.Read,FileShare.None)){
             a=Dial();
@@ -693,6 +718,7 @@ partial class AgentLink {
             }
             run("StartsEmpty",()=>Need(!server.IsCompleted&&Shared("streams.json")=="{}","Old streams are still named"));
             run("NamesEveryStream",NamesEveryStream);
+            run("OutlivesLateLimit",OutlivesLateLimit);
             run("ManyAtOnce",ManyAtOnce);
             run("WorksWithoutTheFile",WorksWithoutTheFile);
             Action silence=null;
