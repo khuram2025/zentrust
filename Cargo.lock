@@ -3820,7 +3820,7 @@ dependencies = [
  "anyhow",
  "argon2",
  "axum",
- "base64 0.22.1",
+ "base64 0.23.1",
  "clap",
  "ed25519-dalek",
  "flate2",
@@ -3904,7 +3904,7 @@ name = "zt-node"
 version = "0.0.20"
 dependencies = [
  "anyhow",
- "base64 0.22.1",
+ "base64 0.23.1",
  "bytes",
  "clap",
  "ed25519-dalek",
@@ -3958,7 +3958,7 @@ name = "zt-release"
 version = "0.0.20"
 dependencies = [
  "anyhow",
- "base64 0.22.1",
+ "base64 0.23.1",
  "clap",
  "ed25519-dalek",
  "rand 0.8.8",
@@ -3975,7 +3975,7 @@ version = "0.0.20"
 name = "zt-tls"
 version = "0.0.20"
 dependencies = [
- "base64 0.22.1",
+ "base64 0.23.1",
  "ml-kem",
  "rcgen",
  "ring",
@@ -3999,7 +3999,7 @@ dependencies = [
 name = "zt-wire"
 version = "0.0.20"
 dependencies = [
- "base64 0.22.1",
+ "base64 0.23.1",
  "blake2",
  "chacha20poly1305",
  "ed25519-dalek",
