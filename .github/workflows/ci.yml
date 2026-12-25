@@ -62,7 +62,7 @@ jobs:
       # an OpenLDAP server over TLS for the LDAP sync test (tests/ldap.rs)
       - run: sudo apt-get update && sudo DEBIAN_FRONTEND=noninteractive apt-get install -y slapd ldap-utils xmlsec1
       - run: lab/ldap/test-server.sh start "$RUNNER_TEMP/ldap" | sed 's/^export //' >> "$GITHUB_ENV"
-      - run: cargo test --workspace --locked
+      - run: cargo test --workspace --locked --no-fail-fast
         env:
           ZT_REQUIRE_LDAP: "1"
           ZT_REQUIRE_XMLSEC: "1"
@@ -147,10 +147,12 @@ jobs:
       # keeps to a folder and registry key of its own.
       - shell: powershell
         run: |
+          $failed = @()
           foreach ($t in 'Control', 'Bridge', 'Restart', 'Sync', 'TrayUpgrade') {
             powershell -NoProfile -ExecutionPolicy Bypass -File "packaging\windows\tests\Test-$t.ps1"
-            if ($LASTEXITCODE -ne 0) { throw "Test-$t failed" }
+            if ($LASTEXITCODE -ne 0) { $failed += $t }
           }
+          if ($failed) { throw "failed: $($failed -join ', ')" }
 
   console-e2e:
     name: console end to end (Chromium)
@@ -279,12 +281,15 @@ jobs:
           packaging\windows\build-msi.ps1 -Exe target-upd\debug\zt-node.exe -Version $version -Out base.msi
           # NEXT: the same code as a higher version (the lock file records
           # workspace versions, so this build is not --locked); reverted below
-          $toml = Get-Content Cargo.toml -Raw
-          $toml = ([regex]'(?m)^version = "[^"]*"').Replace($toml, 'version = "0.0.250"', 1)
-          Set-Content Cargo.toml $toml -NoNewline
+          foreach ($file in 'Cargo.toml', 'crates\zt-node\Cargo.toml') {
+            $toml = Get-Content $file -Raw
+            $toml = ([regex]'(?m)^version = "[^"]*"').Replace($toml, 'version = "0.0.250"', 1)
+            Set-Content $file $toml -NoNewline
+          }
           cargo build -p zt-node
+          if ((target-upd\debug\zt-node.exe --version) -ne 'zt-node 0.0.250') { throw 'NEXT has another version' }
           packaging\windows\build-msi.ps1 -Exe target-upd\debug\zt-node.exe -Version 0.0.250 -Out next.msi
-          git checkout -- Cargo.toml Cargo.lock
+          git checkout -- Cargo.toml Cargo.lock crates/zt-node/Cargo.toml
       - name: the installed service updates itself
         shell: pwsh
         run: |
@@ -367,7 +372,7 @@ jobs:
           "ZT_REQUIRE_DB=1" | Out-File -Append $env:GITHUB_ENV
       - name: tests (Windows, all of them)
         if: runner.os == 'Windows'
-        run: cargo test --workspace --locked
+        run: cargo test --workspace --locked --no-fail-fast
       - name: tests (macOS, unit)
         if: runner.os != 'Windows'
         run: cargo test --workspace --locked --lib

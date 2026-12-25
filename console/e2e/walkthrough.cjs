@@ -92,18 +92,16 @@ let failing; // the page to capture when a step fails
   await require('./connectivity.cjs')(p, new URL(CONSOLE).origin, undefined, reason => simulated.push(reason));
   simulated.length = 0;
   console.log('connectivity walkthrough passed');
-  // The loopback Windows controller has no Linux maintenance socket. Verify
-  // the specific read-only refusal when visiting the actual system tab.
+  // This controller has no appliance around it, so no maintenance socket.
+  // Verify the specific read-only refusal when visiting the actual system tab.
   const standaloneReads = [];
-  if (process.platform === 'win32') {
-    p.on('response', r => {
-      if (r.url() === new URL('/api/v1/appliance/local-access', CONSOLE).href &&
-          r.request().method() === 'GET' && r.status() === 409) {
-        simulated.push('status of 409');
-        standaloneReads.push(r.json());
-      }
-    });
-  }
+  p.on('response', r => {
+    if (r.url() === new URL('/api/v1/appliance/local-access', CONSOLE).href &&
+        r.request().method() === 'GET' && r.status() === 409) {
+      simulated.push('status of 409');
+      standaloneReads.push(r.json());
+    }
+  });
   console.log('local access walkthrough passed');
   await p.goto(new URL('/system?tab=authentication',CONSOLE).href);
   await p.getByRole('heading',{name:'Network authentication'}).waitFor();
@@ -1489,8 +1487,10 @@ let failing; // the page to capture when a step fails
   if (!shutdown.states.some((s) => /reconnecting/.test(s))) throw new Error('a shutdown end did not show reconnecting: ' + shutdown.states.join(', '));
   console.log('live planned end ok');
 
+  const refusal = process.platform === 'win32' ? 'Local access needs a ZenTrust appliance'
+    : 'The appliance service did not answer. Refresh to see the rules in use.';
   for (const message of await Promise.all(standaloneReads)) {
-    if (message.error !== 'Local access needs a ZenTrust appliance') throw new Error('Unexpected non-appliance response');
+    if (message.error !== refusal) throw new Error('Unexpected non-appliance response');
   }
   // the only expected error is the 401 from /api/me before signing in
   const unexpected = errs.filter((e) => !e.includes('status of 401'));
