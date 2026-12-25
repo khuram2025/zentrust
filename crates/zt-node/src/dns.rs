@@ -90,7 +90,7 @@ pub fn answer(q: &[u8], cfg: &DnsConfig) -> Option<Vec<u8>> {
     Some(r)
 }
 
-fn checksum(data: &[u8]) -> u16 {
+pub(crate) fn checksum(data: &[u8]) -> u16 {
     let mut sum: u32 = 0;
     for c in data.chunks(2) {
         let w = if c.len() == 2 {

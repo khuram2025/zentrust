@@ -17,6 +17,7 @@ use zt_node::{MeshState, Update};
 use zt_wire::control::EnrolMethod;
 
 struct TestNode {
+    identity: [u8; 32],
     h: NodeHandle,
     enr: Enrolment,
 }
@@ -58,7 +59,15 @@ async fn join_full(
     exit_node: Option<&str>,
 ) -> TestNode {
     join_opts(
-        ctl, name, key, relay_only, routes, updater, exit_node, false,
+        ctl,
+        name,
+        key,
+        relay_only,
+        routes,
+        updater,
+        exit_node,
+        false,
+        Default::default(),
     )
     .await
 }
@@ -73,6 +82,35 @@ async fn join_opts(
     updater: Option<zt_node::updater::UpdaterConfig>,
     exit_node: Option<&str>,
     edge_udp_blocked: bool,
+    plan: zt_node::routed::Routes,
+) -> TestNode {
+    join_profile(
+        ctl,
+        name,
+        key,
+        relay_only,
+        routes,
+        updater,
+        exit_node,
+        edge_udp_blocked,
+        plan,
+        None,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn join_profile(
+    ctl: &zt_controller::Running,
+    name: &str,
+    key: &str,
+    relay_only: bool,
+    routes: Vec<zt_policy::Ipv4Net>,
+    updater: Option<zt_node::updater::UpdaterConfig>,
+    exit_node: Option<&str>,
+    edge_udp_blocked: bool,
+    plan: zt_node::routed::Routes,
+    primary: Option<String>,
 ) -> TestNode {
     let keys = DeviceKeys::generate();
     let url = format!("https://localhost:{}", ctl.device_addr.port());
@@ -87,38 +125,51 @@ async fn join_opts(
     )
     .await
     .expect("enrolment");
-    let h = node::spawn(NodeConfig {
-        name: name.into(),
-        listen: "127.0.0.1:0".parse().unwrap(),
-        wg_secret: keys.wg_secret,
-        disco_secret: keys.disco_secret,
-        advertise_local: true,
-        relay_only,
-        edge_udp_blocked,
-        status_file: None,
-        lock_file: None,
-        exit_node: exit_node.map(str::to_string),
-        port_mapping: zt_node::portmap::PortMapping::Off,
-        lockdown: Vec::new(),
-    })
+    let h = node::spawn_profile(
+        NodeConfig {
+            name: name.into(),
+            listen: "127.0.0.1:0".parse().unwrap(),
+            wg_secret: keys.wg_secret,
+            disco_secret: keys.disco_secret,
+            advertise_local: true,
+            relay_only,
+            edge_udp_blocked,
+            status_file: None,
+            lock_file: None,
+            exit_node: exit_node.map(str::to_string),
+            port_mapping: zt_node::portmap::PortMapping::Off,
+            lockdown: Vec::new(),
+        },
+        plan,
+        primary,
+    )
     .await
     .unwrap();
+    let reach = std::sync::Arc::new(zt_node::reach::Reach::enrolled());
     tokio::spawn(control::relay_stream(
         enr.clone(),
         keys.identity_secret,
         h.want_stream.clone(),
         h.stream.clone(),
+        reach.clone(),
     ));
-    tokio::spawn(control::run(
+    tokio::spawn(control::run_with_flows(
         enr.clone(),
         keys.identity_secret,
         h.candidates.clone(),
+        h.links.clone(),
+        h.flows.clone(),
         h.control.clone(),
         None,
         routes,
         updater,
+        reach,
     ));
-    TestNode { h, enr }
+    TestNode {
+        h,
+        enr,
+        identity: keys.identity_secret,
+    }
 }
 
 /// An ICMP echo request from `src` to `dst`.
@@ -134,6 +185,13 @@ fn ping(src: Ipv4Addr, dst: Ipv4Addr, payload: &[u8]) -> Vec<u8> {
     p[20] = 8;
     p[24..26].copy_from_slice(&7u16.to_be_bytes());
     p[28..].copy_from_slice(payload);
+    p
+}
+
+/// Return traffic must be an echo reply (type 0), never a new request.
+fn ping_reply(src: Ipv4Addr, dst: Ipv4Addr, payload: &[u8]) -> Vec<u8> {
+    let mut p = ping(src, dst, payload);
+    p[20] = 0;
     p
 }
 
@@ -226,7 +284,7 @@ async fn policy_decides_who_talks_and_on_what() {
     let p = ping(a.ip(), b.ip(), b"hi");
     a.h.from_os.send(p.clone()).await.unwrap();
     delivered(&mut b, &p).await;
-    let r = ping(b.ip(), a.ip(), b"reply");
+    let r = ping_reply(b.ip(), a.ip(), b"reply");
     b.h.from_os.send(r.clone()).await.unwrap();
     delivered(&mut a, &r).await;
 
@@ -237,7 +295,9 @@ async fn policy_decides_who_talks_and_on_what() {
     a.h.from_os.send(syn(a.ip(), b.ip(), 22)).await.unwrap();
     not_delivered(&mut b).await;
 
-    // b may not open anything towards a
+    // b may not open anything towards a, including a reverse ping.
+    b.h.from_os.send(ping(b.ip(), a.ip(), b"hi")).await.unwrap();
+    not_delivered(&mut a).await;
     b.h.from_os.send(syn(b.ip(), a.ip(), 5432)).await.unwrap();
     not_delivered(&mut a).await;
 
@@ -247,6 +307,141 @@ async fn policy_decides_who_talks_and_on_what() {
     a.h.from_os.send(ping(a.ip(), c.ip(), b"x")).await.unwrap();
     not_delivered(&mut c).await;
     assert!(a.h.status.borrow().filtered_packets >= 1);
+    ctl.abort();
+}
+
+/// Clients report what their filter decided; the controller counts it per
+/// rule and logs what a logging rule decided.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn filter_decisions_reach_counters_and_the_flow_log() {
+    logs();
+    let Some(db) = testing::fresh_database().await else {
+        return;
+    };
+    let ctl = testing::controller(db).await;
+    let pool = ctl.app.db.clone();
+    // report every 10 seconds (the shortest interval)
+    sqlx::query("INSERT INTO settings (key, value) VALUES ('firewall', $1)")
+        .bind(serde_json::json!({ "report_interval_secs": 10 }))
+        .execute(&pool)
+        .await
+        .unwrap();
+    let client_key = testing::setup_key(&ctl.app, &["client"], false).await;
+    let db_key = testing::setup_key(&ctl.app, &["db"], false).await;
+    let rule = testing::add_rule(&ctl.app, &["tag:client"], &["tag:db"], &["tcp:5432"]).await;
+    sqlx::query("UPDATE rules SET log = true WHERE id = $1")
+        .bind(rule)
+        .execute(&pool)
+        .await
+        .unwrap();
+    let a = join(&ctl, "a", &client_key, false).await;
+    let mut b = join(&ctl, "b", &db_key, false).await;
+    wait_path(&a, "b", "direct").await;
+    wait_path(&b, "a", "direct").await;
+    let ok = syn(a.ip(), b.ip(), 5432);
+    a.h.from_os.send(ok.clone()).await.unwrap();
+    delivered(&mut b, &ok).await;
+    a.h.from_os.send(syn(a.ip(), b.ip(), 22)).await.unwrap();
+    not_delivered(&mut b).await;
+
+    let hits = async |id: uuid::Uuid| -> i64 {
+        sqlx::query_scalar("SELECT coalesce(max(hits), 0) FROM rule_hits WHERE rule_id = $1")
+            .bind(id)
+            .fetch_one(&pool)
+            .await
+            .unwrap()
+    };
+    let deadline = std::time::Instant::now() + Duration::from_secs(60);
+    while hits(rule).await < 1 || hits(uuid::Uuid::nil()).await < 1 {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "no report arrived: rule {} default deny {}",
+            hits(rule).await,
+            hits(uuid::Uuid::nil()).await
+        );
+        sleep(Duration::from_millis(500)).await;
+    }
+    // both ends saw the connection; the destination's report counts only
+    // until the controller knows the source reports too, so in the first
+    // interval it may count twice, never more
+    assert!((1..=2).contains(&hits(rule).await));
+    let logged: (String, i32, String) =
+        sqlx::query_as("SELECT action, port, decided_by FROM flow_log WHERE rule_id = $1")
+            .bind(rule)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(logged, ("allow".to_string(), 5432, "rule".to_string()));
+    ctl.abort();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn relay_switches_when_only_the_other_edge_responds() {
+    let Some(database_url) = testing::fresh_database().await else {
+        return;
+    };
+    let first = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let second = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let primary = first.local_addr().unwrap();
+    let standby = second.local_addr().unwrap();
+    let ctl = zt_controller::start(zt_controller::Config {
+        database_url,
+        state_dir: testing::temp_dir("relay-switchover"),
+        device_listen: "127.0.0.1:0".parse().unwrap(),
+        admin_listen: "127.0.0.1:0".parse().unwrap(),
+        edge_listen: None,
+        edges: vec![primary, standby],
+        device_url: String::new(),
+        names: vec!["localhost".into()],
+        console_dir: None,
+        overlay_net: "100.64.0.0/10".parse().unwrap(),
+        tpm: None,
+        release_keys: vec![],
+        appliance_dir: zt_controller::testing::temp_dir("appliance"),
+    })
+    .await
+    .unwrap();
+    let verifier = zt_wire::control::public_key(&ctl.app.keys.map_key);
+    let first_task = tokio::spawn(zt_edge::serve_udp(first, verifier));
+    let key = testing::setup_key(&ctl.app, &["switchover"], true).await;
+    testing::add_rule(
+        &ctl.app,
+        &["tag:switchover"],
+        &["tag:switchover"],
+        &["icmp"],
+    )
+    .await;
+    let mut a = join(&ctl, "left", &key, true).await;
+    let mut b = join(&ctl, "right", &key, true).await;
+    wait_path(&a, "right", "relay").await;
+    eventually("primary delivers", async || reaches_node(&a, &mut b).await).await;
+    assert_eq!(a.h.status.borrow().relay_selected, Some(primary));
+    let second_task = tokio::spawn(zt_edge::serve_udp(second, verifier));
+    // Both relays are live. A redundant datagram must arrive only once.
+    sleep(Duration::from_secs(5)).await;
+    assert!(reaches_node(&a, &mut b).await);
+    assert!(
+        timeout(Duration::from_millis(250), b.h.to_os.recv())
+            .await
+            .is_err()
+    );
+    first_task.abort();
+    let _ = first_task.await;
+    // No retry loop or wait for probes before sending the next packet.
+    assert!(reaches_node(&a, &mut b).await);
+    assert!(reaches_node(&b, &mut a).await);
+    eventually("both use the responding relay", async || {
+        [&a, &b]
+            .iter()
+            .all(|node| node.h.status.borrow().relay_selected == Some(standby))
+    })
+    .await;
+    eventually("standby delivers", async || reaches_node(&a, &mut b).await).await;
+    eventually("standby delivers replies", async || {
+        reaches_node(&b, &mut a).await
+    })
+    .await;
+    second_task.abort();
     ctl.abort();
 }
 
@@ -285,7 +480,18 @@ async fn relay_over_tls_when_udp_is_blocked() {
     let k = testing::setup_key(&ctl.app, &["lab"], true).await;
     testing::add_rule(&ctl.app, &["tag:lab"], &["tag:lab"], &["any"]).await;
     let mut a = join(&ctl, "a", &k, true).await;
-    let mut b = join_opts(&ctl, "b", &k, true, vec![], None, None, true).await;
+    let mut b = join_opts(
+        &ctl,
+        "b",
+        &k,
+        true,
+        vec![],
+        None,
+        None,
+        true,
+        Default::default(),
+    )
+    .await;
     let t0 = std::time::Instant::now();
     let mut st = b.h.status.clone();
     timeout(Duration::from_secs(60), async {
@@ -427,11 +633,13 @@ async fn expired_map_fails_closed() {
         name: "p".into(),
         wg_key: zt_wire::Key32([9; 32]),
         disco_key: zt_wire::Key32([8; 32]),
+        network_sources: Default::default(),
         overlay_ip: "100.64.0.2".parse().unwrap(),
         allowed_ips: vec!["100.64.0.2/32".parse().unwrap()],
         outbound: vec![],
         inbound: vec![],
         lock_sig: None,
+        path_policy: Default::default(),
     };
     let map = zt_wire::control::NetworkMap {
         serial: 1,
@@ -448,15 +656,37 @@ async fn expired_map_fails_closed() {
             now + 2,
         ),
         posture: vec![],
+        networks: Default::default(),
+        split_dns: Default::default(),
+        adapters: Default::default(),
+        route_scopes: Default::default(),
+        controller_endpoints: vec![],
         posture_interval_secs: 300,
         dns: None,
         update: None,
         lock: vec![],
         lockdown: None,
+        health: vec![zt_wire::control::NetworkHealth {
+            network_id: "0123456789abcdef".into(),
+            status: "at_risk".into(),
+            consequence: "warn".into(),
+            checks: vec![zt_wire::control::HealthCheck {
+                name: "patch".into(),
+                severity: "warning".into(),
+                outcome: "fail".into(),
+                failing_since: Some(now),
+                grace_until: Some(now + 600),
+            }],
+        }],
+        flows: None,
+        route_checks: None,
+        access_until: None,
+        verification: None,
     };
+    let health = map.health.clone();
     h.control.send(Update::Map(Box::new(map))).await.unwrap();
     wait_status(&h, "map applied", |s| {
-        s.state == MeshState::Up && s.peers.len() == 1
+        s.state == MeshState::Up && s.peers.len() == 1 && s.health == health
     })
     .await;
     wait_status(&h, "map expired", |s| {
@@ -508,16 +738,30 @@ async fn required_lockdown_is_reported_only_once_in_force() {
             now + 300,
         ),
         posture: vec![],
+        networks: Default::default(),
+        split_dns: Default::default(),
+        adapters: Default::default(),
+        route_scopes: Default::default(),
+        controller_endpoints: vec![],
         posture_interval_secs: 300,
         dns: None,
         update: None,
         lock: vec![],
         lockdown: Some(required.clone()),
+        health: vec![],
+        flows: None,
+        route_checks: None,
+        access_until: None,
+        verification: None,
     };
-    h.control.send(Update::Map(Box::new(map))).await.unwrap();
+    h.control
+        .send(Update::Map(Box::new(map.clone())))
+        .await
+        .unwrap();
     wait_status(&h, "map applied", |s| s.state == MeshState::Up).await;
     // the requirement reaches the binary at once...
     assert_eq!(*h.map_lockdown.borrow(), Some(required));
+    assert!(h.status.borrow().connect_session.is_none());
     // ...but the status claims nothing until the binary has it in place
     // (the status is published every second)
     sleep(Duration::from_millis(2500)).await;
@@ -534,6 +778,17 @@ async fn required_lockdown_is_reported_only_once_in_force() {
         s.lockdown == ["lan", "kill-switch"]
     })
     .await;
+    let id = uuid::Uuid::from_u128(42);
+    h.control
+        .send(Update::ConnectMap(id, Box::new(map)))
+        .await
+        .unwrap();
+    wait_status(&h, "live map", |s| s.connect_session == Some(id)).await;
+    assert_eq!(h.status.borrow().connect_routes, Some(vec![]));
+    h.control.send(Update::ConnectLost).await.unwrap();
+    wait_status(&h, "cached only", |s| s.connect_session.is_none()).await;
+    assert!(h.status.borrow().connect_routes.is_none());
+    assert_eq!(h.status.borrow().map_serial, Some(1));
 }
 
 // ---- zero trust controls ----------------------------------------------------
@@ -612,6 +867,63 @@ async fn time_limited_grant_ends_even_without_the_controller() {
         !reaches_node(&a, &mut b).await,
         "the grant ended on the device itself"
     );
+}
+
+/// A device whose access ends loses its peers and its peers lose it, while it
+/// stays enrolled and connected; renewing brings everything back.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn access_that_ended_comes_back_when_renewed() {
+    logs();
+    let Some(db) = testing::fresh_database().await else {
+        return;
+    };
+    let ctl = testing::controller(db.clone()).await;
+    let owner = zt_controller::create_user(&db, "owner", "correct horse 123", Some("owner"))
+        .await
+        .unwrap();
+    let cookie = testing::session_cookie(&ctl.app, owner).await;
+    let k = testing::setup_key(&ctl.app, &["lab"], true).await;
+    testing::add_rule(&ctl.app, &["tag:lab"], &["tag:lab"], &["any"]).await;
+    let a = join(&ctl, "a", &k, false).await;
+    let mut b = join(&ctl, "b", &k, false).await;
+    wait_path(&a, "b", "direct").await;
+    let id = b.enr.device_id;
+    // the end passes while everything is connected
+    let until = unix_now() + 6;
+    sql(
+        &ctl,
+        &format!("UPDATE devices SET access_until = {until} WHERE id = '{id}'"),
+    )
+    .await;
+    wait_status(&b.h, "b knows the end", |s| {
+        s.access_until == Some(until as u64)
+    })
+    .await;
+    assert_eq!(b.h.status.borrow().state, MeshState::Up);
+    wait_status(&b.h, "b's access ended", |s| {
+        s.state == MeshState::AccessEnded && s.peers.is_empty()
+    })
+    .await;
+    wait_status(&a.h, "b gone from a", |s| s.peers.is_empty()).await;
+    assert!(!reaches_node(&a, &mut b).await);
+    sleep(Duration::from_secs(1)).await;
+    assert_eq!(b.h.status.borrow().state, MeshState::AccessEnded);
+    let (s, r) = testing::admin_call(
+        &ctl,
+        "PUT",
+        &format!("/api/devices/{id}/access"),
+        Some(&cookie),
+        Some(serde_json::json!({ "unlimited": false })),
+    )
+    .await;
+    assert_eq!(s, 200, "{r}");
+    wait_status(&b.h, "b is back", |s| {
+        s.state == MeshState::Up && s.access_until > Some(until as u64)
+    })
+    .await;
+    wait_path(&a, "b", "direct").await;
+    eventually("a reaches b again", async || reaches_node(&a, &mut b).await).await;
+    ctl.abort();
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -720,7 +1032,71 @@ async fn posture_gates_access_and_failing_required_checks_quarantine() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn verified_membership_is_scoped_and_withdraws_the_adapter() {
+    let Some(db) = testing::fresh_database().await else {
+        return;
+    };
+    let ctl = testing::controller(db.clone()).await;
+    let uid = zt_controller::create_user(
+        &db,
+        "network-user",
+        &format!("Lab-{}-A1", uuid::Uuid::new_v4()),
+        None,
+    )
+    .await
+    .unwrap();
+    let k = testing::setup_key(&ctl.app, &["client"], true).await;
+    let a = join(&ctl, "managed", &k, false).await;
+    let b = join(&ctl, "unmanaged", &k, false).await;
+    let id = "ac1234567890fade";
+    sql(&ctl,&format!("INSERT INTO mesh_networks(id,name,pool,created_at,auto_join) VALUES ('{id}','Branch','10.173.26.0/24',0,true)")).await;
+    wait_status(&a.h, "online", |s| s.state == MeshState::Up).await;
+    assert!(
+        !control::join_network(&b.enr, &b.identity, id)
+            .await
+            .unwrap()
+    );
+    sql(
+        &ctl,
+        &format!(
+            "UPDATE devices SET user_id='{uid}' WHERE id='{}'",
+            a.enr.device_id
+        ),
+    )
+    .await;
+    assert!(
+        control::join_network(&a.enr, &a.identity, id)
+            .await
+            .unwrap()
+    );
+    wait_status(&a.h, "dedicated adapter", |s| s.adapters.contains_key(id)).await;
+    assert!(a.h.status.borrow().peers.is_empty());
+    assert!(b.h.status.borrow().adapters.is_empty());
+    sql(
+        &ctl,
+        &format!("DELETE FROM mesh_members WHERE network_id='{id}'"),
+    )
+    .await;
+    wait_status(&a.h, "adapter removed", |s| !s.adapters.contains_key(id)).await;
+    ctl.abort();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn gateway_reaches_networks_behind_it() {
+    gateway_round_trip(false, false).await;
+}
+
+#[tokio::test]
+async fn routed_gateway_uses_approved_member_address() {
+    gateway_round_trip(true, false).await;
+}
+
+#[tokio::test]
+async fn member_only_gateway_returns_to_the_correct_interface() {
+    gateway_round_trip(true, true).await;
+}
+
+async fn gateway_round_trip(routed: bool, native: bool) {
     logs();
     let Some(db) = testing::fresh_database().await else {
         return;
@@ -728,10 +1104,49 @@ async fn gateway_reaches_networks_behind_it() {
     let ctl = testing::controller(db).await;
     let ck = testing::setup_key(&ctl.app, &["client"], true).await;
     let gk = testing::setup_key(&ctl.app, &["gw"], true).await;
-    testing::add_rule(&ctl.app, &["tag:client"], &["net:10.9.0.0/24"], &["icmp"]).await;
+    let id = "f0123456789abcde";
+    sql(
+        &ctl,
+        &format!("INSERT INTO mesh_networks(id,name,created_at) VALUES ('{id}','Lab',0)"),
+    )
+    .await;
+    testing::add_rule(
+        &ctl.app,
+        &["network:f0123456789abcde"],
+        &["net:10.9.0.0/24"],
+        &["icmp"],
+    )
+    .await;
     let lan: zt_policy::Ipv4Net = "10.9.0.0/24".parse().unwrap();
-    let mut a = join(&ctl, "a", &ck, false).await;
-    let mut gw = join_with(&ctl, "gw", &gk, false, vec![lan]).await;
+    let mut a = join_profile(
+        &ctl,
+        "a",
+        &ck,
+        false,
+        vec![],
+        None,
+        None,
+        false,
+        Default::default(),
+        native.then(|| id.to_string()),
+    )
+    .await;
+    let plan = if routed {
+        sql(
+            &ctl,
+            &format!("UPDATE mesh_networks SET pool='10.201.0.0/24' WHERE id='{id}'"),
+        )
+        .await;
+        zt_node::routed::Routes::parse(
+            r#"{"10.9.0.0/24":["f0123456789abcde","10.201.0.0/24"]}"#,
+            &[lan],
+            "100.64.0.0/10".parse().unwrap(),
+        )
+        .unwrap()
+    } else {
+        Default::default()
+    };
+    let mut gw = join_opts(&ctl, "gw", &gk, false, vec![lan], None, None, false, plan).await;
     let host: Ipv4Addr = "10.9.0.5".parse().unwrap();
     wait_status(&gw.h, "gw up", |s| s.state == MeshState::Up).await;
     sleep(Duration::from_secs(1)).await;
@@ -739,24 +1154,100 @@ async fn gateway_reaches_networks_behind_it() {
         a.h.status.borrow().peers.is_empty(),
         "route not approved yet"
     );
+    assert!(control::join_network(&a.enr, &[9; 32], id).await.is_err());
+    assert!(
+        !control::join_network(&a.enr, &a.identity, id)
+            .await
+            .unwrap()
+    );
     let gw_id = gw.enr.device_id;
+    if routed {
+        sql(&ctl,&format!("INSERT INTO settings(key,value) VALUES ('appliance_routes',jsonb_build_object('{gw_id}',jsonb_build_object('10.9.0.0/24','{id}'::text)))")).await;
+        sql(
+            &ctl,
+            &format!("UPDATE mesh_members SET address='10.201.0.8' WHERE network_id='{id}'"),
+        )
+        .await;
+    }
     sql(
         &ctl,
         &format!("UPDATE devices SET approved_routes = '{{10.9.0.0/24}}' WHERE id = '{gw_id}'"),
     )
     .await;
+    sleep(Duration::from_secs(1)).await;
+    assert!(
+        a.h.status.borrow().peers.is_empty(),
+        "pending member must not receive routes"
+    );
+    sql(
+        &ctl,
+        &format!(
+            "UPDATE mesh_members SET approved=true WHERE network_id='{id}' AND device_id='{}'",
+            a.enr.device_id
+        ),
+    )
+    .await;
+    assert!(
+        control::join_network(&a.enr, &a.identity, id)
+            .await
+            .unwrap()
+    );
     wait_path(&a, "gw", "direct").await;
+    wait_status(&a.h, "membership displayed", |s| {
+        s.networks.get(id).is_some_and(|v| v == "Lab")
+    })
+    .await;
+    assert!(gw.h.status.borrow().networks.is_empty());
     assert_eq!(
         *a.h.routes.borrow(),
         vec![lan],
         "a routes the LAN into the mesh"
     );
     // a reaches a host behind the gateway, and the host's reply comes back
+    if routed {
+        let member: Ipv4Addr = "10.201.0.8".parse().unwrap();
+        let source = if native { member } else { a.ip() };
+        if native {
+            assert_eq!(a.h.membership.borrow().prefixes(id), vec![lan]);
+            a.h.from_os
+                .send(ping(a.ip(), host, b"spoof"))
+                .await
+                .unwrap();
+            not_delivered(&mut gw).await;
+        }
+        eventually("member IP on LAN",async || {
+            a.h.from_os.send(ping(source,host,b"probe")).await.unwrap();
+            matches!(timeout(Duration::from_secs(1),gw.h.to_os.recv()).await, Ok(Some(p)) if p[12..16]==member.octets() && p[16..20]==host.octets())
+        }).await;
+        gw.h.from_os
+            .send(ping_reply(host, member, b"probe"))
+            .await
+            .unwrap();
+        let p = timeout(Duration::from_secs(2), a.h.to_os.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(p[12..16], host.octets());
+        assert_eq!(p[16..20], source.octets());
+        sql(
+            &ctl,
+            &format!("DELETE FROM mesh_members WHERE network_id='{id}'"),
+        )
+        .await;
+        wait_status(&a.h, "membership removed", |s| !s.networks.contains_key(id)).await;
+        a.h.from_os
+            .send(ping(source, host, b"probe"))
+            .await
+            .unwrap();
+        not_delivered(&mut gw).await;
+        ctl.abort();
+        return;
+    }
     eventually("ping through the gateway", async || {
         reaches(&a, &mut gw, host).await
     })
     .await;
-    let reply = ping(host, a.ip(), b"probe");
+    let reply = ping_reply(host, a.ip(), b"probe");
     gw.h.from_os.send(reply.clone()).await.unwrap();
     delivered(&mut a, &reply).await;
     // other networks and other ports stay closed
@@ -765,6 +1256,76 @@ async fn gateway_reaches_networks_behind_it() {
     not_delivered(&mut gw).await;
     // the gateway's own address is not part of the grant
     assert!(!reaches_node(&a, &mut gw).await);
+    ctl.abort();
+}
+
+/// A gateway that is connected but no longer reaches the network behind it
+/// says so itself, and clients move to the other gateway.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_gateway_that_lost_its_network_is_left() {
+    logs();
+    let Some(db) = testing::fresh_database().await else {
+        return;
+    };
+    let ctl = testing::controller(db).await;
+    let ck = testing::setup_key(&ctl.app, &["client"], true).await;
+    let gk = testing::setup_key(&ctl.app, &["gw"], true).await;
+    testing::add_rule(&ctl.app, &["tag:client"], &["net:192.0.2.0/24"], &["icmp"]).await;
+    let lan: zt_policy::Ipv4Net = "192.0.2.0/24".parse().unwrap();
+    let local: zt_policy::Ipv4Net = "127.0.0.0/8".parse().unwrap();
+    let a = join(&ctl, "a", &ck, false).await;
+    let mut first = join_with(&ctl, "first", &gk, false, vec![lan, local]).await;
+    let mut second = join_with(&ctl, "second", &gk, false, vec![lan]).await;
+    let id = first.enr.device_id;
+    for gw in [&first, &second] {
+        wait_status(&gw.h, "gateway up", |s| s.state == MeshState::Up).await;
+    }
+    sql(
+        &ctl,
+        "UPDATE devices SET approved_routes = advertised_routes",
+    )
+    .await;
+    sql(
+        &ctl,
+        &format!("INSERT INTO route_settings (gateway_id, prefix, priority, updated_at) VALUES ('{id}', '{lan}', 1, 0)"),
+    )
+    .await;
+    wait_path(&a, "first", "direct").await;
+    let host: Ipv4Addr = "192.0.2.77".parse().unwrap();
+    eventually("the preferred gateway serves", async || {
+        reaches(&a, &mut first, host).await
+    })
+    .await;
+    // one target answers; the other address is reserved for documentation,
+    // so nothing ever answers there
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    sql(
+        &ctl,
+        &format!(
+            "INSERT INTO route_settings (gateway_id, prefix, check_target, check_port, updated_at) VALUES ('{id}', '{local}', '127.0.0.1', {port}, 0)"
+        ),
+    )
+    .await;
+    sql(
+        &ctl,
+        "UPDATE route_settings SET check_target = '192.0.2.1', check_port = 9 WHERE priority = 1",
+    )
+    .await;
+    wait_path(&a, "second", "direct").await;
+    eventually("the other gateway serves", async || {
+        reaches(&a, &mut second, host).await
+    })
+    .await;
+    assert!(!reaches(&a, &mut first, host).await);
+    let found = ctl.app.route_checks.current();
+    let state = |net: zt_policy::Ipv4Net| {
+        found[&(id, net.to_string())]
+            .verdict
+            .as_ref()
+            .map(|v| v.down)
+    };
+    assert_eq!((state(lan), state(local)), (Some(true), Some(false)));
     ctl.abort();
 }
 
@@ -804,7 +1365,7 @@ async fn exit_gateway_carries_internet_traffic_only_for_who_chose_it() {
         reaches(&a, &mut x, internet).await
     })
     .await;
-    let reply = ping(internet, a.ip(), b"probe");
+    let reply = ping_reply(internet, a.ip(), b"probe");
     x.h.from_os.send(reply.clone()).await.unwrap();
     delivered(&mut a, &reply).await;
     // b did not choose an exit: its internet traffic stays off the mesh
@@ -967,6 +1528,15 @@ async fn browser_enrolment_by_code() {
         Some(uid),
         "the device belongs to the user who entered the code"
     );
+    let end: Option<i64> = sqlx::query_scalar("SELECT access_until FROM devices WHERE id = $1")
+        .bind(enr.device_id)
+        .fetch_one(&ctl.app.db)
+        .await
+        .unwrap();
+    assert!(
+        end.is_some_and(|t| (t - unix_now() - 180 * 86_400).abs() < 60),
+        "its access ends unless it is renewed: {end:?}"
+    );
     // the code cannot be used twice
     let (s, _) = testing::admin_call(
         &ctl,
@@ -978,6 +1548,299 @@ async fn browser_enrolment_by_code() {
     .await;
     assert!(s == 404 || s == 410, "{s}");
     ctl.abort();
+}
+
+/// A device that enrolls with a network's setup key is a member at once; with
+/// the network's addresses used up it is enrolled and waits to be let in.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_networks_setup_key_joins_its_network() {
+    let Some(db) = testing::fresh_database().await else {
+        return;
+    };
+    let ctl = testing::controller(db.clone()).await;
+    let owner = zt_controller::create_user(&db, "owner", "correct horse 123", Some("owner"))
+        .await
+        .unwrap();
+    let cookie = testing::session_cookie(&ctl.app, owner).await;
+    // a /29 holds six devices
+    let (s, net) = testing::admin_call(
+        &ctl,
+        "POST",
+        "/api/networks",
+        Some(&cookie),
+        Some(serde_json::json!({ "name": "Kiosks", "pool": "10.61.7.0/29" })),
+    )
+    .await;
+    assert_eq!(s, 200, "{net}");
+    let net = net["id"].as_str().unwrap();
+    let (s, k) = testing::admin_call(
+        &ctl,
+        "POST",
+        "/api/setup-keys",
+        Some(&cookie),
+        Some(serde_json::json!({ "name": "kiosks", "reusable": true, "expires_in_hours": 1, "network_id": net })),
+    )
+    .await;
+    assert_eq!(s, 200, "{k}");
+    let url = format!("https://localhost:{}", ctl.device_addr.port());
+    let mut enrolled = Vec::new();
+    for n in 0..7 {
+        let key = k["key"].as_str().unwrap().to_string();
+        let r = control::enrol(
+            &url,
+            &ctl.app.keys.pin,
+            &DeviceKeys::generate(),
+            &format!("kiosk-{n}"),
+            "test",
+            EnrolMethod::SetupKey { key },
+            |_| {},
+        )
+        .await
+        .expect("enrolment");
+        enrolled.push(r.device_id);
+    }
+    let rows: Vec<(uuid::Uuid, bool, Option<String>)> = sqlx::query_as(
+        "SELECT device_id, approved, address FROM mesh_members WHERE network_id = $1",
+    )
+    .bind(net)
+    .fetch_all(&ctl.app.db)
+    .await
+    .unwrap();
+    assert_eq!(rows.len(), 7);
+    for (device, approved, address) in rows {
+        let last = device == enrolled[6];
+        assert_eq!((approved, address.is_some()), (!last, !last));
+    }
+    ctl.abort();
+}
+
+// A child process isolates the managed service flag from the other tests.
+#[cfg(windows)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn portal_update_roundtrip() {
+    if std::env::var("ZT_CONNECT_UPDATES").as_deref() != Ok("1") {
+        let status = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "portal_update_roundtrip"])
+            .env("ZT_CONNECT_UPDATES", "1")
+            .status()
+            .unwrap();
+        assert!(status.success());
+        return;
+    }
+    let Some(db) = testing::fresh_database().await else {
+        return;
+    };
+    let ctl = testing::controller(db.clone()).await;
+    let key = testing::setup_key(&ctl.app, &["lab"], true).await;
+    let keys = DeviceKeys::generate();
+    let enr = control::enrol(
+        &format!("https://localhost:{}", ctl.device_addr.port()),
+        &ctl.app.keys.pin,
+        &keys,
+        "portal",
+        "windows",
+        EnrolMethod::SetupKey { key },
+        |_| {},
+    )
+    .await
+    .unwrap();
+    let owner = zt_controller::create_user(&db, "owner", "correct horse 123", Some("owner"))
+        .await
+        .unwrap();
+    let reader = zt_controller::create_user(&db, "viewer", "correct horse 123", Some("auditor"))
+        .await
+        .unwrap();
+    let cookie = testing::session_cookie(&ctl.app, owner).await;
+    let view = testing::session_cookie(&ctl.app, reader).await;
+    let path = format!("/api/updates/portal/{}", enr.device_id);
+    let id = enr.device_id;
+    let profile = testing::temp_dir("portal");
+    let (_c, candidates) = tokio::sync::watch::channel(vec![]);
+    let (_l, links) = tokio::sync::watch::channel(Default::default());
+    let (tx, mut rx) = tokio::sync::mpsc::channel(16);
+    let task = tokio::spawn(control::run(
+        enr,
+        keys.identity_secret,
+        candidates,
+        links,
+        tx,
+        Some(profile.join("map.json")),
+        vec![],
+        None,
+    ));
+    timeout(Duration::from_secs(10), async {
+        // the state of the control channel is reported before the first map
+        while !matches!(rx.recv().await.unwrap(), node::Update::Map(_)) {}
+    })
+    .await
+    .unwrap();
+    let (code, list) = testing::admin_call(&ctl, "GET", "/api/updates", Some(&cookie), None).await;
+    assert_eq!(code, 200);
+    assert_eq!(list["accepts_updates"], false);
+    assert_eq!(list["clients"][0]["connection"]["enabled"], true);
+    let (code, net) = testing::admin_call(
+        &ctl,
+        "POST",
+        "/api/networks",
+        Some(&cookie),
+        Some(serde_json::json!({"name":"Test split DNS"})),
+    )
+    .await;
+    assert_eq!(code, 200);
+    let net = net["id"].as_str().unwrap();
+    let dns = format!("/api/networks/{net}/dns");
+    let rule = serde_json::json!([{"domain":"Lab.Test.","server":"10.10.0.53"}]);
+    assert_eq!(
+        testing::admin_call(&ctl, "PUT", &dns, Some(&view), Some(rule.clone()))
+            .await
+            .0,
+        403
+    );
+    assert_eq!(
+        testing::admin_call(&ctl, "PUT", &dns, Some(&cookie), Some(rule))
+            .await
+            .0,
+        204
+    );
+    let member = format!("/api/networks/{net}/members/{id}");
+    for (method, present) in [("PUT", true), ("DELETE", false)] {
+        assert_eq!(
+            testing::admin_call(&ctl, method, &member, Some(&cookie), None)
+                .await
+                .0,
+            204
+        );
+        timeout(Duration::from_secs(12), async {
+            loop {
+                if let Update::Map(m) = rx.recv().await.unwrap()
+                    && m.networks.contains_key(net) == present
+                {
+                    assert_eq!(m.split_dns.contains_key(net), present);
+                    if present {
+                        assert_eq!(m.split_dns[net]["lab.test"].to_string(), "10.10.0.53");
+                    }
+                    break;
+                }
+            }
+        })
+        .await
+        .unwrap();
+    }
+    assert_eq!(
+        testing::admin_call(
+            &ctl,
+            "PUT",
+            &dns,
+            Some(&cookie),
+            Some(serde_json::json!([]))
+        )
+        .await
+        .0,
+        204
+    );
+    assert_eq!(
+        testing::admin_call(&ctl, "POST", &path, Some(&view), None)
+            .await
+            .0,
+        403
+    );
+    let (code, result) = testing::admin_call(&ctl, "POST", &path, Some(&cookie), None).await;
+    assert_eq!(code, 200);
+    let file = profile.join("portal-update.request");
+    eventually("portal check delivered", || async { file.is_file() }).await;
+    let msg: serde_json::Value = serde_json::from_slice(&std::fs::read(file).unwrap()).unwrap();
+    assert_eq!(msg["request"], result["request"]);
+    assert_eq!(msg.as_object().unwrap().len(), 2);
+    assert_eq!(
+        testing::admin_call(&ctl, "POST", &path, Some(&cookie), None)
+            .await
+            .0,
+        409
+    );
+    let response =
+        serde_json::json!({"request":result["request"],"type":"portal_result","status":"current"});
+    std::fs::write(profile.join("portal-update.status"), response.to_string()).unwrap();
+    eventually("client status visible", || async {
+        let (_, v) = testing::admin_call(&ctl, "GET", "/api/updates", Some(&cookie), None).await;
+        v["clients"][0]["connection"]["last"]["status"] == "current"
+    })
+    .await;
+    testing::set_device_state(&ctl.app, id, "revoked").await;
+    assert_eq!(
+        testing::admin_call(&ctl, "POST", &path, Some(&cookie), None)
+            .await
+            .0,
+        404
+    );
+    task.abort();
+    std::fs::remove_dir_all(profile).unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn connect_feed_requires_approved_device_and_known_file() {
+    let Some(db) = testing::fresh_database().await else {
+        return;
+    };
+    let ctl = testing::controller(db).await;
+    let k = testing::setup_key(&ctl.app, &["lab"], true).await;
+    let profile = testing::temp_dir("connect-profile");
+    let keys = DeviceKeys::load_or_create(&profile.join("node.key")).unwrap();
+    let enr = control::enrol(
+        &format!("https://localhost:{}", ctl.device_addr.port()),
+        &ctl.app.keys.pin,
+        &keys,
+        "connect",
+        "windows",
+        EnrolMethod::SetupKey { key: k },
+        |_| {},
+    )
+    .await
+    .unwrap();
+    enr.save(&profile).unwrap();
+    let dir = ctl.app.cfg.state_dir.join("connect-stable");
+    std::fs::create_dir_all(&dir).unwrap();
+    let get = |file| {
+        std::process::Command::new(env!("CARGO_BIN_EXE_zt-node"))
+            .arg("--state-dir")
+            .arg(&profile)
+            .arg("connect-feed")
+            .arg(file)
+            .output()
+            .unwrap()
+    };
+    assert!(!get("release.json").status.success());
+    for (file, size) in [
+        ("release.json", 209),
+        ("release.sig", 384),
+        ("agent.msi", 4_000_000),
+    ] {
+        let payload: Vec<_> = (0..size).map(|i| (i % 256) as u8).collect();
+        std::fs::write(dir.join(file), &payload).unwrap();
+        let result = get(file);
+        assert!(result.status.success());
+        assert!(result.stdout == payload);
+    }
+    std::fs::write(dir.join("release.json"), vec![0; 8193]).unwrap();
+    assert!(!get("release.json").status.success());
+    std::fs::write(dir.join("other"), b"not served").unwrap();
+    assert!(
+        control::get_bytes(
+            &enr.controller,
+            &enr.pin,
+            &keys.identity_secret,
+            "/v1/connect-feed/other",
+            1024
+        )
+        .await
+        .is_err()
+    );
+    sqlx::query("UPDATE devices SET state = 'revoked' WHERE id = $1")
+        .bind(enr.device_id)
+        .execute(&ctl.app.db)
+        .await
+        .unwrap();
+    assert!(!get("agent.msi").status.success());
+    std::fs::remove_dir_all(profile).unwrap();
 }
 
 /// The administrator offers a signed client release; the device downloads it

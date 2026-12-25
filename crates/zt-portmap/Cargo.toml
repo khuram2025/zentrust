@@ -1,0 +1,20 @@
+[package]
+name = "zt-portmap"
+description = "Asks the local router to forward a port: PCP, NAT-PMP and UPnP IGD"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+clap.workspace = true
+rand.workspace = true
+serde.workspace = true
+socket2 = { version = "0.6", features = ["all"] }
+tokio = { workspace = true, features = ["fs"] }
+tracing.workspace = true
+
+[lints]
+workspace = true

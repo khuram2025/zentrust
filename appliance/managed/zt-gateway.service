@@ -1,0 +1,20 @@
+[Unit]
+Description=ZenTrust standalone subnet gateway
+After=network-online.target zentrust-controller.service
+Wants=network-online.target
+ConditionPathExists=/etc/zentrust/standalone
+ConditionPathExists=/var/lib/zt-maintenance/gateway.json
+
+[Service]
+Type=exec
+UMask=0077
+Environment=LC_ALL=C
+ExecStartPre=/usr/bin/python3 -IB /usr/share/zentrust/appliance/managed/gateway.py up
+ExecStart=/usr/bin/python3 -IB /usr/share/zentrust/appliance/managed/gateway.py serve
+ExecStopPost=/usr/bin/python3 -IB /usr/share/zentrust/appliance/managed/gateway.py down
+TimeoutStopSec=15
+Restart=on-abnormal
+RestartSec=10
+
+[Install]
+WantedBy=multi-user.target

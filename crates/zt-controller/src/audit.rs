@@ -57,18 +57,29 @@ pub async fn record(
     target: &str,
     detail: serde_json::Value,
 ) -> sqlx::Result<()> {
+    let mut tx = db.begin().await?;
+    append(&mut tx, actor, action, target, detail).await?;
+    tx.commit().await
+}
+
+pub(crate) async fn append(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    actor: &Actor,
+    action: &str,
+    target: &str,
+    detail: serde_json::Value,
+) -> sqlx::Result<()> {
     let actor = actor.to_string();
     let detail_s = detail.to_string();
     let at = now();
     tracing::info!(target: "audit", %actor, action, target, detail = %detail_s);
-    let mut tx = db.begin().await?;
     // one writer at a time, so the chain never forks
     sqlx::query("SELECT pg_advisory_xact_lock(7461001)")
-        .execute(&mut *tx)
+        .execute(&mut **tx)
         .await?;
     let prev: Option<Vec<u8>> =
         sqlx::query_scalar("SELECT hash FROM audit_log ORDER BY seq DESC LIMIT 1")
-            .fetch_optional(&mut *tx)
+            .fetch_optional(&mut **tx)
             .await?;
     let prev = prev.unwrap_or_else(|| vec![0u8; 32]);
     let hash = entry_hash(&prev, at, &actor, action, target, &detail_s);
@@ -83,9 +94,9 @@ pub async fn record(
     .bind(&detail_s)
     .bind(&prev)
     .bind(&hash)
-    .execute(&mut *tx)
+    .execute(&mut **tx)
     .await?;
-    tx.commit().await
+    Ok(())
 }
 
 /// Result of checking the chain.

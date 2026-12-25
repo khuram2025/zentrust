@@ -1,10 +1,15 @@
+import { RecordTable } from "../recordTable";
+import { DraftPreview } from "./DraftPreview";
+import { useSecurity, useParams, State } from "./security";
 import { useState } from "react";
 import { api, CheckSpec, PostureCheck } from "../api";
-import { act, Badge, Err, isPending, Page, PendingNote, splitList, useLoad } from "../ui";
+import { act, Badge, confirmAction, Empty, Err, isPending, Page, PendingNote, splitList, Toolbar, useLoad } from "../ui";
 
 type Kind = CheckSpec["kind"];
 
 const KINDS: { kind: Kind; label: string }[] = [
+  { kind: "defender", label:"Microsoft Defender antivirus & real-time protection" },
+  { kind: "software", label: "Installed Windows application" },
   { kind: "client_version", label: "ZenTrust client version" },
   { kind: "os_version", label: "Operating system version" },
   { kind: "firewall", label: "Host firewall on" },
@@ -27,6 +32,8 @@ const SERVER_KINDS: Kind[] = ["source_network", "external"];
 
 /** The first client that runs a kind, for kinds older clients cannot run: they count as failed there. */
 const FIRST_CLIENT: Partial<Record<Kind, string>> = {
+  defender: "0.0.28",
+  software: "0.0.23",
   screen_lock: "0.0.4",
   secure_boot: "0.0.4",
   tpm: "0.0.4",
@@ -38,6 +45,8 @@ const FIRST_CLIENT: Partial<Record<Kind, string>> = {
 
 /** Platforms a kind runs on, when it does not run everywhere. */
 const ONLY_ON: Partial<Record<Kind, string[]>> = {
+  defender: ["windows"],
+  software: ["windows"],
   secure_boot: ["windows", "linux"],
   tpm: ["windows", "linux"],
   registry: ["windows"],
@@ -47,6 +56,8 @@ const ONLY_ON: Partial<Record<Kind, string[]>> = {
 interface Draft {
   name: string;
   description: string;
+  device_id?: string;
+  network_id?:string;
   platforms: string[];
   required: boolean;
   kind: Kind;
@@ -100,6 +111,8 @@ const empty: Draft = {
 
 function spec(d: Draft): CheckSpec {
   switch (d.kind) {
+    case "software":
+      return {kind: "software", name: d.names.trim(), min: d.min.trim() || null};
     case "client_version":
       return { kind: d.kind, min: d.min };
     case "os_version":
@@ -133,14 +146,16 @@ function toDraft(c: PostureCheck): Draft {
     ...empty,
     name: c.name,
     description: c.description,
+    device_id: c.device_id,
+    network_id:c.network_id,
     platforms: c.platforms,
     required: c.required,
     kind: s.kind,
-    min: s.kind === "client_version" ? s.min : "",
+    min: s.kind === "client_version" || s.kind === "software" ? s.min ?? "" : "",
     winBuild: s.kind === "os_version" && s.min_windows_build ? String(s.min_windows_build) : "",
     kernel: s.kind === "os_version" ? s.min_linux_kernel ?? "" : "",
     macos: s.kind === "os_version" ? s.min_macos ?? "" : "",
-    names: s.kind === "process" ? s.names.join(", ") : "",
+    names: s.kind === "software" ? s.name : s.kind === "process" ? s.names.join(", ") : "",
     path: s.kind === "file" ? s.path : "",
     sha256: s.kind === "file" ? s.sha256 ?? "" : "",
     idle: s.kind === "screen_lock" && s.max_idle_minutes ? String(s.max_idle_minutes) : "",
@@ -160,6 +175,8 @@ function toDraft(c: PostureCheck): Draft {
 
 function describe(s: CheckSpec): string {
   switch (s.kind) {
+    case "software":
+      return s.name + (s.min ? " " + s.min + " or newer" : " installed");
     case "client_version":
       return `client ${s.min} or newer`;
     case "os_version":
@@ -170,6 +187,7 @@ function describe(s: CheckSpec): string {
       return `one of ${s.names.join(", ")} running`;
     case "file":
       return `${s.path}${s.sha256 ? " with the expected SHA-256" : ""}`;
+    case "defender":return "Defender service, antivirus and real-time protection on";
     case "firewall":
       return "host firewall on";
     case "disk_encryption":
@@ -195,9 +213,28 @@ function describe(s: CheckSpec): string {
   }
 }
 
-export default function Posture({ canEdit }: { canEdit: boolean }) {
-  const { data, error, reload } = useLoad(() => api.get<PostureCheck[]>("/posture-checks"));
+/** Health checks; `fixedNetwork` shows the checks that apply to one network: its own and the global ones. */
+export default function Posture(props: { canEdit: boolean; fixedNetwork?: string }) {
+  const checks = usePostureChecks();
+  return <CheckList {...props} checks={checks} />;
+}
+
+export function usePostureChecks() {
+  return useLoad(() => api.get<PostureCheck[]>("/posture-checks"));
+}
+
+export function CheckList({ canEdit, fixedNetwork, checks }: {
+  canEdit: boolean; fixedNetwork?: string; checks: ReturnType<typeof usePostureChecks>;
+}) {
+  const { data, error, reload } = checks;
   const [err, setErr] = useState<string | null>(null);
+  const {params,change}=useParams();
+  const network=fixedNetwork||params.get("network")||"";
+  const fleet=useSecurity();
+  const networks=useLoad(()=>api.get<{id:string;name:string}[]>("/networks"));
+  const [open,setOpen]=useState("");
+  const [inventoryFor,setInventoryFor]=useState("");
+  const inventory=useLoad(()=>inventoryFor?api.get<{software:{name:string;version:string}[]}|null>("/devices/"+inventoryFor+"/inventory"):Promise.resolve(null),[inventoryFor]);
   const [draft, setDraft] = useState<Draft | null>(null);
   const [editing, setEditing] = useState<string | null>(null);
   const [pending, setPending] = useState(false);
@@ -205,22 +242,40 @@ export default function Posture({ canEdit }: { canEdit: boolean }) {
     setPending(isPending(r));
     setDraft(null);
     setEditing(null);
+    fleet.reload();
     reload();
   });
-  const body = (d: Draft): PostureCheck => ({ name: d.name, description: d.description, platforms: d.platforms, required: d.required, spec: spec(d) });
+  const body = (d: Draft): PostureCheck => ({ network_id:d.network_id,device_id: d.device_id, name: d.name, description: d.description, platforms: d.platforms, required: d.required, spec: spec(d) });
 
+  const eligible=fleet.devices.filter(n=>n.state==="approved"&&(!draft?.device_id||n.id===draft.device_id)&&(!draft?.network_id||n.networks?.[draft.network_id])&&
+    (!draft?.platforms.length||draft.platforms.some(p=>n.os.toLowerCase().includes(p))));
+  const scope=(c:PostureCheck)=>c.device_id?fleet.devices.find(n=>n.id===c.device_id)?.name||c.device_id:c.network_id?networks.data?.find(n=>n.id===c.network_id)?.name||c.network_id:"All devices";
+  const filtered=data?.filter(c=>(!network||network===c.network_id||(!!fixedNetwork&&!c.network_id&&!c.device_id))&&(!["Required","Reporting"].includes(params.get("mode")||"")||c.required===(params.get("mode")==="Required"))&&
+   [c.name,c.description,scope(c),describe(c.spec)].join(" ").toLowerCase().includes((params.get("q")||"").toLowerCase()));
   return (
-    <Page title="Device health" actions={canEdit && !draft && <button onClick={() => { setEditing(null); setDraft(empty); }}>New check</button>}>
-      <p className="muted">
-        Devices run most of these checks and report back every few minutes; the controller judges network and EDR or MDM checks itself, so
-        a device cannot fake them. A rule can ask for checks before it lets a device in. A device that
-        fails a <strong>required</strong> check is quarantined: it can only reach rules marked for quarantined devices until it passes
-        again. Checks apply to the platforms you pick, or to all of them.
-      </p>
-      <Err msg={error ?? err} />
+    <Page title="Health checks" actions={canEdit && !draft && <button onClick={() => {setEditing(null);setInventoryFor("");setDraft({...empty,network_id:network||undefined});}}>New check</button>}>
+      <Err msg={error||err||fleet.error||networks.error}/>
+      {!draft&&<div className="stack">
+       <Toolbar>
+        <div className="segment">{["All","Required","Reporting"].map(mode=><button key={mode} className="ghost" aria-pressed={(params.get("mode")||"All")===mode} onClick={()=>change({mode})}>{mode}</button>)}</div>
+         <input type="search" aria-label="Search checks" placeholder="Search checks" value={params.get("q")||""} onChange={e=>change({q:e.target.value},true)}/>
+         {!fixedNetwork&&<select aria-label="Network scope" value={network} onChange={e=>change({network:e.target.value})}><option value="">All scopes</option>
+          {networks.data?.map(n=><option key={n.id} value={n.id}>{n.name}</option>)}</select>}
+       </Toolbar>
+       <p className="muted">Client checks run {fleet.data?"every "+fleet.data.interval/60+" minutes":"periodically"} and on rule changes. Required failures quarantine a device across the mesh. Reporting checks can also be used as access conditions.</p>
+      </div>}
       <PendingNote show={pending} />
       {draft && (
         <form className="card rule-editor" onSubmit={(e) => { e.preventDefault(); run(() => (editing ? api.put(`/posture-checks/${editing}`, body(draft)) : api.post("/posture-checks", body(draft)))); }}>
+          <div className="line"><h2>{editing?"Edit health check":"New health check"}</h2>
+           <label>Applies to <select aria-label="Applies to" disabled={!!editing}
+             value={draft.device_id?"device:"+draft.device_id:draft.network_id?"network:"+draft.network_id:""}
+             onChange={e=>{const [kind,id]=e.target.value.split(":");setDraft({...draft,device_id:kind==="device"?id:undefined,network_id:kind==="network"?id:undefined})}}>
+             <option value="">All eligible devices</option>
+             <optgroup label="Approved network members">{networks.data?.map(n=><option key={n.id} value={"network:"+n.id}>{n.name}</option>)}</optgroup>
+             <optgroup label="Individual device">{fleet.devices.map(n=><option key={n.id} value={"device:"+n.id}>{n.name}</option>)}</optgroup>
+           </select></label>
+          </div>
           <div className="grid2">
             <label>Name <input value={draft.name} disabled={!!editing} placeholder="edr-running" onChange={(e) => setDraft({ ...draft, name: e.target.value })} /></label>
             <label>Description <input value={draft.description} onChange={(e) => setDraft({ ...draft, description: e.target.value })} /></label>
@@ -247,6 +302,19 @@ export default function Posture({ canEdit }: { canEdit: boolean }) {
                 <label>Lowest macOS version <input value={draft.macos} placeholder="14.5" onChange={(e) => setDraft({ ...draft, macos: e.target.value })} /></label>
               </>
             )}
+            {draft.kind === "software" && <>
+              <label>Read inventory from<select value={inventoryFor} onChange={e=>setInventoryFor(e.target.value)}>
+               <option value="">Choose a Windows device</option>
+               {fleet.devices.filter(n=>/windows/i.test(n.os)).map(n=><option key={n.id} value={n.id}>{n.name}</option>)}
+              </select></label>
+              <label>Installed application<select value="" disabled={!inventoryFor||!inventory.data} onChange={e=>{
+               const a=inventory.data?.software[Number(e.target.value)];
+               if(a)setDraft({...draft,names:a.name,min:/^\d{1,6}(\.\d{1,6}){0,3}$/.test(a.version)?a.version:""});
+              }}><option disabled value="">Select to fill name and version</option>{inventory.data?.software.map((a,i)=><option key={i} value={i}>{a.name} · {a.version||"Unknown"}</option>)}</select></label>
+              <Err msg={inventory.error}/>
+              <label>Exact name from device inventory<input required value={draft.names} placeholder="ZenTrust" onChange={e => setDraft({...draft, names:e.target.value})} /></label>
+              <label>Minimum version (optional)<input value={draft.min} placeholder="0.0.23" onChange={e => setDraft({...draft, min:e.target.value})} /></label>
+            </>}
             {draft.kind === "process" && <label>Process names <input value={draft.names} placeholder="falcon-sensor, MsMpEng.exe" onChange={(e) => setDraft({ ...draft, names: e.target.value })} /></label>}
             {draft.kind === "file" && (
               <>
@@ -295,13 +363,13 @@ export default function Posture({ canEdit }: { canEdit: boolean }) {
           )}
           {draft.kind === "mdm" && (
             <p className="muted small">
-              Windows reads the device's MDM enrolments; the provider is matched against their provider ID (Intune is MS DM Server). macOS asks{" "}
-              <code>profiles status</code>. Linux has no common enrolment to read: use a check reported by your MDM through the API instead.
+              Windows reads the device's MDM enrollments; the provider is matched against their provider ID (Intune is MS DM Server). macOS asks{" "}
+              <code>profiles status</code>. Linux has no common enrollment to read: use a check reported by your MDM through the API instead.
             </p>
           )}
           {draft.kind === "source_network" && (
             <p className="muted small">
-              The address the controller sees the device's connection come from. Behind a proxy or load balancer that is the proxy's address.
+              Checks the current control connection. The controller may see a shared NAT or remote proxy address. A cloud tunnel or local proxy hides the source and fails this check.
             </p>
           )}
           {draft.kind === "external" && (
@@ -330,41 +398,52 @@ export default function Posture({ canEdit }: { canEdit: boolean }) {
             ))}
             <span className="muted small">{ONLY_ON[draft.kind] ? "(pick at least one)" : "(none ticked: all)"}</span>
           </div>
+          <div className="note">
+           <strong>Eligible now · {eligible.length}</strong>
+           <div>{eligible.map(n=>n.name).join(", ")||"No matching approved devices"}</div>
+           {draft.network_id&&<small>Membership changes update this scope automatically.</small>}
+           {draft.required&&<p className="note warn">A missing or failed result can remove all normal mesh access immediately. Only rules kept open for quarantined devices remain available until the device passes.</p>}
+          </div>
           <label className="check">
             <input type="checkbox" checked={draft.required} onChange={(e) => setDraft({ ...draft, required: e.target.checked })} /> Required:
-            quarantine devices that fail it
+            {draft.device_id ? "quarantine only device " + draft.device_id + " if it fails" : "quarantine devices that fail it"}
           </label>
+          {editing && draft.required && data?.some((c) => c.name === editing && !c.required) && (
+            <DraftPreview scenario={{ kind: "require", name: editing }} />
+          )}
           <div className="row">
             <button disabled={!draft.name}>{editing ? "Save check" : "Add check"}</button>
             <button type="button" className="ghost" onClick={() => { setDraft(null); setEditing(null); }}>Cancel</button>
           </div>
         </form>
       )}
-      <table>
-        <thead><tr><th>Check</th><th>Looks for</th><th>Platforms</th><th /></tr></thead>
-        <tbody>
-          {(data ?? []).map((c) => (
-            <tr key={c.name}>
-              <td>
-                {c.name} {c.required && <Badge kind="revoked">required</Badge>}{" "}
-                {SERVER_KINDS.includes(c.spec.kind) && <Badge kind="sel">checked by controller</Badge>}
-                {c.description && <div className="muted small">{c.description}</div>}
-              </td>
-              <td>{describe(c.spec)}</td>
-              <td>{c.platforms.length ? c.platforms.join(", ") : "all"}</td>
-              <td className="row-actions">
-                {canEdit && (
-                  <>
-                    <button className="ghost" onClick={() => { setEditing(c.name); setDraft(toDraft(c)); }}>Edit</button>
-                    <button className="danger" onClick={() => confirm(`Delete check ${c.name}?`) && run(() => api.del(`/posture-checks/${c.name}`))}>Delete</button>
-                  </>
-                )}
-              </td>
-            </tr>
-          ))}
-        </tbody>
-      </table>
-      {data && data.length === 0 && <p className="muted">No checks yet.</p>}
+      {!draft&&data&&!data.length?<Empty title="No health checks yet" action={canEdit&&<button onClick={()=>{setEditing(null);setInventoryFor("");setDraft({...empty,network_id:network||undefined});}}>New check</button>}>Health checks test each device, such as its firewall, disk encryption or EDR. A required check quarantines a device that fails it; a reporting check can be a condition in a firewall rule.</Empty>:!draft&&<><RecordTable id="checks" label="Health checks" external filters={["q"]} empty="">
+       <thead><tr><th>Check</th><th>Requirement</th><th>Scope</th><th>Results</th><th/></tr></thead>
+       <tbody>{filtered?.map(c=>{
+         const results=fleet.devices.filter(n=>n.state==="approved").flatMap(n=>n.health.filter(r=>r.name===c.name).map(r=>({n,r})));
+         const count=results.filter(x=>x.r.ok).length;
+         return <tr key={c.name}>
+          <td><button className="link" aria-expanded={open===c.name} onClick={()=>setOpen(open===c.name?"":c.name)}>{c.name}</button>
+            <div className="small muted">{c.description}</div>
+            <Badge kind={c.required?"pending":"sel"}>{c.required?"Required":"Reporting"}</Badge>
+            {SERVER_KINDS.includes(c.spec.kind)&&" · Controller"}
+          </td>
+          <td>{describe(c.spec)}<div className="muted small">{c.platforms.join(", ")||"All platforms"}</div></td>
+          <td>{scope(c)}<div className="muted small">{c.network_id?"Network":c.device_id?"Device":"Global"}</div></td>
+          <td><button className="link" onClick={()=>setOpen(open===c.name?"":c.name)}>{results.length?count+" / "+results.length+" passed":"No targets"}</button>
+           {open===c.name&&results.map(({n,r})=><div className="result" key={n.id}>
+             <a href={"/devices?device="+n.id+"&tab=health"}>{n.name}</a> <State value={r.ok==null?"Waiting":r.ok?"Passed":"Failed"}/><div>{r.detail}</div>
+           </div>)}
+           {open===c.name&&<a href={"/monitor?tab=activity&q="+encodeURIComponent(c.name)}>View history</a>}
+          </td>
+          <td>{canEdit&&<div className="row wrap">
+           <button className="ghost" onClick={()=>{setEditing(c.name);setInventoryFor("");setDraft(toDraft(c))}}>Edit</button>
+           <button className="ghost" onClick={()=>{setEditing(null);setInventoryFor("");setDraft({...toDraft(c),name:"",required:false})}}>Duplicate</button>
+           <button className="danger" onClick={()=>confirmAction({title:"Delete check "+c.name+"?",body:"Devices are no longer evaluated against this check.",action:"Delete check",danger:true})
+             .then(async ok=>ok&&run(()=>api.del("/posture-checks/"+c.name)))}>Delete</button>
+          </div>}</td></tr>
+       })}</tbody>
+      </RecordTable>{filtered&&!filtered.length&&<p className="empty">No matching checks.</p>}</>}
     </Page>
   );
 }

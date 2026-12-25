@@ -2,7 +2,11 @@ import { ReactNode } from "react";
 
 // Line icons on a 20px grid, drawn for this console.
 const P: Record<string, ReactNode> = {
+  appliance: <><rect x="2" y="3" width="16" height="6" rx="1"/><rect x="2" y="11" width="16" height="6" rx="1"/><path d="M5 6h2m-2 8h2m6-8h2m-2 8h2"/></>,
+  topology:<><rect x="7" y="2" width="6" height="5" rx="1"/><path d="M10 7v3H4v3m6-3h6v3"/><rect x="1.5" y="13" width="5" height="5" rx="1"/><rect x="13.5" y="13" width="5" height="5" rx="1"/></>,
   overview: <><rect x="2.5" y="2.5" width="6" height="6" rx="1" /><rect x="11.5" y="2.5" width="6" height="6" rx="1" /><rect x="2.5" y="11.5" width="6" height="6" rx="1" /><rect x="11.5" y="11.5" width="6" height="6" rx="1" /></>,
+  routing: <><path d="M3.500 17V10a3.500 3.500 0 013.500-3.500h9" /><path d="M13.500 3.500l3 3-3 3" /><circle cx="3.500" cy="17" r="1" /></>,
+  networks: <><circle cx="10" cy="4" r="2.5" /><circle cx="4" cy="15" r="2.5" /><circle cx="16" cy="15" r="2.5" /><path d="M9 6l-4 7m6-7 4 7M7 15h6" /></>,
   devices: <><rect x="2" y="3.5" width="12" height="8.5" rx="1" /><path d="M5 15.5h5" /><rect x="12" y="8" width="6" height="9" rx="1" /></>,
   users: <><circle cx="8" cy="6.5" r="3" /><path d="M2.5 16.5c0-3.4 2.3-5.3 5.5-5.3s5.500 1.900 5.500 5.300z" /><path d="M12.800 3.800a3 3 0 010 5.400M15 11.700c1.700.8 2.600 2.400 2.600 4.800" /></>,
   rules: <><path d="M3 5.500h8.500M15.500 5.500H17M3 10h1.500M8.500 10H17M3 14.500h7M14 14.500h3" /><circle cx="13.500" cy="5.500" r="1.900" /><circle cx="6.500" cy="10" r="1.900" /><circle cx="12" cy="14.500" r="1.900" /></>,

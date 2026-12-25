@@ -14,12 +14,136 @@ use std::process::Command;
 use std::time::Duration;
 use zt_wire::control::{CheckKind, PostureCheck, PostureResult};
 
+/// Installed products reported by the machine-wide Windows installers.
+/// Run a fixed script without any user-controlled parameters. Do not query
+/// Win32_Product (which can cause Windows Installer repair operations).
+#[cfg(windows)]
+pub fn inventory() -> Option<serde_json::Value> {
+    use std::os::windows::process::CommandExt;
+    let script = r#"
+$ErrorActionPreference='Stop'
+[Console]::OutputEncoding=[System.Text.UTF8Encoding]::new($false)
+$paths='HKLM:\Software\Microsoft\Windows\CurrentVersion\Uninstall\*','HKLM:\Software\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall\*'
+$items=Get-ItemProperty -Path $paths -ErrorAction SilentlyContinue | Where-Object { $_.DisplayName -and !$_.SystemComponent } | Sort-Object DisplayName,DisplayVersion -Unique | Select-Object -First 4096
+function Clean($v) {
+    $s=([string]$v -replace '\p{Cc}',' ').Trim()
+    if ([Text.Encoding]::UTF8.GetByteCount($s) -le 512) { return $s }
+    return ''
+}
+$apps=@(foreach($a in $items){
+    $date=[datetime]::MinValue
+    $installed=''
+    if ([datetime]::TryParseExact([string]$a.InstallDate,'yyyyMMdd',[cultureinfo]::InvariantCulture,[Globalization.DateTimeStyles]::None,[ref]$date)) {
+        $installed=$date.ToString('yyyy-MM-dd',[cultureinfo]::InvariantCulture)
+    }
+    $name=Clean $a.DisplayName
+    if ($name) { @{name=$name;version=Clean $a.DisplayVersion;publisher=Clean $a.Publisher;installed_on=$installed} }
+})
+$os=Get-CimInstance -ClassName Win32_OperatingSystem
+$system=Get-CimInstance Win32_ComputerSystem -ErrorAction SilentlyContinue
+$cpu=Get-CimInstance Win32_Processor -ErrorAction SilentlyContinue | Select-Object -First 1
+$disk=Get-CimInstance Win32_LogicalDisk -Filter "DeviceID='$($os.SystemDrive)'" -ErrorAction SilentlyContinue
+$profile=@{
+    hostname=Clean $os.CSName;caption=Clean $os.Caption;architecture=Clean $os.OSArchitecture
+    build=[int]$os.BuildNumber;revision=(Get-ItemPropertyValue 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion' UBR -ErrorAction SilentlyContinue)
+    model=Clean $system.Model;manufacturer=Clean $system.Manufacturer;processor=Clean $cpu.Name
+    processors=$system.NumberOfLogicalProcessors
+    memory_total=([long]$os.TotalVisibleMemorySize * 1024);memory_free=([long]$os.FreePhysicalMemory * 1024)
+    disk_total=$disk.Size;disk_free=$disk.FreeSpace
+    last_boot=([DateTimeOffset]$os.LastBootUpTime).ToUnixTimeSeconds()
+}
+@{os=($os.Caption+' '+$os.Version);software=$apps;profile=$profile} | ConvertTo-Json -Compress -Depth 4
+"#;
+    let exe = std::path::PathBuf::from(std::env::var_os("SystemRoot")?)
+        .join(r"System32\WindowsPowerShell\v1.0\powershell.exe");
+    let mut child = Command::new(exe)
+        .args([
+            "-NoLogo",
+            "-NoProfile",
+            "-NonInteractive",
+            "-Command",
+            script,
+        ])
+        .creation_flags(0x08000000)
+        .env_remove("PSModulePath")
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .ok()?;
+    let pipe = child.stdout.take()?;
+    let reader = std::thread::spawn(move || {
+        use std::io::Read;
+        let mut out = Vec::new();
+        pipe.take(2 * 1024 * 1024).read_to_end(&mut out).ok()?;
+        serde_json::from_slice(&out).ok()
+    });
+    let until = std::time::Instant::now() + Duration::from_secs(15);
+    loop {
+        if let Some(status) = child.try_wait().ok()? {
+            return if status.success() {
+                reader.join().ok()?
+            } else {
+                None
+            };
+        }
+        if std::time::Instant::now() >= until {
+            let _ = child.kill();
+            let _ = child.wait();
+            return None;
+        }
+        std::thread::sleep(Duration::from_millis(40));
+    }
+}
+#[cfg(not(windows))]
+fn inventory() -> Option<serde_json::Value> {
+    None
+}
+
+fn software_check(
+    inventory: Option<&serde_json::Value>,
+    name: &str,
+    min: Option<&str>,
+) -> (bool, String) {
+    let Some(apps) = inventory.and_then(|v| v["software"].as_array()) else {
+        return (false, "Windows inventory unavailable".into());
+    };
+    for app in apps {
+        if app["name"]
+            .as_str()
+            .is_some_and(|n| n.eq_ignore_ascii_case(name.trim()))
+        {
+            let version = app["version"].as_str().unwrap_or("");
+            if min.is_none_or(|m| {
+                version.starts_with(|c: char| c.is_ascii_digit()) && version_at_least(version, m)
+            }) {
+                return (
+                    true,
+                    format!("Installed {}", version.chars().take(64).collect::<String>()),
+                );
+            }
+        }
+    }
+    (false, "No matching installed version".into())
+}
+
 /// Runs every check. Blocking: call from a blocking thread.
 pub fn run_all(checks: &[PostureCheck]) -> Vec<PostureResult> {
+    // Collect once for the batch, even when several products are required.
+    let installed = checks
+        .iter()
+        .any(|c| matches!(c.kind, CheckKind::Software { .. }))
+        .then(inventory)
+        .flatten();
     checks
         .iter()
         .map(|c| {
-            let (ok, detail) = run(&c.kind);
+            let (ok, detail) = match &c.kind {
+                CheckKind::Software { name, min } => {
+                    software_check(installed.as_ref(), name, min.as_deref())
+                }
+                kind => run(kind),
+            };
             PostureResult {
                 name: c.name.clone(),
                 ok,
@@ -47,7 +171,11 @@ fn run(kind: &CheckKind) -> (bool, String) {
             min_linux_kernel.as_deref(),
             min_macos.as_deref(),
         ),
+        CheckKind::Software { name, min } => {
+            software_check(inventory().as_ref(), name, min.as_deref())
+        }
         CheckKind::Firewall => firewall(),
+        CheckKind::Defender => defender(),
         CheckKind::DiskEncryption => disk_encryption(),
         CheckKind::Process { names } => process(names),
         CheckKind::File { path, sha256 } => file(path, sha256.as_deref()),
@@ -102,6 +230,14 @@ fn output(program: &str, args: &[&str]) -> Option<String> {
         .stderr(std::process::Stdio::null())
         .spawn()
         .ok()?;
+    // Read while the program runs: one that writes more than the pipe holds
+    // would otherwise wait for a reader until the time limit.
+    let mut stdout = child.stdout.take()?;
+    let reader = std::thread::spawn(move || {
+        let mut out = Vec::new();
+        let _ = std::io::Read::read_to_end(&mut stdout, &mut out);
+        out
+    });
     let deadline = std::time::Instant::now() + Duration::from_secs(20);
     loop {
         match child.try_wait() {
@@ -116,8 +252,23 @@ fn output(program: &str, args: &[&str]) -> Option<String> {
             }
         }
     }
-    let out = child.wait_with_output().ok()?;
-    Some(String::from_utf8_lossy(&out.stdout).into_owned())
+    let out = reader.join().ok()?;
+    Some(String::from_utf8_lossy(&out).into_owned())
+}
+
+#[test]
+fn output_larger_than_a_pipe_is_read_in_full() {
+    let started = std::time::Instant::now();
+    let out = if cfg!(windows) {
+        output(
+            "powershell",
+            &["-NoProfile", "-NonInteractive", "-Command", "'x' * 300000"],
+        )
+    } else {
+        output("sh", &["-c", "head -c 300000 /dev/zero | tr '\\0' x"])
+    };
+    assert_eq!(out.expect("output").trim().len(), 300_000);
+    assert!(started.elapsed() < Duration::from_secs(15));
 }
 
 fn os_version(
@@ -380,6 +531,26 @@ fn file(path: &str, sha256: Option<&str>) -> (bool, String) {
             }
         }
         Err(e) => (false, format!("cannot read {path}: {e}")),
+    }
+}
+
+fn defender() -> (bool, String) {
+    if !cfg!(windows) {
+        return (false, "Requires Windows".into());
+    }
+    let status = powershell(
+        "$ErrorActionPreference='Stop'; $m=Get-MpComputerStatus; if ($m.AMServiceEnabled -and $m.AntivirusEnabled -and $m.RealTimeProtectionEnabled) {'active'} else {'inactive'}",
+    );
+    match status.as_deref() {
+        Some("active") => (
+            true,
+            "Defender antivirus and real-time protection active".into(),
+        ),
+        Some("inactive") => (
+            false,
+            "Defender service, antivirus or real-time protection off".into(),
+        ),
+        _ => (false, "Defender status unavailable".into()),
     }
 }
 
@@ -1421,11 +1592,25 @@ mod tests {
             base64::engine::general_purpose::STANDARD.encode(&der)
         );
         let store = windows_store("CurrentUser");
+        // Windows also files a self-signed certificate under the
+        // intermediate authorities; leave neither copy behind
         ps(&format!(
-            "Remove-Item -Force -LiteralPath Cert:\\CurrentUser\\My\\{thumb}"
+            "Remove-Item -Force -LiteralPath Cert:\\CurrentUser\\My\\{thumb}; \
+             Remove-Item -Force -LiteralPath Cert:\\CurrentUser\\CA\\{thumb} -ErrorAction SilentlyContinue"
         ));
         let (found, inter) = store.expect("store read");
         let (ok, d) = judge_certificates(&ca, &found, &inter, rustls_pki_types::UnixTime::now());
         assert!(ok, "{d}");
     }
+}
+
+#[test]
+fn inventory_policy_requires_an_exact_product_and_known_version() {
+    let inventory = serde_json::json!({"software":[{"name":"Acme VPN","version":"4.10.0"},{"name":"Tool","version":""}]});
+    let check = |name, min| software_check(Some(&inventory), name, min).0;
+    assert!(check("acme vpn", Some("4.9")));
+    assert!(!check("Acme", None));
+    assert!(!check("Acme VPN", Some("4.11")));
+    assert!(!check("Tool", Some("1.0")));
+    assert!(!software_check(None, "Acme VPN", None).0);
 }

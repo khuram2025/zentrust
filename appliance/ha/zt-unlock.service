@@ -1,0 +1,19 @@
+[Unit]
+Description=ZenTrust encrypted root unlock
+DefaultDependencies=no
+After=systemd-udevd.service systemd-udev-trigger.service
+Before=initrd-root-device.target shutdown.target
+Conflicts=shutdown.target
+ConditionPathExists=/etc/initrd-release
+
+[Service]
+Type=oneshot
+ExecStart=/usr/lib/zt-unlock
+TimeoutStartSec=infinity
+RemainAfterExit=yes
+StandardInput=null
+StandardOutput=journal+console
+StandardError=journal+console
+
+[Install]
+WantedBy=sysinit.target

@@ -2,6 +2,8 @@
 //! status stays the stable format for scripts; this is for people.
 
 use crate::node::{MeshState, PeerStatus, Status};
+use crate::reach::ControlStatus;
+use zt_wire::control::{ControlPath, FallbackReason};
 
 /// The mesh state in words.
 pub fn state_text(s: MeshState) -> &'static str {
@@ -10,7 +12,28 @@ pub fn state_text(s: MeshState) -> &'static str {
         MeshState::PendingApproval => "waiting for an administrator to approve this device",
         MeshState::Up => "up",
         MeshState::MapExpired => "map expired: no traffic until the controller answers",
+        MeshState::AccessEnded => {
+            "access ended: renew this device under My devices in the console, or ask an administrator"
+        }
         MeshState::Revoked => "revoked by an administrator",
+    }
+}
+
+/// Why traffic to a peer goes through the relay, in words.
+pub fn relay_reason(r: zt_wire::control::RelayReason) -> &'static str {
+    use zt_wire::control::RelayReason::*;
+    match r {
+        PolicyRelayOnly => "the network allows the relay only",
+        LocalRelayOnly => "this device is set to relay only",
+        UdpBlocked => "this network blocks UDP",
+        NoCandidates => "the peer has no address to try",
+        Probing => "still looking for a direct path",
+        DirectLost => "the direct path was lost",
+        NoResponse => "the peer does not answer directly",
+        SymmetricNatSuspected => "the router here changes ports",
+        PeerOffline => "the peer is offline",
+        SymmetricNatBoth => "the routers on both sides change ports",
+        Unknown => "reason unknown",
     }
 }
 
@@ -58,7 +81,10 @@ pub fn peers(list: &[PeerStatus]) -> String {
         rows.push([
             p.name.clone(),
             p.overlay_ip.to_string(),
-            p.path.clone(),
+            match p.relay_reason {
+                Some(r) => format!("{}: {}", p.path, relay_reason(r)),
+                None => p.path.clone(),
+            },
             p.handshake_age_secs
                 .map_or_else(|| "never".into(), |s| format!("{} ago", duration(s))),
             bytes(p.tx_bytes),
@@ -85,6 +111,58 @@ pub fn peers(list: &[PeerStatus]) -> String {
     out
 }
 
+/// Why the controller is not reached directly.
+pub fn no_direct_path(why: FallbackReason) -> &'static str {
+    match why {
+        FallbackReason::NoAddress => "the controller names no direct address",
+        FallbackReason::Refused => "nothing listens at the direct address",
+        FallbackReason::Unreachable => "there is no route to the direct address",
+        FallbackReason::TimedOut => "the direct address does not answer",
+        FallbackReason::WrongIdentity => {
+            "something else answers at the direct address, so it is not used"
+        }
+        FallbackReason::InsideTunnel => "the direct address is only reached through the mesh",
+        FallbackReason::Unstable => "the direct path broke soon after it was used",
+        FallbackReason::Failed | FallbackReason::Unknown => "the direct path failed",
+    }
+}
+
+/// How the controller is reached, in one line. Peers are listed separately.
+fn control(c: &ControlStatus, now: u64) -> String {
+    let way = match (c.path, &c.gateway) {
+        (Some(ControlPath::Lan), _) => "directly, on the private network".to_string(),
+        (Some(ControlPath::Wan), _) => "directly, at a public address".to_string(),
+        (Some(ControlPath::Gateway), Some(g)) => format!("through gateway {g}"),
+        (Some(ControlPath::Gateway), None) => "through a gateway".to_string(),
+        (Some(ControlPath::Enrolled), _) => "at the enrolled address".to_string(),
+        (Some(ControlPath::Unknown) | None, _) => "path unknown".to_string(),
+    };
+    let mut out = if c.connected {
+        format!("connected {way}")
+    } else {
+        "not connected".to_string()
+    };
+    if let Some(us) = c.rtt_us {
+        out.push_str(&format!(", {:.1} ms", us as f64 / 1000.0));
+    }
+    if let Some(at) = c.answered_at {
+        out.push_str(&format!(
+            ", last answer {} ago",
+            duration(now.saturating_sub(at))
+        ));
+    }
+    if let Some(why) = c.fallback {
+        out.push_str(&format!("; {}", no_direct_path(why)));
+    }
+    if let Some(r) = c.recovery {
+        out.push_str(&format!(
+            "; a direct path is back, check {} of {}",
+            r.passed, r.needed
+        ));
+    }
+    out
+}
+
 /// The whole status as text. `now` is the current Unix time, for the map's
 /// remaining lifetime.
 pub fn status(s: &Status, now: u64) -> String {
@@ -100,6 +178,15 @@ pub fn status(s: &Status, now: u64) -> String {
             "expired".into()
         };
         line("map", format!("serial {serial}, {left}"));
+    }
+    if let Some(c) = &s.control {
+        line("controller", control(c, now));
+    }
+    if let Some(end) = s.access_until.filter(|t| *t > now) {
+        line(
+            "access",
+            format!("ends in {}, renew it before", duration(end - now)),
+        );
     }
     let mut net = Vec::new();
     if let Some(a) = s.local_addr {
@@ -144,15 +231,50 @@ pub fn status(s: &Status, now: u64) -> String {
 mod tests {
     use super::*;
 
+    #[test]
+    fn the_control_line_never_claims_a_connection_that_did_not_answer() {
+        let mut c = ControlStatus {
+            connected: true,
+            path: Some(ControlPath::Gateway),
+            gateway: Some("gw.example".into()),
+            answered_at: Some(97),
+            rtt_us: Some(21_400),
+            fallback: Some(FallbackReason::TimedOut),
+            recovery: Some(crate::reach::Recovery {
+                passed: 2,
+                needed: 3,
+            }),
+            ..Default::default()
+        };
+        assert_eq!(
+            control(&c, 100),
+            "connected through gateway gw.example, 21.4 ms, last answer 3s ago; \
+             the direct address does not answer; a direct path is back, check 2 of 3"
+        );
+        c.connected = false;
+        assert!(control(&c, 100).starts_with("not connected"));
+        let lan = ControlStatus {
+            connected: true,
+            path: Some(ControlPath::Lan),
+            ..Default::default()
+        };
+        assert_eq!(
+            control(&lan, 100),
+            "connected directly, on the private network"
+        );
+    }
+
     fn peer(name: &str, path: &str, hs: Option<u64>) -> PeerStatus {
         PeerStatus {
             name: name.into(),
             overlay_ip: "100.64.0.2".parse().unwrap(),
             path: path.into(),
             handshake_age_secs: hs,
+            direct_rtt_us: None,
             tx_bytes: 1536,
             rx_bytes: 92,
             post_quantum: true,
+            relay_reason: None,
         }
     }
 
@@ -191,6 +313,7 @@ mod tests {
             overlay_ip: Some("100.64.0.1".parse().unwrap()),
             map_serial: Some(7),
             map_expires_at: Some(1000 + 3600),
+            access_until: Some(1000 + 3 * 86400),
             reflexive: Some("203.0.113.11:41641".parse().unwrap()),
             relay_transport: Some("tcp".into()),
             lockdown: vec!["lan".into(), "kill-switch".into()],
@@ -200,6 +323,7 @@ mod tests {
         let t = status(&s, 1000);
         assert!(t.starts_with("a: up\n"), "{t}");
         assert!(t.contains("map          serial 7, expires in 1h 0m"), "{t}");
+        assert!(t.contains("access       ends in 3d 0h"), "{t}");
         assert!(t.contains("public 203.0.113.11:41641"), "{t}");
         assert!(t.contains("over TLS to the controller"), "{t}");
         assert!(t.contains("lockdown     lan, kill-switch"), "{t}");

@@ -157,6 +157,13 @@ async fn sign_in_roles_and_audit() {
         .await
         .unwrap();
 
+    let mut anonymous = Client::new(&ctl);
+    for path in [
+        "/api/downloads/windows-x64",
+        "/api/downloads/windows-x64.msi",
+    ] {
+        assert_eq!(anonymous.get(path).await.0, 401);
+    }
     // wrong password, then the owner enrols TOTP
     let mut bad = Client::new(&ctl);
     assert_eq!(
@@ -170,6 +177,11 @@ async fn sign_in_roles_and_audit() {
     );
     let (mut owner, secret) = sign_in_with_new_totp(&ctl, "owner", "correct horse 123").await;
 
+    assert_eq!(
+        owner.get("/api/downloads/windows-x64").await,
+        (200, Value::Null)
+    );
+    assert_eq!(owner.get("/api/downloads/windows-x64.msi").await.0, 404);
     // the next sign-in needs the code, and a used code is refused
     let mut again = Client::new(&ctl);
     assert_eq!(
@@ -248,6 +260,12 @@ async fn sign_in_roles_and_audit() {
     assert_eq!(s, 200);
     assert_eq!(me["password_reset"], true);
     assert_eq!(
+        aud.post("/api/security/ask", json!({"question":"List activity"}))
+            .await
+            .0,
+        403
+    );
+    assert_eq!(
         aud.post(
             "/api/me/password",
             json!({ "current": temp, "new": "another phrase 77" })
@@ -257,6 +275,11 @@ async fn sign_in_roles_and_audit() {
         204
     );
     let (mut aud, _) = sign_in_with_new_totp(&ctl, "aud", "another phrase 77").await;
+    let (status, result) = aud
+        .post("/api/security/ask", json!({"question":"Approve this rule"}))
+        .await;
+    assert_eq!(status, 200);
+    assert_eq!(result["intent"], "A");
     assert_eq!(aud.get("/api/rules").await.0, 200);
     assert_eq!(
         aud.post(
@@ -484,6 +507,72 @@ async fn zero_trust_controls_over_the_api() {
     .await;
     let (mut dev, _) = sign_in_with_new_totp(&ctl, "dev", "another phrase 77").await;
 
+    let networks = "/api/networks";
+    assert_eq!(
+        dev.post(networks, json!({"name":"unauthorized"})).await.0,
+        403
+    );
+    let (code, net) = owner.post(networks, json!({"name":"Staging"})).await;
+    assert_eq!(code, 200, "{net}");
+    let id = net["id"].as_str().unwrap();
+    assert_eq!(id.len(), 16);
+    let item = format!("{networks}/{id}");
+    let fabric = format!("{item}/fabric");
+    let invitations = format!("{item}/invitations");
+    let config = json!({"pool":"10.219.17.0/24","auto_join":false,"discoverable":true});
+    assert_eq!(owner.get(&fabric).await.1["discoverable"], false);
+    assert_eq!(
+        dev.call("PUT", &fabric, Some(config.clone()), true).await.0,
+        403
+    );
+    assert_eq!(owner.call("PUT", &fabric, Some(config), true).await.0, 204);
+    assert_eq!(owner.get(&fabric).await.1["pool"], "10.219.17.0/24");
+    assert_eq!(dev.post(&invitations, json!({})).await.0, 403);
+    assert_eq!(owner.post(&invitations, json!({})).await.0, 200);
+    assert_eq!(owner.get(&fabric).await.1["invitations"], 1);
+    assert_eq!(owner.call("DELETE", &invitations, None, true).await.0, 204);
+    assert_eq!(owner.get(&fabric).await.1["invitations"], 0);
+    assert_eq!(
+        owner
+            .call(
+                "PUT",
+                &fabric,
+                Some(json!({"pool":"0.0.0.0/0","auto_join":false,"discoverable":false})),
+                true
+            )
+            .await
+            .0,
+        400
+    );
+    assert_eq!(owner.get(networks).await.1[0]["id"], id);
+    assert_eq!(
+        owner
+            .call("PUT", &item, Some(json!({"name":"Lab"})), true)
+            .await
+            .0,
+        204
+    );
+    let detail = owner.get(&item).await.1;
+    assert_eq!(detail["network"]["name"], "Lab");
+    assert_eq!(detail["members"], json!([]));
+    let r = json!({"name":"Peers","src":[format!("network:{id}")],"dst":[format!("network:{id}")],"ports":["icmp"]});
+    let (code, created) = owner.post("/api/rules", r.clone()).await;
+    assert!((200..300).contains(&code), "{created}");
+    assert_eq!(owner.call("DELETE", &item, None, true).await.0, 409);
+    let key = owner.get("/api/rules").await.1[0]["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    assert_eq!(
+        owner
+            .call("DELETE", &format!("/api/rules/{key}"), None, true)
+            .await
+            .0,
+        204
+    );
+    assert_eq!(owner.call("DELETE", &item, None, true).await.0, 204);
+    assert_eq!(owner.get(&item).await.0, 404);
+    assert_eq!(owner.post("/api/rules", r).await.0, 400);
     // posture checks are validated
     let (s, e) = owner
         .post(
@@ -724,6 +813,7 @@ async fn audit_log_reaches_the_siem() {
         port,
         tls: false,
         ca_pem: None,
+        flows: false,
     });
     zt_controller::db::save_settings(&ctl.app.db, &s)
         .await
@@ -1122,10 +1212,123 @@ async fn health_the_controller_judges_itself() {
         ids.push(id);
     }
     let laptop = ids[0];
+    // An explicit target survives edits, cannot be moved, and cannot gate a broad rule.
+    let mut scoped = json!({"name":"single","device_id":uuid::Uuid::new_v4(),"spec":{"kind":"client_version","min":"0.0.1"}});
+    let path = "/api/posture-checks/single";
+    assert_eq!(
+        owner.post("/api/posture-checks", scoped.clone()).await.0,
+        404
+    );
+    scoped["device_id"] = json!(laptop);
+    scoped["platforms"] = json!(["windows"]);
+    assert_eq!(
+        owner.post("/api/posture-checks", scoped.clone()).await.0,
+        400
+    );
+    scoped["platforms"] = json!([]);
+    assert_eq!(
+        owner.post("/api/posture-checks", scoped.clone()).await.0,
+        201
+    );
+    scoped["device_id"] = json!(ids[1]);
+    assert_eq!(
+        owner.call("PUT", path, Some(scoped.clone()), true).await.0,
+        400
+    );
+    scoped.as_object_mut().unwrap().remove("device_id");
+    assert_eq!(owner.call("PUT", path, Some(scoped), true).await.0, 204);
+    let checks = owner.get("/api/posture-checks").await.1;
+    assert_eq!(
+        checks
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|v| v["name"] == "single")
+            .unwrap()["device_id"],
+        json!(laptop)
+    );
+    let broad = json!({"name":"too-wide","src":["*"],"dst":["*"],"ports":["tcp:443"],"require_posture":["single"]});
+    assert_eq!(owner.post("/api/rules", broad).await.0, 400);
+    assert_eq!(owner.call("DELETE", path, None, true).await.0, 204);
+    let (code, snapshot) = owner.get("/api/security").await;
+    assert_eq!(code, 200);
+    assert!(
+        snapshot["devices"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|d| d["id"] == json!(laptop))
+    );
+    let (code, rows) = owner
+        .get("/api/audit?category=posture&search=single&since=0")
+        .await;
+    assert_eq!(code, 200);
+    let selected = rows.as_array().unwrap();
+    assert!(!selected.is_empty());
+    assert!(
+        selected
+            .iter()
+            .all(|e| e["target"] == "single"
+                && e["action"].as_str().unwrap().starts_with("posture."))
+    );
+    // Simulation is read-only even for an owner. Unsupported agents cannot be rechecked.
+    let before_rules = owner.get("/api/rules").await.1;
+    let before_checks = owner.get("/api/posture-checks").await.1;
+    let preview = json!({"kind":"rule","rule":{"name":"preview only","src":["*"],"dst":["*"],"ports":["icmp"]}});
+    let (code, result) = owner.post("/api/security/simulate", preview).await;
+    assert_eq!(code, 200, "{result}");
+    assert!(result["changes"].is_array());
+    assert_eq!(
+        owner
+            .post(
+                "/api/security/simulate",
+                json!({"kind":"require","name":"office"})
+            )
+            .await
+            .0,
+        200
+    );
+    assert_eq!(
+        owner
+            .post(
+                "/api/security/simulate",
+                json!({"kind":"toggle","id":uuid::Uuid::new_v4()})
+            )
+            .await
+            .0,
+        404
+    );
+    let question = json!({"question":"Show route history"});
+    let status = Client::new(&ctl)
+        .post("/api/security/ask", question.clone())
+        .await
+        .0;
+    assert!(matches!(status, 401 | 403));
+    let (status, answer) = owner.post("/api/security/ask", question).await;
+    assert_eq!(status, 200);
+    assert_eq!(answer["intent"], "E");
+    #[cfg(not(target_os = "linux"))]
+    assert_eq!(answer["local"], false);
+    assert_eq!(
+        owner
+            .post("/api/security/ask", json!({"question":""}))
+            .await
+            .0,
+        400
+    );
+    assert_eq!(
+        owner
+            .post(&format!("/api/security/recheck/{laptop}"), json!({}))
+            .await
+            .0,
+        400
+    );
+    assert_eq!(owner.get("/api/rules").await.1, before_rules);
+    assert_eq!(owner.get("/api/posture-checks").await.1, before_checks);
     let judge = || {
-        let db = pool.clone();
+        let app = ctl.app.clone();
         async move {
-            let snap = zt_controller::db::snapshot(&db).await.unwrap();
+            let snap = app.live_snapshot().await.unwrap();
             let dev = snap.devices[&laptop].clone();
             // never sent to devices, whatever their version
             assert!(zt_controller::policy::checks_for(&snap, &dev).is_empty());
@@ -1143,18 +1346,52 @@ async fn health_the_controller_judges_itself() {
     assert!(ok.is_empty(), "{ok:?}");
     assert_eq!(q.as_deref(), Some("fails required posture: edr"));
 
-    // where it connects from, as the controller saw it
+    // Stored history alone cannot authorize a disconnected device.
     sqlx::query("UPDATE devices SET last_addr = '198.51.100.7' WHERE id = $1")
         .bind(laptop)
         .execute(&pool)
         .await
         .unwrap();
+    assert!(!judge().await.0.contains("office"));
+    let register = |remote: &'static str| {
+        let app = ctl.app.clone();
+        async move {
+            let (tx, rx) = tokio::sync::mpsc::channel(16);
+            let g = app
+                .hub
+                .register_socket(
+                    laptop,
+                    tx,
+                    vec!["198.51.100.7:6554".parse().unwrap()],
+                    Some(remote.parse().unwrap()),
+                )
+                .await;
+            (g, rx)
+        }
+    };
+    let (office, _first) = register("::ffff:198.51.100.7").await;
     assert!(judge().await.0.contains("office"));
-    sqlx::query("UPDATE devices SET last_addr = '203.0.113.7' WHERE id = $1")
-        .bind(laptop)
-        .execute(&pool)
-        .await
+
+    // A reconnect through the local tunnel loses the old evidence. Late
+    // cleanup of the old socket cannot undo the replacement.
+    let (proxy, _second) = register("127.0.0.1").await;
+    ctl.app.hub.unregister(laptop, office).await;
+    assert!(!judge().await.0.contains("office"));
+    let (_, devices) = owner.get("/api/devices").await;
+    let lap = devices
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|d| d["name"] == "laptop")
         .unwrap();
+    assert_eq!(lap["control_source"], json!({"kind":"local_proxy"}));
+    let results = lap["server_posture"].as_array().unwrap();
+    assert!(results.iter().any(|r| r["name"] == "office"
+        && r["ok"] == false
+        && r["detail"].as_str().unwrap().contains("unknown")));
+    ctl.app.hub.unregister(laptop, proxy).await;
+    assert!(!judge().await.0.contains("office"));
+    let (_, _third) = register("203.0.113.7").await;
     assert!(!judge().await.0.contains("office"));
 
     // an EDR reports through the API
@@ -1735,4 +1972,321 @@ async fn console_mfa_can_be_switched_off_and_on() {
             .await
             .is_err()
     );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn local_access_is_for_owners_in_a_console_session() {
+    const PATH: &str = "/api/v1/appliance/local-access";
+    let Some(db) = testing::fresh_database().await else {
+        return;
+    };
+    let ctl = testing::controller(db.clone()).await;
+    let password = "correct horse 123";
+    for (name, role) in [
+        ("owner", "owner"),
+        ("net", "network_admin"),
+        ("rules", "policy_admin"),
+        ("help", "helpdesk"),
+        ("aud", "auditor"),
+    ] {
+        zt_controller::create_user(&db, name, password, Some(role))
+            .await
+            .unwrap();
+    }
+    let rule = json!({ "source": "192.168.50.0/24", "port": "", "https": true, "ssh": false, "ping": true, "enabled": true });
+    let stage = json!({ "action": "stage", "revision": "a".repeat(64), "rules": [rule] });
+    let revert = json!({ "action": "revert", "revision": "a".repeat(64) });
+
+    let mut nobody = Client::new(&ctl);
+    assert_eq!(nobody.get(PATH).await.0, 401);
+    assert_eq!(nobody.post(PATH, stage.clone()).await.0, 401);
+    for user in ["net", "rules", "help", "aud"] {
+        let (mut c, _) = sign_in_with_new_totp(&ctl, user, password).await;
+        assert_eq!(c.get(PATH).await.0, 403, "{user}");
+        assert_eq!(c.post(PATH, stage.clone()).await.0, 403, "{user}");
+        assert_eq!(c.post(PATH, revert.clone()).await.0, 403, "{user}");
+    }
+    let (mut owner, _) = sign_in_with_new_totp(&ctl, "owner", password).await;
+    let (_, t) = owner
+        .post(
+            "/api/tokens",
+            json!({ "name": "bot", "role": "owner", "expires_in_days": 1 }),
+        )
+        .await;
+    let mut bot = Client::with_token(&ctl, t["token"].as_str().unwrap());
+    assert_eq!(bot.get(PATH).await.0, 403, "a token is not a session");
+    assert_eq!(bot.post(PATH, stage.clone()).await.0, 403);
+    assert_eq!(
+        owner.call("POST", PATH, Some(stage.clone()), false).await.0,
+        403,
+        "needs the CSRF header"
+    );
+
+    // malformed requests stop here and never reach the appliance service
+    let with = |key: &str, value: Value| {
+        let mut r = rule.clone();
+        r[key] = value;
+        json!({ "action": "stage", "revision": "a".repeat(64), "rules": [r] })
+    };
+    for bad in [
+        json!({ "action": "stage", "revision": "a".repeat(64) }),
+        json!({ "action": "stage", "revision": "short", "rules": [rule] }),
+        json!({ "action": "stage", "revision": "a".repeat(64), "rules": vec![rule.clone(); 49] }),
+        json!({ "action": "confirm", "revision": "a".repeat(64), "rules": [rule] }),
+        json!({ "action": "flush", "revision": "a".repeat(64) }),
+        json!({ "action": "revert", "revision": "a".repeat(64), "command": "x" }),
+        with("source", json!("1".repeat(33))),
+        with("port", json!("a-name-that-is-too-long")),
+        with("https", json!("yes")),
+        with("note", json!("x")),
+    ] {
+        let (status, answer) = owner.post(PATH, bad.clone()).await;
+        assert!(matches!(status, 400 | 422), "{status} {bad} {answer}");
+    }
+
+    // there is no appliance here: refused, and both the request and its outcome are audited
+    assert_eq!(owner.get(PATH).await.0, 409);
+    let (status, answer) = owner.post(PATH, stage).await;
+    assert_eq!(status, 409, "{answer}");
+    let (_, log) = owner.get("/api/audit?limit=50").await;
+    let mine: Vec<_> = log
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|e| {
+            e["action"]
+                .as_str()
+                .unwrap()
+                .starts_with("appliance.access")
+        })
+        .collect();
+    assert_eq!(mine.len(), 2, "{mine:?}");
+    let request = mine
+        .iter()
+        .find(|e| e["action"] == "appliance.access.request")
+        .unwrap();
+    assert_eq!(request["actor"], "user:owner");
+    assert_eq!(
+        request["detail"]["request"]["rules"][0]["source"],
+        "192.168.50.0/24"
+    );
+    assert_eq!(request["detail"]["request"]["from"], "127.0.0.1");
+    let refused = mine
+        .iter()
+        .find(|e| e["action"] == "appliance.access.refused")
+        .unwrap();
+    assert_eq!(refused["detail"]["reason"], answer["error"]);
+}
+
+/// A handler can end the connection its request came in on. What the
+/// connection carries is finished first, over HTTP/2 as over HTTP/1.1.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_connection_can_be_retired() {
+    use axum::{Extension, Router, routing::get};
+    use zt_controller::server::{Connection, serve};
+    let (cert, key) = zt_tls::controller_identity(vec!["localhost".into()]).unwrap();
+    use rustls::pki_types::{CertificateDer, PrivateKeyDer, pem::PemObject};
+    let chain = vec![CertificateDer::from_pem_slice(cert.as_bytes()).unwrap()];
+    let pin = zt_tls::pin_of(&chain[0]).unwrap();
+    let tls = zt_tls::admin_server_config(
+        chain,
+        PrivateKeyDer::from_pem_slice(key.as_bytes()).unwrap(),
+    )
+    .unwrap();
+    let router = Router::new()
+        .route(
+            "/age",
+            get(async |Extension(c): Extension<Connection>| c.age().as_millis().to_string()),
+        )
+        .route(
+            "/retire",
+            get(async |Extension(c): Extension<Connection>| {
+                c.retire();
+                "bye"
+            }),
+        )
+        .route(
+            "/slow",
+            get(async || {
+                tokio::time::sleep(std::time::Duration::from_millis(400)).await;
+                "done"
+            }),
+        );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(serve(listener, Arc::new(tls), router));
+
+    let connect = async |protocol: &str| {
+        let mut cfg = rustls::ClientConfig::builder_with_provider(zt_tls::provider())
+            .with_protocol_versions(&[&rustls::version::TLS13])
+            .unwrap()
+            .dangerous()
+            .with_custom_certificate_verifier(zt_tls::PinnedServer::new(pin.clone()))
+            .with_no_client_auth();
+        cfg.alpn_protocols = vec![protocol.as_bytes().to_vec()];
+        let tcp = tokio::net::TcpStream::connect(addr).await.unwrap();
+        let tls = tokio_rustls::TlsConnector::from(Arc::new(cfg))
+            .connect("localhost".try_into().unwrap(), tcp)
+            .await
+            .unwrap();
+        TokioIo::new(tls)
+    };
+    let request = |path: &str| {
+        hyper::Request::builder()
+            .uri(format!("https://localhost{path}"))
+            .header("host", "localhost")
+            .body(Full::new(Bytes::new()))
+            .unwrap()
+    };
+    let text = async |res: hyper::Response<hyper::body::Incoming>| {
+        String::from_utf8(res.into_body().collect().await.unwrap().to_bytes().to_vec()).unwrap()
+    };
+    let soon = std::time::Duration::from_secs(5);
+
+    // what browsers use: one connection for everything
+    let (mut tx, conn) = hyper::client::conn::http2::handshake(
+        hyper_util::rt::TokioExecutor::new(),
+        connect("h2").await,
+    )
+    .await
+    .unwrap();
+    let conn = tokio::spawn(conn);
+    tokio::time::sleep(std::time::Duration::from_millis(60)).await;
+    let age: u64 = text(tx.send_request(request("/age")).await.unwrap())
+        .await
+        .parse()
+        .unwrap();
+    assert!((60..5000).contains(&age), "{age}");
+    let mut other = tx.clone();
+    let slow = tokio::spawn(other.send_request(request("/slow")));
+    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    assert_eq!(
+        text(tx.send_request(request("/retire")).await.unwrap()).await,
+        "bye"
+    );
+    assert_eq!(text(slow.await.unwrap().unwrap()).await, "done");
+    tokio::time::timeout(soon, conn)
+        .await
+        .expect("the connection ends")
+        .unwrap()
+        .unwrap();
+    assert!(tx.send_request(request("/age")).await.is_err());
+
+    let (mut tx, conn) = hyper::client::conn::http1::handshake(connect("http/1.1").await)
+        .await
+        .unwrap();
+    let conn = tokio::spawn(conn);
+    assert_eq!(
+        text(tx.send_request(request("/retire")).await.unwrap()).await,
+        "bye"
+    );
+    tokio::time::timeout(soon, conn)
+        .await
+        .expect("the connection ends")
+        .unwrap()
+        .unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn device_verification_is_bound_and_consumed() {
+    use uuid::Uuid;
+    use zt_controller::{db, util::now, verification};
+    let Some(url) = testing::fresh_database().await else {
+        return;
+    };
+    let ctl = testing::controller(url.clone()).await;
+    let pool = &ctl.app.db;
+    let pw = Uuid::new_v4().to_string();
+    for (user, role) in [("lead", Some("owner")), ("member", None)] {
+        zt_controller::create_user(&url, user, &pw, role)
+            .await
+            .unwrap();
+    }
+    let (mut owner, _) = sign_in_with_new_totp(&ctl, "lead", &pw).await;
+    let (mut member, secret) = sign_in_with_new_totp(&ctl, "member", &pw).await;
+    let uid = db::user_by_name(pool, "member").await.unwrap().unwrap().id;
+    let ids = [Uuid::new_v4(), Uuid::new_v4(), Uuid::new_v4()];
+    for (i, id) in ids.iter().enumerate() {
+        sqlx::query("INSERT INTO devices(id,name,user_id,wg_key,disco_key,identity_key,overlay_ip,state,created_at,setup_key_id) VALUES($1,$2,$3,$4,$4,$5,$6,'approved',0,$7)")
+ .bind(id).bind(format!("station{i}")).bind((i<2).then_some(uid)).bind(vec![i as u8+1;32]).bind(vec![i as u8+10;32]).bind(0x64400010_i64+i as i64).bind((i==2).then(Uuid::new_v4)).execute(pool).await.unwrap();
+    }
+    assert_eq!(member.get("/api/device-mfa").await.0, 403);
+    assert_eq!(
+        owner
+            .call(
+                "PUT",
+                "/api/device-mfa",
+                Some(json!({"mode":"adaptive","minutes":0})),
+                true
+            )
+            .await
+            .0,
+        400
+    );
+    assert_eq!(
+        owner
+            .call(
+                "PUT",
+                "/api/device-mfa",
+                Some(json!({"mode":"adaptive","minutes":60})),
+                true
+            )
+            .await
+            .0,
+        200
+    );
+    assert_eq!(owner.get("/api/device-mfa").await.0, 200);
+    let snap = db::snapshot(pool).await.unwrap();
+    assert_eq!(snap.devices[&ids[0]].state, db::ENDED);
+    assert_eq!(snap.devices[&ids[2]].state, "approved");
+    let prompts = verification::challenges(
+        &ctl.app,
+        &snap,
+        &ids.into_iter().collect(),
+        "https://example.com",
+    )
+    .await
+    .unwrap();
+    assert_eq!(prompts.len(), 2);
+    let path = "/api/me/device-verification";
+    let c = json!({"code":prompts[&ids[0]].code});
+    let b = json!({"code":prompts[&ids[1]].code});
+    assert_eq!(owner.post(path, c.clone()).await.0, 403);
+    assert_eq!(member.post(path, c.clone()).await.0, 200);
+    assert_eq!(member.post(path, c).await.0, 403);
+    assert_eq!(member.post(path, b).await.0, 403);
+    let snap = db::snapshot(pool).await.unwrap();
+    assert_eq!(snap.devices[&ids[0]].state, "approved");
+    assert_eq!(snap.devices[&ids[1]].state, db::ENDED);
+    sqlx::query("UPDATE device_verifications SET expires_at=$1")
+        .bind(now() - 1)
+        .execute(pool)
+        .await
+        .unwrap();
+    assert_eq!(
+        db::snapshot(pool).await.unwrap().devices[&ids[0]].state,
+        db::ENDED
+    );
+    let revoke = format!("/api/device-mfa/{}/revoke", ids[0]);
+    assert_eq!(member.post(&revoke, json!({})).await.0, 403);
+    assert_eq!(owner.post(&revoke, json!({})).await.0, 200);
+    assert_eq!(
+        db::snapshot(pool).await.unwrap().verification.decisions[&ids[0]].state,
+        "revoked"
+    );
+    let codes = "/api/me/recovery-codes";
+    assert_eq!(member.post(codes, json!({})).await.0, 403);
+    assert_eq!(
+        member
+            .post("/api/me/totp/verify", json!({"code":code(&secret,1)}))
+            .await
+            .0,
+        200
+    );
+    let (st, r) = member.post(codes, json!({})).await;
+    assert_eq!(st, 200);
+    let login = json!({"username":"member","password":pw,"totp":r["codes"][0]});
+    assert_eq!(member.post("/api/login", login.clone()).await.0, 200);
+    assert_eq!(member.post(codes, json!({})).await.0, 403);
+    assert_eq!(member.post("/api/login", login).await.0, 401);
 }

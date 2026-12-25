@@ -11,7 +11,7 @@ use crate::App;
 use crate::audit::{self, Actor};
 use crate::auth;
 use crate::db::{self, DeviceRow, Settings, UserRow};
-use crate::device_api::check_password;
+use crate::device_api::password_login;
 use crate::error::{ApiError, ApiResult};
 use crate::server::RemoteAddr;
 use crate::util::{now, random, valid_display_name};
@@ -256,6 +256,12 @@ pub fn router(app: Arc<App>) -> Router {
         .route("/me/totp/verify", post(totp_verify))
         .route("/me/devices", get(my_devices))
         .route("/overview", get(overview))
+        .route("/v1/appliance", get(appliance))
+        .route(
+            "/v1/appliance/maintenance",
+            get(maintenance_state).post(maintenance),
+        )
+        .route("/v1/appliance/backup", get(maintenance_backup))
         .route("/devices", get(list_devices))
         .route(
             "/devices/{id}",
@@ -279,6 +285,8 @@ pub fn router(app: Arc<App>) -> Router {
         .route("/settings", get(get_settings).put(put_settings))
         .route("/openapi.yaml", get(openapi))
         .merge(crate::admin_zt::routes())
+        .merge(crate::installer::routes())
+        .merge(crate::networks::routes())
         .merge(crate::oidc::routes())
         .merge(crate::saml::routes())
         .merge(crate::webauthn::routes())
@@ -287,6 +295,24 @@ pub fn router(app: Arc<App>) -> Router {
         .merge(crate::tokens::routes())
         .merge(crate::changes::routes())
         .merge(crate::ldap::routes())
+        .merge(crate::routing::routes())
+        .merge(crate::route_auto::routes())
+        .merge(crate::route_path::routes())
+        .merge(crate::health_api::routes())
+        .merge(crate::paths::routes())
+        .merge(crate::path_history::routes())
+        .merge(crate::path_tests::routes())
+        .merge(crate::lifecycle::routes())
+        .merge(crate::verification::routes())
+        .merge(crate::notices::routes())
+        .merge(crate::overview_history::routes())
+        .merge(crate::events::routes())
+        .merge(crate::firewall_api::routes())
+        .merge(crate::local_access::routes())
+        .merge(crate::direct::routes())
+        .merge(crate::objects::routes())
+        .merge(crate::rule_sets::routes())
+        .merge(crate::access_tests::routes())
         .layer(middleware::from_fn(guard))
         .with_state(app);
     Router::new().nest("/api", api)
@@ -349,9 +375,26 @@ async fn login(
     if !app.login_limit.allow_ip(remote.ip()) {
         return Err(ApiError::too_many());
     }
-    let (user, mfa_ok) =
-        check_password(&app, &req.username, &req.password, req.totp.as_deref()).await?;
-    let cookie = start_session(&app, &user, mfa_ok, &remote.ip().to_string(), "password").await?;
+    let (user, mfa_ok) = password_login(
+        &app,
+        &req.username,
+        &req.password,
+        req.totp.as_deref(),
+        true,
+    )
+    .await?;
+    let cookie = start_session(
+        &app,
+        &user,
+        mfa_ok,
+        &remote.ip().to_string(),
+        if req.totp.as_deref().is_some_and(|c| c.starts_with("ZT-")) {
+            "recovery"
+        } else {
+            "password"
+        },
+    )
+    .await?;
     let st = db::settings(&app.db).await?;
     let mut res = Json(me_of(&user, mfa_ok, &st)).into_response();
     res.headers_mut().insert(
@@ -373,16 +416,17 @@ pub(crate) async fn start_session(
     let raw = random::<32>();
     let t = now();
     sqlx::query(
-        "INSERT INTO sessions (token_hash, user_id, mfa_ok, created_at, last_seen, expires_at) VALUES ($1, $2, $3, $4, $4, $5)",
+        "INSERT INTO sessions (token_hash, user_id, mfa_ok, created_at, last_seen, expires_at, factor_at, factor_method) VALUES ($1, $2, $3, $4, $4, $5, CASE WHEN $3 THEN $4 END, $6)",
     )
     .bind(auth::sha256(&raw))
     .bind(user.id)
     .bind(mfa_ok)
     .bind(t)
     .bind(t + settings.session_max_secs)
+    .bind(match how { "passkey" => "passkey", "password" => "totp", "recovery" => "recovery", _ => "sso" })
     .execute(&app.db)
     .await?;
-    if mfa_ok {
+    if mfa_ok && how != "recovery" {
         db::record_mfa(&app.db, user.id).await?;
         app.hub.mark_dirty();
     }
@@ -535,8 +579,8 @@ async fn totp_confirm(
     .bind(step)
     .execute(&app.db)
     .await?;
-    sqlx::query("UPDATE sessions SET mfa_ok = TRUE WHERE token_hash = $1")
-        .bind(&s.token_hash)
+    sqlx::query("UPDATE sessions SET mfa_ok = TRUE, factor_at = $2, factor_method = 'totp' WHERE token_hash = $1")
+        .bind(&s.token_hash).bind(now())
         .execute(&app.db)
         .await?;
     db::record_mfa(&app.db, s.user.id).await?;
@@ -596,8 +640,8 @@ async fn totp_verify(
             .execute(&app.db)
             .await?;
     }
-    sqlx::query("UPDATE sessions SET mfa_ok = TRUE WHERE token_hash = $1")
-        .bind(&s.token_hash)
+    sqlx::query("UPDATE sessions SET mfa_ok = TRUE, factor_at = $2, factor_method = 'totp' WHERE token_hash = $1")
+        .bind(&s.token_hash).bind(now())
         .execute(&app.db)
         .await?;
     db::record_mfa(&app.db, s.user.id).await?;
@@ -617,19 +661,20 @@ async fn totp_verify(
 
 #[derive(Serialize)]
 pub(crate) struct DeviceView {
-    id: Uuid,
-    name: String,
-    user: Option<String>,
+    pub(crate) id: Uuid,
+    pub(crate) name: String,
+    pub(crate) user: Option<String>,
     os: String,
     ip: String,
     tags: Vec<String>,
-    state: String,
+    pub(crate) state: String,
     created_at: i64,
     last_seen: Option<i64>,
-    online: bool,
+    pub(crate) online: bool,
+    control_source: crate::signals::ControlSource,
     client_version: String,
     /// Why the device is quarantined, if it is (by hand or by posture).
-    quarantine: Option<String>,
+    pub(crate) quarantine: Option<String>,
     /// Quarantined by an administrator (as opposed to by posture).
     quarantined_by_admin: bool,
     posture: serde_json::Value,
@@ -637,11 +682,51 @@ pub(crate) struct DeviceView {
     /// Checks the controller judges itself (source network, outside
     /// systems' reports), with their results now.
     server_posture: Vec<zt_wire::control::PostureResult>,
+    /// Failing checks that limit what the device may reach. Other failures
+    /// are report only.
+    pub(crate) limited_by: Vec<String>,
     /// What outside systems last reported about the device.
     signals: Vec<crate::signals::Signal>,
     advertised_routes: Vec<String>,
-    approved_routes: Vec<String>,
+    pub(crate) approved_routes: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    appliance_routes: Option<BTreeMap<String, String>>,
     dns_name: Option<String>,
+    /// When the device's access ends, if it does.
+    pub(crate) access_until: Option<i64>,
+    /// It has ended: the device reaches nothing until it is renewed.
+    access_ended: bool,
+    /// An administrator decided that it does not end.
+    access_unlimited: bool,
+    /// Removed once it has been offline for a while.
+    temporary: bool,
+}
+
+impl DeviceView {
+    /// Whether other devices may use it to reach networks behind it.
+    pub(crate) fn is_gateway(&self) -> bool {
+        self.state == "approved"
+            && !self.access_ended
+            && self
+                .approved_routes
+                .iter()
+                .any(|r| self.advertised_routes.contains(r))
+    }
+
+    /// Whether it needs someone: in quarantine, limited by a check it fails,
+    /// without access or waiting for approval. The console counts the same.
+    pub(crate) fn attention(&self) -> bool {
+        self.state != "revoked"
+            && (self.quarantine.is_some()
+                || !self.limited_by.is_empty()
+                || self.access_ended
+                || self.state == "pending")
+    }
+
+    /// Whether an approved device is online and whether it needs someone.
+    pub(crate) fn member_state(&self) -> Option<(Uuid, (bool, bool))> {
+        (self.state == "approved").then(|| (self.id, (self.online, self.attention())))
+    }
 }
 
 pub(crate) async fn device_views(app: &App, rows: Vec<DeviceRow>) -> ApiResult<Vec<DeviceView>> {
@@ -652,14 +737,24 @@ pub(crate) async fn device_views(app: &App, rows: Vec<DeviceRow>) -> ApiResult<V
             .into_iter()
             .collect();
     let online: BTreeSet<Uuid> = app.hub.connected().await.into_iter().collect();
-    let snap = db::snapshot(&app.db).await?;
+    let snap = app.live_snapshot().await?;
     let settings = db::settings(&app.db).await?;
     let inputs = crate::policy::build(&snap, settings.posture_interval_secs, &online, now());
     let labels = crate::policy::dns_labels(&snap.devices);
+    let selectors = crate::security::selectors(&inputs);
     Ok(rows
         .into_iter()
         .map(|d| DeviceView {
+            control_source: snap.control_source(d.id, now()),
             server_posture: crate::policy::server_results(&snap, &d, now()),
+            limited_by: {
+                let nets = crate::security::slice(&inputs.health, d.id);
+                let named = crate::security::slice(&selectors, d.id);
+                let interval = settings.posture_interval_secs;
+                let checks = crate::security::health(&snap, &d, nets, named, interval, now());
+                let names = crate::security::limiting(&checks).into_iter();
+                names.map(str::to_string).collect()
+            },
             signals: snap.signals.get(&d.id).cloned().unwrap_or_default(),
             ip: d.ip().to_string(),
             quarantine: inputs.quarantine.get(&d.id).cloned(),
@@ -672,11 +767,16 @@ pub(crate) async fn device_views(app: &App, rows: Vec<DeviceRow>) -> ApiResult<V
                         .map(|l| format!("{l}.{}", settings.dns_domain))
                 })
                 .flatten(),
+            access_ended: d.access_ended(now()),
+            access_until: d.access_until,
+            access_unlimited: d.access_unlimited,
+            temporary: d.temporary,
             client_version: d.client_version,
             posture: d.posture,
             posture_at: d.posture_at,
             advertised_routes: d.advertised_routes,
             approved_routes: d.approved_routes,
+            appliance_routes: snap.appliance_routes.get(&d.id).cloned(),
             id: d.id,
             user: d.user_id.and_then(|u| users.get(&u).cloned()),
             online: online.contains(&d.id),
@@ -1282,6 +1382,10 @@ struct SetupKeyView {
     expires_at: i64,
     revoked: bool,
     created_at: i64,
+    /// The network devices enrolled with the key join.
+    network_id: Option<String>,
+    /// Its devices are removed once they have been offline for a while.
+    temporary: bool,
 }
 
 async fn list_setup_keys(
@@ -1290,7 +1394,7 @@ async fn list_setup_keys(
 ) -> ApiResult<Json<Vec<SetupKeyView>>> {
     s.require(Perm::View)?;
     Ok(Json(
-        sqlx::query_as("SELECT id, name, tags, reusable, uses, expires_at, revoked, created_at FROM setup_keys ORDER BY created_at DESC")
+        sqlx::query_as("SELECT id, name, tags, reusable, uses, expires_at, revoked, created_at, network_id, temporary FROM setup_keys ORDER BY created_at DESC")
             .fetch_all(&app.db)
             .await?,
     ))
@@ -1305,6 +1409,13 @@ struct NewSetupKey {
     reusable: bool,
     /// Lifetime; at most 90 days.
     expires_in_hours: u32,
+    /// Devices enrolled with the key join this network as approved members.
+    #[serde(default)]
+    network_id: Option<String>,
+    /// Devices enrolled with the key are removed once they have been
+    /// offline for a while.
+    #[serde(default)]
+    temporary: bool,
 }
 
 async fn create_setup_key(
@@ -1320,11 +1431,22 @@ async fn create_setup_key(
     if k.expires_in_hours == 0 || k.expires_in_hours > 90 * 24 {
         return Err(ApiError::bad("setup keys last between 1 hour and 90 days"));
     }
+    if let Some(net) = &k.network_id {
+        // such a key approves members, which takes the right to do so
+        s.require(Perm::Groups)?;
+        if !sqlx::query_scalar::<_, bool>("SELECT EXISTS(SELECT 1 FROM mesh_networks WHERE id=$1)")
+            .bind(net)
+            .fetch_one(&app.db)
+            .await?
+        {
+            return Err(ApiError::bad("Choose an existing network."));
+        }
+    }
     let id = Uuid::new_v4();
     let secret = random::<32>();
     let t = now();
     sqlx::query(
-        "INSERT INTO setup_keys (id, name, secret_hash, tags, reusable, expires_at, created_by, created_at) VALUES ($1, $2, $3, $4, $5, $6, $7, $8)",
+        "INSERT INTO setup_keys (id, name, secret_hash, tags, reusable, expires_at, created_by, created_at, network_id, temporary) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)",
     )
     .bind(id)
     .bind(&k.name)
@@ -1334,14 +1456,21 @@ async fn create_setup_key(
     .bind(t + i64::from(k.expires_in_hours) * 3600)
     .bind(s.user.id)
     .bind(t)
+    .bind(&k.network_id)
+    .bind(k.temporary)
     .execute(&app.db)
     .await?;
+    let mut detail =
+        json!({ "name": k.name, "tags": k.tags, "reusable": k.reusable, "temporary": k.temporary });
+    if let Some(net) = &k.network_id {
+        detail["network"] = json!(net);
+    }
     audit::record(
         &app.db,
         &s.actor(),
         "setup_key.create",
         &id.to_string(),
-        json!({ "name": k.name, "tags": k.tags, "reusable": k.reusable }),
+        detail,
     )
     .await?;
     let key = format!("ztsk_{}_{}", id.simple(), URL_SAFE_NO_PAD.encode(secret));
@@ -1375,6 +1504,309 @@ async fn revoke_setup_key(
 
 // ---- overview, audit, settings ---------------------------------------------
 
+// A root-owned timer publishes a bounded, non-sensitive snapshot. The
+// controller has no sudo capability and cannot choose a command or path.
+pub(crate) fn maintenance_owner(s: &Session) -> ApiResult<()> {
+    s.require(Perm::Admins)?;
+    // Session extraction already enforces the console MFA policy and enrolled factors.
+    if s.token.is_some() {
+        return Err(ApiError::forbidden("Use an interactive owner session"));
+    }
+    Ok(())
+}
+
+async fn snapshot() -> ApiResult<serde_json::Value> {
+    let file = "/etc/zentrust/maintenance.json";
+    if !tokio::fs::metadata(file)
+        .await
+        .is_ok_and(|m| m.len() <= 65536)
+    {
+        return Ok(json!({"state":"idle"}));
+    }
+    let raw = tokio::fs::read(file)
+        .await
+        .map_err(|_| ApiError::conflict("Maintenance state unavailable"))?;
+    serde_json::from_slice(&raw).map_err(|_| ApiError::conflict("Invalid maintenance state"))
+}
+
+async fn maintenance_state(s: Session) -> ApiResult<Json<serde_json::Value>> {
+    maintenance_owner(&s)?;
+    let mut state = snapshot().await?;
+    let ports = "/etc/zentrust/gateway-state.json";
+    if tokio::fs::metadata(ports)
+        .await
+        .is_ok_and(|m| m.len() <= 131072)
+    {
+        let raw = tokio::fs::read(ports)
+            .await
+            .map_err(|_| ApiError::conflict("Interface snapshot unavailable"))?;
+        state["gateway"] = serde_json::from_slice(&raw)
+            .map_err(|_| ApiError::conflict("Malformed interface snapshot"))?;
+    }
+    let directory = "/etc/zentrust/directory-state.json";
+    if tokio::fs::metadata(directory)
+        .await
+        .is_ok_and(|m| m.len() <= 16384)
+    {
+        let raw = tokio::fs::read(directory)
+            .await
+            .map_err(|_| ApiError::conflict("Directory status unavailable"))?;
+        state["directory"] = serde_json::from_slice(&raw)
+            .map_err(|_| ApiError::conflict("Invalid directory state"))?;
+    }
+    let managed = "/etc/zentrust/standalone-state.json";
+    if tokio::fs::metadata(managed)
+        .await
+        .is_ok_and(|m| m.len() <= 4096)
+    {
+        let raw = tokio::fs::read(managed)
+            .await
+            .map_err(|_| ApiError::conflict("Standalone status unavailable"))?;
+        state["managed"] = serde_json::from_slice(&raw)
+            .map_err(|_| ApiError::conflict("Invalid standalone status"))?;
+    }
+    let path = "/etc/zentrust/routing-state.json";
+    if tokio::fs::metadata(path)
+        .await
+        .is_ok_and(|m| m.len() <= 32768)
+    {
+        let data = tokio::fs::read(path)
+            .await
+            .map_err(|_| ApiError::conflict("Routing status unavailable"))?;
+        state["routing"] = serde_json::from_slice(&data)
+            .map_err(|_| ApiError::conflict("Malformed routing status"))?;
+    }
+    Ok(Json(state))
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct Maintenance {
+    action: String,
+    #[serde(default)]
+    release: String,
+    #[serde(default)]
+    backup: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    routing: Option<serde_json::Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    activation: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    profile: Option<serde_json::Value>,
+}
+
+fn hash_string(value: &str) -> bool {
+    value.len() == 64 && value.bytes().all(|c| c.is_ascii_hexdigit())
+}
+
+async fn maintenance(
+    State(app): State<Arc<App>>,
+    s: Session,
+    Json(req): Json<Maintenance>,
+) -> ApiResult<Response> {
+    maintenance_owner(&s)?;
+    if req.profile.is_some() != matches!(req.action.as_str(), "enroll-managed" | "static-trial")
+        || req
+            .profile
+            .as_ref()
+            .is_some_and(|p| !p.is_object() || p.to_string().len() > 4096)
+    {
+        return Err(ApiError::conflict(
+            "Unexpected enrollment or network settings",
+        ));
+    }
+    if req.activation.is_some() != (req.action == "register-controller") {
+        return Err(ApiError::conflict("Unexpected activation field"));
+    }
+    if req.routing.is_some()
+        && !matches!(
+            req.action.as_str(),
+            "configure-routing" | "configure-gateway"
+        )
+    {
+        return Err(ApiError::new(
+            StatusCode::BAD_REQUEST,
+            "Unexpected routing configuration",
+        ));
+    }
+    match req.action.as_str() {
+        "register-controller"
+            if req.release.is_empty()
+                && req.backup.is_empty()
+                && req
+                    .activation
+                    .as_ref()
+                    .is_some_and(|v| v.len() == 32 && v.bytes().all(|c| c.is_ascii_hexdigit())) => {
+        }
+        "prepare-managed"
+        | "enroll-managed"
+        | "start-tunnel"
+        | "stop-tunnel"
+        | "leave-managed"
+        | "static-trial"
+        | "static-confirm"
+        | "static-cancel"
+        | "refresh-registration"
+        | "disconnect-controller"
+        | "fetch-agent"
+            if req.release.is_empty() && req.backup.is_empty() => {}
+        "configure-routing" | "configure-gateway"
+            if hash_string(&req.release)
+                && req.backup.is_empty()
+                && req
+                    .routing
+                    .as_ref()
+                    .is_some_and(|r| r.is_object() && r.to_string().len() <= 6144) => {}
+        "check" | "backup" if req.release.is_empty() && req.backup.is_empty() => {}
+        "install-core" | "install-os" if hash_string(&req.release) && hash_string(&req.backup) => {}
+        _ => {
+            return Err(ApiError::new(
+                StatusCode::BAD_REQUEST,
+                "Invalid maintenance request",
+            ));
+        }
+    }
+    if req.action == "configure-gateway" {
+        return crate::route_review::RouteEdit::Appliance {
+            revision: req.release,
+            config: req.routing.expect("validated gateway"),
+        }
+        .submit(&app, &s)
+        .await;
+    }
+    audit::record(
+        &app.db,
+        &s.actor(),
+        "appliance.request",
+        &req.action,
+        json!({"release":req.release, "gateway":if req.action == "configure-gateway" { req.routing.as_ref() } else { None }}),
+    )
+    .await?;
+    send_maintenance(&req).await?;
+    Ok(StatusCode::ACCEPTED.into_response())
+}
+
+pub(crate) async fn publish_gateway(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    actor: &audit::Actor,
+    revision: &str,
+    config: &serde_json::Value,
+) -> ApiResult<()> {
+    let req = Maintenance {
+        action: "configure-gateway".into(),
+        release: revision.to_owned(),
+        backup: String::new(),
+        routing: Some(config.clone()),
+        activation: None,
+        profile: None,
+    };
+    audit::append(
+        tx,
+        actor,
+        "appliance.request",
+        &req.action,
+        json!({"release":revision,"gateway":config}),
+    )
+    .await?;
+    send_maintenance(&req).await
+}
+
+#[cfg(unix)]
+async fn send_maintenance(req: &Maintenance) -> ApiResult<()> {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let result = tokio::time::timeout(std::time::Duration::from_secs(8), async {
+        let mut conn = tokio::net::UnixStream::connect("/run/zt-maintenance.sock").await?;
+        let mut msg = serde_json::to_vec(req)?;
+        msg.push(b'\n');
+        conn.write_all(&msg).await?;
+        let mut response = [0u8; 3];
+        conn.read_exact(&mut response).await?;
+        Ok::<_, std::io::Error>(response)
+    })
+    .await;
+    match result {
+        Ok(Ok(bytes)) if &bytes == b"OK\n" => Ok(()),
+        _ => Err(ApiError::conflict(
+            "Maintenance busy or unavailable. Refresh and check the appliance service.",
+        )),
+    }
+}
+
+#[cfg(not(unix))]
+async fn send_maintenance(_: &Maintenance) -> ApiResult<()> {
+    Err(ApiError::conflict(
+        "Maintenance requires a managed appliance",
+    ))
+}
+
+async fn maintenance_backup(
+    State(app): State<Arc<App>>,
+    s: Session,
+) -> ApiResult<impl IntoResponse> {
+    maintenance_owner(&s)?;
+    let snap = snapshot().await?;
+    let hash = snap["backup"]
+        .as_str()
+        .filter(|h| hash_string(h))
+        .ok_or_else(ApiError::not_found)?;
+    let path = "/etc/zentrust/maintenance.ztbackup";
+    let meta = tokio::fs::symlink_metadata(path)
+        .await
+        .map_err(|_| ApiError::not_found())?;
+    if !meta.is_file() || meta.len() > 64 * 1024 * 1024 {
+        return Err(ApiError::conflict("Use the offline backup workflow"));
+    }
+    let data = tokio::fs::read(path)
+        .await
+        .map_err(|_| ApiError::not_found())?;
+    if zt_wire::update::hex(&auth::sha256(&data)) != hash {
+        return Err(ApiError::conflict("Create a fresh backup"));
+    }
+    audit::record(
+        &app.db,
+        &s.actor(),
+        "appliance.backup.download",
+        "controller",
+        json!({}),
+    )
+    .await?;
+    Ok((
+        [
+            (header::CONTENT_TYPE, "application/octet-stream"),
+            (
+                header::CONTENT_DISPOSITION,
+                "attachment; filename=\"ZenTrust.ztbackup\"",
+            ),
+            (header::CACHE_CONTROL, "private, no-store"),
+        ],
+        data,
+    ))
+}
+
+async fn appliance(State(app): State<Arc<App>>, s: Session) -> ApiResult<Json<serde_json::Value>> {
+    s.require(Perm::View)?;
+    // what the appliance needs is told also when the report is not usable
+    let upkeep = crate::upkeep::look(&app, now()).await?.items;
+    let file = &app.cfg.appliance_dir.join("health.json");
+    if tokio::fs::metadata(file)
+        .await
+        .is_ok_and(|m| m.len() > 32768)
+    {
+        return Err(ApiError::conflict("oversized appliance health snapshot"));
+    }
+    let Ok(raw) = tokio::fs::read(file).await else {
+        return Ok(Json(json!({"available": false, "upkeep": upkeep})));
+    };
+    let report: serde_json::Value = serde_json::from_slice(&raw)
+        .map_err(|_| ApiError::conflict("invalid appliance health snapshot"))?;
+    if raw.len() > 32768 || report["schema"] != 1 {
+        return Err(ApiError::conflict("unsupported appliance health snapshot"));
+    }
+    Ok(Json(
+        json!({"available": true, "report": report, "upkeep": upkeep}),
+    ))
+}
+
 async fn overview(State(app): State<Arc<App>>, s: Session) -> ApiResult<Json<serde_json::Value>> {
     s.require(Perm::View)?;
     let counts: Vec<(String, i64)> =
@@ -1403,6 +1835,9 @@ async fn overview(State(app): State<Arc<App>>, s: Session) -> ApiResult<Json<ser
 
 #[derive(Deserialize)]
 struct AuditQuery {
+    search: Option<String>,
+    category: Option<String>,
+    since: Option<i64>,
     before: Option<i64>,
     limit: Option<i64>,
 }
@@ -1414,10 +1849,14 @@ async fn list_audit(
 ) -> ApiResult<Json<serde_json::Value>> {
     s.require(Perm::View)?;
     let rows: Vec<(i64, i64, String, String, String, serde_json::Value)> = sqlx::query_as(
-        "SELECT seq, at, actor, action, target, detail FROM audit_log WHERE seq < $1 ORDER BY seq DESC LIMIT $2",
+        "SELECT seq, at, actor, action, target, detail FROM audit_log WHERE seq < $1
+           AND ($3 = '' OR strpos(lower(concat_ws(' ',actor,action,target,detail::text)),lower($3::text))>0)
+           AND ($4 = '' OR split_part(action,'.',1) = ANY(string_to_array($4,',')))
+           AND at >= $5 ORDER BY seq DESC LIMIT $2",
     )
     .bind(q.before.unwrap_or(i64::MAX))
     .bind(q.limit.unwrap_or(100).clamp(1, 500))
+    .bind(q.search.unwrap_or_default()).bind(q.category.unwrap_or_default()).bind(q.since.unwrap_or(0))
     .fetch_all(&app.db)
     .await?;
     Ok(Json(json!(rows
@@ -1469,6 +1908,11 @@ async fn put_settings(
             "posture checks run every 30 seconds to 1 hour",
         ));
     }
+    if new.device_access_days > 3650 {
+        return Err(ApiError::bad(
+            "devices are renewed after 1 to 3650 days, or never (0)",
+        ));
+    }
     if !(5..=7 * 24 * 60).contains(&new.max_request_minutes) {
         return Err(ApiError::bad(
             "just-in-time grants last 5 minutes to 7 days",
@@ -1514,6 +1958,10 @@ async fn put_settings(
         l.validate().map_err(ApiError::bad)?;
     }
     if new.two_person_approval && !old.two_person_approval {
+        // Turning it on changes only what comes next: networks created from
+        // now on start with "members can reach each other" off, and existing
+        // networks keep their setting (no silent change to who can reach
+        // whom).
         if crate::changes::approvers(&app).await? < 2 {
             return Err(ApiError::bad(
                 "two-person approval needs at least two enabled owners or policy admins",

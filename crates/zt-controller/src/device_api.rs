@@ -15,6 +15,7 @@ use axum::{Extension, Json, Router};
 use futures_util::{SinkExt, StreamExt};
 use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
+use std::sync::atomic::Ordering;
 use std::time::Duration;
 use tokio::sync::mpsc;
 use tracing::{debug, info, warn};
@@ -26,11 +27,15 @@ use zt_wire::control::{
 
 pub fn router(app: Arc<App>) -> Router {
     Router::new()
+        .route("/v1/discover", post(discover))
         .route("/v1/enrol", post(enrol))
+        .route("/v1/networks/join", post(crate::networks::join))
+        .route("/v1/inventory", post(crate::networks::inventory))
         .route("/v1/enrol/poll", post(enrol_poll))
         .route("/v1/connect", get(connect))
         .route("/v1/relay", get(relay_stream))
         .route("/v1/health", get(|| async { "ok" }))
+        .route("/v1/connect-feed/{file}", get(connect_feed))
         .route("/v1/updates/{sha}", get(download_update))
         .with_state(app)
 }
@@ -51,7 +56,11 @@ pub(crate) struct Enrollee {
     pub user: Option<Uuid>,
     pub tags: Vec<String>,
     pub setup_key: Option<Uuid>,
+    /// The network a setup key puts its devices in.
+    pub network: Option<String>,
     pub approved: bool,
+    /// Remove the device once it has been offline for a while.
+    pub temporary: bool,
     pub actor: Actor,
 }
 
@@ -67,9 +76,11 @@ async fn check_setup_key(app: &App, key: &str) -> ApiResult<Enrollee> {
         uses: i32,
         expires_at: i64,
         revoked: bool,
+        network_id: Option<String>,
+        temporary: bool,
     }
     let row: Option<Row> = sqlx::query_as(
-        "SELECT secret_hash, tags, reusable, uses, expires_at, revoked FROM setup_keys WHERE id = $1 FOR UPDATE",
+        "SELECT secret_hash, tags, reusable, uses, expires_at, revoked, network_id, temporary FROM setup_keys WHERE id = $1 FOR UPDATE",
     )
     .bind(id)
     .fetch_optional(&mut *tx)
@@ -81,6 +92,8 @@ async fn check_setup_key(app: &App, key: &str) -> ApiResult<Enrollee> {
         uses,
         expires_at,
         revoked,
+        network_id,
+        temporary,
     }) = row
     else {
         return Err(refuse());
@@ -101,7 +114,9 @@ async fn check_setup_key(app: &App, key: &str) -> ApiResult<Enrollee> {
         user: None,
         tags,
         setup_key: Some(id),
+        network: network_id,
         approved: true,
+        temporary,
         actor: Actor::System,
     })
 }
@@ -164,6 +179,15 @@ pub async fn check_password(
     password: &str,
     totp: Option<&str>,
 ) -> ApiResult<(db::UserRow, bool)> {
+    password_login(app, username, password, totp, false).await
+}
+pub async fn password_login(
+    app: &App,
+    username: &str,
+    password: &str,
+    totp: Option<&str>,
+    allow_recovery: bool,
+) -> ApiResult<(db::UserRow, bool)> {
     let refuse = || ApiError::unauthorized("wrong username, password or code");
     let user = db::user_by_name(&app.db, username).await?;
     let ok = auth::verify_password(
@@ -189,6 +213,17 @@ pub async fn check_password(
                 app.hub.mark_dirty();
                 mfa_ok = true;
             }
+            _ if allow_recovery && totp.is_some_and(|v| v.starts_with("ZT-") && v.len() == 35) => {
+                let n = sqlx::query(
+                    "DELETE FROM authenticator_recovery WHERE user_id=$1 AND digest=$2",
+                )
+                .bind(user.id)
+                .bind(auth::sha256(totp.unwrap_or_default().as_bytes()))
+                .execute(&app.db)
+                .await?;
+                good = n.rows_affected() == 1;
+                mfa_ok = good;
+            }
             _ => good = false,
         }
     }
@@ -207,6 +242,18 @@ pub async fn check_password(
             .await?;
     }
     Ok((user, mfa_ok))
+}
+
+async fn discover(
+    State(app): State<Arc<App>>,
+    Extension(RemoteAddr(remote)): Extension<RemoteAddr>,
+    Json(req): Json<crate::networks::Join>,
+) -> ApiResult<Json<serde_json::Value>> {
+    if !app.enrol_limit.allow_ip(remote.ip()) {
+        return Err(ApiError::too_many());
+    }
+    crate::fabric::discover(&app.db, &req.network_id).await?;
+    Ok(Json(serde_json::json!({"network_id":req.network_id})))
 }
 
 async fn enrol(
@@ -234,6 +281,34 @@ async fn enrol(
     }
     let settings = db::settings(&app.db).await?;
     let who = match &req.auth {
+        EnrolMethod::Network {
+            network_id,
+            invitation,
+        } => {
+            crate::fabric::discover(&app.db, network_id).await?;
+            if let Some(token) = invitation {
+                use sha2::{Digest, Sha256};
+                if !sqlx::query_scalar::<_,bool>("SELECT EXISTS(SELECT 1 FROM network_invitations WHERE network_id=$1 AND digest=$2 AND expires_at>$3)").bind(network_id).bind(Sha256::digest(token.as_bytes()).to_vec()).bind(now()).fetch_one(&app.db).await?{
+                  return Err(ApiError::forbidden("Invitation expired or invalid"))
+                }
+            }
+            if sqlx::query_scalar::<_, i64>("SELECT count(*) FROM devices WHERE state='pending'")
+                .fetch_one(&app.db)
+                .await?
+                >= 100
+            {
+                return Err(ApiError::too_many());
+            }
+            Enrollee {
+                user: None,
+                tags: vec![],
+                setup_key: None,
+                network: None,
+                approved: false,
+                temporary: false,
+                actor: Actor::System,
+            }
+        }
         EnrolMethod::Browser => {
             return start_browser_enrolment(&app, &identity, &req, &remote.ip().to_string())
                 .await
@@ -260,11 +335,14 @@ async fn enrol(
                 user: Some(user.id),
                 tags: vec![],
                 setup_key: None,
+                network: None,
                 approved: !settings.require_device_approval,
+                temporary: false,
                 actor: Actor::User(user.username),
             }
         }
     };
+    let network = who.network.clone();
     let r = create_device(
         &app,
         &identity,
@@ -278,6 +356,17 @@ async fn enrol(
         &remote.ip().to_string(),
     )
     .await?;
+    if let Some(network) = network {
+        crate::networks::join_by_key(&app.db, &network, r.device_id).await?;
+        app.hub.mark_dirty();
+    }
+    if let EnrolMethod::Network {
+        network_id,
+        invitation,
+    } = &req.auth
+    {
+        crate::fabric::request(&app, network_id, r.device_id, invitation.as_deref(), true).await?;
+    }
     Ok(Json(r).into_response())
 }
 
@@ -297,6 +386,10 @@ pub(crate) async fn create_device(
     who: Enrollee,
     from: &str,
 ) -> ApiResult<EnrolResponse> {
+    let access_until = match who.user {
+        Some(_) => crate::lifecycle::access_until(&db::settings(&app.db).await?, now()),
+        None => None,
+    };
     // allocate an address; retry if another enrolment took it first
     let id = Uuid::new_v4();
     let mut ip = None;
@@ -305,8 +398,8 @@ pub(crate) async fn create_device(
         let state = if who.approved { "approved" } else { "pending" };
         let t = now();
         let r = sqlx::query(
-            "INSERT INTO devices (id, name, user_id, os, wg_key, disco_key, identity_key, overlay_ip, tags, state, setup_key_id, created_at, approved_at)
-             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13)",
+            "INSERT INTO devices (id, name, user_id, os, wg_key, disco_key, identity_key, overlay_ip, tags, state, setup_key_id, created_at, approved_at, access_until, temporary)
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15)",
         )
         .bind(id)
         .bind(&req.name)
@@ -321,6 +414,8 @@ pub(crate) async fn create_device(
         .bind(who.setup_key)
         .bind(t)
         .bind(who.approved.then_some(t))
+        .bind(access_until)
+        .bind(who.temporary)
         .execute(&app.db)
         .await;
         match r {
@@ -570,6 +665,40 @@ async fn relay_session(
     debug!(device = %id, "relay stream closed");
 }
 
+// Connect checks its own signed manifest independently of the node channel.
+async fn connect_feed(
+    State(app): State<Arc<App>>,
+    Extension(PeerIdentity(identity)): Extension<PeerIdentity>,
+    axum::extract::Path(file): axum::extract::Path<String>,
+    req: axum::extract::Request,
+) -> ApiResult<Response> {
+    let identity = identity.ok_or_else(|| ApiError::unauthorized("device certificate required"))?;
+    let dev = db::device_by_identity(&app.db, &identity)
+        .await?
+        .ok_or_else(|| ApiError::unauthorized("unknown device"))?;
+    if dev.state != "approved" {
+        return Err(ApiError::forbidden("device not approved"));
+    }
+    if !matches!(file.as_str(), "agent.msi" | "release.json" | "release.sig") {
+        return Err(ApiError::not_found());
+    }
+    let dir = app.cfg.state_dir.join("connect-stable");
+    let path = dir.join(file);
+    if dir.is_symlink() || path.is_symlink() || !path.is_file() {
+        return Err(ApiError::not_found());
+    }
+    use tower::ServiceExt;
+    let mut res = tower_http::services::ServeFile::new(path)
+        .oneshot(req)
+        .await
+        .map_err(|_| ApiError::not_found())?;
+    res.headers_mut().insert(
+        axum::http::header::CACHE_CONTROL,
+        axum::http::HeaderValue::from_static("private, no-store"),
+    );
+    Ok(res.map(axum::body::Body::new))
+}
+
 /// A release file, for enrolled devices only, and only while it is offered.
 async fn download_update(
     State(app): State<Arc<App>>,
@@ -686,8 +815,7 @@ async fn record_hello(
     Ok(())
 }
 
-/// Stores posture results. Policy is recomputed only when a pass turns into
-/// a fail or back.
+/// Refresh policy on changed results and on renewal of expired evidence.
 async fn record_posture(
     app: &App,
     id: Uuid,
@@ -718,13 +846,23 @@ async fn record_posture(
         .as_ref()
         .and_then(|(v, _)| serde_json::from_value(v.clone()).ok())
         .unwrap_or_default();
+    let received = now();
+    let previous_at = prev.and_then(|(_, at)| at);
+    // The minimum interval is 30 seconds. Avoid a settings read for recent
+    // reports which cannot have expired under any supported configuration.
+    let was_stale = previous_at.is_none()
+        || (crate::policy::posture_expired(previous_at, 30, received)
+            && crate::policy::posture_expired(
+                previous_at,
+                db::settings(&app.db).await?.posture_interval_secs,
+                received,
+            ));
     sqlx::query("UPDATE devices SET posture = $2, posture_at = $3 WHERE id = $1")
         .bind(id)
         .bind(serde_json::to_value(&results)?)
-        .bind(crate::util::now())
+        .bind(received)
         .execute(&app.db)
         .await?;
-    let was_stale = prev.is_none_or(|(_, at)| at.is_none());
     if was_stale || passing(&before) != passing(&results) {
         let failed: Vec<&str> = results
             .iter()
@@ -744,27 +882,10 @@ async fn record_posture(
     Ok(())
 }
 
-/// Remembers where a device's control connection comes from, for
-/// `source_network` checks. A change of network changes policy.
-async fn record_addr(app: &App, id: Uuid, ip: std::net::IpAddr) -> sqlx::Result<()> {
-    let ip = match ip {
-        std::net::IpAddr::V6(v) => v.to_ipv4_mapped().map_or(ip, std::net::IpAddr::V4),
-        v4 => v4,
-    };
-    sqlx::query(
-        "UPDATE devices SET last_addr = $2 WHERE id = $1 AND last_addr IS DISTINCT FROM $2",
-    )
-    .bind(id)
-    .bind(ip.to_string())
-    .execute(&app.db)
-    .await?;
-    Ok(())
-}
-
 async fn session(app: Arc<App>, id: Uuid, remote: std::net::IpAddr, socket: WebSocket) {
     let (mut sink, mut stream) = socket.split();
     let hello = tokio::time::timeout(Duration::from_secs(10), stream.next()).await;
-    let candidates = match hello {
+    let (candidates, modern, connect_updates, path_tests) = match hello {
         Ok(Some(Ok(Message::Text(t)))) => match serde_json::from_str::<DeviceMsg>(&t) {
             Ok(DeviceMsg::Hello {
                 version,
@@ -772,16 +893,21 @@ async fn session(app: Arc<App>, id: Uuid, remote: std::net::IpAddr, socket: WebS
                 client_version,
                 routes,
                 platform,
+                connect_updates,
+                path_tests,
                 ..
             }) if version == PROTOCOL_VERSION => {
                 debug!(device = %id, %client_version, "device connected");
-                if let Err(e) = record_addr(&app, id, remote).await {
-                    warn!(device = %id, error = %e, "could not record the device's address");
-                }
                 if let Err(e) = record_hello(&app, id, &client_version, &platform, &routes).await {
                     warn!(device = %id, error = %e, "could not record device details");
                 }
-                clean(candidates)
+                (
+                    clean(candidates),
+                    zt_wire::update::compare_versions(&client_version, "0.0.29")
+                        .is_some_and(|o| !o.is_lt()),
+                    connect_updates && platform == "windows-x86_64",
+                    path_tests,
+                )
             }
             _ => {
                 let _ = sink.close().await;
@@ -791,10 +917,27 @@ async fn session(app: Arc<App>, id: Uuid, remote: std::net::IpAddr, socket: WebS
         _ => return,
     };
     let (tx, mut rx) = mpsc::channel::<ControllerMsg>(64);
-    let conn = app.hub.register(id, tx, candidates).await;
+    if modern {
+        let _ = tx.try_send(ControllerMsg::Observe);
+    }
+    let conn = app
+        .hub
+        .register_socket(id, tx, candidates, Some(remote))
+        .await;
+    if connect_updates {
+        app.hub.enable_connect_updates(id, conn).await;
+    }
+    if path_tests {
+        app.hub.enable_path_tests(id, conn).await;
+    }
     db::touch_device(&app.db, id).await;
-    let mut ping = tokio::time::interval(Duration::from_secs(25));
+    // Every client answers pings. One that lost its power or network says
+    // nothing, and over a direct connection TCP can take many minutes to
+    // notice. Until then it would count as connected.
+    let silence = Duration::from_millis(app.device_silence.load(Ordering::Relaxed));
+    let mut ping = tokio::time::interval(silence * 5 / 18);
     ping.tick().await;
+    let mut deadline = tokio::time::Instant::now() + silence;
     loop {
         tokio::select! {
             out = rx.recv() => {
@@ -809,15 +952,52 @@ async fn session(app: Arc<App>, id: Uuid, remote: std::net::IpAddr, socket: WebS
                 }
             }
             incoming = stream.next() => {
+                // the heartbeat that keeps a gateway eligible for its routes
+                if matches!(incoming, Some(Ok(_))) {
+                    deadline = tokio::time::Instant::now() + silence;
+                    app.hub.heard(id, conn).await;
+                }
                 match incoming {
                     Some(Ok(Message::Text(t))) => match serde_json::from_str::<DeviceMsg>(&t) {
                         Ok(DeviceMsg::Candidates { candidates }) => {
                             app.hub.update_candidates(id, clean(candidates)).await;
                         }
+                        Ok(DeviceMsg::Links{samples,net,control})=>{
+                            app.hub.observe_control(id,conn,control).await;
+                            app.hub.observe(id,conn,samples,net).await
+                        }
+                        Ok(DeviceMsg::PortalResult{request,status})=>{
+                            if app.hub.portal_result(id,conn,request,status).await {
+                                let _=crate::audit::record(&app.db,&Actor::Device(id),"update.portal.result",&id.to_string(),serde_json::json!({"request":request,"status":status})).await;
+                            }
+                        }
+                        Ok(DeviceMsg::Rechecked{request,results})=>{
+                            if app.hub.expected(id,conn,request).await {
+                                let failed:Vec<String>=results.iter().take(64).filter(|r|!r.ok).map(|r|r.name.chars().take(64).collect()).collect();
+                                if record_posture(&app,id,results).await.is_ok(){
+                                    app.hub.checked(id,conn,request).await;
+                                    if let Err(e)=crate::audit::record(&app.db,&crate::audit::Actor::Device(id),"device.rechecked",&id.to_string(),serde_json::json!({"request":request,"failed":failed})).await{
+                                        warn!(error=%e,"could not audit recheck");
+                                    }
+                                }
+                            }
+                        }
                         Ok(DeviceMsg::Posture { results }) => {
                             if let Err(e) = record_posture(&app, id, results).await {
                                 warn!(device = %id, error = %e, "could not record posture");
                             }
+                        }
+                        Ok(DeviceMsg::Flows { records, lost }) => {
+                            let now = crate::util::now();
+                            if let Err(e) = crate::firewall::ingest(&app, id, records, lost, now).await {
+                                warn!(device = %id, error = %e.message, "could not record flows");
+                            }
+                        }
+                        Ok(DeviceMsg::PathTested { request, result }) => {
+                            crate::path_tests::received(&app, id, request, result).await;
+                        }
+                        Ok(DeviceMsg::RouteChecks { results }) => {
+                            crate::route_checks::received(&app, id, results).await;
                         }
                         Ok(DeviceMsg::Hello { .. }) | Err(_) => {
                             debug!(device = %id, "unexpected message; closing");
@@ -834,10 +1014,15 @@ async fn session(app: Arc<App>, id: Uuid, remote: std::net::IpAddr, socket: WebS
                     break;
                 }
             }
+            _ = tokio::time::sleep_until(deadline) => {
+                debug!(device = %id, "device silent; closing");
+                break;
+            }
         }
     }
-    let _ = sink.close().await;
     app.hub.unregister(id, conn).await;
+    // a peer that is gone does not take part in closing
+    let _ = tokio::time::timeout(Duration::from_secs(2), sink.close()).await;
     db::touch_device(&app.db, id).await;
     debug!(device = %id, "device disconnected");
 }

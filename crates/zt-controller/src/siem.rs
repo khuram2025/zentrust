@@ -5,6 +5,10 @@
 //! in the structured data so the SIEM side can check the chain too. The
 //! position of the last entry sent is kept in the database, so a restart or
 //! an outage resumes where it stopped instead of losing or repeating entries.
+//!
+//! With `flows`, rows of the flow log follow the same way (message id `flow`
+//! instead of `audit`). Only rows still in the flow log can be sent: an
+//! outage longer than its retention, or a cap reached meanwhile, loses some.
 
 use crate::App;
 use crate::db;
@@ -31,6 +35,9 @@ pub struct SiemConfig {
     /// PEM certificates of the CA that issued the collector's certificate.
     #[serde(default)]
     pub ca_pem: Option<String>,
+    /// Also send the flow log, from when this is turned on.
+    #[serde(default)]
+    pub flows: bool,
 }
 
 impl SiemConfig {
@@ -56,6 +63,10 @@ impl SiemConfig {
 }
 
 const CURSOR_KEY: &str = "siem_cursor";
+const FLOW_CURSOR_KEY: &str = "siem_flow_cursor";
+/// Flow rows younger than this wait: ids are given out before rows commit,
+/// so a later id can become visible first.
+const FLOW_DELAY: i64 = 5;
 
 /// One audit entry as syslog sends it.
 #[derive(Clone, sqlx::FromRow)]
@@ -101,26 +112,66 @@ pub fn frame(e: &Entry, hostname: &str) -> Vec<u8> {
     format!("{} {msg}", msg.len()).into_bytes()
 }
 
-async fn cursor(app: &App) -> Result<i64> {
-    let v: Option<serde_json::Value> =
-        sqlx::query_scalar("SELECT value FROM settings WHERE key = $1")
-            .bind(CURSOR_KEY)
-            .fetch_optional(&app.db)
-            .await?;
-    if let Some(n) = v.and_then(|v| v.as_i64()) {
-        return Ok(n);
-    }
-    // first time: forward everything already logged, so the SIEM holds the
-    // complete chain
-    Ok(0)
+/// One row of the flow log as syslog sends it.
+#[derive(Clone, sqlx::FromRow)]
+pub struct Flow {
+    pub id: i64,
+    pub at: i64,
+    pub first_at: i64,
+    pub src_device: Option<uuid::Uuid>,
+    pub src_name: Option<String>,
+    pub dst_device: Option<uuid::Uuid>,
+    pub dst_name: Option<String>,
+    pub src_ip: String,
+    pub dst_ip: String,
+    pub network_id: Option<String>,
+    pub proto: String,
+    pub port: Option<i32>,
+    pub action: String,
+    pub rule_id: Option<uuid::Uuid>,
+    pub rule: Option<String>,
+    pub decided_by: String,
+    pub count: i32,
 }
 
-async fn set_cursor(app: &App, seq: i64) -> Result<()> {
+/// The same framing as [`frame`], for a connection.
+pub fn flow_frame(f: &Flow, hostname: &str) -> Vec<u8> {
+    let ts = jiff::Timestamp::from_second(f.at)
+        .map(|t| t.to_string())
+        .unwrap_or_else(|_| "-".into());
+    let body = serde_json::json!({
+        "first_at": f.first_at, "src_device": f.src_device, "src_name": f.src_name,
+        "dst_device": f.dst_device, "dst_name": f.dst_name, "network": f.network_id,
+        "rule_id": f.rule_id, "rule": f.rule, "decided_by": f.decided_by, "count": f.count,
+    });
+    let msg = format!(
+        "<110>1 {ts} {host} zt-controller - flow [zentrust@32473 id=\"{}\" action=\"{}\" src=\"{}\" dst=\"{}\" proto=\"{}\" port=\"{}\"] {body}",
+        f.id,
+        sd_escape(&f.action),
+        sd_escape(&f.src_ip),
+        sd_escape(&f.dst_ip),
+        sd_escape(&f.proto),
+        f.port.map(|p| p.to_string()).unwrap_or_default(),
+        host = if hostname.is_empty() { "-" } else { hostname },
+    );
+    format!("{} {msg}", msg.len()).into_bytes()
+}
+
+async fn cursor(app: &App, key: &str) -> Result<Option<i64>> {
+    let v: Option<serde_json::Value> =
+        sqlx::query_scalar("SELECT value FROM settings WHERE key = $1")
+            .bind(key)
+            .fetch_optional(&app.db)
+            .await?;
+    Ok(v.and_then(|v| v.as_i64()))
+}
+
+async fn set_cursor(app: &App, key: &str, seq: i64) -> Result<()> {
     sqlx::query(
         "INSERT INTO settings (key, value) VALUES ($1, $2)
          ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value",
     )
-    .bind(CURSOR_KEY)
+    .bind(key)
     .bind(serde_json::json!(seq))
     .execute(&app.db)
     .await?;
@@ -156,16 +207,62 @@ async fn open(cfg: &SiemConfig) -> Result<Sink> {
     Ok(Box::new(s))
 }
 
-/// Sends what is pending. Returns how many entries went out.
-async fn pump(app: &App, cfg: &SiemConfig, sink: &mut Option<(SiemConfig, Sink)>) -> Result<usize> {
-    let from = cursor(app).await?;
-    let rows: Vec<Entry> = sqlx::query_as(
-        "SELECT seq, at, actor, action, target, detail, hash FROM audit_log WHERE seq > $1 ORDER BY seq LIMIT 500",
+/// Most entries and most flow rows sent at once.
+const BATCH: usize = 500;
+
+/// Flow rows that wait to be sent, or none while that is off. Turning it on
+/// starts with the present: the flow log is not a record to complete.
+async fn flows(app: &App, on: bool) -> Result<Vec<Flow>> {
+    if !on {
+        sqlx::query("DELETE FROM settings WHERE key = $1")
+            .bind(FLOW_CURSOR_KEY)
+            .execute(&app.db)
+            .await?;
+        return Ok(Vec::new());
+    }
+    let Some(from) = cursor(app, FLOW_CURSOR_KEY).await? else {
+        let newest: Option<i64> = sqlx::query_scalar("SELECT max(id) FROM flow_log")
+            .fetch_one(&app.db)
+            .await?;
+        set_cursor(app, FLOW_CURSOR_KEY, newest.unwrap_or(0)).await?;
+        return Ok(Vec::new());
+    };
+    let mut rows: Vec<Flow> = sqlx::query_as(
+        "SELECT f.id, f.at, f.first_at, f.src_device, s.name AS src_name, f.dst_device,
+                d.name AS dst_name, f.src_ip, f.dst_ip, f.network_id, f.proto, f.port,
+                f.action, f.rule_id, r.name AS rule, f.decided_by, f.count
+         FROM flow_log f LEFT JOIN devices s ON s.id = f.src_device
+           LEFT JOIN devices d ON d.id = f.dst_device LEFT JOIN rules r ON r.id = f.rule_id
+         WHERE f.id > $1 ORDER BY f.id LIMIT $2",
     )
     .bind(from)
+    .bind(BATCH as i64)
     .fetch_all(&app.db)
     .await?;
-    if rows.is_empty() {
+    let settled = crate::util::now() - FLOW_DELAY;
+    let ready = rows
+        .iter()
+        .position(|f| f.at > settled)
+        .unwrap_or(rows.len());
+    rows.truncate(ready);
+    Ok(rows)
+}
+
+/// Sends what is pending. Returns the larger of how many entries and how
+/// many flow rows went out.
+async fn pump(app: &App, cfg: &SiemConfig, sink: &mut Option<(SiemConfig, Sink)>) -> Result<usize> {
+    // first time: forward everything already logged, so the SIEM holds the
+    // complete chain
+    let from = cursor(app, CURSOR_KEY).await?.unwrap_or(0);
+    let rows: Vec<Entry> = sqlx::query_as(
+        "SELECT seq, at, actor, action, target, detail, hash FROM audit_log WHERE seq > $1 ORDER BY seq LIMIT $2",
+    )
+    .bind(from)
+    .bind(BATCH as i64)
+    .fetch_all(&app.db)
+    .await?;
+    let flows = flows(app, cfg.flows).await?;
+    if rows.is_empty() && flows.is_empty() {
         return Ok(0);
     }
     if sink.as_ref().is_none_or(|(c, _)| c != cfg) {
@@ -174,16 +271,22 @@ async fn pump(app: &App, cfg: &SiemConfig, sink: &mut Option<(SiemConfig, Sink)>
     }
     let host = app.cfg.names.first().cloned().unwrap_or_default();
     let mut buf = Vec::new();
-    let mut last = from;
     for e in &rows {
         buf.extend(frame(e, &host));
-        last = e.seq;
+    }
+    for f in &flows {
+        buf.extend(flow_frame(f, &host));
     }
     let (_, w) = sink.as_mut().expect("opened above");
     w.write_all(&buf).await?;
     w.flush().await?;
-    set_cursor(app, last).await?;
-    Ok(rows.len())
+    if let Some(e) = rows.last() {
+        set_cursor(app, CURSOR_KEY, e.seq).await?;
+    }
+    if let Some(f) = flows.last() {
+        set_cursor(app, FLOW_CURSOR_KEY, f.id).await?;
+    }
+    Ok(rows.len().max(flows.len()))
 }
 
 /// Forwards the audit log while the process runs.
@@ -206,7 +309,7 @@ pub async fn run(app: Arc<App>) {
         match pump(&app, &cfg, &mut sink).await {
             Ok(n) => {
                 backoff = Duration::from_secs(1);
-                if n < 500 {
+                if n < BATCH {
                     tokio::time::sleep(Duration::from_secs(2)).await;
                 }
             }
@@ -245,5 +348,43 @@ mod tests {
         assert!(msg.contains(r#"actor="user:ad\"min""#), "{msg}");
         assert!(msg.contains(r#"target="x\]y""#), "{msg}");
         assert!(msg.contains(r#"hash="ab01"] {"name":"web"}"#), "{msg}");
+    }
+
+    #[test]
+    fn a_connection_as_syslog() {
+        let f = flow_frame(
+            &Flow {
+                id: 9,
+                at: 1_781_532_000,
+                first_at: 1_781_531_990,
+                src_device: Some(uuid::Uuid::from_u128(1)),
+                src_name: Some("laptop".into()),
+                dst_device: None,
+                dst_name: None,
+                src_ip: "100.64.0.1".into(),
+                dst_ip: "100.64.0.9".into(),
+                network_id: None,
+                proto: "tcp".into(),
+                port: Some(445),
+                action: "deny".into(),
+                rule_id: None,
+                rule: None,
+                decided_by: "default_deny".into(),
+                count: 3,
+            },
+            "",
+        );
+        let s = String::from_utf8(f).unwrap();
+        let (len, msg) = s.split_once(' ').unwrap();
+        assert_eq!(len.parse::<usize>().unwrap(), msg.len());
+        assert!(
+            msg.contains(" - zt-controller - flow [zentrust@32473 id=\"9\" action=\"deny\""),
+            "{msg}"
+        );
+        assert!(
+            msg.contains(r#"dst="100.64.0.9" proto="tcp" port="445"]"#),
+            "{msg}"
+        );
+        assert!(msg.contains(r#""src_name":"laptop""#), "{msg}");
     }
 }

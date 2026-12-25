@@ -1,0 +1,31 @@
+[Unit]
+Description=ZenTrust registration and agent gateway
+After=network.target
+[Service]
+Type=simple
+ExecStart=/opt/zentrust-gateway/venv/bin/python -IB /opt/zentrust-gateway/gateway.py
+User=zt-discovery
+Group=www-data
+UMask=0007
+LoadCredential=gateway.json:/etc/zentrust-gateway/gateway.json
+StateDirectory=zentrust-gateway
+StateDirectoryMode=0700
+RuntimeDirectory=zentrust-gateway
+RuntimeDirectoryMode=0750
+Restart=on-failure
+RestartSec=4
+NoNewPrivileges=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectHome=yes
+ProtectSystem=strict
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictAddressFamilies=AF_UNIX
+CapabilityBoundingSet=
+LimitNOFILE=256
+MemoryMax=256M
+TasksMax=32
+[Install]
+WantedBy=multi-user.target

@@ -156,6 +156,27 @@ enum Cmd {
         #[arg(long, default_value_t = 24)]
         hours: u32,
     },
+    /// Create a logical network and print its join ID.
+    CreateNetwork {
+        #[arg(long)]
+        name: String,
+        #[arg(long, default_value = "")]
+        description: String,
+    },
+    /// Approve a device for a network.
+    ApproveMember {
+        #[arg(long)]
+        network: String,
+        #[arg(long)]
+        device: uuid::Uuid,
+    },
+    /// Add a device health check from a JSON object on stdin.
+    AddCheck {
+        #[arg(long)]
+        update: bool,
+    },
+    /// Remove a policy rule by its unique ID.
+    RemoveRule { id: uuid::Uuid },
     /// Add an access rule (for automation and first setup).
     AddRule {
         #[arg(long)]
@@ -169,6 +190,8 @@ enum Cmd {
         /// Ports, comma separated (for example tcp:22,icmp).
         #[arg(long)]
         ports: String,
+        #[arg(long = "require-posture", value_delimiter = ',')]
+        require_posture: Vec<String>,
     },
 }
 
@@ -274,6 +297,7 @@ async fn main() -> Result<()> {
                 overlay_net,
                 tpm: args.tpm,
                 release_keys: zt_wire::update::release_keys(),
+                appliance_dir: zt_controller::upkeep::DIR.into(),
             };
             let running = zt_controller::start(cfg).await?;
             shutdown_signal().await?;
@@ -438,11 +462,31 @@ async fn main() -> Result<()> {
             println!("{key}");
             Ok(())
         }
+        Cmd::CreateNetwork { name, description } => {
+            println!(
+                "{}",
+                zt_controller::networks::cli_create(&args.database_url, name, description).await?
+            );
+            Ok(())
+        }
+        Cmd::ApproveMember { network, device } => {
+            zt_controller::networks::cli_approve(&args.database_url, network, device).await
+        }
+        Cmd::AddCheck { update } => {
+            zt_controller::cli_add_check(
+                &args.database_url,
+                serde_json::from_reader(std::io::stdin().lock())?,
+                update,
+            )
+            .await
+        }
+        Cmd::RemoveRule { id } => zt_controller::cli_remove_rule(&args.database_url, id).await,
         Cmd::AddRule {
             name,
             src,
             dst,
             ports,
+            require_posture,
         } => {
             let split = |s: &str| -> Vec<String> {
                 s.split(',')
@@ -456,6 +500,7 @@ async fn main() -> Result<()> {
                 split(&src),
                 split(&dst),
                 split(&ports),
+                require_posture,
             )
             .await?;
             println!("{id}");

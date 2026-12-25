@@ -1,5 +1,9 @@
+import { RecordTable } from "../recordTable";
 import { useState } from "react";
 import { api, Device, when } from "../api";
+import { WindowsDownload } from "./Devices";
+import { AccessBadge, accessText } from "./DeviceAccess";
+import { cameFrom } from "../words";
 import { act, Badge, Err, Page, useLoad } from "../ui";
 
 interface Pending {
@@ -36,6 +40,12 @@ export default function MyDevices() {
       );
       reload();
     });
+  const renew = (d: Device) =>
+    run(async () => {
+      const r = await api.post<{ access_until: number | null }>(`/me/devices/${d.id}/renew`);
+      setDone(`${d.name} keeps its access${r.access_until ? " until " + when(r.access_until) : ""}.`);
+      reload();
+    });
   const deny = (p: Pending) =>
     run(async () => {
       await api.post(`/me/enrol/${p.code}/deny`);
@@ -48,9 +58,13 @@ export default function MyDevices() {
     <Page title="My devices">
       <div className="card">
         <h3>Add a device</h3>
+        <ol>
+          <li>On a Windows PC, install Windows Connect. <WindowsDownload /></li>
+          <li>Open it and enter the network ID or invitation from your administrator. The device then waits for approval.</li>
+        </ol>
         <p className="muted">
-          Install the ZenTrust client and run <code>zt-node enrol</code> with the controller address and pin your administrator gave
-          you. It shows a code like <code>ABCD-EFGH</code>. Enter it here.
+          On Linux, run <code>zt-node enrol</code> with the controller address and pin your administrator gave you. It shows a
+          code like <code>ABCD-EFGH</code>. Enter that code here:
         </p>
         <form className="row" onSubmit={(e) => { e.preventDefault(); look(); }}>
           <input aria-label="code from the device" placeholder="ABCD-EFGH" value={code} onChange={(e) => setCode(e.target.value.toUpperCase())} />
@@ -59,7 +73,7 @@ export default function MyDevices() {
         {pending && (
           <div className="confirm">
             <p>
-              Add <strong>{pending.name}</strong> ({pending.os}) to your devices? It asked from <code>{pending.from}</code> at{" "}
+              Add <strong>{pending.name}</strong> ({pending.os}) to your devices? It asked from {cameFrom(pending.from)} at{" "}
               {when(pending.created_at)}. Only say yes if this is the device in front of you.
             </p>
             <div className="row">
@@ -72,21 +86,23 @@ export default function MyDevices() {
         <Err msg={err} />
       </div>
       <Err msg={error} />
-      <table>
-        <thead><tr><th>Name</th><th>Address</th><th>State</th><th>Last seen</th></tr></thead>
+      <RecordTable id="my-devices" label="My devices">
+        <thead><tr><th>Name</th><th>Access</th><th>State</th><th>Address</th><th>Last seen</th></tr></thead>
         <tbody>
           {(data ?? []).map((d) => (
             <tr key={d.id}>
               <td><span className={d.online ? "dot on" : "dot"} /> {d.name}{d.dns_name && <div className="muted small">{d.dns_name}</div>}</td>
-              <td><code>{d.ip}</code></td>
+              <td><AccessBadge d={d} />{!d.access_ended && <div className="muted small">{accessText(d)}</div>}
+                {d.access_until && d.state !== "revoked" && <button className={d.access_ended ? undefined : "link"} onClick={() => renew(d)}>Renew</button>}</td>
               <td>
                 <Badge kind={d.state}>{d.state}</Badge> {d.quarantine && <Badge kind="revoked">quarantined: {d.quarantine}</Badge>}
               </td>
+              <td><code>{d.ip}</code></td>
               <td>{d.online ? "now" : when(d.last_seen)}</td>
             </tr>
           ))}
         </tbody>
-      </table>
+      </RecordTable>
     </Page>
   );
 }

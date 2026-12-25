@@ -45,11 +45,13 @@ pub fn temp_dir(tag: &str) -> PathBuf {
     d
 }
 
-/// A controller with everything on 127.0.0.1 and an embedded edge.
+/// A controller with everything on 127.0.0.1 and an embedded edge. What an
+/// appliance's services would publish is read from an empty directory.
 pub async fn controller(database_url: String) -> Running {
     let cfg = Config {
         database_url,
         state_dir: temp_dir("ctl"),
+        appliance_dir: temp_dir("appliance"),
         device_listen: "127.0.0.1:0".parse().unwrap(),
         admin_listen: "127.0.0.1:0".parse().unwrap(),
         edge_listen: Some("127.0.0.1:0".parse().unwrap()),
@@ -106,6 +108,29 @@ pub async fn add_rule(app: &crate::App, src: &[&str], dst: &[&str], ports: &[&st
     .expect("insert rule");
     app.hub.mark_dirty();
     id
+}
+
+/// Tells devices these addresses of the device API, whatever the settings
+/// and the appliance say. Tests listen on loopback, which is never published
+/// otherwise.
+pub fn publish_endpoints(app: &crate::App, e: Vec<zt_wire::control::ControllerEndpoint>) {
+    *app.test_endpoints.lock().unwrap() = Some(e);
+    app.hub.mark_dirty();
+}
+
+/// Shortens how long a device may be silent, for connections from now on.
+pub fn device_silence(app: &crate::App, limit: std::time::Duration) {
+    app.device_silence.store(
+        limit.as_millis() as u64,
+        std::sync::atomic::Ordering::Relaxed,
+    );
+}
+
+/// Records the present state of every connected pair in the path history.
+pub async fn sample_paths(app: &crate::App, at: i64) {
+    crate::path_history::sample(app, at)
+        .await
+        .expect("a path history sample");
 }
 
 /// Sets a device's state directly and recomputes maps.

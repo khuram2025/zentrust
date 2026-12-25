@@ -1,6 +1,8 @@
+import { VerifyDevice } from "./Authentication";
+import { RecordTable } from "../recordTable";
 import { useState } from "react";
 import { api, Me, Passkey, passkeyRegister, when } from "../api";
-import { act, Err, Page, useLoad } from "../ui";
+import { act, confirmAction, Err, Page, useLoad } from "../ui";
 
 export default function Account({ me }: { me: Me }) {
   const { data, error, reload } = useLoad(() => api.get<Passkey[]>("/me/passkeys"));
@@ -26,7 +28,7 @@ export default function Account({ me }: { me: Me }) {
       ) : (
         <p className="muted">This browser does not support passkeys.</p>
       )}
-      <table>
+      <RecordTable id="passkeys" label="Passkeys">
         <thead><tr><th>Passkey</th><th>Added</th><th>Last used</th><th /></tr></thead>
         <tbody>
           {(data ?? []).map((p) => (
@@ -35,13 +37,15 @@ export default function Account({ me }: { me: Me }) {
               <td>{when(p.created_at)}</td>
               <td>{when(p.last_used)}</td>
               <td className="row-actions">
-                <button className="danger" onClick={() => confirm(`Remove passkey ${p.name}?`) && run(() => api.del(`/me/passkeys/${p.id}`))}>Remove</button>
+                <button className="danger" onClick={() => confirmAction({ title: `Remove passkey ${p.name}?`, body: "This passkey can no longer be used to sign in to your account.", action: "Remove passkey", danger: true })
+                  .then(async (ok) => ok && run(() => api.del(`/me/passkeys/${p.id}`)))}>Remove</button>
               </td>
             </tr>
           ))}
         </tbody>
-      </table>
+      </RecordTable>
       {data && data.length === 0 && <p className="muted">No passkeys yet.</p>}
+      {me.totp_enabled && <VerifyDevice recovery />}
       {!me.totp_enabled && <AddAuthenticator required={me.mfa_required} />}
     </Page>
   );

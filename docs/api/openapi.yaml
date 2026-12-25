@@ -63,9 +63,12 @@ tags:
   - name: Sign-in
   - name: Self-service
   - name: Devices
+  - name: Routes
   - name: Users and groups
   - name: Access rules
   - name: Posture
+  - name: Health
+  - name: Firewall
   - name: Access requests
   - name: Setup keys
   - name: Updates
@@ -305,6 +308,78 @@ paths:
                 RelayState: { type: string }
       responses:
         "303": { description: "Back to the console: signed in, or with ?sso_error=" }
+  /api/device-mfa:
+    get:
+      tags: [Devices]
+      summary: Review effective session limits and device ownership in the owner console
+      x-zentrust-permission: admins
+      responses:
+        "200": { description: Device verification policies and current session status }
+    put:
+      tags: [Devices]
+      summary: Replace the device verification policy from the owner console
+      x-zentrust-permission: admins
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [mode]
+              properties:
+                mode: { type: string, enum: [disabled, optional, required, adaptive] }
+                method: { type: string, enum: [any, totp, passkey, sso] }
+                minutes: { type: integer, minimum: 5, maximum: 10080 }
+                admin_minutes: { type: integer, minimum: 5, maximum: 10080 }
+                trusted_minutes: { type: integer, minimum: 5, maximum: 10080 }
+                trusted: { type: array, items: {type: string, format: uuid} }
+                networks: { type: object, additionalProperties: {type: integer} }
+                groups: { type: object, additionalProperties: {type: integer} }
+                devices: { type: object, additionalProperties: {type: integer} }
+      responses:
+        "200": { description: Saved }
+  /api/device-mfa/{id}/assign:
+    post:
+      tags: [Devices]
+      summary: Link an unassigned Network ID computer to an active user
+      x-zentrust-permission: admins
+      parameters: [{ $ref: "#/components/parameters/Id" }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {type: object, required: [user], properties: {user: {type: string, format: uuid}}}
+      responses:
+        "200": {description: Linked}
+        "409": {description: Ineligible device or user}
+  /api/device-mfa/{id}/revoke:
+    post:
+      tags: [Devices]
+      summary: End a verification and invalidate pending challenges
+      x-zentrust-permission: admins
+      parameters: [{ $ref: "#/components/parameters/Id" }]
+      responses:
+        "200": {description: Revoked}
+  /api/me/device-verification:
+    post:
+      tags: [Self-service]
+      summary: Bind a recent interactive second factor to the enrolled device
+      x-zentrust-permission: self
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {type: object, required: [code], properties: {code: {type: string}}}
+      responses:
+        "200": { description: Device verified with an absolute session expiry }
+        "403": { description: Another account or a missing or expired proof }
+  /api/me/recovery-codes:
+    post:
+      tags: [Self-service]
+      summary: Replace all recovery codes after a fresh factor
+      x-zentrust-permission: self
+      responses:
+        "200": {description: Eight one-use codes shown once}
   /api/me/devices:
     get:
       tags: [Self-service]
@@ -312,6 +387,130 @@ paths:
       x-zentrust-permission: self
       responses:
         "200": { description: Devices, content: { application/json: { schema: { type: array, items: { $ref: "#/components/schemas/Device" } } } } }
+  /api/me/devices/{id}/renew:
+    post:
+      tags: [Self-service]
+      summary: Renew the access of one of your own devices
+      description: Only in a console session, not with an API token.
+      x-zentrust-permission: self
+      parameters: [{ $ref: "#/components/parameters/Id" }]
+      responses:
+        "200": { description: Renewed, content: { application/json: { schema: { $ref: "#/components/schemas/AccessEnd" } } } }
+        "403": { description: Called with an API token }
+        "404": { description: Not a device of yours }
+        "409": { description: The device's access has no end, or it is revoked }
+  /api/devices/access:
+    post:
+      tags: [Devices]
+      summary: Give user devices that have no end one, counted from now
+      description: >-
+        Leaves out devices without a user, devices set to never end and gateways with approved
+        routes. Refused while `device_access_days` is 0.
+      x-zentrust-permission: admins
+      responses:
+        "200": { description: How many devices have an end now, content: { application/json: { schema: { type: object, properties: { devices: { type: integer }, access_until: { type: integer } } } } } }
+  /api/devices/{id}/access:
+    put:
+      tags: [Devices]
+      summary: Renew a device's access from now, or lift its end
+      x-zentrust-permission: devices
+      parameters: [{ $ref: "#/components/parameters/Id" }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { type: object, required: [unlimited], properties: { unlimited: { type: boolean, description: The access has no end } } }
+      responses:
+        "200": { description: Saved, content: { application/json: { schema: { $ref: "#/components/schemas/AccessEnd" } } } }
+        "409": { description: The device is revoked }
+  /api/notices:
+    get:
+      tags: [Settings]
+      summary: What needed an administrator in the last 30 days, open matters first
+      x-zentrust-permission: view
+      responses:
+        "200":
+          description: At most 100 notices, and how each channel that is set up did last
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  notices:
+                    type: array
+                    items:
+                      type: object
+                      properties:
+                        id: { type: integer }
+                        kind: { $ref: "#/components/schemas/NoticeKind" }
+                        title: { type: string }
+                        link: { type: string, description: Path in the console }
+                        at: { type: integer }
+                        ended_at: { type: [integer, "null"] }
+                  webhook: { $ref: "#/components/schemas/NoticeChannel" }
+                  email: { $ref: "#/components/schemas/NoticeChannel" }
+  /api/notices/settings:
+    get:
+      tags: [Settings]
+      summary: Where administrators are told, without the webhook's address and the mail password
+      x-zentrust-permission: admins
+      responses:
+        "200": { description: Settings, content: { application/json: { schema: { $ref: "#/components/schemas/NoticeSettings" } } } }
+    put:
+      tags: [Settings]
+      summary: Change where administrators are told
+      description: >-
+        An empty webhook address keeps the stored one. An empty password keeps the stored one while
+        server, port and username stay the same.
+      x-zentrust-permission: admins
+      requestBody:
+        required: true
+        content: { application/json: { schema: { $ref: "#/components/schemas/NoticeSettings" } } }
+      responses:
+        "200": { description: Saved, content: { application/json: { schema: { $ref: "#/components/schemas/NoticeSettings" } } } }
+        "400": { description: The settings cannot work }
+  /api/notices/test:
+    post:
+      tags: [Settings]
+      summary: Send a test over a saved channel
+      x-zentrust-permission: admins
+      requestBody:
+        required: true
+        content: { application/json: { schema: { type: object, required: [channel], properties: { channel: { type: string, enum: [webhook, email] } } } } }
+      responses:
+        "204": { description: Taken by the webhook or the mail server }
+        "400": { description: Why it was not sent }
+  /api/overview/history:
+    get:
+      tags: [Devices]
+      summary: Devices, traffic and connections per hour
+      description: >-
+        Devices are averages of samples every five minutes; traffic and connections are totals.
+        Kept for two weeks. An hour in which the controller did not run is missing.
+      x-zentrust-permission: view
+      parameters:
+        - { name: hours, in: query, schema: { type: integer, minimum: 1, maximum: 336, default: 24 } }
+      responses:
+        "200":
+          description: The hours, oldest first
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  since: { type: integer }
+                  reporting: { type: boolean, description: Whether devices report connections }
+                  hours:
+                    type: array
+                    items:
+                      type: object
+                      properties:
+                        at: { type: integer }
+                        online: { type: [number, "null"] }
+                        attention: { type: [number, "null"] }
+                        bytes: { type: integer }
+                        allowed: { type: integer }
+                        denied: { type: integer }
   /api/me/enrol/{code}:
     get:
       tags: [Self-service]
@@ -405,6 +604,145 @@ paths:
       parameters: [{ $ref: "#/components/parameters/Id" }]
       responses:
         "204": { description: Cancelled }
+  /api/v1/appliance:
+    get:
+      summary: Read the last appliance health snapshot with view permission
+      x-zentrust-permission: view
+      responses:
+        '200':
+          description: Availability, optional schema 1 health report, and what the appliance needs
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  available: { type: boolean }
+                  report: { type: object }
+                  upkeep:
+                    type: array
+                    description: Empty when the controller does not run on an appliance
+                    items:
+                      type: object
+                      required: [id, name, state, text, link]
+                      properties:
+                        id: { type: string, enum: [report, backup, backup_run, storage, license, update] }
+                        name: { type: string }
+                        state: { type: string, enum: [ok, warning, critical, unknown], description: "unknown: the appliance could not tell" }
+                        text: { type: string }
+                        fix: { type: string, description: What to do about it }
+                        link: { type: string, description: Path in the console }
+        '403':
+          description: Insufficient permissions
+  /api/v1/connectivity:
+    get:
+      tags: [Settings]
+      summary: How devices reach this controller, and the direct addresses they are told
+      description: >-
+        Each connected device counts once, by the address its connection came from. This is the control
+        connection only; how devices reach each other is under `/api/paths`.
+      x-zentrust-permission: view
+      responses:
+        "200": { description: Connectivity, content: { application/json: { schema: { $ref: "#/components/schemas/Connectivity" } } } }
+    put:
+      tags: [Settings]
+      summary: Choose the addresses devices may try before a gateway
+      description: >-
+        An address only tells devices where to look. A device uses it after the pinned TLS handshake with this
+        controller succeeded there, and keeps the gateway for when it does not. `router_port` asks the router for a
+        public port to the device API with PCP, NAT-PMP or UPnP; it is off unless an owner turns it on.
+      x-zentrust-permission: admins
+      requestBody:
+        required: true
+        content: { application/json: { schema: { $ref: "#/components/schemas/DirectAccess" } } }
+      responses:
+        "200": { description: Saved, content: { application/json: { schema: { $ref: "#/components/schemas/Connectivity" } } } }
+        "400": { description: An address that no device would use }
+  /api/v1/appliance/maintenance:
+    get:
+      summary: Read maintenance, routing and directory status with an interactive MFA session
+      x-zentrust-permission: admins
+      responses:
+        '200': {description: Current maintenance snapshot}
+        '403': {description: MFA owner session required}
+    post:
+      summary: Submit a local maintenance request with an interactive MFA session
+      x-zentrust-permission: admins
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [action]
+              properties:
+                action:
+                  type: string
+                  enum: [check, backup, install-core, install-os, configure-routing, configure-gateway, register-controller, refresh-registration, disconnect-controller, fetch-agent, prepare-managed, enroll-managed, start-tunnel, stop-tunnel, leave-managed, static-trial, static-confirm, static-cancel]
+                profile: {type: object, writeOnly: true}
+                activation: {type: string, writeOnly: true, pattern: '^[a-fA-F0-9]{32}$'}
+                routing: {type: object}
+                release: {type: string}
+                backup: {type: string}
+      responses:
+        '202': {description: With two-person approval a configure-gateway publication may return a pending change ID for another interactive owner to review. Otherwise poll the maintenance snapshot for completion.}
+        '400': {description: Invalid request}
+        '403': {description: MFA owner session required}
+  /api/v1/appliance/local-access:
+    get:
+      summary: Read which computers reach the console, SSH and ping on this appliance, with an interactive owner session
+      description: >-
+        While a change is being tested, the answer also ends the connection it was sent on if that connection is older
+        than the test, so that the next request shows whether the tested rules let this computer in.
+      x-zentrust-permission: admins
+      responses:
+        '200': {description: "Rules, interfaces, this computer's address, and the test in progress if there is one"}
+        '403': {description: Interactive owner session required}
+        '409': {description: Not a managed appliance, or its service is busy}
+    post:
+      summary: Test new rules for 90 seconds, then confirm or revert them
+      description: >-
+        `stage` applies the rules without saving them. They are saved by `confirm`, from the same computer over a
+        connection opened after the test began. Without it the saved rules return after 90 seconds, or after a restart.
+      x-zentrust-permission: admins
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [action, revision]
+              properties:
+                action: {type: string, enum: [stage, confirm, revert]}
+                revision: {type: string, pattern: '^[a-f0-9]{64}$', description: The revision last read}
+                rules:
+                  type: array
+                  maxItems: 48
+                  description: The complete list, only with `stage`
+                  items:
+                    type: object
+                    additionalProperties: false
+                    required: [source, port, https, ssh, ping, enabled]
+                    properties:
+                      source: {type: string, description: An IPv4 address or subnet, example: 192.168.50.0/24}
+                      port: {type: string, description: An interface name, or empty for every interface}
+                      https: {type: boolean, description: The console on port 9443}
+                      ssh: {type: boolean, description: SSH on port 22}
+                      ping: {type: boolean}
+                      enabled: {type: boolean}
+      responses:
+        '200': {description: The rules now in use}
+        '400': {description: Invalid request}
+        '403': {description: Interactive owner session required}
+        '409': {description: "Refused, with the reason"}
+  /api/v1/appliance/backup:
+    get:
+      summary: Download the latest verified encrypted backup with an interactive MFA session
+      x-zentrust-permission: admins
+      responses:
+        '200': {description: Encrypted backup archive}
+        '403': {description: MFA owner session required}
   /api/overview:
     get:
       tags: [Devices]
@@ -496,7 +834,8 @@ paths:
       tags: [Devices]
       summary: Approve networks a gateway advertises
       description: |
-        Each must be one the device advertises. Networks must be /8 or
+        With two-person approval additions and mixed edits wait for review.
+        Pure withdrawals apply immediately. Networks must be /8 or
         longer and outside the overlay, except `0.0.0.0/0`, which makes the
         device an exit gateway for internet traffic.
       x-zentrust-permission: setup_keys
@@ -511,7 +850,218 @@ paths:
               properties:
                 approved: { type: array, items: { type: string, examples: ["10.20.0.0/16", "0.0.0.0/0"] } }
       responses:
+        "202": { $ref: "#/components/responses/Pending" }
         "204": { description: Approved }
+  /api/routes:
+    get:
+      tags: [Routes]
+      summary: Every subnet route in one shape - appliance routes, device routes and exit gateways
+      description: |
+        Each route of each gateway with its destination, gateway, scope
+        (`global` or `network`), mode (`nat` or `routed`), priority (lower
+        is preferred, default 100), approval (`approved`, `pending`,
+        `rejected`, `draft`), live state (`active`, `standby`, `held`,
+        `unreachable`, `offline`, `withdrawn`, `paused`, `not_approved`,
+        `gateway_unavailable`, `draft`) and where it is managed
+        (`appliance` or `device`). Appliance drafts are listed but never
+        reach clients. `reason` says why a route is not in use.
+
+        `rules` are the enabled allow rules that name the destination
+        ({id, name, network}). `overlaps` says in words which other approved
+        routes share addresses with this one and which carries what: the
+        most specific route always does. `check` is what the gateway checks
+        behind the route, or null: {address, port, state, since, rtt_ms,
+        detail}, state `ok`, `failing`, `waiting` (no report yet) or
+        `silent` (connected, but its client is too old to check).
+
+        `mode` is passed through as the gateway configuration stores it:
+        - `nat`: the gateway translates traffic to its own address on the
+          destination network; always the value for device routes and exit
+          gateways, and for appliance routes whose row names no mode.
+        - `routed`: the appliance forwards traffic with the overlay source
+          address kept; the destination network needs a return route to the
+          overlay. The default for appliance drafts.
+        - null: unknown; the appliance's gateway file cannot be read or does
+          not list the route.
+      x-zentrust-permission: view
+      responses:
+        "200": { description: "`{routes: [...], default_priority: 100}`", content: { application/json: { schema: { type: object } } } }
+  /api/routes/settings:
+    put:
+      tags: [Routes]
+      summary: Set a route's priority, what its gateway checks, and limit a device's route to one network
+      description: |
+        Among eligible gateways (connected, with a recent heartbeat, not in
+        their recovery hold-down, and reaching the target they check) a member of a network uses that network's
+        route before a global one, then the lowest priority number, then a
+        connected gateway, then the lowest id. Appliance routes take their
+        network in the appliance routing table, not here.
+
+        `check` names an address inside the route that the gateway checks
+        every 10 seconds, by ping or by connecting to a TCP port (a refused
+        connection is an answer). After three failures in a row another
+        gateway of the route is preferred, after three answers it takes the
+        route back.
+
+        Each field is changed only when given: a field left out keeps the
+        stored value, null clears it (priority back to the default, network
+        back to global, no check), a value sets it. At least one must be
+        given.
+      x-zentrust-permission: setup_keys
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [gateway, prefix]
+              additionalProperties: false
+              properties:
+                gateway: { type: string, format: uuid }
+                prefix: { type: string, examples: ["10.20.0.0/16"] }
+                priority: { type: [integer, "null"], minimum: 0, maximum: 1000, description: "null for the default (100); left out to keep" }
+                network: { type: [string, "null"], description: "Network id; null for global; left out to keep" }
+                check:
+                  description: Null for no check; left out to keep
+                  type: [object, "null"]
+                  required: [address]
+                  additionalProperties: false
+                  properties:
+                    address: { type: string, format: ipv4, examples: ["10.20.0.1"], description: "Inside the route; a public address for the internet exit" }
+                    port: { type: [integer, "null"], minimum: 1, maximum: 65535, description: "TCP port; without one the address is pinged" }
+      responses:
+        "202": { $ref: "#/components/responses/Pending" }
+        "204": { description: Saved; devices get new maps }
+        "400": { description: "Invalid prefix, priority, network or check, or none given" }
+        "409": { description: Appliance routes take their network on the appliance }
+  /api/networks/{id}/routes:
+    get:
+      tags: [Routes]
+      summary: Routes a network's members see, marked own, inherited or overridden
+      x-zentrust-permission: view
+      parameters:
+        - { in: path, name: id, required: true, schema: { type: string } }
+      responses:
+        "200": { description: "`{network, routes: [{..., relation, overridden_by}]}`", content: { application/json: { schema: { type: object } } } }
+  /api/devices/{id}/effective-routes:
+    get:
+      tags: [Routes]
+      summary: Routes a device receives and why - scope, chosen gateway, losing candidates and granting rules
+      x-zentrust-permission: view
+      parameters: [{ $ref: "#/components/parameters/Id" }]
+      responses:
+        "200": { description: "Status per destination: `granted`, `no_rule`, `no_gateway` or `self`", content: { application/json: { schema: { type: object } } } }
+  /api/devices/{id}/path-to:
+    get:
+      tags: [Routes]
+      summary: Which way traffic from a device to an address goes, and why
+      description: |
+        From the policy clients hold now. `kind` is `device` (straight over
+        the mesh to `peer`), `gateway` (through `peer`, by `route`),
+        `own_gateway` (the device serves the route itself), `blocked` (a
+        device or route has the address, but no rule lets this device use
+        it), `unused` (a ZenTrust address no device has), `self` or
+        `outside` (no approved subnet route covers it). `summary` says the
+        same in one sentence; `ports` and `rules` are what is open;
+        `considered` lists every route that covers the address, the most
+        specific first, each with whether it is used and why. Whether one
+        port is allowed is `POST /api/firewall/explain`.
+      x-zentrust-permission: view
+      parameters:
+        - { $ref: "#/components/parameters/Id" }
+        - { in: query, name: address, required: true, schema: { type: string, format: ipv4 } }
+      responses:
+        "200": { description: The path, content: { application/json: { schema: { type: object } } } }
+        "400": { description: Not an IPv4 address }
+        "404": { description: Unknown device }
+  /api/route-auto-approvals:
+    get:
+      tags: [Routes]
+      summary: Tags whose devices offer routes without waiting for approval
+      x-zentrust-permission: view
+      responses:
+        "200": { description: "`{items: [{id, tag, prefix, devices: [{id, name, routes}]}]}`, with the approved devices that carry the tag and their approved routes inside the prefix", content: { application/json: { schema: { type: object } } } }
+    post:
+      tags: [Routes]
+      summary: Trust a tag to offer any subnet inside a prefix
+      description: |
+        Approves what waits now and what is offered later, for every
+        approved device with the tag, under the same checks as an approval
+        by hand. `0.0.0.0/0` stands for the internet exit alone. A route an
+        administrator declined, or whose approval was withdrawn, stays so.
+      x-zentrust-permission: setup_keys
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [tag, prefix]
+              additionalProperties: false
+              properties:
+                tag: { type: string, examples: [router] }
+                prefix: { type: string, examples: ["10.0.0.0/8"] }
+      responses:
+        "202": { $ref: "#/components/responses/Pending" }
+        "200": { description: "`{id, approved}`: how many waiting routes it approved", content: { application/json: { schema: { type: object } } } }
+        "400": { description: Invalid tag or prefix }
+        "409": { description: Already trusted }
+  /api/route-auto-approvals/{id}:
+    delete:
+      tags: [Routes]
+      summary: Stop trusting a tag; routes already approved stay approved
+      x-zentrust-permission: setup_keys
+      parameters: [{ $ref: "#/components/parameters/Id" }]
+      responses:
+        "204": { description: Removed }
+        "404": { description: Unknown }
+  /api/route-approvals:
+    get:
+      tags: [Routes]
+      summary: Routes waiting for approval across devices and the appliance, for a shared approvals inbox
+      x-zentrust-permission: view
+      responses:
+        "200": { description: "`{items: [...]}` with approve and reject actions", content: { application/json: { schema: { type: object } } } }
+  /api/route-approvals/approve:
+    post:
+      tags: [Routes]
+      summary: Approve one route a gateway advertises
+      description: |
+        The same checks as `PUT /api/devices/{id}/routes`. With two-person approval,
+        another owner or network administrator must approve this request.
+      x-zentrust-permission: setup_keys
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [gateway, prefix]
+              properties:
+                gateway: { type: string, format: uuid }
+                prefix: { type: string }
+      responses:
+        "202": { $ref: "#/components/responses/Pending" }
+        "204": { description: Approved }
+        "409": { description: The gateway no longer offers the route }
+  /api/route-approvals/reject:
+    post:
+      tags: [Routes]
+      summary: Decline an advertised route so it leaves the inbox; approving it later clears this
+      x-zentrust-permission: setup_keys
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [gateway, prefix]
+              properties:
+                gateway: { type: string, format: uuid }
+                prefix: { type: string }
+      responses:
+        "204": { description: Rejected }
+        "409": { description: Already approved, or no longer offered }
   /api/users:
     get:
       tags: [Users and groups]
@@ -589,6 +1139,234 @@ paths:
       parameters: [{ $ref: "#/components/parameters/Id" }]
       responses:
         "204": { description: Reset }
+  /api/networks/suggest-pool:
+    get:
+      tags: [Networks]
+      summary: Suggest an available private IPv4 subnet for a new network
+      x-zentrust-permission: groups
+      responses:
+        "200": { description: Suggested pool or null if a manual subnet is needed }
+  /api/networks:
+    get:
+      tags: [Networks]
+      summary: List networks
+      description: >-
+        Each network with what its members come to now: members (approved members that are
+        approved devices), online, waiting (devices asking to join) and attention (members in
+        quarantine or limited by a failing health check).
+      x-zentrust-permission: view
+      responses:
+        "200": { description: Success }
+    post:
+      tags: [Networks]
+      summary: Create a network
+      description: >-
+        A new network starts with "members can reach each other" on: its
+        approved members reach each other without a rule until an
+        administrator turns it off (PUT /api/networks/{id}/firewall/default).
+        While two-person approval is on it starts off instead, and turning
+        it on is a change a second administrator approves; the response and
+        GET /api/networks carry members_can_reach with the value stored.
+        It starts with no members, not discoverable and without auto join.
+      x-zentrust-permission: groups
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [name]
+              properties:
+                name: { type: string, maxLength: 64 }
+                pool: { type: string, description: "Optional private /16 to /29 device subnet. Also requires rules permission." }
+                description: { type: string, maxLength: 512 }
+      responses:
+        "200": { description: Success }
+  /api/networks/{id}:
+    parameters:
+      - { in: path, name: id, required: true, schema: { type: string } }
+    get:
+      tags: [Networks]
+      summary: Read a network and its members
+      x-zentrust-permission: view
+      responses:
+        "200": { description: Success }
+    put:
+      tags: [Networks]
+      summary: Rename or describe a network
+      x-zentrust-permission: groups
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [name]
+              properties:
+                name: { type: string, maxLength: 64 }
+                description: { type: string, maxLength: 512 }
+      responses:
+        "204": { description: Success }
+    delete:
+      tags: [Networks]
+      summary: Delete an unreferenced network
+      x-zentrust-permission: groups
+      responses:
+        "204": { description: Success }
+  /api/networks/{id}/dns:
+    parameters:
+      - { in: path, name: id, required: true, schema: { type: string } }
+    put:
+      tags: [Networks]
+      summary: Replace split DNS rules for Windows Connect on this network
+      description: Requires both groups and rules permissions. Send an empty array to clear the policy.
+      x-zentrust-permission: rules
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: array
+              maxItems: 16
+              items:
+                type: object
+                additionalProperties: false
+                required: [domain, server]
+                properties:
+                  domain: { type: string, example: corp.example }
+                  server: { type: string, format: ipv4, example: 10.0.0.53 }
+      responses:
+        "204": { description: Saved for approved members }
+        "400": { description: Invalid domain or server }
+        "403": { description: Requires both groups and rules permissions }
+  /api/networks/{id}/path-policy:
+    parameters:
+      - { in: path, name: id, required: true, schema: { type: string } }
+    get:
+      tags: [Networks]
+      summary: The network's path policy
+      x-zentrust-permission: view
+      responses:
+        "200":
+          description: "`{network, policy}`; automatic when none is set"
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  network: { type: string }
+                  policy: { $ref: "#/components/schemas/PathPolicy" }
+        "404": { description: No such network }
+    put:
+      tags: [Networks]
+      summary: Set how members of this network reach each other (direct or relay)
+      description: >-
+        Requires both groups and rules permissions. The controller sends each pair of members
+        the most restrictive policy of the networks they share; clients from this release
+        enforce it (relay_only: no direct probing, no direct traffic, probes from the peer go
+        unanswered). Older clients ignore it.
+      x-zentrust-permission: rules
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [policy]
+              properties:
+                policy: { $ref: "#/components/schemas/PathPolicy" }
+      responses:
+        "204": { description: Saved; maps are recomputed }
+        "400": { description: Unknown policy }
+        "403": { description: Requires both groups and rules permissions }
+        "404": { description: No such network }
+  /api/networks/{id}/fabric:
+    parameters:
+      - { in: path, name: id, required: true, schema: { type: string } }
+    get:
+      tags: [Networks]
+      summary: Read assigned addresses, admission settings and relay candidates
+      x-zentrust-permission: view
+      responses:
+        "200": { description: Network configuration }
+    put:
+      tags: [Networks]
+      summary: Set a non-overlapping private address pool and enrollment policy
+      x-zentrust-permission: groups
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [pool, auto_join, discoverable]
+              properties:
+                pool: { type: string }
+                auto_join: { type: boolean }
+                discoverable: { type: boolean }
+      responses:
+        "204": { description: Saved with group and rule permissions }
+  /api/networks/{id}/invitations:
+    parameters:
+      - { in: path, name: id, required: true, schema: { type: string } }
+    post:
+      tags: [Networks]
+      summary: Issue a single-use invitation valid for 15 minutes
+      x-zentrust-permission: groups
+      responses:
+        "200": { description: Invitation shown once to a setup key and group administrator }
+    delete:
+      tags: [Networks]
+      summary: Cancel all unused invitations in this network
+      x-zentrust-permission: groups
+      responses:
+        "204": { description: Cancelled }
+  /api/networks/{id}/members/{device}:
+    parameters:
+      - { in: path, name: id, required: true, schema: { type: string } }
+      - { in: path, name: device, required: true, schema: { type: string, format: uuid } }
+    put:
+      tags: [Networks]
+      summary: Approve a request or add an enrolled device
+      x-zentrust-permission: groups
+      responses:
+        "204": { description: Success }
+    delete:
+      tags: [Networks]
+      summary: Reject a request or remove a member
+      x-zentrust-permission: groups
+      responses:
+        "204": { description: Success }
+  /api/devices/{id}/inventory:
+    parameters:
+      - { in: path, name: id, required: true, schema: { type: string } }
+    get:
+      tags: [Networks]
+      summary: Latest machine-wide Windows inventory or null
+      x-zentrust-permission: view
+      responses:
+        "200":
+          description: Agent-reported inventory at startup and hourly. Older clients may omit profile or publisher fields.
+          content:
+            application/json:
+              schema:
+                type: [object, "null"]
+                properties:
+                  os: { type: string }
+                  collected_at: { type: integer, description: Unix time of receipt }
+                  profile:
+                    type: object
+                    description: Hostname, Windows edition and architecture, build and revision, manufacturer, model, processor and logical processor count, memory and system drive sizes in bytes and last boot in Unix time.
+                  software:
+                    type: array
+                    items:
+                      type: object
+                      properties:
+                        name: { type: string }
+                        version: { type: string }
+                        publisher: { type: string }
+                        installed_on: { type: string, description: YYYY-MM-DD from Windows or empty }
   /api/groups:
     get:
       tags: [Users and groups]
@@ -667,7 +1445,8 @@ paths:
         Console sessions only (not API tokens). Fails with 409, and marks the
         change failed, if what it changes has changed since it was asked
         for, if it no longer passes validation, or if the administrator who
-        asked may no longer make it.
+        asked may no longer make it. Route requests require setup_keys permission,
+        or admins for appliance publications, instead of rules.
       x-zentrust-permission: rules
       parameters: [{ $ref: "#/components/parameters/Id" }]
       requestBody: { content: { application/json: { schema: { type: object, properties: { note: { type: string, maxLength: 500 } } } } } }
@@ -677,6 +1456,7 @@ paths:
     post:
       tags: [Two-person approval]
       summary: Reject a pending change
+      description: Route requests require setup_keys permission, or admins for appliance publications, instead of rules.
       x-zentrust-permission: rules
       parameters: [{ $ref: "#/components/parameters/Id" }]
       requestBody: { content: { application/json: { schema: { type: object, properties: { note: { type: string, maxLength: 500 } } } } } }
@@ -800,11 +1580,564 @@ paths:
     delete:
       tags: [Posture]
       summary: Delete a device health check
+      description: Refused while rules or health profiles use the check.
       x-zentrust-permission: rules
       parameters: [{ $ref: "#/components/parameters/Name" }]
       responses:
         "204": { description: Deleted }
         "202": { $ref: "#/components/responses/Pending" }
+  /api/health-profiles:
+    get:
+      tags: [Health]
+      summary: All health profiles, with their checks and the networks that require them
+      x-zentrust-permission: view
+      responses:
+        "200": { description: Profiles, content: { application/json: { schema: { type: array, items: { $ref: "#/components/schemas/HealthProfileView" } } } } }
+    post:
+      tags: [Health]
+      summary: Create a health profile, a named set of checks each critical or warning
+      description: >-
+        Profiles use checks that apply to all devices (no device or network
+        scope); the network that requires a profile decides where it applies.
+      x-zentrust-permission: rules
+      requestBody:
+        required: true
+        content: { application/json: { schema: { $ref: "#/components/schemas/HealthProfile" } } }
+      responses:
+        "201": { description: Created, content: { application/json: { schema: { type: object, properties: { id: { type: string, format: uuid } } } } } }
+        "202": { $ref: "#/components/responses/Pending" }
+  /api/health-profiles/{id}:
+    get:
+      tags: [Health]
+      summary: One health profile
+      x-zentrust-permission: view
+      parameters: [{ $ref: "#/components/parameters/Id" }]
+      responses:
+        "200": { description: Profile, content: { application/json: { schema: { $ref: "#/components/schemas/HealthProfileView" } } } }
+    put:
+      tags: [Health]
+      summary: Replace a health profile
+      x-zentrust-permission: rules
+      parameters: [{ $ref: "#/components/parameters/Id" }]
+      requestBody:
+        required: true
+        content: { application/json: { schema: { $ref: "#/components/schemas/HealthProfile" } } }
+      responses:
+        "204": { description: Replaced }
+        "202": { $ref: "#/components/responses/Pending" }
+    delete:
+      tags: [Health]
+      summary: Delete a health profile no network requires
+      x-zentrust-permission: rules
+      parameters: [{ $ref: "#/components/parameters/Id" }]
+      responses:
+        "204": { description: Deleted }
+        "202": { $ref: "#/components/responses/Pending" }
+  /api/networks/{id}/health:
+    parameters:
+      - { in: path, name: id, required: true, schema: { type: string } }
+    get:
+      tags: [Health]
+      summary: The network's health requirement with each member's status, or null
+      description: >-
+        Null when the network has no requirement. Otherwise the requirement
+        (profile_id, profile, on_unhealthy, on_at_risk), `at` (when the
+        statuses were judged) and `members`: every approved member, by name,
+        with its status in this network, the consequence that applies to it,
+        the checks that fail or have no fresh result (`failing`, with grace
+        markers) and `next_change`, when a grace period ends and the status
+        may change by itself.
+      x-zentrust-permission: view
+      responses:
+        "200":
+          description: Requirement and member statuses
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - { $ref: "#/components/schemas/NetworkHealth" }
+                  - type: object
+                    properties:
+                      profile: { type: [string, "null"] }
+                      at: { type: integer }
+                      members:
+                        type: array
+                        items:
+                          type: object
+                          properties:
+                            device: { type: string, format: uuid }
+                            name: { type: string }
+                            state: { type: string, description: The device's state (approved, pending, revoked) }
+                            status: { type: string, enum: [healthy, at_risk, unknown, unhealthy] }
+                            consequence: { type: string, enum: [warn, remediation, block_network, quarantine] }
+                            failing:
+                              type: array
+                              items:
+                                type: object
+                                properties:
+                                  name: { type: string }
+                                  severity: { type: string, enum: [critical, warning] }
+                                  outcome: { type: string, enum: [fail, unknown] }
+                                  detail: { type: string }
+                                  failing_since: { type: [integer, "null"] }
+                                  grace_until: { type: [integer, "null"] }
+                                  in_grace: { type: boolean }
+                                  counts: { type: boolean }
+                            next_change: { type: [integer, "null"] }
+    put:
+      tags: [Health]
+      summary: Require a health profile of the network's members
+      description: >-
+        on_unhealthy (default block_network) applies to unhealthy members and
+        to members with no fresh result for a critical check; on_at_risk
+        (default warn) to at-risk members and to members with no fresh result
+        for a warning check. The strictest that applies wins. on_unhealthy
+        must be at least as strict as on_at_risk. Posture checks marked
+        required keep quarantining failing devices everywhere regardless.
+      x-zentrust-permission: rules
+      requestBody:
+        required: true
+        content: { application/json: { schema: { $ref: "#/components/schemas/NetworkHealth" } } }
+      responses:
+        "204": { description: Set }
+        "202": { $ref: "#/components/responses/Pending" }
+    delete:
+      tags: [Health]
+      summary: Remove the network's health requirement
+      x-zentrust-permission: rules
+      responses:
+        "204": { description: Removed }
+        "202": { $ref: "#/components/responses/Pending" }
+  /api/firewall/global:
+    get:
+      tags: [Firewall]
+      summary: The global section of the firewall rules, with hit counts
+      x-zentrust-permission: view
+      responses:
+        "200": { description: Rules, content: { application/json: { schema: { type: object, properties: { rules: { type: array, items: { $ref: "#/components/schemas/Rule" } } } } } } }
+  /api/firewall/global/rules:
+    post:
+      tags: [Firewall]
+      summary: Add a rule to the global section
+      description: Edit and delete it with /api/rules/{id}.
+      x-zentrust-permission: rules
+      requestBody:
+        required: true
+        content: { application/json: { schema: { $ref: "#/components/schemas/RuleBody" } } }
+      responses:
+        "200": { description: Created, content: { application/json: { schema: { type: object, properties: { id: { type: string, format: uuid } } } } } }
+        "202": { $ref: "#/components/responses/Pending" }
+  /api/networks/{id}/firewall:
+    get:
+      tags: [Firewall]
+      summary: The network's rule set and its default, with hit counts
+      description: >-
+        default_rule is the rule "members can reach each other" stands for
+        (members to members, every port, members whose health blocks the
+        network left out). It has a fixed id, is enabled while
+        members_can_reach is on, and is not editable as a rule. inherited
+        lists the ids of the enabled global rules that also decide what the
+        members may reach.
+      x-zentrust-permission: view
+      parameters:
+        - { in: path, name: id, required: true, schema: { type: string } }
+      responses:
+        "200": { description: Rule set, content: { application/json: { schema: { type: object } } } }
+        "404": { description: No such network }
+  /api/networks/{id}/firewall/rules:
+    post:
+      tags: [Firewall]
+      summary: Add a rule to the network's rule set
+      description: Edit and delete it with /api/rules/{id}.
+      x-zentrust-permission: rules
+      parameters:
+        - { in: path, name: id, required: true, schema: { type: string } }
+      requestBody:
+        required: true
+        content: { application/json: { schema: { $ref: "#/components/schemas/RuleBody" } } }
+      responses:
+        "200": { description: Created, content: { application/json: { schema: { type: object, properties: { id: { type: string, format: uuid } } } } } }
+        "202": { $ref: "#/components/responses/Pending" }
+  /api/networks/{id}/firewall/default:
+    put:
+      tags: [Firewall]
+      summary: Turn the network's "members can reach each other" default on or off
+      description: >-
+        On lets approved members reach each other on every port without a
+        rule, as in ZeroTier; deny and isolation rules, quarantine and a
+        health requirement still take precedence. Off keeps default deny
+        between members. Networks created through the API or the command
+        line start with it on, or off while two-person approval is on;
+        networks that existed before the upgrade to schema 19 keep it off
+        until an administrator turns it on, and turning two-person approval
+        on or off changes no existing network.
+      x-zentrust-permission: rules
+      parameters:
+        - { in: path, name: id, required: true, schema: { type: string } }
+      requestBody:
+        required: true
+        content: { application/json: { schema: { type: object, required: [members_can_reach], additionalProperties: false, properties: { members_can_reach: { type: boolean } } } } }
+      responses:
+        "204": { description: Set }
+        "202": { $ref: "#/components/responses/Pending" }
+  /api/firewall/hits:
+    get:
+      tags: [Firewall]
+      summary: How often each rule decided a connection that clients reported
+      description: >-
+        Counts only what reporting clients saw (older clients do not report);
+        reporting_devices is how many devices reported in the last 10
+        minutes. default_deny counts connections no rule allowed. lost
+        counts records clients could not fit in a report and rate_limited
+        flow log rows not written, since the controller started.
+      x-zentrust-permission: view
+      responses:
+        "200": { description: Counters, content: { application/json: { schema: { type: object } } } }
+  /api/firewall/flows:
+    get:
+      tags: [Firewall]
+      summary: The flow log, newest first
+      description: >-
+        Connections decided by rules with logging on (and, with
+        log_default_denies, those no rule allowed), as clients reported them.
+        Pass the previous page's next as before for the next page.
+      x-zentrust-permission: view
+      parameters:
+        - { name: network, in: query, schema: { type: string } }
+        - { name: device, in: query, schema: { type: string, format: uuid }, description: Source or destination }
+        - { name: action, in: query, schema: { type: string, enum: [allow, deny] } }
+        - { name: from, in: query, schema: { type: integer }, description: Unix seconds }
+        - { name: to, in: query, schema: { type: integer }, description: Unix seconds }
+        - { name: limit, in: query, schema: { type: integer, minimum: 1, maximum: 500, default: 100 } }
+        - { name: before, in: query, schema: { type: integer } }
+      responses:
+        "200": { description: Flows, content: { application/json: { schema: { type: object } } } }
+  /api/firewall/explain:
+    post:
+      tags: [Firewall]
+      summary: Can a device reach a destination on this port, and what decided it
+      description: >-
+        The verdict is the compiled policy's. decision names what decided:
+        allow (the allow rule or network default), deny, isolate,
+        quarantine, condition (an allow rule whose condition the source does
+        not meet, for example health), no_gateway, default_deny or
+        unattributed. steps lists every rule that names the connection with
+        its effect (allows, denies, isolates, not_applied) and any unmet
+        condition. When the source is quarantined, the first step has
+        effect `quarantined`, the nil rule id, side `source` and the reason
+        for the quarantine, whether or not any rule names the connection; it
+        is not a rule, and with no rule allowing the connection the decision
+        stays default_deny.
+      x-zentrust-permission: view
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [src, proto]
+              additionalProperties: false
+              properties:
+                src: { type: string, format: uuid }
+                dst: { type: string, format: uuid, description: A destination device, or }
+                dst_ip: { type: string, description: a destination address }
+                proto: { type: string, examples: [tcp, udp, icmp, "47"] }
+                port: { type: integer, description: For tcp and udp only }
+      responses:
+        "200": { description: Explanation, content: { application/json: { schema: { type: object } } } }
+  /api/firewall/settings:
+    get:
+      tags: [Firewall]
+      summary: Flow reporting and flow log settings
+      x-zentrust-permission: view
+      responses:
+        "200": { description: Settings, content: { application/json: { schema: { $ref: "#/components/schemas/FirewallSettings" } } } }
+    put:
+      tags: [Firewall]
+      summary: Change flow reporting and flow log settings
+      x-zentrust-permission: rules
+      requestBody:
+        required: true
+        content: { application/json: { schema: { $ref: "#/components/schemas/FirewallSettings" } } }
+      responses:
+        "204": { description: Saved }
+  /api/policy-objects:
+    get:
+      tags: [Firewall]
+      summary: Reusable lists of devices, addresses and services, with the rules that use them
+      x-zentrust-permission: view
+      responses:
+        "200": { description: Objects by name, content: { application/json: { schema: { type: array, items: { allOf: [{ $ref: "#/components/schemas/PolicyObject" }, { type: object, properties: { id: { type: string, format: uuid }, updated_at: { type: integer }, used_by: { type: array, items: { type: object, properties: { id: { type: string, format: uuid }, name: { type: string }, network: { type: [string, "null"] } } } } } }] } } } } } }
+    post:
+      tags: [Firewall]
+      summary: Create a reusable object
+      x-zentrust-permission: rules
+      requestBody:
+        required: true
+        content: { application/json: { schema: { $ref: "#/components/schemas/PolicyObject" } } }
+      responses:
+        "200": { description: Created, content: { application/json: { schema: { type: object, properties: { id: { type: string, format: uuid } } } } } }
+        "202": { $ref: "#/components/responses/Pending" }
+        "409": { description: Another object has this name }
+  /api/policy-objects/{id}:
+    put:
+      tags: [Firewall]
+      summary: Change an object, and with it every rule that uses it
+      description: >-
+        Applies at once, also to rules in network rule sets. Refused when a
+        rule that uses the object would no longer be valid. The kind cannot
+        change.
+      x-zentrust-permission: rules
+      parameters: [{ $ref: "#/components/parameters/Id" }]
+      requestBody:
+        required: true
+        content: { application/json: { schema: { $ref: "#/components/schemas/PolicyObject" } } }
+      responses:
+        "200": { description: Changed }
+        "202": { $ref: "#/components/responses/Pending" }
+    delete:
+      tags: [Firewall]
+      summary: Delete an object no rule, draft or access test uses
+      x-zentrust-permission: rules
+      parameters: [{ $ref: "#/components/parameters/Id" }]
+      responses:
+        "204": { description: Deleted }
+        "202": { $ref: "#/components/responses/Pending" }
+        "409": { description: Still in use }
+  /api/rule-sets/{scope}:
+    get:
+      tags: [Firewall]
+      summary: A rule set's draft, versions and hints
+      description: >-
+        The rule set is the global section or one network's rules with its
+        "members can reach each other" default. `hints` lists, by rule id,
+        why a rule does nothing: `covered` (another rule already allows or
+        blocks all of it), `blocked` (a deny or isolation rule takes all of
+        it away), `no_device` (one side names no approved device now) and
+        `unused` (no reported connection used it for `days`; only while
+        devices report). `draft` is null or the shared draft with its rules,
+        what it changes, and `stale` when the rules changed after it was
+        started. `versions` are the newest 50, `live` marking those equal to
+        what applies now. For a network, `inherited` lists the ids of the
+        enabled global rules that also decide what its members may reach; it
+        is null for the global section.
+      x-zentrust-permission: view
+      parameters:
+        - { in: path, name: scope, required: true, schema: { type: string }, description: "`global`, or a network ID" }
+      responses:
+        "200": { description: Rule set, content: { application/json: { schema: { type: object } } } }
+        "404": { description: No such network }
+  /api/rule-sets/{scope}/draft:
+    put:
+      tags: [Firewall]
+      summary: Save the shared draft; nothing in it applies until it is published
+      description: >-
+        Rules that keep their `id` change that rule; rules without one are
+        new; rules left out are deleted by publishing. Rules that are not
+        valid yet are kept and reported by the review.
+      x-zentrust-permission: rules
+      parameters:
+        - { in: path, name: scope, required: true, schema: { type: string }, description: "`global`, or a network ID" }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [revision, rules]
+              additionalProperties: false
+              properties:
+                revision: { type: integer, description: The revision this replaces; 0 starts a draft }
+                members_can_reach: { type: boolean, description: The network's default. The live value when left out. }
+                rules:
+                  type: array
+                  maxItems: 500
+                  items: { $ref: "#/components/schemas/DraftRule" }
+      responses:
+        "200": { description: Saved, content: { application/json: { schema: { type: object, properties: { revision: { type: integer } } } } } }
+        "409": { description: Someone else changed the draft }
+    delete:
+      tags: [Firewall]
+      summary: Discard the draft
+      x-zentrust-permission: rules
+      parameters:
+        - { in: path, name: scope, required: true, schema: { type: string }, description: "`global`, or a network ID" }
+      responses:
+        "204": { description: Discarded }
+  /api/rule-sets/{scope}/draft/review:
+    get:
+      tags: [Firewall]
+      summary: What publishing the draft would change, and whether the access tests pass with it
+      x-zentrust-permission: rules
+      parameters:
+        - { in: path, name: scope, required: true, schema: { type: string }, description: "`global`, or a network ID" }
+      responses:
+        "200": { $ref: "#/components/responses/RuleSetReview" }
+        "404": { description: No draft }
+  /api/rule-sets/{scope}/draft/publish:
+    post:
+      tags: [Firewall]
+      summary: Replace the rule set with the draft in one step
+      x-zentrust-permission: rules
+      parameters:
+        - { in: path, name: scope, required: true, schema: { type: string }, description: "`global`, or a network ID" }
+      requestBody:
+        required: true
+        content: { application/json: { schema: { $ref: "#/components/schemas/PublishRuleSet" } } }
+      responses:
+        "204": { description: Published }
+        "202": { $ref: "#/components/responses/Pending" }
+        "409": { description: "The rules changed since the review, or access tests fail and `anyway` is not set" }
+  /api/rule-sets/{scope}/versions/{number}:
+    get:
+      tags: [Firewall]
+      summary: The rules of a version
+      x-zentrust-permission: view
+      parameters:
+        - { in: path, name: scope, required: true, schema: { type: string }, description: "`global`, or a network ID" }
+        - { in: path, name: number, required: true, schema: { type: integer } }
+      responses:
+        "200": { description: Rules and default, content: { application/json: { schema: { type: object } } } }
+        "404": { description: No such version }
+  /api/rule-sets/{scope}/versions/{number}/review:
+    get:
+      tags: [Firewall]
+      summary: What going back to a version would change
+      x-zentrust-permission: rules
+      parameters:
+        - { in: path, name: scope, required: true, schema: { type: string }, description: "`global`, or a network ID" }
+        - { in: path, name: number, required: true, schema: { type: integer } }
+      responses:
+        "200": { $ref: "#/components/responses/RuleSetReview" }
+        "404": { description: No such version }
+  /api/rule-sets/{scope}/versions/{number}/restore:
+    post:
+      tags: [Firewall]
+      summary: Go back to a version in one step; a draft stays as it is
+      x-zentrust-permission: rules
+      parameters:
+        - { in: path, name: scope, required: true, schema: { type: string }, description: "`global`, or a network ID" }
+        - { in: path, name: number, required: true, schema: { type: integer } }
+      requestBody:
+        required: true
+        content: { application/json: { schema: { $ref: "#/components/schemas/PublishRuleSet" } } }
+      responses:
+        "204": { description: Restored }
+        "202": { $ref: "#/components/responses/Pending" }
+        "409": { description: "The rules changed since the review, or access tests fail and `anyway` is not set" }
+  /api/access-tests:
+    get:
+      tags: [Firewall]
+      summary: Saved access tests with their result under the policy that applies now
+      description: >-
+        `result.status` is pass, fail or empty (no device matches). A test
+        that expects allowed passes when every device pair can connect,
+        leaving out pairs only a device's own state holds back (`held`:
+        quarantine, a condition, no gateway online).
+      x-zentrust-permission: view
+      responses:
+        "200": { description: Tests, content: { application/json: { schema: { type: array, items: { $ref: "#/components/schemas/AccessTest" } } } } }
+    post:
+      tags: [Firewall]
+      summary: Save an access test, run before every publish
+      x-zentrust-permission: rules
+      requestBody:
+        required: true
+        content: { application/json: { schema: { $ref: "#/components/schemas/AccessTest" } } }
+      responses:
+        "200": { description: Created, content: { application/json: { schema: { type: object, properties: { id: { type: string, format: uuid } } } } } }
+  /api/access-tests/{id}:
+    put:
+      tags: [Firewall]
+      summary: Change an access test
+      x-zentrust-permission: rules
+      parameters: [{ $ref: "#/components/parameters/Id" }]
+      requestBody:
+        required: true
+        content: { application/json: { schema: { $ref: "#/components/schemas/AccessTest" } } }
+      responses:
+        "204": { description: Changed }
+    delete:
+      tags: [Firewall]
+      summary: Delete an access test
+      x-zentrust-permission: rules
+      parameters: [{ $ref: "#/components/parameters/Id" }]
+      responses:
+        "204": { description: Deleted }
+  /api/networks/{id}/health/tiers:
+    get:
+      tags: [Health]
+      summary: What each health state may reach in the network, rule by rule
+      description: >-
+        `states` lists healthy, at_risk, unhealthy and unknown with the
+        members now in each and the consequence the network applies (for
+        unknown, that of a critical check). `rules` lists every enabled allow
+        rule of the network, its default, and global rules that name a
+        member as a source, each with `access` per state: yes, no, or depends
+        when another condition of the rule also decides. `unjudged` counts
+        members without a status, `restrictions` the deny and isolate rules
+        that apply whatever the health.
+      x-zentrust-permission: view
+      parameters:
+        - { in: path, name: id, required: true, schema: { type: string } }
+      responses:
+        "200": { description: States and rules, content: { application/json: { schema: { type: object } } } }
+        "404": { description: No such network }
+    post:
+      tags: [Health]
+      summary: The same with rule drafts in place of what they change, without writes
+      description: >-
+        Each rule in the answer that comes from a draft has `draft`, the
+        draft's position in the request.
+      x-zentrust-permission: rules
+      parameters:
+        - { in: path, name: id, required: true, schema: { type: string } }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [rules]
+              additionalProperties: false
+              properties:
+                rules:
+                  type: array
+                  maxItems: 64
+                  items:
+                    type: object
+                    required: [rule]
+                    properties:
+                      id: { type: string, format: uuid }
+                      rule: { $ref: "#/components/schemas/RuleBody" }
+      responses:
+        "200": { description: States and rules, content: { application/json: { schema: { type: object } } } }
+        "404": { description: No such network }
+  /api/devices/{id}/health:
+    get:
+      tags: [Health]
+      summary: The device's health in each of its networks that has a profile, with the reason
+      description: >-
+        For every network: status (healthy, at_risk, unknown, unhealthy), the
+        consequence that applies now, and every check of the profile with its
+        severity, outcome, when it started failing, its grace period end and
+        whether it counts yet.
+      x-zentrust-permission: view
+      parameters: [{ $ref: "#/components/parameters/Id" }]
+      responses:
+        "200": { description: Health, content: { application/json: { schema: { type: object } } } }
+  /api/devices/{id}/health/timeline:
+    get:
+      tags: [Health]
+      summary: The device's health status transitions, newest first
+      description: Kept for 90 days and at most 500 entries per device.
+      x-zentrust-permission: view
+      parameters:
+        - { $ref: "#/components/parameters/Id" }
+        - { name: network, in: query, schema: { type: string } }
+        - { name: limit, in: query, schema: { type: integer, minimum: 1, maximum: 500 } }
+      responses:
+        "200": { description: Transitions, content: { application/json: { schema: { type: array, items: { type: object } } } } }
   /api/requests:
     get:
       tags: [Access requests]
@@ -862,6 +2195,8 @@ paths:
                 tags: { type: array, items: { type: string } }
                 reusable: { type: boolean, default: false }
                 expires_in_hours: { type: integer, minimum: 1, maximum: 2160 }
+                network_id: { type: string, description: "Devices enrolled with the key join this network as approved members. Also requires groups permission." }
+                temporary: { type: boolean, default: false, description: Its devices are deleted once they have been offline for an hour }
       responses:
         "200": { description: Created, content: { application/json: { schema: { type: object, properties: { id: { type: string, format: uuid }, key: { type: string } } } } } }
   /api/setup-keys/{id}:
@@ -872,13 +2207,52 @@ paths:
       parameters: [{ $ref: "#/components/parameters/Id" }]
       responses:
         "204": { description: Revoked }
+  /api/downloads/windows-x64:
+    get:
+      summary: Windows x64 installer details, or null when unavailable
+      x-zentrust-permission: view
+      responses:
+        "200":
+          description: Locally provisioned Windows installer metadata
+          content:
+            application/json:
+              schema:
+                type: [object, "null"]
+                required: [version, size, sha256, lab_only]
+                properties:
+                  version: { type: string }
+                  size: { type: integer, format: int64 }
+                  sha256: { type: string }
+                  lab_only: { type: boolean }
+  /api/downloads/windows-x64.msi:
+    get:
+      summary: Download the Windows x64 agent for manual installation
+      x-zentrust-permission: view
+      responses:
+        "200":
+          description: MSI attachment
+          content:
+            application/octet-stream:
+              schema: { type: string, format: binary }
+        "404": { description: No verified installer available }
   /api/updates:
     get:
       tags: [Updates]
-      summary: Signed client releases stored on the appliance
+      summary: Windows client update status and locally stored releases
       x-zentrust-permission: view
       responses:
-        "200": { description: Releases, content: { application/json: { schema: { type: array, items: { type: object } } } } }
+        "200": { description: Clients and releases, content: { application/json: { schema: { type: object } } } }
+  /api/updates/portal/{id}:
+    post:
+      tags: [Updates]
+      summary: Ask an approved online Windows client to contact its Zentryc release feed
+      x-zentrust-permission: admins
+      parameters:
+        - { name: id, in: path, required: true, schema: { type: string, format: uuid } }
+      responses:
+        "200": { description: Request sent to the current device session }
+        "404": { description: Device is ineligible }
+        "409": { description: Offline, unsupported or a request was sent recently }
   /api/updates/{sha}/offer:
     post:
       tags: [Updates]
@@ -983,12 +2357,248 @@ paths:
       parameters: [{ $ref: "#/components/parameters/Id" }]
       responses:
         "204": { description: Revoked }
+  /api/security/recheck/{id}:
+    parameters:
+      - { in: path, name: id, required: true, schema: { type: string, format: uuid } }
+    post:
+      tags: [Devices]
+      summary: Request an immediate signed-map health evaluation
+      x-zentrust-permission: devices
+      responses:
+        "200": { description: Queued request identifier }
+        "409": { description: Offline or busy }
+  /api/security/simulate:
+    post:
+      tags: [Audit and settings]
+      summary: Preview rule drafts, a rule toggle, required check or quarantine without writes
+      description: >-
+        Compiles the current policy with and without the change. A draft with
+        an `id` replaces that rule; without one it is new. `rules` takes up
+        to 64 drafts saved together.
+      x-zentrust-permission: view
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [kind]
+              properties:
+                kind: { type: string, enum: [rule, rules, toggle, quarantine, require, set, object] }
+                rule: { type: object, description: Validated rule draft for policy administrators }
+                rules:
+                  type: array
+                  maxItems: 64
+                  items:
+                    type: object
+                    required: [rule]
+                    properties:
+                      id: { type: string, format: uuid }
+                      rule: { $ref: "#/components/schemas/RuleBody" }
+                id: { type: string, format: uuid }
+                device: { type: string, format: uuid }
+                name: { type: string }
+                network: { type: string, description: "`set`: the network whose rule set `rules` replace, up to 500; absent for the global section" }
+                members_can_reach: { type: boolean, description: "`set`: the network's default" }
+                focus: { type: integer, description: "`set`: position in `rules` of the rule to report `sides` for" }
+                object: { $ref: "#/components/schemas/PolicyObject" }
+      responses:
+        "200":
+          description: >-
+            Directional changes (`changes`), the devices they touch
+            (`affected`), those that can open connections to more or fewer
+            others (`gain`, `lose`), and for one allow rule draft `sides`:
+            how many devices each side names, how many meet its conditions
+            now, and what the others do not meet. `broken_tests` are saved
+            access tests that pass now and would fail.
+  /api/security/ask:
+    post:
+      tags: [Audit and settings]
+      summary: Classify a security question with an optional local model
+      x-zentrust-permission: view
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { type: object, required: [question], properties: { question: { type: string } } }
+      responses:
+        "200": { description: Intent and classifier availability }
+  /api/security:
+    get:
+      tags: [Audit and settings]
+      summary: Current device health and directional mesh permissions
+      x-zentrust-permission: view
+      description: >-
+        The compiled part is shared by all viewers and rebuilt only after a change to policy,
+        memberships, device state, health results or route approvals (or at most 10 seconds
+        later, for health evidence that ages out). Live path observations are merged per request.
+      responses:
+        "200": { description: Snapshot of devices, applicable checks, memberships and compiled peer grants }
+  /api/pending:
+    get:
+      tags: [Devices]
+      summary: How many things wait for an administrator
+      description: >-
+        {devices, members, requests, routes, changes}: new devices, devices asking to join a
+        network, just-in-time access requests, offered routes, and changes waiting for a second
+        administrator (null while two-person approval is off and none waits).
+      x-zentrust-permission: view
+      responses:
+        "200": { description: Counts, content: { application/json: { schema: { type: object } } } }
+  /api/events:
+    get:
+      tags: [Devices]
+      summary: Live updates as a server-sent event stream
+      description: >-
+        text/event-stream. The first event is `hello` (current snapshot generation, pending
+        approval counts {devices, members, requests, routes}, heartbeat and lifetime in
+        seconds). Then one event per change, named by its type: device_online, device_offline
+        {device}; path_changed {device, peer, direct}; policy_changed {device}; health_changed
+        {device, quarantined}; approval_pending {devices, members, requests, routes} (routes:
+        routes gateways offer that wait for approval, as GET /api/route-approvals lists them);
+        network_changed {network, change} (change is created, updated or deleted; refetch the
+        list of networks); route_changed {device} (the target behind one of this gateway's
+        routes stopped answering, or answers again); snapshot_invalidated {generation}. Events carry only ids and counts:
+        refetch the read model they point to. A client more than 256 events behind gets
+        `resync` {missed} and should refetch everything. A comment line is sent every 15
+        seconds; the stream ends after 300 seconds and the client reconnects (EventSource does
+        this by itself), which checks the session again. A stream the server ends on purpose
+        sends `bye` {reason} as its last event, reason `lifetime` (the 300 seconds are up) or
+        `shutdown` (the controller stops); a stream that ends without `bye` ended by failure.
+        At most 64 streams run at once.
+      x-zentrust-permission: view
+      responses:
+        "200": { description: The event stream }
+        "401": { description: No session }
+        "503": { description: Too many open streams }
+  /api/paths:
+    get:
+      tags: [Devices]
+      summary: Path state of every allowed device pair, overall and per network
+      description: >-
+        Each pair carries what both devices last reported (direct or relay, round trip, the
+        reason for the relay as the controller reads it, the policy the device enforces), the
+        networks both are members of and the path policy the controller sends for the pair.
+        `summary.direct_ratio` is direct pairs over pairs with a known state. Reports older
+        than 30 seconds or from disconnected devices count as unknown.
+      x-zentrust-permission: view
+      responses:
+        "200":
+          description: Pairs, summaries, networks and each device's network report
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  at: { type: integer }
+                  summary: { $ref: "#/components/schemas/PathSummary" }
+                  networks:
+                    type: array
+                    items:
+                      type: object
+                      properties:
+                        id: { type: string }
+                        name: { type: string }
+                        policy: { $ref: "#/components/schemas/PathPolicy" }
+                        members: { type: integer }
+                        summary: { $ref: "#/components/schemas/PathSummary" }
+                  devices:
+                    type: object
+                    additionalProperties:
+                      type: object
+                      properties:
+                        name: { type: string }
+                        online: { type: boolean }
+                        agent: { type: string }
+                        reported: { type: [integer, "null"] }
+                        net: { oneOf: [{ $ref: "#/components/schemas/NetReport" }, { type: "null" }] }
+                  pairs:
+                    type: array
+                    items:
+                      type: object
+                      properties:
+                        a: { type: string, format: uuid }
+                        b: { type: string, format: uuid }
+                        state: { type: string, enum: [direct, relay, mixed, offline, unknown] }
+                        a_side: { $ref: "#/components/schemas/PathSide" }
+                        b_side: { $ref: "#/components/schemas/PathSide" }
+                        relay_rtt_us: { type: integer, description: "About the round trip through the relay, while the pair uses it" }
+                        networks: { type: array, items: { type: string } }
+                        policy: { $ref: "#/components/schemas/PathPolicy" }
+  /api/paths/devices/{id}:
+    get:
+      tags: [Devices]
+      summary: One device's network report and its path to every allowed peer
+      x-zentrust-permission: view
+      parameters: [{ $ref: "#/components/parameters/Id" }]
+      responses:
+        "200": { description: "Device with `net` and `peers` (state, rtt_us, relay_rtt_us, relay_reason, reported_policy, policy, networks, handshake_secs, tx, rx)" }
+        "404": { description: No such device }
+  /api/paths/history:
+    get:
+      tags: [Devices]
+      summary: How many pairs ran direct and how long a round trip took, per hour
+      description: >-
+        Every connected pair is sampled every five minutes and added to its hour. Kept for two
+        weeks.
+      x-zentrust-permission: view
+      parameters:
+        - { name: hours, in: query, schema: { type: integer, minimum: 1, maximum: 336, default: 24 } }
+      responses:
+        "200": { description: All pairs together, content: { application/json: { schema: { $ref: "#/components/schemas/PathHistory" } } } }
+  /api/paths/history/{a}/{b}:
+    get:
+      tags: [Devices]
+      summary: The same for one pair of devices
+      description: Not kept for single pairs while more than 10,000 pairs are connected.
+      x-zentrust-permission: view
+      parameters:
+        - { name: a, in: path, required: true, schema: { type: string, format: uuid } }
+        - { name: b, in: path, required: true, schema: { type: string, format: uuid } }
+        - { name: hours, in: query, schema: { type: integer, minimum: 1, maximum: 336, default: 24 } }
+      responses:
+        "200": { description: The pair's hours, content: { application/json: { schema: { $ref: "#/components/schemas/PathHistory" } } } }
+  /api/paths/tests:
+    post:
+      tags: [Devices]
+      summary: Test the connection between two devices
+      description: >-
+        Both devices probe each other for five seconds, on every address, through the relay and by ping.
+        The test changes no policy and no path. Read the result with GET. Addresses are never
+        reported, only their kind. A device with an older client does not take part.
+      x-zentrust-permission: devices
+      requestBody:
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [a, b]
+              properties:
+                a: { type: string, format: uuid }
+                b: { type: string, format: uuid }
+      responses:
+        "200": { description: The running test, content: { application/json: { schema: { $ref: "#/components/schemas/PathTest" } } } }
+        "400": { description: The same device twice, or no rule lets the two talk }
+        "404": { description: No such approved device }
+        "409": { description: "Being tested already, too many tests, or neither device can run it now" }
+  /api/paths/tests/{id}:
+    get:
+      tags: [Devices]
+      summary: A connection test, kept for ten minutes
+      x-zentrust-permission: view
+      parameters: [{ $ref: "#/components/parameters/Id" }]
+      responses:
+        "200": { description: The test, content: { application/json: { schema: { $ref: "#/components/schemas/PathTest" } } } }
+        "404": { description: No such test }
   /api/audit:
     get:
       tags: [Audit and settings]
       summary: Audit trail, newest first
       x-zentrust-permission: view
       parameters:
+        - { name: search, in: query, schema: { type: string } }
+        - { name: category, in: query, schema: { type: string }, description: Comma-separated action prefixes }
+        - { name: since, in: query, schema: { type: integer }, description: Earliest Unix time }
         - { name: before, in: query, schema: { type: integer }, description: Entries with a sequence number below this }
         - { name: limit, in: query, schema: { type: integer, maximum: 500 } }
       responses:
@@ -1058,6 +2668,15 @@ components:
             properties:
               code: { type: string }
   responses:
+    RuleSetReview:
+      description: >-
+        `over` identifies the rules it was compared with, for publishing.
+        `problems` names rules that are not valid; without any, `impact` has
+        the fields of /api/security/simulate and `tests` the result of every
+        saved access test, `fails_now` telling whether it fails already.
+        `changes` lists rules added, changed and removed with their content
+        before and after.
+      content: { application/json: { schema: { type: object } } }
     Pending:
       description: >-
         Two-person approval is on: the change was stored and applies once a
@@ -1074,6 +2693,95 @@ components:
             properties:
               error: { type: string }
   schemas:
+    PathPolicy:
+      type: string
+      enum: [automatic, direct_preferred, relay_only]
+      description: >-
+        automatic: start on the relay, go direct once an authenticated probe answers.
+        direct_preferred: as automatic, keeping learned peer addresses for 5 minutes instead of 1
+        and probing alternative addresses every 5 seconds instead of 15 while direct.
+        relay_only: never send on or probe a direct path. A pair in several networks gets the
+        most restrictive (relay_only, then automatic, then direct_preferred).
+    PathSummary:
+      type: object
+      properties:
+        pairs: { type: integer }
+        direct: { type: integer }
+        relay: { type: integer }
+        mixed: { type: integer }
+        unknown: { type: integer }
+        direct_ratio: { type: number, description: Absent when no pair has a known state }
+    PathSide:
+      type: object
+      properties:
+        direct: { type: boolean }
+        rtt_us: { type: integer }
+        relay_reason:
+          type: string
+          enum: [policy_relay_only, local_relay_only, udp_blocked, no_candidates, probing, direct_lost, no_response, symmetric_nat_suspected, peer_offline, symmetric_nat_both, unknown]
+        policy: { $ref: "#/components/schemas/PathPolicy" }
+    NetReport:
+      type: object
+      properties:
+        nat: { type: string, enum: [no_nat, endpoint_independent, endpoint_dependent, unknown] }
+        nat_evidence: { type: integer, description: Relays at distinct addresses that answered STUN recently }
+        port_mapping: { type: string, enum: [none, pending, failed, pcp, nat_pmp, upnp, unknown] }
+        public_family: { type: string, enum: [ipv4, ipv6] }
+        relay_rtt_us: { type: integer, description: Round trip to the relay in use over UDP }
+    PathHistory:
+      type: object
+      properties:
+        since: { type: integer }
+        direct_ratio: { type: [number, "null"] }
+        hours:
+          type: array
+          description: Hours in which a sample was taken, oldest first
+          items:
+            type: object
+            properties:
+              at: { type: integer, description: Start of the hour }
+              direct: { type: integer, description: Samples with a direct path }
+              relay: { type: integer, description: "Samples through the relay, or with the two sides disagreeing" }
+              rtt_us: { type: [integer, "null"], description: Average round trip }
+    ProbeTally:
+      type: object
+      properties:
+        sent: { type: integer }
+        answered: { type: integer }
+        rtt_us: { type: integer, description: Best round trip }
+    PathTestSide:
+      type: object
+      properties:
+        device: { type: string, format: uuid }
+        progress: { type: string, enum: [running, done, offline, unsupported, no_answer] }
+        result:
+          type: [object, "null"]
+          properties:
+            direct: { type: boolean }
+            relay_reason: { type: string }
+            relay: { $ref: "#/components/schemas/ProbeTally" }
+            addresses:
+              type: array
+              items:
+                type: object
+                properties:
+                  kind: { type: string, enum: [local, public, learned, unknown] }
+                  probes: { $ref: "#/components/schemas/ProbeTally" }
+            ping:
+              description: >-
+                Pings answered by the other device's system, not its client.
+                None sent when no rule allows them; absent from older clients.
+              allOf: [{ $ref: "#/components/schemas/ProbeTally" }]
+    PathTest:
+      type: object
+      properties:
+        id: { type: string, format: uuid }
+        at: { type: integer }
+        running: { type: boolean }
+        policy: { $ref: "#/components/schemas/PathPolicy" }
+        verdict: { type: [string, "null"], enum: [direct, relay, no_path, unclear, null] }
+        a: { $ref: "#/components/schemas/PathTestSide" }
+        b: { $ref: "#/components/schemas/PathTestSide" }
     Role:
       type: string
       enum: [owner, network_admin, policy_admin, helpdesk, auditor]
@@ -1112,6 +2820,13 @@ components:
         quarantined_by_admin: { type: boolean }
         posture: { type: object, description: Latest result of each health check }
         posture_at: { type: [integer, "null"] }
+        control_source:
+          type: object
+          description: Current control socket peer. Only socket can satisfy source_network. A local connection or cloud tunnel appears as local_proxy.
+          required: [kind]
+          properties:
+            kind: { type: string, enum: [socket, local_proxy, offline, stale, unknown] }
+            address: { type: string, description: Observed IP address when kind is socket. }
         server_posture:
           type: array
           description: Results of the checks the controller judges itself (source_network, external)
@@ -1123,6 +2838,45 @@ components:
         advertised_routes: { type: array, items: { type: string } }
         approved_routes: { type: array, items: { type: string } }
         dns_name: { type: [string, "null"] }
+        access_until: { type: [integer, "null"], description: When the device's access ends unless it is renewed }
+        access_ended: { type: boolean, description: It reaches nothing until it is renewed }
+        access_unlimited: { type: boolean, description: An administrator decided that it does not end }
+        temporary: { type: boolean, description: Deleted once it has been offline for an hour }
+    AccessEnd:
+      type: object
+      properties:
+        access_until: { type: [integer, "null"] }
+    NoticeKind:
+      type: string
+      enum: [device_blocked, gateway_down, approval_waiting, rule_ending, access_ending, license_ending, backup_failed, backup_missed, storage_low, update_expiring, appliance_silent]
+    NoticeChannel:
+      type: [object, "null"]
+      description: null when the channel is not set up
+      properties:
+        sent_at: { type: [integer, "null"] }
+        error: { type: [string, "null"], description: Why the latest attempt failed }
+    NoticeSettings:
+      type: object
+      properties:
+        kinds: { type: array, items: { $ref: "#/components/schemas/NoticeKind" }, description: "Default: all" }
+        webhook:
+          type: [object, "null"]
+          properties:
+            url: { type: string, writeOnly: true, description: "https only" }
+            host: { type: string, readOnly: true }
+            ca_pem: { type: [string, "null"] }
+        email:
+          type: [object, "null"]
+          properties:
+            host: { type: string }
+            port: { type: integer }
+            security: { type: string, enum: [tls, starttls, none], description: No password without TLS }
+            username: { type: string }
+            password: { type: string, writeOnly: true }
+            has_password: { type: boolean, readOnly: true }
+            from: { type: string }
+            to: { type: array, items: { type: string }, maxItems: 20 }
+            ca_pem: { type: [string, "null"] }
     User:
       type: object
       properties:
@@ -1184,6 +2938,98 @@ components:
               days: { type: array, items: { type: string, enum: [mon, tue, wed, thu, fri, sat, sun] } }
               start: { type: string, examples: ["08:00"] }
               end: { type: string, examples: ["17:30", "24:00"] }
+    When:
+      type: object
+      minProperties: 1
+      maxProperties: 1
+      additionalProperties: false
+      description: >-
+        One condition on a device, or a group of them. A rule side takes at
+        most 16 conditions, in groups no more than two deep. Whatever the
+        controller does not know about a device counts as not met.
+      properties:
+        all: { type: array, minItems: 1, items: { $ref: "#/components/schemas/When" }, description: Every one is met }
+        any: { type: array, minItems: 1, items: { $ref: "#/components/schemas/When" }, description: At least one is met }
+        health:
+          type: object
+          required: [least]
+          additionalProperties: false
+          properties:
+            least: { type: string, enum: [healthy, at_risk] }
+            network:
+              type: string
+              description: >-
+                The network whose health profile judges the device. Absent:
+                the rule's network, or in a global rule every network of the
+                device that has a profile, of which the worst status counts.
+        posture:
+          type: object
+          required: [check]
+          additionalProperties: false
+          properties:
+            check: { type: string, description: Name of a posture check the device passes }
+        os:
+          type: object
+          required: [platforms]
+          additionalProperties: false
+          properties:
+            platforms: { type: array, minItems: 1, items: { type: string, enum: [windows, linux, macos] } }
+        client:
+          type: object
+          required: [at_least]
+          additionalProperties: false
+          properties:
+            at_least: { type: string, examples: ["0.0.54"], description: Oldest client version accepted }
+        checked_in:
+          type: object
+          required: [within_minutes]
+          additionalProperties: false
+          properties:
+            within_minutes: { type: integer, minimum: 5, maximum: 43200, description: Connected to the controller now or within this time }
+    PolicyObject:
+      type: object
+      required: [name, kind, members]
+      additionalProperties: false
+      description: >-
+        A named list that rules use as `object:ID`. Rules act on the members
+        the object has at the moment. Objects do not contain objects.
+      properties:
+        name: { type: string, maxLength: 64, description: "Unique, ignoring case" }
+        kind: { type: string, enum: [devices, addresses, services] }
+        members:
+          type: array
+          minItems: 1
+          maxItems: 128
+          items: { type: string }
+          description: >-
+            devices: selectors other than `net:`. addresses: subnets such as
+            `net:10.0.0.0/8`. services: ports such as `tcp:443`, at most 64.
+        description: { type: string, maxLength: 200 }
+    DraftRule:
+      type: object
+      required: [rule]
+      additionalProperties: false
+      properties:
+        id: { type: string, format: uuid }
+        rule: { $ref: "#/components/schemas/RuleBody" }
+    PublishRuleSet:
+      type: object
+      required: [over]
+      additionalProperties: false
+      properties:
+        over: { type: string, description: "`over` of the review; refused if the rules changed since" }
+        note: { type: string, maxLength: 500 }
+        anyway: { type: boolean, default: false, description: Publish although access tests fail. Audited. }
+    AccessTest:
+      type: object
+      required: [name, src, dst, proto, expect]
+      properties:
+        name: { type: string, maxLength: 64 }
+        src: { type: string, description: A selector or `object:ID` that names devices }
+        dst: { type: string, description: "The same, or one address behind a gateway" }
+        proto: { type: string, enum: [tcp, udp, icmp] }
+        port: { type: [integer, "null"], minimum: 1, maximum: 65535, description: For tcp and udp }
+        expect: { type: string, enum: [allowed, blocked] }
     RuleBody:
       type: object
       required: [name, src, dst]
@@ -1191,10 +3037,49 @@ components:
         name: { type: string }
         enabled: { type: boolean, default: true }
         position: { type: integer, default: 0 }
-        src: { type: array, items: { $ref: "#/components/schemas/Selector" } }
+        src:
+          type: array
+          items: { $ref: "#/components/schemas/Selector" }
+          description: "Also `object:ID` of a list of devices; in `dst` of devices or addresses, in `ports` of services"
         dst: { type: array, items: { $ref: "#/components/schemas/Selector" } }
         ports: { type: array, items: { type: string, examples: ["tcp:443", "udp:53", "tcp:8000-8100", icmp, any] } }
-        action: { type: string, enum: [allow, isolate], default: allow }
+        action:
+          type: string
+          enum: [allow, deny, isolate]
+          default: allow
+          description: >-
+            Order does not matter: the allow rules of every section together
+            grant access, then deny and isolate rules take away what they
+            match. A deny always beats an allow. Deny rules need ports and
+            cannot be requestable, remediation, or need posture, MFA or a
+            health status.
+        network:
+          type: string
+          description: >-
+            The network whose rule set holds the rule; absent for the global
+            section. A network rule matches approved members of the network
+            on both sides (and of routed networks only routes scoped to the
+            network), and cannot name another network. An update that leaves
+            this key out keeps the stored value.
+        log: { type: boolean, default: false, description: Connections the rule decides go to the flow log. Kept when an update leaves it out. }
+        min_health:
+          type: string
+          enum: [healthy, at_risk]
+          description: >-
+            Allow rules of a network only: the least health status a source
+            needs in the network. A source with no status there (no profile,
+            no fresh result) does not qualify. Kept when an update leaves it
+            out.
+        src_when:
+          oneOf: [{ $ref: "#/components/schemas/When" }, { type: "null" }]
+          description: >-
+            Allow rules only: what a source device must meet, on top of the
+            other fields. Kept when an update leaves it out.
+        dst_when:
+          oneOf: [{ $ref: "#/components/schemas/When" }, { type: "null" }]
+          description: >-
+            Allow rules without `net:` destinations only: what a destination
+            device must meet. Kept when an update leaves it out.
         schedule: { oneOf: [{ $ref: "#/components/schemas/Schedule" }, { type: "null" }] }
         valid_from: { type: [integer, "null"], description: Unix seconds }
         valid_until: { type: [integer, "null"], description: Unix seconds }
@@ -1217,10 +3102,58 @@ components:
           properties:
             id: { type: string, format: uuid }
             status: { type: string, enum: [active, off_schedule, not_started, ended, disabled, requestable] }
+    FirewallSettings:
+      type: object
+      additionalProperties: false
+      properties:
+        reporting: { type: boolean, default: true, description: Ask clients to report connections; off means no counters and no flow log }
+        report_interval_secs: { type: integer, minimum: 10, maximum: 3600, default: 60 }
+        flow_log_days: { type: integer, minimum: 1, maximum: 90, default: 7 }
+        flow_log_max_rows: { type: integer, minimum: 1000, maximum: 5000000, default: 250000, description: At the cap the oldest rows are deleted first }
+        device_rows_per_minute: { type: integer, minimum: 10, maximum: 10000, default: 600, description: Rows beyond this are counted, not written }
+        log_default_denies: { type: boolean, default: false }
+    HealthProfile:
+      type: object
+      required: [name, checks]
+      additionalProperties: false
+      properties:
+        name: { type: string, description: 1 to 64 characters, unique }
+        description: { type: string, maxLength: 200 }
+        checks:
+          type: array
+          minItems: 1
+          maxItems: 64
+          items:
+            type: object
+            required: [check, severity]
+            additionalProperties: false
+            properties:
+              check: { type: string, description: Name of a posture check without device or network scope }
+              severity: { type: string, enum: [critical, warning], description: "critical: failing makes the device unhealthy; warning: at risk" }
+              grace_minutes: { type: integer, minimum: 0, maximum: 43200, description: How long the check may fail before it counts. Default 0 }
+    HealthProfileView:
+      allOf:
+        - { $ref: "#/components/schemas/HealthProfile" }
+        - type: object
+          properties:
+            id: { type: string, format: uuid }
+            networks: { type: array, items: { type: string }, description: IDs of networks that require the profile }
+            created_at: { type: integer }
+            updated_at: { type: integer }
+    NetworkHealth:
+      type: object
+      required: [profile_id]
+      properties:
+        profile_id: { type: string, format: uuid }
+        profile: { type: string, readOnly: true, description: The profile's name }
+        on_unhealthy: { type: string, enum: [warn, remediation, block_network, quarantine], default: block_network }
+        on_at_risk: { type: string, enum: [warn, remediation, block_network, quarantine], default: warn }
     PostureCheck:
       type: object
       required: [name, spec]
       properties:
+        network_id: { type: string, description: Immutable approved network membership scope. Mutually exclusive with device_id. Required checks quarantine the entire failing device. }
+        device_id: { type: string, format: uuid, description: Optional immutable target. Only that device may satisfy this check. Rules requiring it must use that device as the sole source. }
         name: { type: string }
         description: { type: string }
         platforms: { type: array, items: { type: string, enum: [linux, windows, macos] }, description: Empty means all }
@@ -1235,6 +3168,7 @@ components:
                 min_windows_build: { type: integer }
                 min_linux_kernel: { type: string }
                 min_macos: { type: string }
+            - { type: object, required: [kind], properties: { kind: { const: defender } } }
             - { type: object, required: [kind], properties: { kind: { const: firewall } } }
             - { type: object, required: [kind], properties: { kind: { const: disk_encryption } } }
             - { type: object, required: [kind, names], properties: { kind: { const: process }, names: { type: array, items: { type: string } } } }
@@ -1345,10 +3279,66 @@ components:
         decided_by: { type: [string, "null"] }
         decided_at: { type: [integer, "null"] }
         note: { type: string }
+    DirectAccess:
+      type: object
+      additionalProperties: false
+      properties:
+        lan: { type: boolean, default: true, description: Devices may use the appliance's own private address }
+        private: { type: array, maxItems: 2, items: { type: string }, description: "More private addresses, such as `10.9.0.5:8443`" }
+        public: { type: array, maxItems: 2, items: { type: string }, description: Approved public addresses with a port }
+        router_port: { type: boolean, default: false, description: Ask the router to forward a public port to the device API }
+    Connectivity:
+      type: object
+      properties:
+        settings: { $ref: "#/components/schemas/DirectAccess" }
+        endpoints:
+          type: array
+          description: What approved devices are told now, preferred first
+          items:
+            type: object
+            properties:
+              kind: { type: string, enum: [lan, wan] }
+              addr: { type: string }
+        withheld:
+          type: [string, "null"]
+          enum: ["off", no_address, not_registered, license_ended, unreadable, null]
+          description: Why devices are told no address
+        router_port:
+          type: object
+          properties:
+            state: { type: string, enum: ["off", asking, mapped, not_public, refused] }
+            addr: { type: string, description: The public address while `mapped` }
+        clients:
+          type: object
+          description: Connected devices, each counted once
+          properties:
+            connected: { type: integer }
+            lan: { type: integer }
+            wan: { type: integer }
+            gateway: { type: integer }
+        devices:
+          type: object
+          description: By device ID
+          additionalProperties:
+            type: object
+            properties:
+              path: { type: string, enum: [lan, wan, gateway, unknown], description: What this controller sees }
+              address: { type: [string, "null"], description: Where a direct connection came from }
+              heard: { type: integer, description: When the device was last heard (Unix seconds) }
+              reported:
+                type: [object, "null"]
+                description: What the device says about its connection, from version 0.0.65
+                properties:
+                  path: { type: string }
+                  gateway: { type: string }
+                  rtt_us: { type: integer }
+                  since: { type: integer }
+                  fallback: { type: string, description: Why it does not use a direct path }
     Settings:
       type: object
       properties:
         require_device_approval: { type: boolean, default: false }
+        device_access_days: { type: integer, minimum: 0, maximum: 3650, default: 180, description: "Days until a device a user enrolled has to be renewed; 0: never" }
         require_mfa_for_enrolment: { type: boolean, default: true }
         require_mfa_for_console:
           type: boolean
@@ -1389,6 +3379,7 @@ components:
             port: { type: integer }
             tls: { type: boolean }
             ca_pem: { type: [string, "null"] }
+            flows: { type: boolean, default: false, description: Also send the flow log }
         oidc:
           type: [object, "null"]
           properties:

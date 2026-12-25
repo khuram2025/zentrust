@@ -1,0 +1,27 @@
+[Unit]
+Description=ZenTrust outbound agent registration
+After=network-online.target zentrust-controller.service
+PartOf=zentrust-controller.service
+ConditionPathExists=|/run/zt-ha-active
+ConditionPathExists=|/etc/zentrust/standalone
+ConditionPathExists=/etc/zentrust/connector.json
+[Service]
+Type=simple
+ExecStart=/usr/bin/python3 -IB /usr/local/lib/zentrust-edge/connector.py
+LoadCredential=connector.json:/etc/zentrust/connector.json
+DynamicUser=yes
+Restart=always
+RestartSec=5
+NoNewPrivileges=yes
+ProtectHome=yes
+ProtectSystem=strict
+PrivateTmp=yes
+PrivateDevices=yes
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+ProtectKernelTunables=yes
+ProtectControlGroups=yes
+CapabilityBoundingSet=
+MemoryMax=256M
+LimitNOFILE=1024
+[Install]
+WantedBy=zentrust-controller.service

@@ -62,14 +62,38 @@ fn run_with_input(program: &str, args: &[&str], input: &str) -> bool {
     }
 }
 
+/// The metric of mesh routes on Linux. Routes that differ in it exist side by
+/// side, so a mesh route never takes the place of the system's own route to
+/// the same network, which would be missing once the mesh route goes away. The
+/// kernel gives a network the machine is on 0, so that one is used directly,
+/// and the mesh when its port is down. Network managers use 100 and more.
+const ROUTE_METRIC: &str = "5";
+
+/// The `ip` arguments that add or remove a mesh route.
+fn ip_route<'a>(tun: &'a str, net: &'a str, on: bool) -> [&'a str; 7] {
+    let verb = if on { "replace" } else { "del" };
+    ["route", verb, net, "dev", tun, "metric", ROUTE_METRIC]
+}
+
+/// The routes a device takes from its peers. A gateway reaches a network it
+/// offers itself by its own port, not through another gateway of it.
+pub fn mesh_routes(from_peers: &[Ipv4Net], offered: &[Ipv4Net]) -> Vec<Ipv4Net> {
+    let mut nets = from_peers.to_vec();
+    nets.retain(|n| !offered.contains(n));
+    nets
+}
+
 /// Points routes for networks behind gateways at the tunnel: adds the new
 /// ones and removes the ones that went away.
-pub fn sync_routes(tun: &str, old: &[Ipv4Net], new: &[Ipv4Net]) {
+pub fn sync_routes(tun: &str, old: &[Ipv4Net], new: &[Ipv4Net]) -> Vec<Ipv4Net> {
+    // Keep failed Windows changes pending so a transient adapter error
+    // cannot permanently hide a missing route from the next reconciliation.
+    let mut applied = new.to_vec();
     for n in old.iter().filter(|n| !new.contains(n)) {
         info!(net = %n, "removing route through the mesh");
         let net = n.to_string();
         if cfg!(windows) {
-            run(
+            if !run(
                 "netsh",
                 &[
                     "interface",
@@ -79,18 +103,20 @@ pub fn sync_routes(tun: &str, old: &[Ipv4Net], new: &[Ipv4Net]) {
                     &format!("prefix={net}"),
                     &format!("interface={tun}"),
                 ],
-            );
+            ) {
+                applied.push(*n);
+            }
         } else if cfg!(target_os = "macos") {
             run("route", &["-n", "delete", "-net", &net, "-interface", tun]);
         } else {
-            run("ip", &["route", "del", &net, "dev", tun]);
+            run("ip", &ip_route(tun, &net, false));
         }
     }
     for n in new.iter().filter(|n| !old.contains(n)) {
         info!(net = %n, "adding route through the mesh");
         let net = n.to_string();
         if cfg!(windows) {
-            run(
+            if !run(
                 "netsh",
                 &[
                     "interface",
@@ -101,13 +127,16 @@ pub fn sync_routes(tun: &str, old: &[Ipv4Net], new: &[Ipv4Net]) {
                     &format!("interface={tun}"),
                     "store=active",
                 ],
-            );
+            ) {
+                applied.retain(|r| r != n);
+            }
         } else if cfg!(target_os = "macos") {
             run("route", &["-n", "add", "-net", &net, "-interface", tun]);
         } else {
-            run("ip", &["route", "replace", &net, "dev", tun]);
+            run("ip", &ip_route(tun, &net, true));
         }
     }
+    applied
 }
 
 const NRPT_COMMENT: &str = "ZenTrust";
@@ -445,15 +474,41 @@ fn set_exit_linux(tun: &str, on: bool) -> bool {
 /// advertised networks and back, and masquerade it so hosts there reply
 /// through the gateway without routes of their own.
 pub fn gateway_ruleset(tun: &str, overlay: Ipv4Net, routes: &[Ipv4Net]) -> String {
+    gateway_rules(tun, overlay, routes, &Default::default())
+}
+
+fn gateway_rules(
+    tun: &str,
+    overlay: Ipv4Net,
+    routes: &[Ipv4Net],
+    plan: &crate::routed::Routes,
+) -> String {
     let list = |nets: &[&Ipv4Net]| {
         nets.iter()
             .map(|r| r.to_string())
             .collect::<Vec<_>>()
             .join(", ")
     };
-    let all = list(&routes.iter().collect::<Vec<_>>());
-    let networks: Vec<&Ipv4Net> = routes.iter().filter(|r| r.prefix_len() != 0).collect();
+    let nat = list(
+        &routes
+            .iter()
+            .filter(|n| !plan.contains(n))
+            .collect::<Vec<_>>(),
+    );
+    let masquerade = if nat.is_empty() {
+        String::new()
+    } else {
+        format!("ip saddr {overlay} ip daddr {{ {nat} }} oifname != \"{tun}\" masquerade")
+    };
     let mut forward = String::new();
+    let mut networks = Vec::new();
+    for prefix in routes.iter().filter(|r| r.prefix_len() != 0) {
+        if let Some(pool) = plan.source_pool(prefix) {
+            forward += &format!("    iifname \"{tun}\" ip saddr {pool} ip daddr {prefix} accept\n");
+        } else {
+            networks.push(prefix);
+        }
+    }
     if !networks.is_empty() {
         forward += &format!(
             "    iifname \"{tun}\" ip saddr {overlay} ip daddr {{ {} }} accept\n",
@@ -477,17 +532,22 @@ iifname \"{tun}\" ip saddr {overlay} accept\n"
   }}
   chain postrouting {{
     type nat hook postrouting priority srcnat; policy accept;
-    ip saddr {overlay} ip daddr {{ {all} }} oifname != \"{tun}\" masquerade
+    {masquerade}
   }}
 }}
 "
     )
 }
 
-/// Turns on forwarding and NAT for advertised routes (Linux only). What
+/// Turns on forwarding and optional NAT for advertised routes (Linux only). What
 /// actually crosses the gateway is still decided by the mesh policy: the
 /// node only passes packets that a grant allows.
-pub fn enable_gateway(tun: &str, overlay: Ipv4Net, routes: &[Ipv4Net]) -> bool {
+pub fn enable_gateway(
+    tun: &str,
+    overlay: Ipv4Net,
+    routes: &[Ipv4Net],
+    plan: &crate::routed::Routes,
+) -> bool {
     if routes.is_empty() {
         return true;
     }
@@ -500,9 +560,18 @@ pub fn enable_gateway(tun: &str, overlay: Ipv4Net, routes: &[Ipv4Net]) -> bool {
         return false;
     }
     disable_gateway();
-    let ok = run_with_input("nft", &["-f", "-"], &gateway_ruleset(tun, overlay, routes));
+    for pool in plan.pools() {
+        if !run("ip", &["route", "add", &pool.to_string(), "dev", tun]) {
+            return false;
+        }
+    }
+    let ok = run_with_input(
+        "nft",
+        &["-f", "-"],
+        &gateway_rules(tun, overlay, routes, plan),
+    );
     if ok {
-        info!(?routes, "gateway forwarding and NAT on");
+        info!(?routes, "gateway forwarding configured");
     }
     ok
 }
@@ -563,6 +632,25 @@ mod tests {
     }
 
     #[test]
+    fn mesh_routes_leave_the_systems_own_alone() {
+        // without its own metric, `replace` overwrites the route of the port
+        for (on, verb) in [(true, "replace"), (false, "del")] {
+            assert_eq!(
+                ip_route("zt0", "10.1.0.0/16", on).join(" "),
+                format!("route {verb} 10.1.0.0/16 dev zt0 metric 5")
+            );
+        }
+        let net = |s: &str| s.parse::<Ipv4Net>().unwrap();
+        let peers = [net("10.1.0.0/16"), net("10.1.5.0/24"), net("10.2.0.0/16")];
+        assert_eq!(mesh_routes(&peers, &[]), peers);
+        // another gateway of the same network; a part of it only that one has
+        assert_eq!(
+            mesh_routes(&peers, &[net("10.1.0.0/16")]),
+            [net("10.1.5.0/24"), net("10.2.0.0/16")]
+        );
+    }
+
+    #[test]
     fn windows_exit_routes() {
         let on: Vec<String> = windows_exit_commands("zt0", true)
             .iter()
@@ -611,6 +699,21 @@ mod tests {
         set_resolver(&dir, None);
         assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn mixed_gateway_rules() {
+        let overlay = "100.64.0.0/10".parse().unwrap();
+        let nets = [
+            "10.1.0.0/16".parse().unwrap(),
+            "10.2.0.0/16".parse().unwrap(),
+        ];
+        let plan = crate::routed::Routes::parse(r#"{"10.1.0.0/16":null}"#, &nets, overlay).unwrap();
+        let rules = gateway_rules("zt0", overlay, &nets, &plan);
+        let post = rules.split_once("chain postrouting").unwrap().1;
+        assert!(post.contains("{ 10.2.0.0/16 }"));
+        assert!(!post.contains("10.1.0.0/16"));
+        assert!(!gateway_rules("zt0", overlay, &nets[..1], &plan).contains("masquerade"));
     }
 
     #[test]

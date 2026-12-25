@@ -1,0 +1,103 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Set up ZenTrust</title>
+<style>
+*{box-sizing:border-box}body{margin:0;background:#f6f8fb;color:#152137;font:15px/1.5 system-ui,sans-serif}
+header,.row,footer{display:flex;align-items:center;gap:12px}header{padding:18px 5%;background:white;border-bottom:1px solid #e1e7ef}
+header strong{font-size:19px;letter-spacing:-.6px}header span{margin-left:auto}
+svg{height:34px;width:34px}main{max-width:930px;margin:7vh auto;padding:0 16px}
+article{display:grid;grid-template-columns:230px 1fr;box-shadow:0 6px 24px #17345108;border:1px solid #dfe6ef;background:white;border-radius:16px;overflow:hidden}
+aside{background:#f9fbfe;padding:32px 18px;border-right:1px solid #e1e7ef}aside div{display:flex;gap:11px;align-items:center;padding:11px 10px;margin-bottom:5px;font-size:14px;color:#506079}
+aside b{border-radius:50%;border:1px solid #dfe6ef;width:25px;text-align:center;line-height:23px}
+aside .active{background:#eaf3ff;color:#0059c8;border-radius:8px;font-weight:600}.active b{background:#086bd9;color:white;border-color:transparent}
+form{padding:38px 42px;min-width:0;display:flex;flex-direction:column;min-height:492px}
+h1{font-size:26px;line-height:1.25;letter-spacing:-.7px;margin:6px 0 12px}p{margin:0 0 18px;color:#4b5d75}
+small,header span,main>p{font-size:13px;color:#586881}main>p{text-align:center;margin-top:20px}
+label{display:block;font-weight:550;margin:15px 0 5px}input,select{display:block;width:100%;padding:11px 12px;border:1px solid #c4d0df;border-radius:8px;font:inherit;background:white;color:inherit;margin:6px 0}
+input:focus,select:focus,button:focus-visible{outline:3px solid #aad6ff;border-color:#0067d6}
+#code{font:600 22px monospace;letter-spacing:3px;text-transform:uppercase}input[type=checkbox]{width:18px;height:18px;accent-color:#096ad3}
+button,a{font:600 14px system-ui;background:#066bd8;border:0;color:white;border-radius:8px;padding:12px 20px;cursor:pointer;text-decoration:none}
+button:disabled{opacity:.55;cursor:wait}#back{color:#344963;background:#eef2f7}footer{justify-content:flex-end;border-top:1px solid #edf0f6;padding-top:20px;margin-top:auto}
+.info{background:#f3f7fd;border-radius:10px;padding:14px 16px;margin:20px 0;overflow-wrap:anywhere}
+dl{display:grid;grid-template-columns:auto 1fr;gap:12px}dd{text-align:right;margin:0;font-weight:550;overflow-wrap:anywhere}
+#err{color:#b12d26;margin:10px 0;min-height:20px}#step{font-size:12px;font-weight:650;letter-spacing:1px;color:#0560c6}
+[hidden]{display:none!important}@media(max-width:700px){article{display:block}aside{display:none}form{padding:23px;min-height:460px}main{margin:22px auto}header span{font-size:11px}}
+</style></head>
+<body><header><svg viewBox="0 0 40 40" aria-hidden="true"><path d="M20 1L36 7V19Q35 31 20 39Q5 31 4 19V7Z" fill="#066bd8"/><path d="M12 12H28L13 26H28" fill="none" stroke="white" stroke-width="3.5"/></svg><strong>ZenTrust</strong><span>Appliance setup &nbsp; / &nbsp; @VERSION@</span></header>
+<main><article><aside aria-label="Setup progress"></aside>
+<form id="wizard" novalidate>
+<div id="step"></div>
+<section><h1>Pair this browser</h1><p>Compare the browser certificate fingerprint with the one on your VM console. Then enter the single-use code displayed there.</p>
+<label for="code">Setup code</label><input id="code" maxlength="20" autocomplete="one-time-code" placeholder="XXXX-XXXX-XXXX" required>
+<div class="info">Use the console code, not your Zentryc download receipt. It expires in 15 minutes. Keep this tab open until setup finishes.</div></section>
+<section hidden><h1>Set your administrator password</h1><p>Sign in to the web console as <strong>admin</strong>. Use a different password from your VM login.</p>
+<label for="pw">New password</label><input type="password" autocomplete="new-password" id="pw" minlength="12" maxlength="128" required>
+<small>Use at least 12 characters.</small>
+<label for="repeat">Confirm password</label><input type="password" id="repeat" autocomplete="new-password" required>
+<label class="row"><input type="checkbox" id="mfa">Require MFA for console users</label><small>Optional. If enabled, enroll an authenticator at first sign-in. You can also enroll later in your account.</small></section>
+<section hidden><h1>Management network</h1><p>Verify the address and adapter before you continue.</p><dl class="info" id="network"></dl>
+<p>Keep this IP reserved. To change the management address, cancel at the VM console before finishing setup. Configure device addresses later under Networks.</p></section>
+<section hidden><h1>Choose who can connect</h1><p>This browser’s source IP is included automatically. Add trusted management addresses if needed.</p>
+<div class="info" id="client"></div>
+<label for="allow">Additional HTTPS access (optional)</label><input id="allow" placeholder="192.168.50.10, 192.168.60.0/24" maxlength="200">
+<small>Private IPv4 addresses or /24 through /32 subnets, separated by commas.</small>
+<label class="row"><input type="checkbox" id="ssh">Enable SSH for this computer</label>
+<small>Use your changed setup password. Remote root login stays blocked. Leave unchecked for web-only administration.</small></section>
+<section hidden><h1>Deployment and registration</h1>
+<label for="mode">Deployment</label><select id="mode"><option value="standalone">Standalone appliance</option><option value="prepare-ha">Prepare for high availability</option></select>
+<p id="explain"></p>
+<div id="registration"><strong>Automatic registration · 15-day full trial</strong>
+<p>After setup, the appliance contacts Zentryc over HTTPS. It shares a public identity, device TLS pin, version and discovery-enabled network IDs. You can pause cloud access in Settings. Offline installations retry when connected.</p></div></section>
+<section hidden><h1>Review and finish</h1><p>Verify your management access. Select Back to edit these settings.</p><dl id="summary" class="info"></dl><p>Only discovery-enabled networks accept join requests. Confirm each device before granting access.</p></section>
+<section hidden><h1>ZenTrust is ready</h1><p id="result"></p><p>Verify the new web certificate fingerprint on the VM console and sign in as <strong>admin</strong>. Create your first device subnet under Networks → New network.</p><a id="open">Open web console</a></section>
+<div id="err" role="alert"></div><footer><button type="button" id="back" hidden>Back</button><button id="next">Pair browser</button></footer>
+</form></article><p>ZenTrust &nbsp; · &nbsp; Local setup over HTTPS</p></main>
+<script>
+const $=id=>document.getElementById(id),sections=[...document.querySelectorAll('section')],steps=['Pair browser','Administrator','Network','Security','Deployment','Review','Complete'];
+let page=0,session='',info={};
+function render(){
+ sections.forEach((el,i)=>el.hidden=i!==page);
+ document.querySelector('aside').replaceChildren(...steps.map((name,i)=>{
+  let row=document.createElement('div'),mark=document.createElement('b');mark.textContent=i<page?'✓':String(i+1);row.append(mark,name);if(i===page)row.className='active';return row
+ }));
+ $('step').textContent='STEP '+(page+1)+' OF 7';$('err').textContent='';
+ $('back').hidden=page<2;$('next').textContent=page===0?'Pair browser':page===5?'Finish setup':'Continue';
+ document.querySelector('footer').hidden=page===6;
+ if(page===5)details('summary',{'Web console':info.addr+':9443','Administrator':'admin','MFA':$('mfa').checked?'Required':'Optional','Trusted source':info.client,'Extra access':$('allow').value.trim()||'None','SSH':$('ssh').checked?'This computer':'Disabled','Registration':$('mode').value==='standalone'?'Automatic · 15 days':'Deferred for HA','Deployment':$('mode').selectedOptions[0].textContent});
+ sections[page].querySelector('input,select,a')?.focus();
+}
+function details(id,values){
+ const root=$(id);root.replaceChildren();for(const [name,value] of Object.entries(values)){const dt=document.createElement('dt'),dd=document.createElement('dd');dt.textContent=name;dd.textContent=value;root.append(dt,dd)}
+}
+function settings(){return {password:$('pw').value,mfa:$('mfa').checked,ssh:$('ssh').checked,allow:$('allow').value,activation:'',deployment:$('mode').value}}
+async function send(path,data){
+ let r=await fetch(path,{method:'POST',headers:{'Content-Type':'application/json','X-Setup':session},body:JSON.stringify(data)});
+ let resp=await r.json();if(!r.ok)throw Error(resp.error||'Check the setup code or restart pairing on the console.');return resp;
+}
+$('back').onclick=()=>{page--;render()};
+$('mode').onchange=()=>{const ha=$('mode').value==='prepare-ha';$('registration').hidden=ha;$('explain').textContent=ha?'Starts as a single controller. Pairing a standby, dedicated interfaces and a witness requires separate commissioning. Registration is deferred.':'Use one controller. You can plan a standby later.'};
+$('mode').onchange();
+$('wizard').onsubmit=async e=>{
+ e.preventDefault();if(page>=6||$('next').disabled)return;
+ $('err').textContent='';$('back').disabled=$('next').disabled=true;
+ try{
+  for(const el of sections[page].querySelectorAll('input'))if(!el.reportValidity())return;
+  if(page===0){
+   info=await send('/pair',{code:$('code').value});session=info.session;$('code').value='';
+   details('network',{'Adapter':info.adapter,'Address':info.address,'Gateway':info.gateway,'DNS':info.dns,'Web console':info.addr+':9443'});
+   $('client').textContent='Your management computer  •  '+info.client;
+  }
+  if(page===1&&($('pw').value.trim()!==$('pw').value||$('pw').value!==$('repeat').value))throw Error('Make both passwords match and remove spaces at the beginning or end.');
+  if(page===5){
+    $('next').textContent='Applying settings…';
+    const r=await send('/finish',settings());$('pw').value=$('repeat').value='';session='';
+    $('result').textContent=r.message;$('open').href='https://'+info.addr+':9443/';
+  }
+  page++;render()
+ }catch(e){$('err').textContent=e instanceof TypeError?'Connection interrupted. Check the VM console for status and a new code.':e.message;if(page===5)$('next').textContent='Finish setup'}
+ finally{$('back').disabled=$('next').disabled=false}
+};
+render();
+</script></body></html>

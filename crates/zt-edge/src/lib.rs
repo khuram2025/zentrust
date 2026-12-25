@@ -158,6 +158,11 @@ impl Relay {
         let udp = Arc::new(udp);
         let _ = self.udp.set(udp.clone());
         let mut buf = vec![0u8; 65536];
+        // Limit unauthenticated binding replies and signature verification cost.
+        // Forwarded frames from registered peers do not consume this budget.
+        let mut admission = HashMap::new();
+        let mut requests = 0u32;
+        let mut window = Instant::now();
         let mut last_expire = Instant::now();
         loop {
             let (n, from) = udp.recv_from(&mut buf).await?;
@@ -167,7 +172,30 @@ impl Relay {
                 last_expire = now;
             }
             let d = &buf[..n];
-            match classify(d) {
+            let kind = classify(d);
+            if matches!(
+                kind,
+                Datagram::Stun | Datagram::Frame(frame_kind::RELAY_REGISTER)
+            ) {
+                if now.duration_since(window) >= Duration::from_secs(1) {
+                    window = now;
+                    requests = 0;
+                    admission.clear();
+                }
+                if requests >= 2000 {
+                    continue;
+                }
+                if !admission.contains_key(&from.ip()) && admission.len() >= 2000 {
+                    continue;
+                }
+                let count = admission.entry(from.ip()).or_insert(0u32);
+                if *count >= 128 {
+                    continue;
+                }
+                *count += 1;
+                requests += 1;
+            }
+            match kind {
                 Datagram::Stun => {
                     if let Some(tx) = zt_stun::decode_binding_request(d) {
                         let resp = zt_stun::encode_binding_response(&tx, from);

@@ -1,64 +1,112 @@
 import { useEffect, useState } from "react";
-import { api, ApiError, can, Me } from "./api";
+import { api, ApiError, Me } from "./api";
 import { Icon, Mark } from "./icons";
+import { followLinks, navigate, useLocation } from "./nav";
+import { Density, useDensity, useDropdown } from "./ui";
+import { Finder } from "./find";
+import { LiveIndicator, startLive, stopLive } from "./live";
+import { approvals, Count, PendingCounts, usePending } from "./pending";
 import Login from "./pages/Login";
 import Onboarding from "./pages/Onboarding";
 import Overview from "./pages/Overview";
-import Devices from "./pages/Devices";
-import Users from "./pages/Users";
-import Rules from "./pages/Rules";
-import SetupKeys from "./pages/SetupKeys";
-import ApiTokens from "./pages/ApiTokens";
-import Audit from "./pages/Audit";
-import Settings from "./pages/Settings";
+import Networks from "./pages/Networks";
 import MyDevices from "./pages/MyDevices";
-import Posture from "./pages/Posture";
-import Requests from "./pages/Requests";
 import MyAccess from "./pages/MyAccess";
 import Account from "./pages/Account";
-import Updates from "./pages/Updates";
-import NetworkLock from "./pages/NetworkLock";
-import Changes from "./pages/Changes";
+import { DevicesSection, Monitor, Policy, Routing, System, UsersSection } from "./pages/Sections";
 
-type PageId =
-  | "overview"
-  | "devices"
-  | "users"
-  | "rules"
-  | "posture"
-  | "requests"
-  | "changes"
-  | "keys"
-  | "updates"
-  | "lock"
-  | "tokens"
-  | "audit"
-  | "settings"
-  | "mine"
-  | "access"
-  | "account";
+type PageId = "overview" | "networks" | "devices" | "users" | "policy" | "routing" | "monitor" | "system" | "mine" | "access" | "account";
+type Item = { id: PageId; path: string; label: string; icon: string };
 
-const PAGES: { id: PageId; label: string; admin: boolean }[] = [
-  { id: "overview", label: "Overview", admin: true },
-  { id: "devices", label: "Devices", admin: true },
-  { id: "users", label: "Users and groups", admin: true },
-  { id: "rules", label: "Access rules", admin: true },
-  { id: "posture", label: "Device health", admin: true },
-  { id: "requests", label: "Access requests", admin: true },
-  { id: "changes", label: "Pending changes", admin: true },
-  { id: "keys", label: "Setup keys", admin: true },
-  { id: "updates", label: "Client updates", admin: true },
-  { id: "lock", label: "Network lock", admin: true },
-  { id: "tokens", label: "API tokens", admin: true },
-  { id: "audit", label: "Audit trail", admin: true },
-  { id: "settings", label: "Settings", admin: true },
-  { id: "mine", label: "My devices", admin: false },
-  { id: "access", label: "Request access", admin: false },
-  { id: "account", label: "Sign-in and passkeys", admin: false },
+// The main menu: exactly these, in this order. Every one needs an administrative role.
+const MAIN: Item[] = [
+  { id: "overview", path: "/overview", label: "Overview", icon: "overview" },
+  { id: "networks", path: "/networks", label: "Networks", icon: "networks" },
+  { id: "devices", path: "/devices", label: "Devices", icon: "devices" },
+  { id: "users", path: "/users", label: "Users", icon: "users" },
+  { id: "policy", path: "/policy", label: "Policy", icon: "rules" },
+  { id: "routing", path: "/routing", label: "Routing", icon: "routing" },
+  { id: "monitor", path: "/monitor", label: "Monitor", icon: "audit" },
+  { id: "system", path: "/system", label: "System", icon: "settings" },
+];
+// One's own things, for everyone: in the account menu at the foot of the rail.
+const PERSONAL: Item[] = [
+  { id: "mine", path: "/my-devices", label: "My devices", icon: "mine" },
+  { id: "access", path: "/request-access", label: "Request access", icon: "access" },
+  { id: "account", path: "/account", label: "Sign-in and passkeys", icon: "account" },
 ];
 
-// where a thin line splits the rail: policy, then the appliance, then one's own things
-const SPLIT: PageId[] = ["rules", "keys", "mine"];
+/** Adds `query` to `path`, keeping what `path` already carries. */
+function withQuery(path: string, query: URLSearchParams) {
+  const [base, own = ""] = path.split("?");
+  const next = new URLSearchParams(own);
+  query.forEach((v, k) => { if (!next.has(k)) next.set(k, v); });
+  return base + (next.size ? "?" + next : "");
+}
+const to = (path: string) => (q: URLSearchParams) => withQuery(path, q);
+
+// Every earlier address: bookmarks and links keep working, with their query string.
+export const MOVED: Partial<Record<string, (q: URLSearchParams) => string>> = {
+  // before the eight-item menu
+  "/firewall-rules": to("/policy"),
+  "/health-checks": to("/policy?tab=health"),
+  "/access-requests": to("/users?tab=requests"),
+  "/pending-changes": to("/policy?tab=changes"),
+  "/activity": to("/monitor?tab=activity"),
+  "/topology": to("/monitor?tab=connections"),
+  "/setup-keys": to("/devices?tab=keys"),
+  "/api-tokens": to("/system?tab=integrations&section=tokens"),
+  "/network-lock": to("/system?tab=advanced&section=lock"),
+  "/settings": (q) => {
+    // the settings tabs are System tabs now, except the routing table, which has its own page
+    const tab = q.get("tab") || "advanced";
+    const rest = new URLSearchParams(q);
+    rest.delete("tab");
+    return tab === "routing" ? withQuery("/routing", rest) : withQuery("/system?tab=" + encodeURIComponent(tab), rest);
+  },
+  // retired and renamed before that
+  "/security-assistant": to("/monitor?tab=assistant"),
+  "/simulator": to("/policy"),
+  "/firewall": to("/policy?tab=test"),
+  "/access-rules": to("/policy"),
+  "/device-health": to("/policy?tab=health"),
+  "/audit-trail": to("/monitor?tab=activity"),
+  "/client-updates": to("/devices?tab=updates"),
+  "/recovery": (q) => {
+    // one device opens on its Health tab; otherwise the devices that need attention
+    const device = q.get("device");
+    const rest = new URLSearchParams(q);
+    rest.delete("device");
+    return withQuery(device ? "/devices?" + new URLSearchParams({ device, tab: "health" }) : "/devices?attention=1", rest);
+  },
+};
+
+// Tabs that became part of another tab, by page.
+const TABS: Partial<Record<string, Record<string, string>>> = {
+  "/monitor": { topology: "/monitor?tab=connections", paths: "/monitor?tab=connections" },
+  "/policy": { reach: "/policy?tab=test", requests: "/users?tab=requests" },
+  "/system": {
+    status: "/system", controller: "/system?section=controller", interfaces: "/system?section=interfaces",
+    general: "/system?tab=advanced", lock: "/system?tab=advanced&section=lock",
+    tokens: "/system?tab=integrations&section=tokens", license: "/system?tab=cloud&section=license",
+  },
+};
+
+/** Where an earlier address leads now; nothing for a current one. */
+function movedTo(path: string, q: URLSearchParams): string | undefined {
+  const next = MOVED[path]?.(q) ?? (() => {
+    const tab = TABS[path]?.[q.get("tab") ?? ""];
+    if (!tab) return undefined;
+    const rest = new URLSearchParams(q);
+    rest.delete("tab");
+    return withQuery(tab, rest);
+  })();
+  if (!next) return undefined;
+  // a page that moved may name a tab that moved since
+  const [page, query] = next.split("?");
+  return movedTo(page, new URLSearchParams(query)) ?? next;
+}
+
 const WIDE = "zt-nav-wide";
 
 /** Two letters for the corner picture: "Sara Khan" is SK, "admin" is A. */
@@ -68,25 +116,50 @@ function initials(name: string): string {
 }
 
 export default function App() {
-  const [wide, setWide] = useState(() => localStorage.getItem(WIDE) !== "0");
   const [me, setMe] = useState<Me | null | undefined>(undefined);
-  const [page, setPage] = useState<PageId>("overview");
+  // failed session checks in a row that were not a 401; the session stays as it was
+  const [failures, setFailures] = useState(0);
+  // the row density applies from the first screen on, sign-in included
+  const density = useDensity();
 
   const refresh = () =>
     api
       .get<Me>("/me")
-      .then(setMe)
-      .catch((e) => (e instanceof ApiError && e.status === 401 ? setMe(null) : setMe(null)));
+      .then((m) => {
+        setMe(m);
+        setFailures(0);
+      })
+      .catch((e) => {
+        // Only the controller saying "not signed in" ends the session. A restart,
+        // a proxy error or a dropped connection is retried instead.
+        if (e instanceof ApiError && e.status === 401) {
+          setMe(null);
+          setFailures(0);
+        } else setFailures((n) => n + 1);
+      });
 
   useEffect(() => {
     refresh();
   }, []);
 
   useEffect(() => {
-    if (me && !me.role) setPage("mine");
-  }, [me]);
+    if (!failures) return;
+    const timer = window.setTimeout(refresh, Math.min(30, 3 * failures) * 1000);
+    return () => window.clearTimeout(timer);
+  }, [failures]);
 
-  if (me === undefined) return <div className="center">Loading…</div>;
+  if (me === undefined)
+    return (
+      <div className="center">
+        {failures ? (
+          <div className="note warn" role="status">
+            Controller unreachable, retrying… <button className="ghost" onClick={refresh}>Retry now</button>
+          </div>
+        ) : (
+          "Loading…"
+        )}
+      </div>
+    );
   if (me === null) return <Login onSignedIn={setMe} />;
   // a second factor is needed when the console requires one, and always for
   // a user who has an authenticator
@@ -94,63 +167,132 @@ export default function App() {
   if (needsMfa || me.password_reset) return <Onboarding me={me} onDone={setMe} />;
 
   const logout = async () => {
+    stopLive();
     await api.post("/logout").catch(() => {});
+    window.history.replaceState(null, "", "/");
     setMe(null);
   };
-  const visible = PAGES.filter((p) => (p.admin ? !!me.role : true));
+  return <PendingCounts on={!!me.role}><Console me={me} logout={logout} density={density} /></PendingCounts>;
+}
+
+/** The signed-in person's menu at the foot of the rail: their own pages, row density and sign-out. */
+function AccountMenu({ me, items, page, wide, density, logout }: {
+  me: Me; items: Item[]; page: PageId | null; wide: boolean; density: [Density, (d: Density) => void]; logout: () => void;
+}) {
+  const { open, set: setOpen, box } = useDropdown();
+  const { pathname } = useLocation();
+  useEffect(() => setOpen(false), [pathname]);
   const name = me.display_name || me.username;
+  const [rows, setRows] = density;
+  return (
+    <div className="account" ref={box}>
+      {open && (
+        <div className="account-menu" id="account-menu" aria-label="Account">
+          <div className="account-who">{name}<small>{me.role?.replace("_", " ") ?? "user"}</small></div>
+          {items.map((p) => (
+            <a key={p.id} href={p.path} className={`nav${page === p.id ? " on" : ""}`} aria-current={page === p.id ? "page" : undefined}>
+              <Icon name={p.icon} /><span>{p.label}</span>
+            </a>
+          ))}
+          <div className="density" role="group" aria-label="Row density">
+            <span>Density</span>
+            {(["compact", "comfortable"] as Density[]).map((d) => (
+              <button key={d} type="button" className="ghost" aria-pressed={rows === d} onClick={() => setRows(d)}>
+                {d === "compact" ? "Compact" : "Comfortable"}
+              </button>
+            ))}
+          </div>
+          <button type="button" className="ghost sign-out" onClick={logout}>Sign out</button>
+        </div>
+      )}
+      <button type="button" className="account-button" aria-expanded={open} aria-controls="account-menu"
+        aria-label={"Account menu for " + name} title={wide ? undefined : name} onClick={() => setOpen(!open)}>
+        <span className="avatar" aria-hidden="true">{initials(name)}</span>
+        <span className="account-name">{name}<small>{me.role?.replace("_", " ") ?? "user"}</small></span>
+      </button>
+    </div>
+  );
+}
+
+function Console({ me, logout, density }: { me: Me; logout: () => void; density: [Density, (d: Density) => void] }) {
+  const [wide, setWide] = useState(() => localStorage.getItem(WIDE) !== "0");
+  const [menu, setMenu] = useState(false);
+  const { pathname: path, params } = useLocation();
+  const moved = movedTo(path.replace(/\/+$/, ""), params);
+  // the same rule as before: an administrative role sees the console's pages, everyone sees their own
+  const admin = !!me.role;
+  const visible = admin ? [...MAIN, ...PERSONAL] : PERSONAL;
+  // Match only routes available to this session, including on direct entry.
+  const active = visible.find((p) => p.path === path.replace(/\/+$/, "")) ?? visible[0];
+  // nothing renders for an old address while it moves to the new one
+  const page = moved ? null : active.id;
+  // with no console pages to show, a person's own pages are the menu
+  const rail = admin ? MAIN : PERSONAL;
+  const own = admin ? PERSONAL : [];
+  const { counts } = usePending();
+  // what waits for a decision, on the item whose tabs hold it
+  const waiting: Partial<Record<PageId, number>> = { devices: approvals(counts), users: counts?.requests, policy: counts?.changes ?? 0 };
+
+  // Every link to a console page, not only the rail, opens without reloading the console.
+  useEffect(() => followLinks((p) => p === "/" || p in MOVED || [...MAIN, ...PERSONAL].some((x) => x.path === p)), []);
+  useEffect(() => setMenu(false), [path]);
+  // one live update stream for the pages that show live state; closed at sign-out
+  useEffect(() => { if (!admin) return; startLive(); return stopLive; }, [admin]);
+
+  useEffect(() => {
+    // An old address goes to its new home, without adding a Back step.
+    if (moved) return navigate(moved, true);
+    // Normalize the root, unknown paths and unavailable pages without adding a Back step.
+    if (path !== active.path) navigate(active.path, true);
+    document.title = active.label + " · ZenTrust";
+    return () => { document.title = "ZenTrust"; };
+  }, [active, path, moved]);
+
   const toggle = () => {
     localStorage.setItem(WIDE, wide ? "0" : "1");
     setWide(!wide);
   };
 
   return (
-    <div className={wide ? "shell wide" : "shell"}>
+    <div className={(wide ? "shell wide" : "shell") + (menu ? " menu-open" : "")}>
       <header className="top">
+        <button type="button" className="menu-toggle ghost" aria-label="Menu" aria-expanded={menu} aria-controls="rail" onClick={() => setMenu(!menu)}>
+          <svg width="18" height="18" viewBox="0 0 20 20" fill="none" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" aria-hidden="true"><path d="M3 5h14M3 10h14M3 15h14" /></svg>
+        </button>
         <div className="brand"><Mark />ZenTrust</div>
-        <div className="where">Controller</div>
-        <div className="who">
-          <span className="avatar" aria-hidden="true">{initials(name)}</span>
-          <div>{name}<small>{me.role?.replace("_", " ") ?? "user"}</small></div>
-          <button className="ghost" onClick={logout}>Sign out</button>
-        </div>
+        {admin && <Finder me={me} />}
+        <LiveIndicator />
       </header>
-      <nav className="rail">
-        {visible.map((p) => (
-          <button
+      <nav className="rail" id="rail" aria-label="Main menu">
+        {rail.map((p) => (
+          <a
             key={p.id}
-            className={`nav${page === p.id ? " on" : ""}${SPLIT.includes(p.id) ? " split" : ""}`}
+            href={p.path}
+            className={`nav${page === p.id ? " on" : ""}`}
             aria-current={page === p.id ? "page" : undefined}
             title={wide ? undefined : p.label}
-            onClick={() => setPage(p.id)}
           >
-            <Icon name={p.id} />
+            <Icon name={p.icon} />
             <span>{p.label}</span>
-          </button>
+            <Count n={waiting[p.id] ?? 0} />
+          </a>
         ))}
-        <button className="fold" aria-label={wide ? "Show icons only" : "Show names"} title={wide ? "Show icons only" : "Show names"} onClick={toggle}>
-          <Icon name="collapse" size={16} />
-        </button>
+        <div className="rail-foot">
+          <AccountMenu me={me} items={own} page={page} wide={wide} density={density} logout={logout} />
+          <button className="fold" aria-label={wide ? "Show icons only" : "Show names"} title={wide ? "Show icons only" : "Show names"} onClick={toggle}>
+            <Icon name="collapse" size={16} />
+          </button>
+        </div>
       </nav>
       <main>
-        {!me.mfa_required && me.role && (
-          <p className="banner warn" role="status">
-            Console sign-in does not require MFA. Anyone with a password can sign in with it alone. Turn MFA on in Settings before real use.
-          </p>
-        )}
-        {page === "overview" && <Overview />}
-        {page === "devices" && <Devices canEdit={can(me, "devices")} canTag={can(me, "keys")} />}
-        {page === "users" && <Users me={me} />}
-        {page === "rules" && <Rules canEdit={can(me, "rules")} />}
-        {page === "keys" && <SetupKeys canEdit={can(me, "keys")} />}
-        {page === "updates" && <Updates canEdit={can(me, "admins")} />}
-        {page === "lock" && <NetworkLock canEdit={can(me, "admins")} />}
-        {page === "tokens" && <ApiTokens canEdit={can(me, "admins")} />}
-        {page === "audit" && <Audit />}
-        {page === "settings" && <Settings canEdit={can(me, "admins")} />}
-        {page === "posture" && <Posture canEdit={can(me, "rules")} />}
-        {page === "requests" && <Requests me={me} canDecide={can(me, "rules")} />}
-        {page === "changes" && <Changes me={me} canDecide={can(me, "rules")} />}
+        {page === "overview" && <Overview me={me} />}
+        {page === "networks" && <Networks me={me} />}
+        {page === "devices" && <DevicesSection me={me} />}
+        {page === "users" && <UsersSection me={me} />}
+        {page === "policy" && <Policy me={me} />}
+        {page === "routing" && <Routing me={me} />}
+        {page === "monitor" && <Monitor me={me} />}
+        {page === "system" && <System me={me} />}
         {page === "mine" && <MyDevices />}
         {page === "access" && <MyAccess />}
         {page === "account" && <Account me={me} />}

@@ -8,6 +8,7 @@ use crate::audit::{self, Actor};
 use crate::changes::{self, Change};
 use crate::db::{self, PostureRow, RuleRow};
 use crate::error::{ApiError, ApiResult};
+use crate::objects::{self, Objects};
 use crate::policy;
 use crate::schedule::Schedule;
 use crate::signals::{ServerCheck, valid_attribute};
@@ -22,13 +23,17 @@ use serde_json::json;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 use uuid::Uuid;
-use zt_policy::{Ipv4Net, Port, Selector};
+use zt_policy::{HealthStatus, Ipv4Net, Port, Selector, When};
 use zt_wire::control::CheckKind;
 
 pub fn routes() -> Router<Arc<App>> {
     Router::new()
         .route("/rules", get(list_rules).post(create_rule))
         .route("/rules/{id}", put(update_rule).delete(delete_rule))
+        .route("/security/recheck/{id}", post(crate::operations::recheck))
+        .route("/security/simulate", post(crate::operations::simulate))
+        .route("/security/ask", post(crate::operations::ask))
+        .route("/security", get(crate::security::snapshot))
         .route("/devices/{id}/access", get(device_access))
         .route("/devices/{id}/quarantine", post(quarantine))
         .route("/devices/{id}/release", post(release))
@@ -143,7 +148,9 @@ async fn enrol_approve(
             user: Some(s.user.id),
             tags: vec![],
             setup_key: None,
+            network: None,
             approved: !settings.require_device_approval,
+            temporary: false,
             actor: s.actor(),
         },
         &r.from_addr,
@@ -200,7 +207,7 @@ fn sixty() -> i32 {
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct RuleBody {
-    name: String,
+    pub(crate) name: String,
     #[serde(default = "yes")]
     enabled: bool,
     #[serde(default)]
@@ -209,9 +216,26 @@ pub struct RuleBody {
     dst: Vec<String>,
     #[serde(default)]
     ports: Vec<String>,
-    /// `allow` or `isolate`.
+    /// `allow`, `deny` or `isolate`.
     #[serde(default = "allow")]
     action: String,
+    /// The network whose rule set holds the rule; absent for the global
+    /// section.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) network: Option<String>,
+    /// Connections the rule decides go to the flow log.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub(crate) log: bool,
+    /// Allow rules of a network: least health (`healthy` or `at_risk`) a
+    /// source needs in the network.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) min_health: Option<String>,
+    /// Allow rules: what source devices must meet.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) src_when: Option<When>,
+    /// Allow rules: what destination devices must meet.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) dst_when: Option<When>,
     #[serde(default)]
     schedule: Option<Schedule>,
     #[serde(default)]
@@ -231,15 +255,194 @@ pub struct RuleBody {
     mfa_max_age_minutes: Option<i32>,
 }
 
-pub(crate) async fn check_rule(app: &App, r: &mut RuleBody) -> ApiResult<()> {
+/// Most tests in one side's condition, and how deep groups may nest: a
+/// group, and groups inside it.
+const WHEN_TESTS: usize = 16;
+const WHEN_DEPTH: usize = 2;
+
+/// Checks one side's condition. `section` is the rule's network.
+async fn check_when(db: &sqlx::PgPool, w: &When, section: Option<&str>) -> ApiResult<()> {
+    fn empty(w: &When) -> bool {
+        match w {
+            When::All(of) | When::Any(of) => of.is_empty() || of.iter().any(empty),
+            _ => false,
+        }
+    }
+    if empty(w) {
+        return Err(ApiError::bad("a group of conditions cannot be empty"));
+    }
+    let tests = w.tests();
+    if tests.len() > WHEN_TESTS || w.depth() > WHEN_DEPTH {
+        return Err(ApiError::bad(
+            "use at most 16 conditions, in groups no more than two deep",
+        ));
+    }
+    for t in tests {
+        match t {
+            When::All(_) | When::Any(_) => {}
+            When::Health { least, network } => {
+                if !matches!(least, HealthStatus::Healthy | HealthStatus::AtRisk) {
+                    return Err(ApiError::bad("least health is healthy or at_risk"));
+                }
+                let Some(n) = network else { continue };
+                if section.is_some_and(|s| s != n) {
+                    return Err(ApiError::bad(
+                        "a network's rules cannot name another network",
+                    ));
+                }
+                if !sqlx::query_scalar::<_, bool>(
+                    "SELECT EXISTS(SELECT 1 FROM mesh_networks WHERE id=$1)",
+                )
+                .bind(n)
+                .fetch_one(db)
+                .await?
+                {
+                    return Err(ApiError::bad("unknown network ID"));
+                }
+            }
+            When::Posture { check } => {
+                if check_row(db, check).await?.is_none() {
+                    return Err(ApiError::bad(format!("no posture check named {check:?}")));
+                }
+            }
+            When::Os { platforms } => {
+                if platforms.is_empty()
+                    || platforms.len() > 3
+                    || platforms
+                        .iter()
+                        .any(|p| !matches!(p.as_str(), "windows" | "linux" | "macos"))
+                {
+                    return Err(ApiError::bad("platforms are windows, linux and macos"));
+                }
+            }
+            When::Client { at_least } => {
+                if !dotted(at_least) {
+                    return Err(ApiError::bad("versions look like 1.2.3"));
+                }
+            }
+            When::CheckedIn { within_minutes } => {
+                if !(5..=43_200).contains(within_minutes) {
+                    return Err(ApiError::bad(
+                        "last check-in is within 5 minutes to 30 days",
+                    ));
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Numbers separated by dots, such as `1.2.3`.
+fn dotted(s: &str) -> bool {
+    !s.is_empty()
+        && s.split('.').count() <= 4
+        && s.split('.')
+            .all(|p| !p.is_empty() && p.len() <= 6 && p.chars().all(|c| c.is_ascii_digit()))
+}
+
+pub(crate) async fn network_exists(db: &sqlx::PgPool, id: &str) -> sqlx::Result<bool> {
+    sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM mesh_networks WHERE id = $1)")
+        .bind(id)
+        .fetch_one(db)
+        .await
+}
+
+pub(crate) async fn check_rule(db: &sqlx::PgPool, r: &mut RuleBody) -> ApiResult<()> {
+    let known = Objects::load(db).await?;
+    check_rule_with(db, r, &known).await
+}
+
+/// Checks a rule with the objects it names in place of `object:ID`, and
+/// puts it in the form it is stored in, which keeps the references.
+pub(crate) async fn check_rule_with(
+    db: &sqlx::PgPool,
+    r: &mut RuleBody,
+    known: &Objects,
+) -> ApiResult<()> {
+    for s in r.src.iter_mut().chain(&mut r.dst).chain(&mut r.ports) {
+        if let Some(id) = objects::reference(s) {
+            *s = format!("object:{id}");
+        } else if let Ok(Selector::Network(id)) = s.parse() {
+            *s = format!("network:{id}");
+        }
+    }
+    known.check(&r.src, &["devices"], "source")?;
+    known.check(&r.dst, &["devices", "addresses"], "destination")?;
+    known.check(&r.ports, &["services"], "service")?;
+    let mut full = RuleBody {
+        src: known.expand(&r.src, None),
+        dst: known.expand(&r.dst, None),
+        ports: known.expand(&r.ports, None),
+        ..r.clone()
+    };
+    check_plain(db, &mut full).await?;
+    r.require_posture = full.require_posture;
+    if r.action == "isolate" {
+        r.ports = full.ports;
+    }
+    Ok(())
+}
+
+/// Checks a rule that names no objects.
+async fn check_plain(db: &sqlx::PgPool, r: &mut RuleBody) -> ApiResult<()> {
     if !valid_display_name(&r.name) {
         return Err(ApiError::bad("rule names are 1 to 64 printable characters"));
     }
     let isolate = match r.action.as_str() {
-        "allow" => false,
+        "allow" | "deny" => false,
         "isolate" => true,
-        _ => return Err(ApiError::bad("action is allow or isolate")),
+        _ => return Err(ApiError::bad("action is allow, deny or isolate")),
     };
+    if r.action == "deny"
+        && (r.requestable
+            || r.remediation
+            || !r.require_posture.is_empty()
+            || r.mfa_max_age_minutes.is_some())
+    {
+        return Err(ApiError::bad(
+            "deny rules cannot be requestable, remediation or need posture or MFA",
+        ));
+    }
+    if let Some(n) = &r.network {
+        if !sqlx::query_scalar::<_, bool>("SELECT EXISTS(SELECT 1 FROM mesh_networks WHERE id=$1)")
+            .bind(n)
+            .fetch_one(db)
+            .await?
+        {
+            return Err(ApiError::bad("unknown network ID"));
+        }
+        // a network's rule set speaks about its own network only
+        for s in r.src.iter().chain(r.dst.iter()) {
+            if let Ok(Selector::Network(other)) = s.parse()
+                && &other != n
+            {
+                return Err(ApiError::bad(
+                    "a network's rules cannot name another network",
+                ));
+            }
+        }
+    }
+    match r.min_health.as_deref() {
+        None => {}
+        Some("healthy" | "at_risk") if r.network.is_some() && r.action == "allow" => {}
+        Some("healthy" | "at_risk") => {
+            return Err(ApiError::bad(
+                "only allow rules of a network can require a health status",
+            ));
+        }
+        Some(_) => return Err(ApiError::bad("min_health is healthy or at_risk")),
+    }
+    if (r.src_when.is_some() || r.dst_when.is_some()) && r.action != "allow" {
+        return Err(ApiError::bad("only allow rules can have conditions"));
+    }
+    for w in r.src_when.iter().chain(&r.dst_when) {
+        check_when(db, w, r.network.as_deref()).await?;
+    }
+    if r.dst_when.is_some() && r.dst.iter().any(|s| s.starts_with("net:")) {
+        return Err(ApiError::bad(
+            "destination conditions are for devices; a subnet has no health",
+        ));
+    }
     if isolate {
         // isolation blocks everything; ports and the rest do not apply
         r.ports = vec!["any".into()];
@@ -260,6 +463,13 @@ pub(crate) async fn check_rule(app: &App, r: &mut RuleBody) -> ApiResult<()> {
     }
     if r.src.len() + r.dst.len() > 256 || r.ports.len() > 64 {
         return Err(ApiError::bad("too many selectors or ports"));
+    }
+    for selector in r.src.iter().chain(&r.dst) {
+        if let Ok(Selector::Network(id)) = selector.parse()
+            && !network_exists(db, &id).await?
+        {
+            return Err(ApiError::bad("unknown network ID"));
+        }
     }
     for s in &r.src {
         if matches!(
@@ -303,23 +513,36 @@ pub(crate) async fn check_rule(app: &App, r: &mut RuleBody) -> ApiResult<()> {
     r.require_posture.sort();
     r.require_posture.dedup();
     if !r.require_posture.is_empty() {
-        let known: BTreeSet<String> = db::posture_checks(&app.db)
-            .await?
-            .into_iter()
-            .map(|c| c.name)
-            .collect();
-        if let Some(u) = r.require_posture.iter().find(|c| !known.contains(*c)) {
-            return Err(ApiError::bad(format!("no posture check named {u:?}")));
+        let checks = db::posture_checks(db).await?;
+        for name in &r.require_posture {
+            let check = checks
+                .iter()
+                .find(|c| &c.name == name)
+                .ok_or_else(|| ApiError::bad(format!("no posture check named {name:?}")))?;
+            if let Some(net) = &check.network_id
+                && r.src != [format!("network:{net}")]
+            {
+                return Err(ApiError::bad(format!(
+                    "use only network:{net} as source for {name}"
+                )));
+            }
+            if let Some(id) = check.device_id
+                && r.src != [format!("device:{id}")]
+            {
+                return Err(ApiError::bad(format!(
+                    "use only device:{id} as source for {name}"
+                )));
+            }
         }
     }
     Ok(())
 }
 
 #[derive(Serialize)]
-struct RuleView {
+pub(crate) struct RuleView {
     id: Uuid,
     #[serde(flatten)]
-    body: RuleBody,
+    pub(crate) body: RuleBody,
     /// active, off_schedule, not_started, ended, disabled or requestable.
     status: &'static str,
 }
@@ -346,8 +569,9 @@ fn rule_status(r: &RuleRow, t: i64) -> &'static str {
     }
 }
 
-fn rule_view(r: RuleRow, t: i64) -> RuleView {
+pub(crate) fn rule_view(r: RuleRow, t: i64) -> RuleView {
     let status = rule_status(&r, t);
+    let policy = r.to_policy();
     RuleView {
         id: r.id,
         status,
@@ -367,8 +591,22 @@ fn rule_view(r: RuleRow, t: i64) -> RuleView {
             requestable: r.requestable,
             max_request_minutes: r.max_request_minutes,
             mfa_max_age_minutes: r.mfa_max_age_minutes,
+            network: r.network_id,
+            log: r.log,
+            // a condition that cannot be read is shown as one nobody meets,
+            // which is how it is enforced
+            src_when: policy.src_when,
+            dst_when: policy.dst_when,
+            min_health: r.min_health,
         },
     }
+}
+
+/// A rule as it would be stored.
+pub(crate) fn rule_row(id: Uuid, r: &RuleBody) -> ApiResult<RuleRow> {
+    let mut body = json!(r);
+    body["id"] = json!(id);
+    serde_json::from_value(body).map_err(|_| ApiError::bad("invalid rule"))
 }
 
 async fn list_rules(State(app): State<Arc<App>>, s: Session) -> ApiResult<Json<Vec<RuleView>>> {
@@ -383,16 +621,21 @@ async fn list_rules(State(app): State<Arc<App>>, s: Session) -> ApiResult<Json<V
     ))
 }
 
-async fn write_rule(app: &App, id: Uuid, r: &RuleBody, create: bool) -> ApiResult<bool> {
+pub(crate) async fn write_rule<'e, E: sqlx::PgExecutor<'e>>(
+    db: E,
+    id: Uuid,
+    r: &RuleBody,
+    create: bool,
+) -> ApiResult<bool> {
     let schedule = r
         .schedule
         .as_ref()
         .map(|s| serde_json::to_value(s).unwrap_or_default());
     let q = if create {
-        "INSERT INTO rules (id, name, enabled, position, src, dst, ports, action, schedule, valid_from, valid_until, require_posture, remediation, requestable, max_request_minutes, created_at, updated_at, mfa_max_age_minutes)
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $16, $17)"
+        "INSERT INTO rules (id, name, enabled, position, src, dst, ports, action, schedule, valid_from, valid_until, require_posture, remediation, requestable, max_request_minutes, created_at, updated_at, mfa_max_age_minutes, network_id, log, min_health, src_when, dst_when)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $16, $17, $18, $19, $20, $21, $22)"
     } else {
-        "UPDATE rules SET name = $2, enabled = $3, position = $4, src = $5, dst = $6, ports = $7, action = $8, schedule = $9, valid_from = $10, valid_until = $11, require_posture = $12, remediation = $13, requestable = $14, max_request_minutes = $15, updated_at = $16, mfa_max_age_minutes = $17 WHERE id = $1"
+        "UPDATE rules SET name = $2, enabled = $3, position = $4, src = $5, dst = $6, ports = $7, action = $8, schedule = $9, valid_from = $10, valid_until = $11, require_posture = $12, remediation = $13, requestable = $14, max_request_minutes = $15, updated_at = $16, mfa_max_age_minutes = $17, network_id = $18, log = $19, min_health = $20, src_when = $21, dst_when = $22 WHERE id = $1"
     };
     let n = sqlx::query(q)
         .bind(id)
@@ -412,7 +655,12 @@ async fn write_rule(app: &App, id: Uuid, r: &RuleBody, create: bool) -> ApiResul
         .bind(r.max_request_minutes)
         .bind(now())
         .bind(r.mfa_max_age_minutes)
-        .execute(&app.db)
+        .bind(&r.network)
+        .bind(r.log)
+        .bind(&r.min_health)
+        .bind(r.src_when.as_ref().map(|w| json!(w)))
+        .bind(r.dst_when.as_ref().map(|w| json!(w)))
+        .execute(db)
         .await?
         .rows_affected();
     Ok(n > 0)
@@ -424,7 +672,7 @@ async fn create_rule(
     Json(mut r): Json<RuleBody>,
 ) -> ApiResult<Response> {
     s.require(Perm::Rules)?;
-    check_rule(&app, &mut r).await?;
+    check_rule(&app.db, &mut r).await?;
     let id = Uuid::new_v4();
     changes::submit(&app, &s, Change::RuleCreate { id, rule: r }, || {
         Json(json!({ "id": id })).into_response()
@@ -436,13 +684,14 @@ async fn update_rule(
     State(app): State<Arc<App>>,
     s: Session,
     Path(id): Path<Uuid>,
-    Json(mut r): Json<RuleBody>,
+    Json(body): Json<serde_json::Value>,
 ) -> ApiResult<Response> {
     s.require(Perm::Rules)?;
-    check_rule(&app, &mut r).await?;
-    if rule_body(&app, id).await?.is_none() {
+    let Some(stored) = rule_body(&app, id).await? else {
         return Err(ApiError::not_found());
-    }
+    };
+    let mut r = with_stored_firewall_fields(body, &stored)?;
+    check_rule(&app.db, &mut r).await?;
     changes::submit(&app, &s, Change::RuleUpdate { id, rule: r }, || {
         StatusCode::NO_CONTENT.into_response()
     })
@@ -464,6 +713,34 @@ async fn delete_rule(
     .await
 }
 
+/// An update written before rules had sections, logging and health
+/// conditions leaves those keys out. It keeps the stored values then, so an
+/// older console cannot move a network rule to the global section (which
+/// would widen it) or drop its health condition.
+pub(crate) fn with_stored_firewall_fields(
+    mut body: serde_json::Value,
+    stored: &RuleBody,
+) -> ApiResult<RuleBody> {
+    if let Some(o) = body.as_object_mut() {
+        if !o.contains_key("network") {
+            o.insert("network".into(), json!(stored.network));
+        }
+        if !o.contains_key("log") {
+            o.insert("log".into(), json!(stored.log));
+        }
+        if !o.contains_key("min_health") {
+            o.insert("min_health".into(), json!(stored.min_health));
+        }
+        if !o.contains_key("src_when") {
+            o.insert("src_when".into(), json!(stored.src_when));
+        }
+        if !o.contains_key("dst_when") {
+            o.insert("dst_when".into(), json!(stored.dst_when));
+        }
+    }
+    serde_json::from_value(body).map_err(|e| ApiError::bad(format!("invalid rule: {e}")))
+}
+
 /// A rule as the API shows it, if it exists.
 pub(crate) async fn rule_body(app: &App, id: Uuid) -> ApiResult<Option<RuleBody>> {
     let row: Option<RuleRow> = sqlx::query_as(concat!(
@@ -478,13 +755,57 @@ pub(crate) async fn rule_body(app: &App, id: Uuid) -> ApiResult<Option<RuleBody>
 }
 
 /// A posture check as stored, if it exists.
-pub(crate) async fn check_row(app: &App, name: &str) -> ApiResult<Option<PostureRow>> {
+pub(crate) async fn check_row(pool: &sqlx::PgPool, name: &str) -> ApiResult<Option<PostureRow>> {
     Ok(sqlx::query_as(
-        "SELECT name, description, platforms, spec, required FROM posture_checks WHERE name = $1",
+        "SELECT name, description, platforms, spec, required, device_id, network_id FROM posture_checks WHERE name = $1",
     )
     .bind(name)
-    .fetch_optional(&app.db)
+    .fetch_optional(pool)
     .await?)
+}
+
+pub(crate) async fn validate_check_update(
+    pool: &sqlx::PgPool,
+    c: &mut PostureRow,
+) -> ApiResult<()> {
+    let current = check_row(pool, &c.name)
+        .await?
+        .ok_or_else(ApiError::not_found)?;
+    if c.device_id.is_some() && c.device_id != current.device_id {
+        return Err(ApiError::bad("cannot retarget a health check"));
+    }
+    if c.network_id.is_some() && c.network_id != current.network_id {
+        return Err(ApiError::bad("cannot retarget a network check"));
+    }
+    c.network_id = current.network_id;
+    c.device_id = current.device_id;
+    validate_posture(pool, c).await
+}
+
+pub(crate) async fn validate_posture(pool: &sqlx::PgPool, check: &PostureRow) -> ApiResult<()> {
+    check_posture(check)?;
+    if let Some(net) = &check.network_id
+        && (check.device_id.is_some()
+            || !sqlx::query_scalar::<_, bool>(
+                "SELECT EXISTS(SELECT 1 FROM mesh_networks WHERE id=$1)",
+            )
+            .bind(net)
+            .fetch_one(pool)
+            .await?)
+    {
+        return Err(ApiError::bad("choose one valid network or one device"));
+    }
+    if let Some(id) = check.device_id {
+        let target = db::device(pool, id)
+            .await?
+            .ok_or_else(ApiError::not_found)?;
+        if !policy::matches_platform(check, &target) {
+            return Err(ApiError::bad(
+                "check platform must match the selected device",
+            ));
+        }
+    }
+    Ok(())
 }
 
 /// Checks a change again just before it is applied (things it depends on,
@@ -492,21 +813,42 @@ pub(crate) async fn check_row(app: &App, name: &str) -> ApiResult<Option<Posture
 pub(crate) async fn recheck(app: &App, c: &mut Change) -> ApiResult<()> {
     match c {
         Change::RuleCreate { rule, .. } | Change::RuleUpdate { rule, .. } => {
-            check_rule(app, rule).await
+            check_rule(&app.db, rule).await
         }
-        Change::CheckCreate { check } | Change::CheckUpdate { check } => check_posture(check),
+        Change::CheckCreate { check } | Change::CheckUpdate { check } => {
+            validate_posture(&app.db, check).await
+        }
         Change::CheckDelete { name } => check_unused(app, name).await,
-        Change::RuleDelete { .. } | Change::ApprovalOff => Ok(()),
+        Change::HealthProfilePut { .. }
+        | Change::HealthProfileDelete { .. }
+        | Change::NetworkHealthPut { .. } => crate::health_api::recheck(&app.db, c).await,
+        Change::NetworkDefaultPut { .. } => crate::firewall_api::recheck(&app.db, c).await,
+        Change::ObjectPut { .. } | Change::ObjectDelete { .. } => objects::recheck(app, c).await,
+        Change::RuleSetPut { .. } => crate::rule_sets::recheck(app, c).await,
+        Change::RuleDelete { .. } | Change::Route { .. } | Change::ApprovalOff => Ok(()),
     }
 }
 
 /// Applies a rule or posture check change and records it.
 pub(crate) async fn apply_policy_change(app: &App, actor: &Actor, c: &Change) -> ApiResult<()> {
+    persist_policy(&app.db, actor, c).await?;
+    app.hub.mark_dirty();
+    Ok(())
+}
+
+pub(crate) async fn persist_policy(db: &sqlx::PgPool, actor: &Actor, c: &Change) -> ApiResult<()> {
+    let sets = crate::rule_sets::before(db, c).await?;
+    write_policy(db, actor, c).await?;
+    crate::rule_sets::after(db, actor, sets).await;
+    Ok(())
+}
+
+async fn write_policy(db: &sqlx::PgPool, actor: &Actor, c: &Change) -> ApiResult<()> {
     match c {
         Change::RuleCreate { id, rule } => {
-            write_rule(app, *id, rule, true).await?;
+            write_rule(db, *id, rule, true).await?;
             audit::record(
-                &app.db,
+                db,
                 actor,
                 "rule.create",
                 &id.to_string(),
@@ -515,11 +857,11 @@ pub(crate) async fn apply_policy_change(app: &App, actor: &Actor, c: &Change) ->
             .await?;
         }
         Change::RuleUpdate { id, rule } => {
-            if !write_rule(app, *id, rule, false).await? {
+            if !write_rule(db, *id, rule, false).await? {
                 return Err(ApiError::not_found());
             }
             audit::record(
-                &app.db,
+                db,
                 actor,
                 "rule.update",
                 &id.to_string(),
@@ -530,26 +872,26 @@ pub(crate) async fn apply_policy_change(app: &App, actor: &Actor, c: &Change) ->
         Change::RuleDelete { id } => {
             let n = sqlx::query("DELETE FROM rules WHERE id = $1")
                 .bind(id)
-                .execute(&app.db)
+                .execute(db)
                 .await?
                 .rows_affected();
             if n == 0 {
                 return Err(ApiError::not_found());
             }
-            audit::record(&app.db, actor, "rule.delete", &id.to_string(), json!({})).await?;
+            audit::record(db, actor, "rule.delete", &id.to_string(), json!({})).await?;
         }
         Change::CheckCreate { check: c } => {
-            sqlx::query("INSERT INTO posture_checks (name, description, platforms, spec, required, created_at) VALUES ($1, $2, $3, $4, $5, $6)")
+            sqlx::query("INSERT INTO posture_checks (name, description, platforms, spec, required, created_at, device_id, network_id) VALUES ($1, $2, $3, $4, $5, $6, $7, $8)")
                 .bind(&c.name)
                 .bind(&c.description)
                 .bind(&c.platforms)
                 .bind(&c.spec)
                 .bind(c.required)
-                .bind(now())
-                .execute(&app.db)
+                .bind(now()).bind(c.device_id).bind(&c.network_id)
+                .execute(db)
                 .await?;
             audit::record(
-                &app.db,
+                db,
                 actor,
                 "posture.create",
                 &c.name,
@@ -558,20 +900,21 @@ pub(crate) async fn apply_policy_change(app: &App, actor: &Actor, c: &Change) ->
             .await?;
         }
         Change::CheckUpdate { check: c } => {
-            let n = sqlx::query("UPDATE posture_checks SET description = $2, platforms = $3, spec = $4, required = $5 WHERE name = $1")
+            let n = sqlx::query("UPDATE posture_checks SET description = $2, platforms = $3, spec = $4, required = $5 WHERE name = $1 AND device_id IS NOT DISTINCT FROM $6 AND network_id IS NOT DISTINCT FROM $7")
                 .bind(&c.name)
                 .bind(&c.description)
                 .bind(&c.platforms)
                 .bind(&c.spec)
                 .bind(c.required)
-                .execute(&app.db)
+                .bind(c.device_id).bind(&c.network_id)
+                .execute(db)
                 .await?
                 .rows_affected();
             if n == 0 {
                 return Err(ApiError::not_found());
             }
             audit::record(
-                &app.db,
+                db,
                 actor,
                 "posture.update",
                 &c.name,
@@ -582,17 +925,27 @@ pub(crate) async fn apply_policy_change(app: &App, actor: &Actor, c: &Change) ->
         Change::CheckDelete { name } => {
             let n = sqlx::query("DELETE FROM posture_checks WHERE name = $1")
                 .bind(name)
-                .execute(&app.db)
+                .execute(db)
                 .await?
                 .rows_affected();
             if n == 0 {
                 return Err(ApiError::not_found());
             }
-            audit::record(&app.db, actor, "posture.delete", name, json!({})).await?;
+            audit::record(db, actor, "posture.delete", name, json!({})).await?;
         }
-        Change::ApprovalOff => return Err(ApiError::bad("not a policy change")),
+        Change::HealthProfilePut { .. }
+        | Change::HealthProfileDelete { .. }
+        | Change::NetworkHealthPut { .. } => crate::health_api::persist(db, actor, c).await?,
+        Change::NetworkDefaultPut { .. } => crate::firewall_api::persist(db, actor, c).await?,
+        Change::ObjectPut { .. } | Change::ObjectDelete { .. } => {
+            objects::persist(db, actor, c).await?;
+        }
+        Change::RuleSetPut { .. } => crate::rule_sets::persist(db, actor, c).await?,
+        Change::Route { .. } | Change::ApprovalOff => {
+            return Err(ApiError::bad("not a policy change"));
+        }
     }
-    app.hub.mark_dirty();
+
     Ok(())
 }
 
@@ -605,11 +958,12 @@ async fn device_access(
     Path(id): Path<Uuid>,
 ) -> ApiResult<Json<serde_json::Value>> {
     s.require(Perm::View)?;
-    let snap = db::snapshot(&app.db).await?;
+    let mut snap = app.live_snapshot().await?;
+    crate::routing::overlay(&app, &mut snap);
     let settings = db::settings(&app.db).await?;
     let online: BTreeSet<Uuid> = app.hub.connected().await.into_iter().collect();
     let inputs = policy::build(&snap, settings.posture_interval_secs, &online, now());
-    let views = zt_policy::compile(&inputs.rules, &inputs.devices);
+    let views = crate::fabric::views(&snap, &inputs);
     let view = views.get(&id).cloned().unwrap_or_default();
     let peers: Vec<_> = view
         .peers
@@ -625,6 +979,13 @@ async fn device_access(
     Ok(Json(json!({
         "peers": peers,
         "quarantine": inputs.quarantine.get(&id),
+        "networks": snap.networks.get(&id),
+        "health": snap.devices.get(&id).map(|d| {
+            let t = now();
+            let selectors = crate::security::selectors(&inputs);
+            crate::security::health(&snap,d,crate::security::slice(&inputs.health,id),
+                crate::security::slice(&selectors,id),settings.posture_interval_secs,t)
+        }),
         "posture_checks": snap.devices.get(&id).map(|d| policy::checks_for(&snap, d)),
     })))
 }
@@ -702,14 +1063,47 @@ async fn set_routes(
     s: Session,
     Path(id): Path<Uuid>,
     Json(r): Json<RoutesReq>,
-) -> ApiResult<StatusCode> {
+) -> ApiResult<axum::response::Response> {
     // routes expose whole networks, so this sits with setup keys and tags
     s.require(Perm::SetupKeys)?;
     if r.approved.len() > 64 {
         return Err(ApiError::bad("at most 64 routes"));
     }
+    let mut approved = r
+        .approved
+        .iter()
+        .map(|x| {
+            x.parse::<Ipv4Net>()
+                .map(|n| n.to_string())
+                .map_err(ApiError::bad)
+        })
+        .collect::<ApiResult<Vec<_>>>()?;
+    approved.sort();
+    approved.dedup();
+    crate::route_review::RouteEdit::Replace {
+        gateway: id,
+        approved,
+    }
+    .submit(&app, &s)
+    .await
+}
+
+pub(crate) async fn replace_in(
+    app: &App,
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    actor: &audit::Actor,
+    id: Uuid,
+    approved: &[String],
+    check_only: bool,
+) -> ApiResult<()> {
+    sqlx::query("LOCK TABLE mesh_networks IN SHARE MODE")
+        .execute(&mut **tx)
+        .await?;
+    let pools: Vec<String> = sqlx::query_scalar("SELECT pool FROM mesh_networks WHERE pool<>''")
+        .fetch_all(&mut **tx)
+        .await?;
     let mut nets = Vec::new();
-    for x in &r.approved {
+    for x in approved {
         let n: Ipv4Net = x.parse().map_err(ApiError::bad)?;
         // 0.0.0.0/0 makes the device an exit gateway for internet traffic
         let exit = n.prefix_len() == 0;
@@ -718,32 +1112,45 @@ async fn set_routes(
                 "{n} is too wide; routes are /8 or longer, or 0.0.0.0/0 for an exit gateway"
             )));
         }
-        if !exit && n.overlaps(&app.cfg.overlay_net) {
+        if !exit
+            && (n.overlaps(&app.cfg.overlay_net)
+                || pools
+                    .iter()
+                    .filter_map(|p| p.parse::<Ipv4Net>().ok())
+                    .any(|p| p.overlaps(&n)))
+        {
             return Err(ApiError::bad(format!("{n} overlaps the overlay network")));
         }
         nets.push(n.to_string());
     }
     nets.sort();
     nets.dedup();
-    let n = sqlx::query("UPDATE devices SET approved_routes = $2 WHERE id = $1")
+    let before: Vec<String> = sqlx::query_scalar::<_, Vec<String>>(
+        "SELECT approved_routes FROM devices WHERE id = $1 FOR UPDATE",
+    )
+    .bind(id)
+    .fetch_optional(&mut **tx)
+    .await?
+    .ok_or_else(ApiError::not_found)?;
+    if check_only {
+        return Ok(());
+    }
+    sqlx::query("UPDATE devices SET approved_routes = $2 WHERE id = $1")
         .bind(id)
         .bind(&nets)
-        .execute(&app.db)
-        .await?
-        .rows_affected();
-    if n == 0 {
-        return Err(ApiError::not_found());
-    }
-    audit::record(
-        &app.db,
-        &s.actor(),
+        .execute(&mut **tx)
+        .await?;
+    let gone: Vec<String> = before.into_iter().filter(|p| !nets.contains(p)).collect();
+    crate::route_auto::withdrawn(tx, id, &gone).await?;
+    audit::append(
+        tx,
+        actor,
         "device.routes_approved",
         &id.to_string(),
         json!({ "routes": nets }),
     )
     .await?;
-    app.hub.mark_dirty();
-    Ok(StatusCode::NO_CONTENT)
+    Ok(())
 }
 
 // ---- posture checks --------------------------------------------------------
@@ -781,12 +1188,6 @@ fn check_client_kind(c: &PostureRow) -> ApiResult<CheckKind> {
     check_common(c)?;
     let kind: CheckKind = serde_json::from_value(c.spec.clone())
         .map_err(|e| ApiError::bad(format!("check spec: {e}")))?;
-    let dotted = |s: &str| {
-        !s.is_empty()
-            && s.split('.').count() <= 4
-            && s.split('.')
-                .all(|p| !p.is_empty() && p.len() <= 6 && p.chars().all(|c| c.is_ascii_digit()))
-    };
     match &kind {
         CheckKind::ClientVersion { min } if !dotted(min) => {
             return Err(ApiError::bad("versions look like 1.2.3"));
@@ -806,6 +1207,18 @@ fn check_client_kind(c: &PostureRow) -> ApiResult<CheckKind> {
             }
             if min_macos.as_deref().is_some_and(|k| !dotted(k)) {
                 return Err(ApiError::bad("macOS versions look like 14.5"));
+            }
+        }
+        CheckKind::Software { name, min } => {
+            if c.platforms != ["windows"]
+                || name.trim().is_empty()
+                || name.len() > 256
+                || name.chars().any(char::is_control)
+                || min.as_ref().is_some_and(|v| !dotted(v))
+            {
+                return Err(ApiError::bad(
+                    "Choose Windows, an exact product name and an optional numeric minimum version.",
+                ));
             }
         }
         CheckKind::Process { names } => {
@@ -931,6 +1344,9 @@ fn check_client_kind(c: &PostureRow) -> ApiResult<CheckKind> {
                 }
             }
         }
+        CheckKind::Defender if c.platforms != ["windows"] => {
+            return Err(ApiError::bad("Defender requires the Windows platform"));
+        }
         CheckKind::Unsupported => {
             return Err(ApiError::bad("check spec: unknown kind"));
         }
@@ -950,8 +1366,8 @@ async fn create_check(
     Json(c): Json<PostureRow>,
 ) -> ApiResult<Response> {
     s.require(Perm::Rules)?;
-    check_posture(&c)?;
-    if check_row(&app, &c.name).await?.is_some() {
+    validate_posture(&app.db, &c).await?;
+    if check_row(&app.db, &c.name).await?.is_some() {
         return Err(ApiError::conflict("a check with this name exists"));
     }
     changes::submit(&app, &s, Change::CheckCreate { check: c }, || {
@@ -968,10 +1384,7 @@ async fn update_check(
 ) -> ApiResult<Response> {
     s.require(Perm::Rules)?;
     c.name = name;
-    check_posture(&c)?;
-    if check_row(&app, &c.name).await?.is_none() {
-        return Err(ApiError::not_found());
-    }
+    validate_check_update(&app.db, &mut c).await?;
     changes::submit(&app, &s, Change::CheckUpdate { check: c }, || {
         StatusCode::NO_CONTENT.into_response()
     })
@@ -979,15 +1392,32 @@ async fn update_check(
 }
 
 async fn check_unused(app: &App, name: &str) -> ApiResult<()> {
-    let used: Vec<String> =
-        sqlx::query_scalar("SELECT name FROM rules WHERE $1 = ANY(require_posture)")
-            .bind(name)
-            .fetch_all(&app.db)
-            .await?;
+    let used: Vec<String> = db::rules(&app.db)
+        .await?
+        .into_iter()
+        .filter(|r| {
+            let (src, dst) = r.posture_needed();
+            src.iter().chain(&dst).any(|c| c == name)
+        })
+        .map(|r| r.name)
+        .collect();
     if !used.is_empty() {
         return Err(ApiError::conflict(format!(
             "rules still need this check: {}",
             used.join(", ")
+        )));
+    }
+    let profiles: Vec<String> = sqlx::query_scalar(
+        "SELECT p.name FROM health_profile_checks c JOIN health_profiles p ON p.id = c.profile_id
+         WHERE c.check_name = $1 ORDER BY p.name",
+    )
+    .bind(name)
+    .fetch_all(&app.db)
+    .await?;
+    if !profiles.is_empty() {
+        return Err(ApiError::conflict(format!(
+            "health profiles still use this check: {}",
+            profiles.join(", ")
         )));
     }
     Ok(())
@@ -1000,7 +1430,7 @@ async fn delete_check(
 ) -> ApiResult<Response> {
     s.require(Perm::Rules)?;
     check_unused(&app, &name).await?;
-    if check_row(&app, &name).await?.is_none() {
+    if check_row(&app.db, &name).await?.is_none() {
         return Err(ApiError::not_found());
     }
     changes::submit(&app, &s, Change::CheckDelete { name }, || {
@@ -1149,7 +1579,7 @@ async fn rules_for_user(
     user: Uuid,
     pick: impl Fn(&RuleRow) -> bool,
 ) -> ApiResult<Vec<RuleRow>> {
-    let snap = db::snapshot(&app.db).await?;
+    let snap = app.live_snapshot().await?;
     let groups = snap.groups_of.get(&user).cloned().unwrap_or_default();
     let mut candidates: Vec<zt_policy::Device> = snap
         .devices

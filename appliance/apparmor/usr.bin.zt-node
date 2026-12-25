@@ -20,6 +20,8 @@ profile zt-node /usr/bin/zt-node flags=(enforce, attach_disconnected) {
 
   network inet stream,
   network inet6 stream,
+  # IPv4 ICMP echo health checks for approved gateway routes.
+  network inet raw,
   network inet dgram,
   network inet6 dgram,
   network netlink raw,

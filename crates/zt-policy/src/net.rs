@@ -56,6 +56,42 @@ impl Ipv4Net {
         let l = self.len.min(other.len);
         u32::from(self.addr) & mask(l) == u32::from(other.addr) & mask(l)
     }
+
+    /// The last address of the prefix.
+    pub fn last(&self) -> Ipv4Addr {
+        Ipv4Addr::from(u32::from(self.addr) | !mask(self.len))
+    }
+
+    /// The addresses of this prefix outside `other`, as the fewest prefixes
+    /// (at most 32), in address order. Empty when `other` covers all of it.
+    pub fn minus(&self, other: &Ipv4Net) -> Vec<Ipv4Net> {
+        if !self.overlaps(other) {
+            return vec![*self];
+        }
+        if other.len <= self.len {
+            return Vec::new();
+        }
+        let mut out = Vec::new();
+        let mut cur = *self;
+        while cur.len < other.len {
+            let len = cur.len + 1;
+            let low = Ipv4Net::new(cur.addr, len).expect("len <= 32");
+            let high = Ipv4Net::new(
+                Ipv4Addr::from(u32::from(cur.addr) | (1u32 << (32 - len))),
+                len,
+            )
+            .expect("len <= 32");
+            if low.overlaps(other) {
+                out.push(high);
+                cur = low;
+            } else {
+                out.push(low);
+                cur = high;
+            }
+        }
+        out.sort();
+        out
+    }
 }
 
 /// Whether `ip` is a public internet address.
@@ -149,5 +185,31 @@ mod tests {
             assert!(host.covers(ip.parse().unwrap()), "{ip}");
         }
         assert_eq!(serde_json::to_string(&n).unwrap(), "\"10.1.0.0/16\"");
+    }
+
+    #[test]
+    fn subtracting_prefixes() {
+        let p = |s: &str| s.parse::<Ipv4Net>().unwrap();
+        let n = p("10.1.0.0/16");
+        assert_eq!(n.last(), "10.1.255.255".parse::<Ipv4Addr>().unwrap());
+        assert_eq!(n.minus(&p("10.2.0.0/16")), vec![n]);
+        assert!(n.minus(&p("10.0.0.0/8")).is_empty());
+        assert!(n.minus(&n).is_empty());
+        let rest = n.minus(&p("10.1.5.0/24"));
+        assert_eq!(rest.len(), 8);
+        // the pieces and the hole tile the prefix exactly
+        let size = |x: &Ipv4Net| 1u64 << (32 - x.prefix_len());
+        assert_eq!(
+            rest.iter().map(size).sum::<u64>() + 256,
+            size(&n),
+            "{rest:?}"
+        );
+        for r in &rest {
+            assert!(!r.overlaps(&p("10.1.5.0/24")) && n.overlaps(r), "{r}");
+        }
+        assert_eq!(
+            p("10.0.0.0/30").minus(&p("10.0.0.1/32")),
+            vec![p("10.0.0.0/32"), p("10.0.0.2/31")]
+        );
     }
 }

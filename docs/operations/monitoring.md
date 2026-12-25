@@ -59,8 +59,15 @@ No metric carries a user name, device name or address.
 | `zentrust_sign_in_failures_total` | counter | Wrong passwords or codes for existing users, console and devices |
 | `zentrust_account_lockouts_total` | counter | Accounts locked after repeated failures |
 | `zentrust_ldap_last_sync_timestamp_seconds` | gauge | Last LDAP sync applied successfully (0 if none since start) |
+| `zentrust_appliance_report_timestamp_seconds` | gauge | When the appliance last reported its state (Unix time) |
+| `zentrust_backup_newest_timestamp_seconds` | gauge | When the newest local backup was made, 0 if there is none |
+| `zentrust_backup_last_run_ok` | gauge | 1 if the latest run of the daily backup succeeded |
+| `zentrust_storage_free_bytes{volume}`, `zentrust_storage_size_bytes{volume}` | gauge | The appliance's volumes: system, database, backup |
+| `zentrust_license_end_timestamp_seconds` | gauge | When the license ends, as the cloud last said |
+| `zentrust_update_expires_timestamp_seconds` | gauge | When the signed update that waits expires |
 
-Counters start from zero when the controller restarts.
+Counters start from zero when the controller restarts. The metrics about the
+appliance are left out when their value is not known, and off an appliance.
 
 ## Suggested alerts
 
@@ -81,7 +88,29 @@ groups:
         for: 30m
       - alert: ZenTrustTokenExpiring
         expr: zentrust_api_tokens_expiring_soon > 0
+      - alert: ZenTrustApplianceSilent
+        expr: time() - zentrust_appliance_report_timestamp_seconds > 600
+      - alert: ZenTrustBackupFailed
+        expr: zentrust_backup_last_run_ok == 0
+      - alert: ZenTrustBackupMissed
+        expr: time() - zentrust_backup_newest_timestamp_seconds > 26 * 3600
+        for: 1h
+      - alert: ZenTrustStorageLow
+        expr: zentrust_storage_free_bytes / zentrust_storage_size_bytes < 0.15
+        for: 10m
 ```
 
-The appliance's own health (disk, memory, backups, the standby) is better
-watched with the Prometheus node exporter beside these metrics.
+## Watch the controller from outside
+
+A stopped controller sends nothing: no webhook, no email and no metrics. Only
+something on another machine can notice. With Prometheus, `ZenTrustDown` above
+does that. Without it, let any uptime monitor on the management network request
+`https://<console address>:9443/api/oidc/info` every minute. It answers with
+status 200 without a sign-in while the controller runs. Have the monitor alert
+through its own channel after two minutes without that answer.
+
+The controller can also send what needs an administrator by webhook or email,
+without Prometheus: see [notifications](notifications.md).
+
+Memory, the standby and the rest of the machine are better watched with the
+Prometheus node exporter beside these metrics.

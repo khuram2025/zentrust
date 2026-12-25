@@ -1,0 +1,10 @@
+[Unit]
+Description=Update ZenTrust network settings
+
+[Timer]
+OnBootSec=5
+OnUnitInactiveSec=10
+AccuracySec=1
+
+[Install]
+WantedBy=timers.target

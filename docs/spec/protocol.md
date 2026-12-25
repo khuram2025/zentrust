@@ -84,6 +84,10 @@ answering router's own private address over plain HTTP. Shared address
 space (100.64.0.0/10) is never advertised. `zt-node up --port-mapping off`
 turns it off; `pcp`, `nat-pmp` or `upnp` limits it to one protocol.
 
+The controller can ask its router for a TCP port to the device API in the
+same way. That is off by default and separate from the node's mapping
+(8.3.1).
+
 ## 5. Discovery messages
 
 Plaintext, before sealing:
@@ -209,6 +213,9 @@ client certificate, never from the body.
 - Setup keys look like `ztsk_<id>_<secret>`; the controller stores
   SHA-256(secret), compares in constant time, and honours expiry, single use
   and revocation. Devices enrolled with one carry its tags and are approved.
+  A key may name one network, which the device then joins as an approved
+  member, or waits to join if the network cannot admit it, for example when
+  its address pool is full. Deleting the network revokes the key.
 - Users authenticate with an Argon2id password and a TOTP code (RFC 6238,
   SHA-1, 6 digits, 30 s, one step of drift, each code usable once). By
   default users must have TOTP to enrol. Five failures lock the account for
@@ -243,6 +250,44 @@ frames tagged by `type`:
 
 The controller pings every 25 s; a device that hears nothing for 70 s
 reconnects with exponential backoff (1 s to 30 s, with jitter).
+A controller from 0.0.65 closes the connection of a device that has sent
+nothing, not even an answer to a ping, for 90 s.
+
+#### 8.3.1 Direct and carried connections
+
+A Windows Connect device is enrolled with a loopback address, behind which
+a bridge carries the TLS connection to a gateway. From 0.0.65 the map may
+carry `controller_endpoints`: up to four `{kind, addr}` with `kind` `lan` or
+`wan`, the addresses of the device API itself. The field is absent when
+there are none, and only approved devices with client 0.0.65 or later get
+it. A device uses an entry only while that map is valid, only if a `lan`
+address is private (RFC 1918) and a `wan` address is public, and not if the
+address or the route to it lies in one of its own overlay networks.
+
+The device starts with `lan`, adds `wan` after 250 ms and the bridge after
+800 ms, and uses the first connection on which the pinned TLS 1.3 handshake
+succeeds. Every attempt is a new handshake with the same controller pin and
+device certificate. No bytes of one connection are sent on another. Keepalive
+is every 4 s (silent for 13 s: dead) on a direct connection and every 6 s
+(20 s) through the bridge. While a better path exists the device checks it
+every 10 s with a TLS handshake and `GET /v1/health`. It moves after three
+successes in a row, or after one if that address never failed before. It
+completes the WebSocket upgrade of the new connection before it stops using
+the old one, sends `hello` only then, and closes the old one when the new one
+has answered. A failed address waits 15 s to 2 min, one that broke within two
+minutes of use 30 s to 15 min, and one with another key 5 min to 1 h, twice
+as long each time. A change of the local network clears these waits. A new
+or withdrawn address is acted on after a random time of up to 3 s, an expired
+one at once.
+
+The relay over TLS (4.1) uses the way of the control connection, or the
+bridge where that way accepts no new connection, and follows when the control
+connection moves.
+
+The device reports its path in `links` as `control`: `{path, gateway, rtt_us,
+since, fallback}`. The controller also judges the path itself, from the
+address of its own socket: a loopback peer came through the gateway
+connector. `GET /api/v1/connectivity` returns both.
 
 ### 8.4 Network map
 
@@ -281,6 +326,12 @@ owning user's groups), `tag:NAME` (setup-key devices), `user:ID` and
 traffic between them in at least one direction. Pending, revoked and
 disabled-user devices appear in no map.
 
+A device's access may have an end. Every map of that device carries it as
+`access_until` (Unix seconds). From then on the device appears in no other
+map and is sent a map without peers, followed by `pending`, which clients
+that do not know the field show as waiting for approval. A client that knows
+it also drops its peers by itself at that time. Renewing sends a full map.
+
 Destinations may also be IPv4 networks (`10.20.0.0/16`) served by a gateway
 (8.8); sources may not. A rule has these further fields:
 
@@ -295,6 +346,22 @@ Destinations may also be IPv4 networks (`10.20.0.0/16`) served by a gateway
   the rule only while a window is open and stamps grants with `until` set to
   the window's close; it wakes up at the next opening or closing.
 - `require_posture`: names of posture checks the *source* device must pass.
+- `src_when`, `dst_when` (allow rules only): conditions on the source and the
+  destination device. A condition is one of `{health: {least, network?}}`
+  (`least` is `healthy` or `at_risk`; a global rule without `network` asks
+  every network that judges the device), `{posture: {check}}`,
+  `{os: {platforms}}`, `{client: {at_least}}` and
+  `{checked_in: {within_minutes}}`, or a group `{all: [...]}` or
+  `{any: [...]}` that may hold one more level of groups, 16 conditions at
+  most. What the controller does not know about a device counts as not met.
+  A rule with an IPv4 network destination takes no `dst_when`. Devices are
+  sent only the resulting grants, never the conditions.
+- `object:ID` in `src`, `dst` or `ports` names a reusable list of devices
+  (selectors), addresses (IPv4 networks, destinations only) or services
+  (ports). The controller puts the members in its place whenever it compiles
+  policy. An object in use cannot be deleted; should one be missing all the
+  same, an allow rule loses that part and a deny or isolation rule covers
+  everything there. Devices never see objects.
 - `remediation`: the rule also applies to quarantined devices (on either
   side), for patch, update and antivirus servers.
 - `requestable` and `max_request_minutes`: the rule grants nothing by itself.
@@ -304,6 +371,20 @@ Destinations may also be IPv4 networks (`10.20.0.0/16`) served by a gateway
   rule for that user's devices only, with `until` at the approved end; the
   user or an administrator can end it early. The setting
   `max_request_minutes` caps every request.
+
+**Rule sets.** The global section and each network's rules, with the
+network's default, form a rule set. Besides changing one rule at a time, an
+administrator can edit a set as a draft, which applies nothing. A review
+compiles the policy with the draft, lists what each device gains and loses
+and runs the saved access tests; publishing replaces the set in one
+transaction, and is refused if the live rules changed since the review, or if
+a test fails and the administrator does not insist (which the audit log
+records). Every change leaves a version, of which the newest 50 are kept, and
+going back to one is reviewed and published the same way. A version holds the
+references to objects, not their members. An access test names a source, a
+destination, a service and the expected answer; it passes when every device
+pair it names at that moment gets that answer, apart from allowed pairs that
+only quarantine, a rule's condition or an offline gateway holds back.
 
 ### 8.6 Device posture
 
@@ -381,14 +462,34 @@ get `REFUSED`.
 A node started with `--advertise-route 10.20.0.0/16` offers that network.
 The offer does nothing until an administrator approves the route for that
 device (networks must be /8 or longer and must not overlap the overlay).
-Rules then name the network as a destination. When several online devices
-serve a network the controller prefers one that is online, then the lowest
-id; a gateway that is quarantined serves no one. On Linux the gateway
+Rules then name the network as a destination. When several devices serve a
+network the controller prefers one that is connected and healthy, then a
+route scoped to one of the source's networks, then the administrator's
+priority, then the lowest id; a gateway that is quarantined serves no one.
+When routes of different size cover the same address, the most specific one
+carries it. A gateway is never sent to another gateway for a network it
+serves itself. On Linux the gateway
 enables forwarding and adds an nftables table `zentrust_gw` that accepts
 forwarding from the tunnel to the approved networks and masquerades it, so
 hosts behind the gateway need no route back. Only packets that passed the
 gateway node's own policy filter reach its tunnel interface, so the
 forwarding rule never widens what the policy allows.
+
+**Checks behind a gateway.** A connected gateway can still lose the network
+it serves. An administrator may name a target inside a route; the map then
+carries `route_checks` for that gateway: `{interval_secs, checks: [{prefix,
+target, port?}]}`. The gateway connects to the TCP port, or pings the target
+when there is none, and answers with a `route_checks` message holding one
+result per check (`ok`, `rtt_ms`, `detail`). A refused connection counts as
+an answer. It checks only targets inside a route it offers itself, whatever
+the map says, refuses its own address, and on Linux binds the check to the
+interface the route table names without the tunnel, so another gateway cannot
+answer for it. The first result decides at once; later three in a row change
+the verdict. A gateway whose target does not answer ranks behind every
+gateway that works, but ahead of one that is not connected. Results older
+than 90 seconds are dropped and then say nothing. A controller sends the
+field only when a check is set, and a client sends the message only when its
+map has the field, so either side may be older.
 
 **Exit gateways.** A device that advertises `0.0.0.0/0` and has it approved
 is an exit gateway: it carries internet traffic for devices that choose it.
@@ -514,7 +615,8 @@ the client returns to its local settings.
 - **SIEM**: every audit entry is sent, in order and without gaps, as RFC 5424
   syslog with RFC 6587 octet counting over TCP or TLS (verified against a
   configured CA). The position is stored, so a collector outage delays
-  entries but loses none.
+  entries but loses none. With `flows` on, rows of the flow log follow with
+  the message id `flow`; rows pruned before they were sent are lost.
 
 ## 11. Measured behaviour (NAT lab)
 

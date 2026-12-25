@@ -1,7 +1,9 @@
 # Builds the ZenTrust client installer.
 #   packaging\windows\build-msi.ps1 -Exe target\release\zt-node.exe -Version 0.0.1 -Out zentrust-node.msi
 # Needs the WiX Toolset v5 (dotnet tool install --global wix --version 5.0.2)
-# and its firewall extension (wix extension add -g WixToolset.Firewall.wixext/5.0.2).
+# and both extensions
+#   wix extension add -g WixToolset.Firewall.wixext/5.0.2
+#   wix extension add -g WixToolset.UI.wixext/5.0.2
 # Release builds are then signed with the company's code-signing
 # certificate (signtool sign /fd sha256 /tr <timestamp url> ...): an
 # unsigned installer works, but SmartScreen warns about it.
@@ -29,7 +31,10 @@ try {
   $tray = Join-Path (Split-Path -Parent $Exe) 'zt-tray.exe'
   if (-not (Test-Path $tray)) { throw "$tray not found: build the zt-node package (both binaries)" }
   Copy-Item $tray "$work\dist\zt-tray.exe"
-  wix build -arch x64 -ext WixToolset.Firewall.wixext -d "Version=$Version" -d "BinDir=$work\dist" "$here\zentrust-node.wxs" -o $Out
+  Copy-Item (Join-Path (Split-Path -Parent $Exe) 'zt-desktop.exe') "$work\dist\zt-desktop.exe"
+  & "$here\branding.ps1" -Out "$work\dist"
+  Copy-Item "$here\notice.rtf" "$work\dist\notice.rtf"
+  wix build -arch x64 -ext WixToolset.Firewall.wixext -ext WixToolset.UI.wixext -d "Version=$Version" -d "BinDir=$work\dist" "$here\zentrust-node.wxs" -o $Out
   if ($LASTEXITCODE -ne 0) { throw "wix build failed" }
   Write-Host "built $Out"
 } finally {

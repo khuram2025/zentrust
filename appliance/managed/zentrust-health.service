@@ -1,0 +1,18 @@
+[Unit]
+Description=ZenTrust appliance health report
+ConditionPathExists=/etc/zentrust/controller.env
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/zt health
+NoNewPrivileges=yes
+ProtectHome=yes
+ProtectSystem=strict
+ReadWritePaths=/etc/zentrust
+RuntimeDirectory=zt-health
+RuntimeDirectoryPreserve=yes
+PrivateTmp=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+RestrictAddressFamilies=AF_UNIX AF_NETLINK
+TimeoutStartSec=50

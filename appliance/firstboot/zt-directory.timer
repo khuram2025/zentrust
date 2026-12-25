@@ -1,0 +1,8 @@
+[Unit]
+Description=Update the controller listing every 30 seconds
+[Timer]
+OnBootSec=30
+OnUnitActiveSec=30
+AccuracySec=2
+[Install]
+WantedBy=timers.target

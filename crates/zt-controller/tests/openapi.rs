@@ -6,6 +6,8 @@ use std::collections::BTreeSet;
 const SOURCES: &[(&str, &str)] = &[
     ("admin_api", include_str!("../src/admin_api.rs")),
     ("admin_zt", include_str!("../src/admin_zt.rs")),
+    ("installer", include_str!("../src/installer.rs")),
+    ("networks", include_str!("../src/networks.rs")),
     ("oidc", include_str!("../src/oidc.rs")),
     ("webauthn", include_str!("../src/webauthn.rs")),
     ("updates", include_str!("../src/updates.rs")),
@@ -14,6 +16,27 @@ const SOURCES: &[(&str, &str)] = &[
     ("changes", include_str!("../src/changes.rs")),
     ("ldap", include_str!("../src/ldap.rs")),
     ("saml", include_str!("../src/saml.rs")),
+    ("routing", include_str!("../src/routing.rs")),
+    ("verification", include_str!("../src/verification.rs")),
+    ("route_auto", include_str!("../src/route_auto.rs")),
+    ("route_path", include_str!("../src/route_path.rs")),
+    ("health_api", include_str!("../src/health_api.rs")),
+    ("paths", include_str!("../src/paths.rs")),
+    ("path_history", include_str!("../src/path_history.rs")),
+    ("path_tests", include_str!("../src/path_tests.rs")),
+    ("direct", include_str!("../src/direct.rs")),
+    ("lifecycle", include_str!("../src/lifecycle.rs")),
+    ("notices", include_str!("../src/notices.rs")),
+    (
+        "overview_history",
+        include_str!("../src/overview_history.rs"),
+    ),
+    ("events", include_str!("../src/events.rs")),
+    ("firewall_api", include_str!("../src/firewall_api.rs")),
+    ("local_access", include_str!("../src/local_access.rs")),
+    ("objects", include_str!("../src/objects.rs")),
+    ("rule_sets", include_str!("../src/rule_sets.rs")),
+    ("access_tests", include_str!("../src/access_tests.rs")),
 ];
 
 const METHODS: &[&str] = &["get", "post", "put", "patch", "delete"];

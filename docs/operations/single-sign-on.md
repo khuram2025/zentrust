@@ -48,7 +48,7 @@ Provider notes:
 
 ### In the console
 
-Settings, "Single sign-on (SAML 2.0)": tick the box, check the console
+System, Sign-in, "Single sign-on (SAML 2.0)": tick the box, check the console
 entity ID and ACS URL (pre-filled from the address you are using), paste
 the provider's entity ID, SSO URL and certificate, and optionally the
 attribute names for username, display name and groups. During a certificate

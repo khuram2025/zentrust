@@ -7,6 +7,7 @@
 //! device keeps working through a controller outage until the map expires.
 
 use crate::node::Update;
+use crate::reach::{Link, Loss, Move, Reach, Route};
 use anyhow::{Context, Result, anyhow, bail};
 use futures_util::{SinkExt, StreamExt};
 use http_body_util::{BodyExt, Full};
@@ -113,18 +114,23 @@ pub fn parse_url(url: &str) -> Result<(String, u16)> {
 async fn connect_marked(host: &str, port: u16) -> std::io::Result<TcpStream> {
     let mut last = std::io::Error::other(format!("{host} has no address"));
     for addr in tokio::net::lookup_host((host, port)).await? {
-        let s = if addr.is_ipv4() {
-            tokio::net::TcpSocket::new_v4()?
-        } else {
-            tokio::net::TcpSocket::new_v6()?
-        };
-        crate::bypass::exclude(socket2::SockRef::from(&s), Some(addr.ip()));
-        match s.connect(addr).await {
+        match dial(addr).await {
             Ok(t) => return Ok(t),
             Err(e) => last = e,
         }
     }
     Err(last)
+}
+
+/// Connects to one address outside the tunnel.
+pub(crate) async fn dial(addr: SocketAddr) -> std::io::Result<TcpStream> {
+    let s = if addr.is_ipv4() {
+        tokio::net::TcpSocket::new_v4()?
+    } else {
+        tokio::net::TcpSocket::new_v6()?
+    };
+    crate::bypass::exclude(socket2::SockRef::from(&s), Some(addr.ip()));
+    s.connect(addr).await
 }
 
 pub(crate) async fn tls_connect(
@@ -133,21 +139,131 @@ pub(crate) async fn tls_connect(
     identity: &[u8; 32],
 ) -> Result<TlsStream<TcpStream>> {
     let (host, port) = parse_url(url)?;
-    let cfg = zt_tls::device_client_config(pin, identity).map_err(|e| anyhow!("{e}"))?;
     let tcp = tokio::time::timeout(Duration::from_secs(10), connect_marked(&host, port))
         .await
         .map_err(|_| anyhow!("connecting to {host}:{port} timed out"))?
         .with_context(|| format!("connecting to {host}:{port}"))?;
-    tcp.set_nodelay(true)?;
     let name = ServerName::try_from(host.clone()).map_err(|_| anyhow!("bad host name {host}"))?;
-    let tls = tokio::time::timeout(
-        Duration::from_secs(10),
-        TlsConnector::from(Arc::new(cfg)).connect(name, tcp),
+    tokio::time::timeout(Duration::from_secs(10), secure(tcp, name, pin, identity))
+        .await
+        .map_err(|_| anyhow!("TLS handshake timed out"))?
+        .context("TLS handshake (is the pin right?)")
+}
+
+/// The TLS handshake on `tcp`: the server has to hold the pinned key.
+pub(crate) async fn secure(
+    tcp: TcpStream,
+    name: ServerName<'static>,
+    pin: &str,
+    identity: &[u8; 32],
+) -> std::io::Result<TlsStream<TcpStream>> {
+    tcp.set_nodelay(true)?;
+    let cfg = zt_tls::device_client_config(pin, identity).map_err(std::io::Error::other)?;
+    TlsConnector::from(Arc::new(cfg)).connect(name, tcp).await
+}
+
+/// `host:port` as it appears in a URL.
+fn authority(url: &str) -> Result<String> {
+    let (host, port) = parse_url(url)?;
+    Ok(if host.contains(':') {
+        format!("[{host}]:{port}")
+    } else {
+        format!("{host}:{port}")
+    })
+}
+
+/// Whether the controller's device API answers on this connection.
+pub(crate) async fn health(tls: TlsStream<TcpStream>, authority: &str) -> Result<()> {
+    let body = fetch(tls, authority, "/v1/health", 64).await?;
+    anyhow::ensure!(body == b"ok", "unexpected health answer");
+    Ok(())
+}
+
+/// Request membership using the enrolled device identity, never the network ID alone.
+pub async fn join_network(enr: &Enrolment, identity: &[u8; 32], network: &str) -> Result<bool> {
+    redeem(enr, identity, network, None).await
+}
+
+/// Resolve only through trusted device listeners installed by the organization.
+/// Nothing in a user-supplied ID or invitation can change the destination or pin.
+pub async fn resolve(identity: &[u8; 32], network: &str) -> Result<(String, String)> {
+    let directory = option_env!("ZT_NETWORK_DIRECTORY").unwrap_or("[]");
+    let entries: Vec<(String, String)> = serde_json::from_str(directory)?;
+    for (url, pin) in entries.into_iter().take(16) {
+        let payload = serde_json::to_vec(&serde_json::json!({"network_id":network}))?;
+        let request = post_json(&url, &pin, identity, "/v1/discover", payload);
+        if let Ok(Ok((200, raw))) = tokio::time::timeout(Duration::from_secs(6), request).await
+            && serde_json::from_slice::<serde_json::Value>(&raw)?["network_id"] == network
+        {
+            return Ok((url, pin));
+        }
+    }
+    bail!("No trusted controller accepted this network ID. Check discovery settings.")
+}
+
+/// Submit an optional single-use invitation to the already pinned controller.
+pub async fn redeem(
+    enr: &Enrolment,
+    identity: &[u8; 32],
+    network: &str,
+    invitation: Option<&str>,
+) -> Result<bool> {
+    let body =
+        serde_json::to_vec(&serde_json::json!({"network_id":network,"invitation":invitation}))?;
+    let (status, bytes) = post_json(
+        &enr.controller,
+        &enr.pin,
+        identity,
+        "/v1/networks/join",
+        body,
     )
-    .await
-    .map_err(|_| anyhow!("TLS handshake timed out"))?
-    .context("TLS handshake (is the pin right?)")?;
-    Ok(tls)
+    .await?;
+    if status != 200 {
+        bail!("{}", error_of(status, &bytes))
+    }
+    Ok(serde_json::from_slice::<serde_json::Value>(&bytes)?["approved"] == true)
+}
+
+/// Report machine software independently so inventory cannot delay control traffic.
+#[cfg(windows)]
+pub async fn report_inventory(enr: Enrolment, identity: [u8; 32], reach: Arc<Reach>) {
+    // MSI starts the service before publishing its own uninstall record.
+    let mut first = true;
+    loop {
+        let mut installing = false;
+        let ok =
+            if let Ok(Some(data)) = tokio::task::spawn_blocking(crate::posture::inventory).await {
+                installing = first
+                    && !data["software"].as_array().is_some_and(|apps| {
+                        apps.iter().any(|a| {
+                            a["name"] == "ZenTrust" && a["version"] == env!("CARGO_PKG_VERSION")
+                        })
+                    });
+                let report = async {
+                    let tls = reach.open(&enr, &identity).await?.tls;
+                    let body = data.to_string().into_bytes();
+                    post_over(tls, &authority(&enr.controller)?, "/v1/inventory", body).await
+                };
+                matches!(
+                    tokio::time::timeout(Duration::from_secs(30), report).await,
+                    Ok(Ok((204, _)))
+                )
+            } else {
+                false
+            };
+        if !ok {
+            warn!("inventory report unavailable, retrying in five minutes");
+        }
+        first = false;
+        tokio::time::sleep(Duration::from_secs(if installing {
+            30
+        } else if ok {
+            3600
+        } else {
+            300
+        }))
+        .await;
+    }
 }
 
 async fn post_json(
@@ -157,12 +273,20 @@ async fn post_json(
     path: &str,
     body: Vec<u8>,
 ) -> Result<(u16, Bytes)> {
-    let (host, port) = parse_url(url)?;
     let tls = tls_connect(url, pin, identity).await?;
+    post_over(tls, &authority(url)?, path, body).await
+}
+
+async fn post_over(
+    tls: TlsStream<TcpStream>,
+    authority: &str,
+    path: &str,
+    body: Vec<u8>,
+) -> Result<(u16, Bytes)> {
     let (mut sender, conn) = hyper::client::conn::http1::handshake(TokioIo::new(tls)).await?;
     tokio::spawn(conn);
     let http = hyper::Request::post(path)
-        .header(hyper::header::HOST, format!("{host}:{port}"))
+        .header(hyper::header::HOST, authority)
         .header(hyper::header::CONTENT_TYPE, "application/json")
         .body(Full::new(Bytes::from(body)))?;
     let res = sender.send_request(http).await?;
@@ -179,12 +303,20 @@ pub async fn get_bytes(
     path: &str,
     max: u64,
 ) -> Result<Vec<u8>> {
-    let (host, port) = parse_url(url)?;
     let tls = tls_connect(url, pin, identity).await?;
+    fetch(tls, &authority(url)?, path, max).await
+}
+
+async fn fetch(
+    tls: TlsStream<TcpStream>,
+    authority: &str,
+    path: &str,
+    max: u64,
+) -> Result<Vec<u8>> {
     let (mut sender, conn) = hyper::client::conn::http1::handshake(TokioIo::new(tls)).await?;
     tokio::spawn(conn);
     let http = hyper::Request::get(path)
-        .header(hyper::header::HOST, format!("{host}:{port}"))
+        .header(hyper::header::HOST, authority)
         .body(Full::new(Bytes::new()))?;
     let res = sender.send_request(http).await?;
     let status = res.status().as_u16();
@@ -282,18 +414,155 @@ pub enum Stopped {
     RuntimeGone,
 }
 
+// Only Connect supplies this private, inherited pipe. No local TCP listener
+// or writable command file. A path change cancels even a blocked handshake
+// or a long retry sleep, without restarting the packet engine.
+fn connect_input() -> Option<watch::Receiver<Option<Uuid>>> {
+    if !cfg!(windows) || std::env::var("ZT_CONNECT_SYNC").as_deref() != Ok("1") {
+        return None;
+    }
+    let (tx, rx) = watch::channel(None);
+    std::thread::spawn(move || {
+        for line in std::io::stdin().lines().map_while(Result::ok) {
+            let path = Uuid::parse_str(line.trim()).ok();
+            if tx.send(path).is_err() {
+                break;
+            }
+        }
+    });
+    Some(rx)
+}
+
+async fn path_changed(input: &mut Option<watch::Receiver<Option<Uuid>>>) -> bool {
+    match input {
+        Some(rx) => rx.changed().await.is_ok(),
+        None => std::future::pending().await,
+    }
+}
+
 /// Keeps the control channel up, forwarding verified updates to the
 /// runtime, until the device is revoked or the runtime stops. A cached map in
 /// `cache` is applied first if it is still valid.
+#[allow(clippy::too_many_arguments)]
 pub async fn run(
     enr: Enrolment,
     identity: [u8; 32],
-    mut candidates: watch::Receiver<Vec<SocketAddr>>,
+    candidates: watch::Receiver<Vec<SocketAddr>>,
+    links: watch::Receiver<zt_wire::control::LinkReport>,
     out: mpsc::Sender<Update>,
     cache: Option<PathBuf>,
     routes: Vec<Ipv4Net>,
     updater: Option<crate::updater::UpdaterConfig>,
 ) -> Stopped {
+    run_with_flows(
+        enr,
+        identity,
+        candidates,
+        links,
+        crate::flows::Shared::default(),
+        out,
+        cache,
+        routes,
+        updater,
+        Arc::new(Reach::enrolled()),
+    )
+    .await
+}
+
+pub(crate) type Ws = tokio_tungstenite::WebSocketStream<TlsStream<TcpStream>>;
+
+/// Asks the controller for a control channel on a verified connection.
+pub(crate) async fn channel(
+    tls: TlsStream<TcpStream>,
+    controller: &str,
+    limit: Duration,
+) -> Result<Ws> {
+    let url = format!("wss://{}/v1/connect", authority(controller)?);
+    let (ws, _) = tokio::time::timeout(limit, tokio_tungstenite::client_async(url, tls))
+        .await
+        .map_err(|_| silent("the controller did not answer the request for a control channel"))?
+        .context("control channel handshake")?;
+    Ok(ws)
+}
+
+/// How a session ended without an error.
+enum End {
+    Stopped(Stopped),
+    /// The device leaves a working connection for another path. The old one
+    /// stays open until the new one answers.
+    Moved(Move, Box<Ws>),
+}
+
+/// Aborts its task when dropped.
+struct Helper(tokio::task::JoinHandle<()>);
+impl Drop for Helper {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
+/// Like [`run`], and reports the connections in `flows` (the node's
+/// [`crate::NodeHandle::flows`]) to controllers whose map asks for them.
+/// `reach` chooses the way to the controller.
+#[allow(clippy::too_many_arguments)]
+pub async fn run_with_flows(
+    enr: Enrolment,
+    identity: [u8; 32],
+    candidates: watch::Receiver<Vec<SocketAddr>>,
+    links: watch::Receiver<zt_wire::control::LinkReport>,
+    flows: crate::flows::Shared,
+    out: mpsc::Sender<Update>,
+    cache: Option<PathBuf>,
+    routes: Vec<Ipv4Net>,
+    updater: Option<crate::updater::UpdaterConfig>,
+    reach: Arc<Reach>,
+) -> Stopped {
+    run_on(
+        enr,
+        identity,
+        candidates,
+        links,
+        flows,
+        out,
+        cache,
+        routes,
+        updater,
+        reach,
+        connect_input(),
+    )
+    .await
+}
+
+/// [`run_with_flows`] with the network paths that Windows Connect names, for
+/// tests: `None` while there is no network, a new ID after each change.
+#[doc(hidden)]
+#[allow(clippy::too_many_arguments)]
+pub async fn run_on(
+    enr: Enrolment,
+    identity: [u8; 32],
+    mut candidates: watch::Receiver<Vec<SocketAddr>>,
+    links: watch::Receiver<zt_wire::control::LinkReport>,
+    flows: crate::flows::Shared,
+    out: mpsc::Sender<Update>,
+    cache: Option<PathBuf>,
+    routes: Vec<Ipv4Net>,
+    updater: Option<crate::updater::UpdaterConfig>,
+    reach: Arc<Reach>,
+    mut input: Option<watch::Receiver<Option<Uuid>>>,
+) -> Stopped {
+    let _status = {
+        let (mut st, out) = (reach.status(), out.clone());
+        // the first report says that there is no connection yet
+        st.mark_changed();
+        Helper(tokio::spawn(async move {
+            while st.changed().await.is_ok() {
+                let now = Box::new(st.borrow_and_update().clone());
+                if out.send(Update::Control(now)).await.is_err() {
+                    return;
+                }
+            }
+        }))
+    };
     let updater = updater.map(|u| (Arc::new(u), Arc::new(tokio::sync::Mutex::new(()))));
     let mut last_serial = None;
     let mut posture = Posture::default();
@@ -309,6 +578,7 @@ pub async fn run(
                 );
                 last_serial = Some(map.serial);
                 posture.update(&map);
+                reach.learn(&map);
                 if out.send(Update::Map(Box::new(map))).await.is_err() {
                     return Stopped::RuntimeGone;
                 }
@@ -317,36 +587,108 @@ pub async fn run(
         }
     }
     let mut backoff = Duration::from_secs(1);
+    let mut old = None;
+    let mut last_path = None;
+    // The last connection was retried without a pause and did not last.
+    let mut hurried = false;
     loop {
-        // report posture soon after every reconnect
-        posture.due = tokio::time::Instant::now() + Duration::from_secs(1);
-        match session(
-            &enr,
-            &identity,
-            &mut candidates,
-            &out,
-            &cache,
-            &mut last_serial,
-            &routes,
-            &mut posture,
-            &updater,
-        )
-        .await
-        {
-            Ok(stop) => return stop,
-            Err(e) => warn!(error = %e, "control channel down; retrying in {}s", backoff.as_secs()),
+        let path = input.as_mut().and_then(|rx| *rx.borrow_and_update());
+        if path != last_path {
+            // also when the change came during a pause between attempts
+            last_path = path;
+            hurried = false;
+            reach.network_changed();
         }
-        if out.is_closed() {
+        if input.is_some() && path.is_none() {
+            if !path_changed(&mut input).await {
+                return Stopped::RuntimeGone;
+            }
+            continue;
+        }
+        posture.due = tokio::time::Instant::now() + Duration::from_secs(1);
+        let before = last_serial;
+        let began = tokio::time::Instant::now();
+        let mut loss = Loss::Plain;
+        let result = tokio::select! {
+            biased;
+            result = async {
+                let (link, route) = reach.connect(&enr, &identity).await?;
+                let result = session(
+                    link, route, old.take(), &reach,
+                    &enr, &identity, &mut candidates, &links, &out, &cache,
+                    &mut last_serial, &routes, &mut posture, &updater, path, &flows,
+                ).await;
+                if let Err(e) = &result {
+                    loss = reach.broke(route, e);
+                }
+                result
+            } => Some(result),
+            _ = path_changed(&mut input) => None,
+        };
+        old = None;
+        if began.elapsed() >= reach.good() {
+            hurried = false;
+        }
+        let result = match result {
+            Some(Ok(End::Stopped(stop))) => return stop,
+            // Still connected as far as anyone can tell: the next session
+            // starts on a connection that is already open.
+            Some(Ok(End::Moved(Move::Better | Move::Withdrawn, ws))) => {
+                old = Some(ws);
+                backoff = Duration::from_secs(1);
+                hurried = false;
+                continue;
+            }
+            Some(Ok(End::Moved(Move::Expired, _))) => {
+                reach.lost();
+                None
+            }
+            Some(Err(e)) => {
+                reach.lost();
+                Some(e)
+            }
+            None => {
+                reach.lost();
+                None
+            }
+        };
+        if out.is_closed() || (input.is_some() && out.send(Update::ConnectLost).await.is_err()) {
             return Stopped::RuntimeGone;
         }
+        if last_serial != before || result.is_none() {
+            backoff = Duration::from_secs(1);
+        }
+        let Some(e) = result else {
+            if input.as_ref().is_some_and(|rx| rx.has_changed().is_err()) {
+                return Stopped::RuntimeGone;
+            }
+            continue;
+        };
+        // A direct connection broke: the gateway is likely fine. But only
+        // once, or a path that keeps breaking would be dialled in a loop.
+        let quick = loss == Loss::Direct && !hurried;
+        hurried |= quick;
+        let wait = if quick { Duration::ZERO } else { backoff };
+        warn!(error = %e, "control channel down; retrying in {}s", wait.as_secs());
+        // spread out: the controller may have dropped every device at once
         let jitter = Duration::from_millis(u64::from(rand::random::<u16>()) % 500);
-        tokio::time::sleep(backoff + jitter).await;
-        backoff = (backoff * 2).min(Duration::from_secs(30));
+        tokio::select! {
+            _ = tokio::time::sleep(wait + jitter) => {
+                if !quick {
+                    backoff = (backoff * 2).min(reach.longest_wait());
+                }
+            }
+            open = path_changed(&mut input) => {
+                if !open {return Stopped::RuntimeGone;}
+                backoff = Duration::from_secs(1);
+            }
+        }
     }
 }
 
 /// Fetches an offered update in the background, one at a time.
 fn start_update(
+    reach: &Arc<Reach>,
     enr: &Enrolment,
     identity: &[u8; 32],
     cfg: &Arc<crate::updater::UpdaterConfig>,
@@ -356,16 +698,13 @@ fn start_update(
     let Ok(guard) = busy.clone().try_lock_owned() else {
         return;
     };
-    let (cfg, url, pin, identity) = (
-        cfg.clone(),
-        enr.controller.clone(),
-        enr.pin.clone(),
-        *identity,
-    );
+    let (cfg, enr, identity, reach) = (cfg.clone(), enr.clone(), *identity, reach.clone());
     tokio::spawn(async move {
         let _guard = guard;
         let download = |sha: String, size: u64| async move {
-            get_bytes(&url, &pin, &identity, &format!("/v1/updates/{sha}"), size).await
+            let tls = reach.open(&enr, &identity).await?.tls;
+            let path = format!("/v1/updates/{sha}");
+            fetch(tls, &authority(&enr.controller)?, &path, size).await
         };
         if let Err(e) = crate::updater::fetch(&cfg, &offer, download).await {
             warn!(error = %e, "offered update refused");
@@ -378,6 +717,9 @@ struct Posture {
     checks: Vec<PostureCheck>,
     interval: Duration,
     due: tokio::time::Instant,
+    /// A run that has not finished. It can take many seconds, and the
+    /// session goes on meanwhile.
+    run: Option<tokio::task::JoinHandle<Vec<zt_wire::control::PostureResult>>>,
 }
 
 impl Default for Posture {
@@ -386,6 +728,7 @@ impl Default for Posture {
             checks: Vec::new(),
             interval: Duration::from_secs(300),
             due: tokio::time::Instant::now(),
+            run: None,
         }
     }
 }
@@ -400,13 +743,28 @@ impl Posture {
             self.due = tokio::time::Instant::now();
         }
     }
+
+    /// The results of the present run.
+    async fn done(&mut self) -> Vec<zt_wire::control::PostureResult> {
+        let Some(run) = self.run.as_mut() else {
+            return std::future::pending().await;
+        };
+        let results = run.await.unwrap_or_default();
+        self.run = None;
+        results
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
 async fn session(
+    link: Link,
+    route: Route,
+    old: Option<Box<Ws>>,
+    reach: &Arc<Reach>,
     enr: &Enrolment,
     identity: &[u8; 32],
     candidates: &mut watch::Receiver<Vec<SocketAddr>>,
+    links: &watch::Receiver<zt_wire::control::LinkReport>,
     out: &mpsc::Sender<Update>,
     cache: &Option<PathBuf>,
     last_serial: &mut Option<u64>,
@@ -416,40 +774,83 @@ async fn session(
         Arc<crate::updater::UpdaterConfig>,
         Arc<tokio::sync::Mutex<()>>,
     )>,
-) -> Result<Stopped> {
-    let (host, port) = parse_url(&enr.controller)?;
-    let tls = tls_connect(&enr.controller, &enr.pin, identity).await?;
-    let url = format!("wss://{host}:{port}/v1/connect");
-    let (ws, _) = tokio_tungstenite::client_async(url, tls)
-        .await
-        .context("control channel handshake")?;
+    path: Option<Uuid>,
+    flows: &crate::flows::Shared,
+) -> Result<End> {
+    let (ping_every, idle) = reach.pace(route);
+    let ws = match link {
+        Link::Tls(tls) => channel(*tls, &enr.controller, Duration::from_secs(10).min(idle)).await?,
+        Link::Channel(ws) => *ws,
+    };
     let (mut sink, mut stream) = ws.split();
+    let mut old = old;
+    let connect_dir = cache
+        .as_ref()
+        .and_then(|p| p.parent())
+        .filter(|_| cfg!(windows) && std::env::var("ZT_CONNECT_UPDATES").as_deref() == Ok("1"));
+    let mut portal = None;
     let hello = DeviceMsg::Hello {
+        connect_updates: connect_dir.is_some(),
         version: PROTOCOL_VERSION.into(),
         client_version: env!("CARGO_PKG_VERSION").into(),
         have_serial: *last_serial,
         candidates: candidates.borrow_and_update().clone(),
         routes: routes.to_vec(),
         platform: zt_wire::update::this_platform(),
+        path_tests: true,
     };
     sink.send(Message::Text(serde_json::to_string(&hello)?.into()))
         .await?;
-    info!(controller = %enr.controller, "control channel up");
-    // The controller pings every 25 seconds. The deadline moves only when
-    // something arrives, so other work in this loop (posture checks, new
-    // candidates) cannot keep a dead connection looking alive.
-    let mut deadline = tokio::time::Instant::now() + CONTROL_IDLE;
+    info!(controller = %enr.controller, ?route, "control channel up");
+    // The deadline moves only when something arrives, so other work in this
+    // loop (posture checks, new candidates) cannot keep a dead connection
+    // looking alive. The answers to our pings also measure the round trip.
+    let began = tokio::time::Instant::now();
+    let mut ping = tokio::time::interval(ping_every);
+    ping.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    let mut leave = std::pin::pin!(reach.supervise(enr, identity, route));
+    let mut observe = false;
+    // connection reports, while the controller's map asks for them
+    let mut flow_cfg: Option<zt_wire::control::FlowReporting> = None;
+    let mut next_flows = tokio::time::Instant::now();
+    // checks behind this gateway's routes, while the map asks for them; they
+    // run on their own so a silent target does not hold up this loop
+    let mut route_checks: Option<zt_wire::control::RouteChecks> = None;
+    let mut next_checks = tokio::time::Instant::now();
+    let (checked_tx, mut checked) = mpsc::channel::<Vec<zt_wire::control::RouteCheckResult>>(1);
+    let (tested_tx, mut tested) = mpsc::channel::<crate::node::Tested>(16);
+    let mut requested = None;
+    let mut asked = None;
+    let mut tick = tokio::time::interval(Duration::from_secs(5));
+    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    let mut deadline = began + idle;
     loop {
         tokio::select! {
             _ = tokio::time::sleep_until(deadline) => {
-                bail!("controller silent for {}s", CONTROL_IDLE.as_secs());
+                return Err(silent(format!("controller silent for {}s", idle.as_secs())));
+            }
+            why = &mut leave => {
+                info!(?why, "moving the control channel");
+                let ws = sink.reunite(stream).context("control channel")?;
+                return Ok(End::Moved(why, Box::new(ws)));
+            }
+            _ = ping.tick() => {
+                let sent = u64::try_from(began.elapsed().as_micros()).unwrap_or(u64::MAX);
+                sink.send(Message::Ping(sent.to_be_bytes().to_vec().into())).await?;
             }
             msg = stream.next() => {
-                deadline = tokio::time::Instant::now() + CONTROL_IDLE;
                 let msg = match msg {
                     None => bail!("controller closed the channel"),
                     Some(m) => m?,
                 };
+                deadline = tokio::time::Instant::now() + idle;
+                // the new connection works; the one it replaces can go
+                drop(old.take());
+                let sent = match &msg {
+                    Message::Pong(p) => <[u8; 8]>::try_from(&p[..]).ok().map(u64::from_be_bytes),
+                    _ => None,
+                };
+                reach.answered(route, sent.and_then(|s| began.elapsed().checked_sub(Duration::from_micros(s))));
                 let text = match msg {
                     Message::Text(t) => t,
                     Message::Ping(_) | Message::Pong(_) => {
@@ -460,20 +861,44 @@ async fn session(
                     _ => continue,
                 };
                 let update = match serde_json::from_str::<ControllerMsg>(&text)? {
+                    ControllerMsg::PortalUpdate { request } => {
+                        if let Some(dir) = connect_dir {
+                            let msg = serde_json::json!({"request": request, "at": unix_now()});
+                            if write_atomic(&dir.join("portal-update.request"), &serde_json::to_vec(&msg)?).is_ok() {
+                                portal = Some((request, unix_now(), None));
+                            } else {
+                                let result = DeviceMsg::PortalResult { request, status: zt_wire::control::PortalStatus::Failed };
+                                sink.send(Message::Text(serde_json::to_string(&result)?.into())).await?;
+                            }
+                        }
+                        continue;
+                    }
                     ControllerMsg::Map { map } => {
                         match map.verify(&enr.map_key, enr.device_id, *last_serial, unix_now()) {
                             Ok(m) => {
                                 *last_serial = Some(m.serial);
                                 posture.update(&m);
+                                reach.learn(&m);
+                                if flow_cfg.is_none() && m.flows.is_some() {
+                                    next_flows = tokio::time::Instant::now() + flow_interval(m.flows.as_ref());
+                                }
+                                flow_cfg = m.flows.clone();
+                                if route_checks != m.route_checks {
+                                    next_checks = tokio::time::Instant::now();
+                                    route_checks = m.route_checks.clone();
+                                }
                                 if let (Some((cfg, busy)), Some(offer)) = (updater, &m.update) {
-                                    start_update(enr, identity, cfg, busy, offer.clone());
+                                    start_update(reach, enr, identity, cfg, busy, offer.clone());
                                 }
                                 if let Some(p) = cache
                                     && let Err(e) = write_atomic(p, &serde_json::to_vec(&map)?)
                                 {
                                     warn!(error = %e, "could not cache the network map");
                                 }
-                                Update::Map(Box::new(m))
+                                match path {
+                                    Some(id) => Update::ConnectMap(id, Box::new(m)),
+                                    None => Update::Map(Box::new(m)),
+                                }
                             }
                             Err(e) => {
                                 warn!(error = %e, "network map rejected");
@@ -481,38 +906,109 @@ async fn session(
                             }
                         }
                     }
+                    ControllerMsg::Observe => {observe=true; continue;}
+                    ControllerMsg::Recheck{request} => {
+                        requested=Some(request);
+                        posture.due=tokio::time::Instant::now();
+                        continue;
+                    }
+                    ControllerMsg::TestPath { request, peer } => {
+                        Update::TestPath(request, peer, tested_tx.clone())
+                    }
                     ControllerMsg::Endpoints { peers } => Update::Endpoints(peers),
-                    ControllerMsg::Pending => Update::Pending,
+                    ControllerMsg::Pending => {
+                        reach.forget();
+                        Update::Pending
+                    }
                     ControllerMsg::Revoked => {
+                        reach.forget();
                         let _ = out.send(Update::Revoked).await;
                         if let Some(p) = cache {
                             let _ = std::fs::remove_file(p);
                         }
-                        return Ok(Stopped::Revoked);
+                        return Ok(End::Stopped(Stopped::Revoked));
                     }
                 };
                 if out.send(update).await.is_err() {
-                    return Ok(Stopped::RuntimeGone);
+                    return Ok(End::Stopped(Stopped::RuntimeGone));
                 }
             }
-            _ = tokio::time::sleep_until(posture.due), if !posture.checks.is_empty() => {
+            _ = tick.tick(), if observe => {
+                if let (Some(dir),Some((request,at,previous)))=(connect_dir,portal) {
+                    if unix_now().saturating_sub(at)>300 {
+                        portal=None;
+                    } else if let Ok(bytes)=std::fs::read(dir.join("portal-update.status"))
+                        && let Ok(result @ DeviceMsg::PortalResult{request:response,status})=serde_json::from_slice(&bytes)
+                        && response==request && previous!=Some(status) {
+                        sink.send(Message::Text(serde_json::to_string(&result)?.into())).await?;
+                        portal=Some((request,at,Some(status)));
+                    }
+                }
+                let msg={let l=links.borrow();DeviceMsg::Links{samples:l.samples.clone(),net:l.net,control:reach.report()}};
+                sink.send(Message::Text(serde_json::to_string(&msg)?.into())).await?;
+            }
+            _ = tokio::time::sleep_until(posture.due), if posture.run.is_none() && (!posture.checks.is_empty() || requested.is_some()) => {
                 let checks = posture.checks.clone();
-                let results = tokio::task::spawn_blocking(move || crate::posture::run_all(&checks))
-                    .await
-                    .unwrap_or_default();
+                posture.run = Some(tokio::task::spawn_blocking(move || crate::posture::run_all(&checks)));
+                // new checks or a request during the run bring it forward
+                posture.due = tokio::time::Instant::now() + posture.interval;
+                asked = requested.take();
+            }
+            results = posture.done() => {
                 let failed: Vec<&str> = results.iter().filter(|r| !r.ok).map(|r| r.name.as_str()).collect();
                 if failed.is_empty() {
                     debug!(checks = results.len(), "posture checks pass");
                 } else {
                     warn!(?failed, "posture checks fail");
                 }
-                posture.due = tokio::time::Instant::now() + posture.interval;
-                let msg = DeviceMsg::Posture { results };
+                // Recover promptly after a local fix without granting access until a pass.
+                let delay=if failed.is_empty() {posture.interval} else {posture.interval.min(Duration::from_secs(60))};
+                posture.due=posture.due.min(tokio::time::Instant::now()+delay);
+                let msg=match asked.take(){
+                    Some(request)=>DeviceMsg::Rechecked{request,results},
+                    None=>DeviceMsg::Posture{results},
+                };
+                sink.send(Message::Text(serde_json::to_string(&msg)?.into())).await?;
+            }
+            _ = tokio::time::sleep_until(next_flows), if flow_cfg.is_some() => {
+                next_flows = tokio::time::Instant::now() + flow_interval(flow_cfg.as_ref());
+                let max = flow_cfg.as_ref().map_or(0, |c| c.max_records.min(4096) as usize);
+                let (records, lost) = {
+                    let mut t = flows.lock().unwrap_or_else(|e| e.into_inner());
+                    if t.is_empty() {
+                        continue;
+                    }
+                    t.drain(max)
+                };
+                let msg = DeviceMsg::Flows { records, lost };
+                sink.send(Message::Text(serde_json::to_string(&msg)?.into())).await?;
+            }
+            _ = tokio::time::sleep_until(next_checks), if route_checks.is_some() => {
+                if let Some(cfg) = route_checks.clone() {
+                    next_checks = tokio::time::Instant::now() + crate::probe::interval(&cfg);
+                    // the last round still waiting to be sent: skip this one
+                    if let Ok(slot) = checked_tx.clone().try_reserve_owned() {
+                        let own = routes.to_vec();
+                        tokio::spawn(async move {
+                            slot.send(crate::probe::run(&cfg, &own).await);
+                        });
+                    }
+                }
+            }
+            Some(results) = checked.recv() => {
+                let failed: Vec<_> = results.iter().filter(|r| !r.ok).map(|r| r.check.prefix).collect();
+                if !failed.is_empty() {
+                    debug!(?failed, "targets behind these routes do not answer");
+                }
+                sink.send(Message::Text(serde_json::to_string(&DeviceMsg::RouteChecks { results })?.into())).await?;
+            }
+            Some((request, result)) = tested.recv() => {
+                let msg = DeviceMsg::PathTested { request, result };
                 sink.send(Message::Text(serde_json::to_string(&msg)?.into())).await?;
             }
             changed = candidates.changed() => {
                 if changed.is_err() {
-                    return Ok(Stopped::RuntimeGone);
+                    return Ok(End::Stopped(Stopped::RuntimeGone));
                 }
                 let msg = DeviceMsg::Candidates { candidates: candidates.borrow_and_update().clone() };
                 sink.send(Message::Text(serde_json::to_string(&msg)?.into())).await?;
@@ -521,12 +1017,20 @@ async fn session(
     }
 }
 
-/// How long the control channel may stay silent before it is treated as dead
-/// (the controller pings every 25 seconds).
-const CONTROL_IDLE: Duration = Duration::from_secs(70);
+/// Time between connection reports: what the controller asks, within 10
+/// seconds and an hour.
+fn flow_interval(cfg: Option<&zt_wire::control::FlowReporting>) -> Duration {
+    Duration::from_secs(cfg.map_or(60, |c| c.interval_secs).clamp(10, 3600))
+}
+
+/// An error that says nothing arrived in time.
+fn silent(what: impl std::fmt::Display) -> anyhow::Error {
+    std::io::Error::new(std::io::ErrorKind::TimedOut, what.to_string()).into()
+}
+
 /// Keepalive on the relay over TLS, and how long it may stay silent.
-const RELAY_PING: Duration = Duration::from_secs(20);
-const RELAY_IDLE: Duration = Duration::from_secs(60);
+const RELAY_PING: Duration = Duration::from_secs(5);
+const RELAY_IDLE: Duration = Duration::from_secs(15);
 
 /// Keeps the relay-over-TLS connection (a WebSocket to the controller's
 /// device listener, `/v1/relay`) up while the runtime asks for it, that is
@@ -537,6 +1041,7 @@ pub async fn relay_stream(
     identity: [u8; 32],
     mut want: watch::Receiver<bool>,
     events: mpsc::Sender<crate::node::StreamEvent>,
+    reach: Arc<Reach>,
 ) {
     use crate::node::StreamEvent;
     let mut backoff = Duration::from_secs(1);
@@ -547,26 +1052,28 @@ pub async fn relay_stream(
                 return;
             }
         }
-        let connected = async {
-            let (host, port) = parse_url(&enr.controller)?;
-            let tls = tls_connect(&enr.controller, &enr.pin, &identity).await?;
-            let url = format!("wss://{host}:{port}/v1/relay");
-            let (ws, _) = tokio_tungstenite::client_async(url, tls)
+        let way = reach.follow();
+        let connected = tokio::time::timeout(Duration::from_secs(12), async {
+            let opened = reach.open(&enr, &identity).await?;
+            let url = format!("wss://{}/v1/relay", authority(&enr.controller)?);
+            let (ws, _) = tokio_tungstenite::client_async(url, opened.tls)
                 .await
                 .context("relay stream handshake")?;
-            anyhow::Ok(ws)
-        }
-        .await;
-        let ws = match connected {
+            anyhow::Ok((ws, opened.route))
+        })
+        .await
+        .unwrap_or_else(|_| Err(anyhow::anyhow!("relay dial timed out")));
+        let (ws, route) = match connected {
             Ok(ws) => ws,
             Err(e) => {
                 warn!(error = %e, "relay over TLS unavailable; retrying in {}s", backoff.as_secs());
                 tokio::time::sleep(backoff).await;
-                backoff = (backoff * 2).min(Duration::from_secs(30));
+                backoff = (backoff * 2).min(Duration::from_secs(5));
                 continue;
             }
         };
-        backoff = Duration::from_secs(1);
+        let up = tokio::time::Instant::now();
+        let mut ended = true;
         let (mut sink, mut stream) = ws.split();
         let (tx, mut rx) = mpsc::channel::<Vec<u8>>(256);
         if events.send(StreamEvent::Up(tx)).await.is_err() {
@@ -579,8 +1086,17 @@ pub async fn relay_stream(
         // the answer to our pings, has arrived for RELAY_IDLE. The deadline
         // moves only when something is received.
         let mut deadline = tokio::time::Instant::now() + RELAY_IDLE;
+        let mut left = std::pin::pin!(reach.left(route, way));
         loop {
             tokio::select! {
+                _ = &mut left => {
+                    // relayed packets are datagrams: what is lost here is
+                    // sent again by whoever needs it, not by us
+                    debug!("the control channel uses another path; following");
+                    let _ = sink.close().await;
+                    ended = false;
+                    break;
+                }
                 out = rx.recv() => {
                     let Some(f) = out else { break };
                     if sink.send(Message::Binary(f.into())).await.is_err() {
@@ -620,12 +1136,36 @@ pub async fn relay_stream(
             return;
         }
         debug!("relay stream closed");
+        // One that opens and ends at once is not dialled again in a loop.
+        if up.elapsed() >= RELAY_IDLE {
+            backoff = Duration::from_secs(1);
+        } else if ended && *want.borrow() {
+            tokio::time::sleep(backoff).await;
+            backoff = (backoff * 2).min(Duration::from_secs(5));
+        }
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn path_changes_wake_retries_even_when_offline_events_coalesce() {
+        let (tx, rx) = watch::channel(Some(Uuid::from_u128(1)));
+        let mut input = Some(rx);
+        let next = Uuid::from_u128(2);
+        tx.send(None).unwrap();
+        tx.send(Some(next)).unwrap();
+        assert!(
+            tokio::time::timeout(Duration::from_secs(1), path_changed(&mut input))
+                .await
+                .unwrap()
+        );
+        assert_eq!(*input.as_mut().unwrap().borrow_and_update(), Some(next));
+        drop(tx);
+        assert!(!path_changed(&mut input).await);
+    }
 
     #[test]
     fn urls() {

@@ -1,27 +1,62 @@
 <!--
   ZenTrust client installer (WiX Toolset v5).
-    wix build -arch x64 -d Version=0.0.20 -d BinDir=dist zentrust-node.wxs -o zentrust-node.msi
-  BinDir holds zt-node.exe and wintun.dll (unmodified, from wintun.net).
+    Run packaging/windows/build-msi.ps1 to stage all binaries and artwork.
 
   Installs the ZenTrust service (LocalSystem). The service starts at once
   and waits until the device is enrolled:
     "C:\Program Files\ZenTrust\zt-node.exe" enrol (plus controller and pin)
   The device keys are sealed to the TPM by default. Machines without a
-  TPM set ZT_SERVICE_ARGS to the same arguments without the TPM option
+  TPM can select the software provider in the wizard or ZT_SERVICE_ARGS
   (docs/operations/windows-and-macos-clients.md); upgrades keep them.
   Downgrades are refused: to go back, uninstall (the state folder with the
   enrolment stays) and install the older package.
   Adds a Windows Firewall rule letting zt-node.exe receive UDP (from 0.0.5).
   Uninstalling (not upgrading) removes the kill switch and LAN lockdown
   filters, as `zt-node lockdown off` does, so nothing stays blocked.
-  Needs the firewall extension: wix extension add -g WixToolset.Firewall.wixext/5.0.2
+  Both the WiX UI and firewall extensions are required.
 -->
 <Wix xmlns="http://wixtoolset.org/schemas/v4/wxs"
+     xmlns:ui="http://wixtoolset.org/schemas/v4/wxs/ui"
      xmlns:fw="http://wixtoolset.org/schemas/v4/wxs/firewall">
   <Package Name="ZenTrust" Manufacturer="ZenTrust" Version="$(var.Version)"
            UpgradeCode="8b46a078-89d5-44cb-9a77-56aa23c6ac07" Scope="perMachine" Compressed="yes">
     <MajorUpgrade DowngradeErrorMessage="A newer version of ZenTrust is already installed." />
     <MediaTemplate EmbedCab="yes" />
+    <Icon Id="ZenTrust.ico" SourceFile="$(var.BinDir)\ZenTrust.ico" />
+    <Property Id="ARPPRODUCTICON" Value="ZenTrust.ico" />
+    <Property Id="ARPCOMMENTS" Value="Encrypted peer networking and device health for Windows" />
+    <ui:WixUI Id="WixUI_InstallDir" InstallDirectory="INSTALLFOLDER" />
+    <WixVariable Id="WixUILicenseRtf" Value="$(var.BinDir)\notice.rtf" />
+    <WixVariable Id="WixUIBannerBmp" Value="$(var.BinDir)\Banner.bmp" />
+    <WixVariable Id="WixUIDialogBmp" Value="$(var.BinDir)\Dialog.bmp" />
+    <Property Id="WIXUI_EXITDIALOGOPTIONALTEXT" Value="Open ZenTrust from the Start menu to enroll this device, then request access with your network ID." />
+    <UI>
+      <Dialog Id="ZenKeyDlg" Width="370" Height="270" Title="ZenTrust Setup">
+        <Control Id="Title" Type="Text" X="20" Y="15" Width="325" Height="20" Text="{\WixUI_Font_Title}Protect your device identity" />
+        <Control Id="Divider" Type="Line" X="0" Y="39" Width="370" Height="0" />
+        <Control Id="Intro" Type="Text" X="20" Y="55" Width="330" Height="30" Text="Choose where Windows protects the keys used to authenticate this device. Keep this choice when reinstalling." />
+        <Control Id="Protection" Type="RadioButtonGroup" X="20" Y="95" Width="328" Height="80" Property="ZT_SERVICE_ARGS">
+          <RadioButtonGroup Property="ZT_SERVICE_ARGS">
+            <RadioButton Value="--tpm platform up --windows-service" X="0" Y="0" Width="325" Height="20" Text="Hardware protection with TPM 2.0 (recommended)" />
+            <RadioButton Value="--tpm software up --windows-service" X="0" Y="40" Width="325" Height="20" Text="Windows software protection for devices without a TPM" />
+          </RadioButtonGroup>
+        </Control>
+        <Control Id="Advice" Type="Text" X="20" Y="183" Width="330" Height="30" Text="For virtual machines without a virtual TPM, select software protection. Both options use the Windows key store." />
+        <Control Id="Bottom" Type="Line" X="0" Y="234" Width="370" Height="0" />
+        <Control Id="Back" Type="PushButton" X="180" Y="243" Width="56" Height="17" Text="&amp;Back">
+          <Publish Event="NewDialog" Value="LicenseAgreementDlg" />
+        </Control>
+        <Control Id="Next" Type="PushButton" X="236" Y="243" Width="56" Height="17" Default="yes" Text="&amp;Next">
+          <Publish Event="NewDialog" Value="InstallDirDlg" />
+        </Control>
+        <Control Id="Cancel" Type="PushButton" X="304" Y="243" Width="56" Height="17" Cancel="yes" Text="Cancel">
+          <Publish Event="SpawnDialog" Value="CancelDlg" />
+        </Control>
+      </Dialog>
+      <Publish Dialog="LicenseAgreementDlg" Control="Next" Event="NewDialog" Value="ZenKeyDlg" Order="10" Condition="LicenseAccepted = &quot;1&quot; AND NOT ZT_SAVED_SERVICE_ARGS" />
+      <Publish Dialog="InstallDirDlg" Control="Back" Event="NewDialog" Value="ZenKeyDlg" Order="10" Condition="NOT ZT_SAVED_SERVICE_ARGS" />
+    </UI>
+    <StandardDirectory Id="ProgramMenuFolder" />
     <!-- The service arguments: from the command line if given, else the ones
          an earlier install saved (so an upgrade keeps a no-TPM setting), else
          the TPM default. Saved under HKLM\SOFTWARE\ZenTrust. -->
@@ -72,6 +107,11 @@
         </Component>
         <!-- Tray icon for whoever signs in (reads the status only), started
              at every sign-in. BinDir also holds zt-tray.exe. -->
+        <Component Id="Desktop" Bitness="always64">
+          <File Id="ZtDesktop" Source="$(var.BinDir)\zt-desktop.exe" KeyPath="yes">
+            <Shortcut Id="ZenTrustMenu" Directory="ProgramMenuFolder" Name="ZenTrust" Advertise="yes" Icon="ZenTrust.ico" WorkingDirectory="INSTALLFOLDER" />
+          </File>
+        </Component>
         <Component Id="Tray" Bitness="always64">
           <File Id="ZtTray" Source="$(var.BinDir)\zt-tray.exe" KeyPath="yes" />
           <RegistryValue Root="HKLM" Key="SOFTWARE\Microsoft\Windows\CurrentVersion\Run"
@@ -97,6 +137,7 @@
 
     <Feature Id="Main" Title="ZenTrust">
       <ComponentRef Id="Node" />
+      <ComponentRef Id="Desktop" />
       <ComponentRef Id="Tray" />
       <ComponentRef Id="Wintun" />
       <ComponentRef Id="SavedArgs" />

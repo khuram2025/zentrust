@@ -50,6 +50,19 @@ The client notices a new local address (a new DHCP lease or network)
 within about 3 seconds, republishes its addresses and checks its public
 address again.
 
+## Networks behind gateways
+
+The client adds a route with metric 5 for each network it reaches through a
+gateway. A machine that is on such a network itself keeps using its own port:
+the kernel's own route has metric 0. The mesh takes over only while that port
+is down. A gateway gets no mesh route for a network it offers itself.
+
+Up to 0.0.55 the mesh route had no metric and took the place of the
+machine's own route to the same network, which stayed missing after the mesh
+route was gone. After updating such a machine, check `ip route show dev
+<port>`; if its own network is missing, reapply the network settings (for
+example `netplan apply`) or restart it.
+
 ## LAN lockdown and kill switch
 
 Two optional protections, both off by default. Add them to `ZT_NODE_ARGS`

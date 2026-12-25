@@ -10,6 +10,10 @@ root=$(cd "$(dirname "$0")/../.." && pwd)
 out=$(realpath -m "${1:-$root/dist}")
 version=$(sed -n 's/^version = "\(.*\)"/\1/p' "$root/Cargo.toml" | head -1)
 arch=$(dpkg --print-architecture)
+if [[ -n ${ZT_DEB_REVISION:-} ]]; then
+  [[ $ZT_DEB_REVISION =~ ^[a-z0-9.]+$ ]] || exit 2
+  version="$version-$ZT_DEB_REVISION"
+fi
 bin="${CARGO_TARGET_DIR:-$root/target}/release"
 for b in zt-controller zt-node; do
   [[ -x $bin/$b ]] || { echo "missing $bin/$b: cargo build --release --features tpm -p zt-controller -p zt-node" >&2; exit 1; }
@@ -73,6 +77,17 @@ EOF
 # ---- controller -------------------------------------------------------------
 c="$work/zentrust-controller"
 install -D -m 0755 "$bin/zt-controller" "$c/usr/bin/zt-controller"
+install -D -m 0755 "$bin/zt-node" "$c/usr/lib/zentrust/gateway-node"
+strip --strip-unneeded --remove-section=.comment --remove-section=.note "$c/usr/lib/zentrust/gateway-node"
+rustc --edition 2024 -O "$root/appliance/managed/zt.rs" -o "$c/usr/bin/zt"
+for unit in service timer; do
+  install -D -m 0644 "$root/appliance/managed/zentrust-health.$unit" "$c/usr/lib/systemd/system/zentrust-health.$unit"
+done
+for unit in zt-routing.service zt-routing-refresh.timer zt-maintenance.socket zt-maintenance@.service zt-gateway.service zt-lease@.service zt-interfaces.timer zt-interfaces.service; do
+  install -D -m 0644 "$root/appliance/managed/$unit" "$c/usr/lib/systemd/system/$unit"
+done
+mkdir -p "$c/usr/lib/systemd/system/zt-directory.service.d"
+printf '[Service]\nRuntimeDirectory=zt-directory-public\nRuntimeDirectoryMode=0755\nRuntimeDirectoryPreserve=yes\n' >"$c/usr/lib/systemd/system/zt-directory.service.d/gateways.conf"
 mkdir -p "$c/usr/share/zentrust"
 cp -r "$root/console/dist" "$c/usr/share/zentrust/console"
 find "$c/usr/share/zentrust/console" -type d -exec chmod 0755 {} + -o -type f -exec chmod 0644 {} +
@@ -83,7 +98,17 @@ install -D -m 0644 "$root/appliance/apparmor/usr.bin.zt-controller" "$c/etc/appa
 install -D -m 0644 "$root/appliance/controller.env" "$c/usr/share/zentrust/controller.env.example"
 install -D -m 0644 "$root/README.md" "$c/usr/share/doc/zentrust-controller/README.md"
 cp -r "$root/appliance" "$c/usr/share/zentrust/appliance"
+for file in connector.py h2link.py connector.service check_feed.py zt-feed-check.service zt-feed-check.timer; do
+  install -m 0644 "$root/services/registration/$file" "$c/usr/share/zentrust/appliance/managed/$file"
+done
+for file in connector.service zt-feed-check.service zt-feed-check.timer; do
+  dest=$file
+  if [ "$file" = connector.service ]; then dest=zt-connector.service; fi
+  sed 's|/usr/local/lib/zentrust-edge/|/usr/share/zentrust/appliance/managed/|g' "$root/services/registration/$file" >"$c/usr/lib/systemd/system/$dest"
+done
+sed -i '/^DynamicUser=yes/a RuntimeDirectory=zt-outbound' "$c/usr/lib/systemd/system/zt-connector.service"
 find "$c/usr/share/zentrust/appliance" -type f -exec chmod 0644 {} +
+chmod 0755 "$c/usr/share/zentrust/appliance/managed/lease.py"
 chmod 0755 "$c/usr/share/zentrust/appliance/install.sh" "$c/usr/share/zentrust/appliance/nftables/zentrust-appliance.nft" \
   "$c/usr/share/zentrust/appliance/backup.sh" "$c/usr/share/zentrust/appliance/check.sh" "$c/usr/share/zentrust/appliance/rollback.sh" "$c/usr/share/zentrust/appliance/standby/"*.sh
 mkdir -p "$c/DEBIAN"
@@ -136,6 +161,20 @@ NFT
   if [ -d /run/systemd/system ]; then
     systemctl daemon-reload
     systemctl enable zentrust-controller.service >/dev/null
+    systemctl enable --now zentrust-health.timer >/dev/null
+    if [ -f /etc/zentrust/directory-enabled ]; then
+      systemctl enable --now zt-interfaces.timer >/dev/null
+      systemctl enable zt-gateway.service >/dev/null
+      if [ -f /var/lib/zt-maintenance/gateway.json ]; then
+        systemctl try-restart zt-gateway.service
+      fi
+    fi
+    if [ -f /etc/zentrust/routing.json ] && [ -x /usr/sbin/bird ]; then
+      systemctl enable zt-routing.service zt-routing-refresh.timer >/dev/null
+    fi
+    if [ -f /etc/zentrust/connector.json ] || [ -f /etc/zentrust/directory-enabled ]; then
+      systemctl enable --now zt-maintenance.socket >/dev/null
+    fi
     # restart on upgrade; a fresh install starts once configured (install.sh)
     if systemctl is-active -q zentrust-controller.service; then
       systemctl restart zentrust-controller.service
@@ -148,6 +187,10 @@ cat >"$c/DEBIAN/prerm" <<'EOF'
 set -e
 if [ -d /run/systemd/system ] && [ "$1" = remove ]; then
   systemctl disable --now zentrust-controller.service >/dev/null || true
+  systemctl disable --now zt-routing-refresh.timer zt-routing.service >/dev/null || true
+  systemctl disable --now zt-maintenance.socket >/dev/null || true
+  systemctl disable --now zt-interfaces.timer zt-gateway.service >/dev/null || true
+  systemctl disable --now zentrust-health.timer >/dev/null || true
 fi
 EOF
 cat >"$c/DEBIAN/postrm" <<'EOF'
@@ -164,7 +207,12 @@ package zentrust-controller \
   "ZenTrust controller appliance service
  On-premises controller for the ZenTrust zero trust mesh: enrolment,
  identity, policy, signed network maps, relay and the admin console." \
-  "$(shlib_deps "$bin/zt-controller")adduser, systemd"
+  "$(shlib_deps "$bin/zt-controller")adduser, systemd, python3 (>= 3.11), openssl, iproute2, busybox-static"
+# a package that installed appliances could not start is not built at all
+if ! python3 "$root/packaging/deb/check-migrations.py" "$out/zentrust-controller_${version}_${arch}.deb"; then
+  rm -f "$out/zentrust-controller_${version}_${arch}.deb"
+  exit 1
+fi
 
 # ---- node -------------------------------------------------------------------
 n="$work/zentrust-node"
@@ -205,6 +253,7 @@ cat >"$n/DEBIAN/prerm" <<'EOF'
 set -e
 if [ -d /run/systemd/system ] && [ "$1" = remove ]; then
   systemctl disable --now zentrust-node.service >/dev/null || true
+  systemctl disable --now zentrust-update.path >/dev/null || true
   systemctl disable zentrust-killswitch.service >/dev/null || true
 fi
 if [ "$1" = remove ]; then

@@ -60,6 +60,49 @@ pub enum Change {
     CheckDelete {
         name: String,
     },
+    /// Creates or replaces a health profile (`health_api.rs`).
+    HealthProfilePut {
+        id: Uuid,
+        profile: crate::health_api::ProfileBody,
+    },
+    HealthProfileDelete {
+        id: Uuid,
+    },
+    /// Sets (or with no binding, removes) a network's health requirement.
+    NetworkHealthPut {
+        network_id: String,
+        binding: Option<crate::health_api::BindingBody>,
+    },
+    /// Turns a network's "members can reach each other" default on or off
+    /// (`firewall_api.rs`).
+    NetworkDefaultPut {
+        network_id: String,
+        members_can_reach: bool,
+    },
+    /// Creates or replaces a reusable object (`objects.rs`).
+    ObjectPut {
+        id: Uuid,
+        object: crate::objects::ObjectBody,
+    },
+    ObjectDelete {
+        id: Uuid,
+    },
+    /// Replaces the rules and default of the global section or a network
+    /// (`rule_sets.rs`).
+    RuleSetPut {
+        network: Option<String>,
+        content: crate::rule_sets::Content,
+        /// Fingerprint of the rule set it was reviewed against.
+        over: String,
+        note: String,
+        /// The version it restores.
+        restored: Option<i64>,
+        /// Saved access tests that fail with it.
+        failing_tests: Vec<String>,
+    },
+    Route {
+        route: crate::route_review::RouteEdit,
+    },
     /// Turns two-person approval off.
     ApprovalOff,
 }
@@ -73,6 +116,16 @@ impl Change {
             | Change::RuleDelete { id } => id.to_string(),
             Change::CheckCreate { check } | Change::CheckUpdate { check } => check.name.clone(),
             Change::CheckDelete { name } => name.clone(),
+            Change::HealthProfilePut { id, .. } | Change::HealthProfileDelete { id } => {
+                id.to_string()
+            }
+            Change::NetworkHealthPut { network_id, .. }
+            | Change::NetworkDefaultPut { network_id, .. } => network_id.clone(),
+            Change::ObjectPut { id, .. } | Change::ObjectDelete { id } => id.to_string(),
+            Change::RuleSetPut { network, .. } => {
+                network.clone().unwrap_or_else(|| "global".into())
+            }
+            Change::Route { route } => route.target(),
             Change::ApprovalOff => "two_person_approval".into(),
         }
     }
@@ -81,22 +134,37 @@ impl Change {
     /// owners can ask to turn approval off (it is a setting), but a policy
     /// admin can approve that, so a site with one owner is never stuck.
     fn perm(&self) -> Perm {
-        Perm::Rules
+        if let Self::Route { route } = self {
+            route.perm()
+        } else {
+            Perm::Rules
+        }
     }
 }
 
 /// The current state of what a change replaces (None for something new).
 async fn current(app: &App, c: &Change) -> ApiResult<Option<Value>> {
     Ok(match c {
+        Change::Route { .. } => return Err(ApiError::bad("use route review")),
         Change::RuleUpdate { id, .. } | Change::RuleDelete { id } => admin_zt::rule_body(app, *id)
             .await?
             .map(|b| serde_json::to_value(b).unwrap_or_default()),
-        Change::CheckUpdate { check } => admin_zt::check_row(app, &check.name)
+        Change::CheckUpdate { check } => admin_zt::check_row(&app.db, &check.name)
             .await?
             .map(|r| serde_json::to_value(r).unwrap_or_default()),
-        Change::CheckDelete { name } => admin_zt::check_row(app, name)
+        Change::CheckDelete { name } => admin_zt::check_row(&app.db, name)
             .await?
             .map(|r| serde_json::to_value(r).unwrap_or_default()),
+        Change::HealthProfilePut { .. }
+        | Change::HealthProfileDelete { .. }
+        | Change::NetworkHealthPut { .. } => crate::health_api::current(&app.db, c).await?,
+        Change::NetworkDefaultPut { .. } => crate::firewall_api::current(&app.db, c).await?,
+        Change::ObjectPut { id, .. } | Change::ObjectDelete { id } => {
+            crate::objects::current(app, *id).await?
+        }
+        Change::RuleSetPut { network, .. } => {
+            crate::rule_sets::current(app, network.as_deref()).await?
+        }
         Change::RuleCreate { .. } | Change::CheckCreate { .. } | Change::ApprovalOff => None,
     })
 }
@@ -163,11 +231,11 @@ pub fn routes() -> Router<Arc<App>> {
 }
 
 #[derive(sqlx::FromRow)]
-struct Row {
-    id: Uuid,
+pub(crate) struct Row {
+    pub(crate) id: Uuid,
     change: Value,
-    before: Option<Value>,
-    requested_by: Uuid,
+    pub(crate) before: Option<Value>,
+    pub(crate) requested_by: Uuid,
     requested_via: Option<String>,
     created_at: i64,
     state: String,
@@ -314,6 +382,9 @@ async fn approve(
         return Err(ApiError::forbidden(
             "a second administrator must approve your change",
         ));
+    }
+    if let Change::Route { route } = &change {
+        return route.approve(&app, &s, &r, &note.note).await;
     }
     // the person who asked must still be allowed to make the change
     let requester = db::user(&app.db, r.requested_by).await?;

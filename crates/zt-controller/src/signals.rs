@@ -14,11 +14,89 @@
 //!   server, has said recently through the API (`POST /api/device-signals`)
 //!   that an attribute of the device is true.
 
-use crate::db::DeviceRow;
+use crate::db::Snapshot;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::net::IpAddr;
 use std::str::FromStr;
+
+/// The control channel sends a ping every 25 seconds. Do not rely on a
+/// silent channel past three missed replies, allowing some time for jitter.
+pub const SOURCE_TTL: i64 = 90;
+
+/// Bound to a particular authenticated control connection in the hub.
+/// Never reconstructed from historical database rows or a client claim.
+#[derive(Clone, Copy, Debug)]
+pub struct ControlPeer {
+    pub remote: Option<IpAddr>,
+    pub heard: i64,
+}
+
+/// What the socket can actually prove. The connector uses a local TLS
+/// pass-through, indistinguishable here from a local process.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum ControlSource {
+    Socket { address: IpAddr },
+    LocalProxy,
+    Offline,
+    Stale,
+    Unknown,
+}
+
+impl ControlSource {
+    fn observed(peer: Option<&ControlPeer>, now: i64) -> Self {
+        let Some(peer) = peer else {
+            return Self::Offline;
+        };
+        if now.saturating_sub(peer.heard) >= SOURCE_TTL || now < peer.heard {
+            return Self::Stale;
+        }
+        let Some(address) = peer.remote.map(|ip| ip.to_canonical()) else {
+            return Self::Unknown;
+        };
+        if address.is_loopback() {
+            return Self::LocalProxy;
+        }
+        if address.is_unspecified()
+            || address.is_multicast()
+            || matches!(address, IpAddr::V4(a) if a.is_broadcast())
+        {
+            return Self::Unknown;
+        }
+        Self::Socket { address }
+    }
+
+    fn check(self, networks: &[String]) -> (bool, String) {
+        let reason = match self {
+            Self::Socket { address } => {
+                let ok = networks
+                    .iter()
+                    .filter_map(|n| n.parse::<Cidr>().ok())
+                    .any(|n| n.contains(address));
+                return if ok {
+                    (true, format!("control connection from {address}"))
+                } else {
+                    (
+                        false,
+                        format!("control connection from {address}, outside the allowed networks"),
+                    )
+                };
+            }
+            Self::LocalProxy => "local connection or cloud tunnel hides the original address",
+            Self::Offline => "no active control connection",
+            Self::Stale => "control connection needs a fresh heartbeat",
+            Self::Unknown => "no usable control socket address",
+        };
+        (false, format!("source network unknown: {reason}"))
+    }
+}
+
+impl Snapshot {
+    pub fn control_source(&self, id: uuid::Uuid, now: i64) -> ControlSource {
+        ControlSource::observed(self.control_peers.get(&id), now)
+    }
+}
 
 /// A network in CIDR form, IPv4 or IPv6.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -179,38 +257,14 @@ impl ServerCheck {
     }
 
     /// Whether the device passes, and why not if it does not.
-    pub fn judge(
-        &self,
-        dev: &DeviceRow,
-        signals: Option<&Vec<Signal>>,
-        now: i64,
-    ) -> (bool, String) {
+    pub fn judge(&self, snap: &Snapshot, id: uuid::Uuid, now: i64) -> (bool, String) {
         match self {
-            ServerCheck::SourceNetwork { networks } => {
-                let Some(addr) = dev
-                    .last_addr
-                    .as_deref()
-                    .and_then(|a| a.parse::<IpAddr>().ok())
-                else {
-                    return (false, "no control connection seen yet".into());
-                };
-                let ok = networks
-                    .iter()
-                    .filter_map(|n| n.parse::<Cidr>().ok())
-                    .any(|n| n.contains(addr));
-                if ok {
-                    (true, format!("connects from {addr}"))
-                } else {
-                    (
-                        false,
-                        format!("connects from {addr}, outside the allowed networks"),
-                    )
-                }
-            }
+            ServerCheck::SourceNetwork { networks } => snap.control_source(id, now).check(networks),
             ServerCheck::External {
                 attribute,
                 max_age_minutes,
             } => {
+                let signals = snap.signals.get(&id);
                 let Some(s) = signals
                     .into_iter()
                     .flatten()
@@ -242,6 +296,36 @@ pub type Signals = BTreeMap<uuid::Uuid, Vec<Signal>>;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn control_source_requires_live_socket() {
+        let all = vec!["0.0.0.0/0".to_string(), "::/0".to_string()];
+        let source = |addr: &str, now| {
+            ControlSource::observed(
+                Some(&ControlPeer {
+                    remote: addr.parse().ok(),
+                    heard: 100,
+                }),
+                now,
+            )
+        };
+        for ip in ["127.0.0.1", "127.10.20.30", "::1", "::ffff:127.0.0.1"] {
+            assert_eq!(source(ip, 100), ControlSource::LocalProxy);
+            assert!(!source(ip, 100).check(&all).0);
+        }
+        for ip in ["0.0.0.0", "::", "255.255.255.255", "ff02::1", ""] {
+            assert_eq!(source(ip, 100), ControlSource::Unknown);
+            assert!(!source(ip, 100).check(&all).0);
+        }
+        assert!(!ControlSource::observed(None, 100).check(&all).0);
+        let office = vec!["192.0.2.0/24".to_string(), "2001:db8::/64".to_string()];
+        for ip in ["::ffff:192.0.2.20", "2001:db8::1"] {
+            assert!(source(ip, 189).check(&office).0);
+            assert_eq!(source(ip, 190), ControlSource::Stale);
+            assert!(!source(ip, 190).check(&all).0);
+        }
+        assert!(!source("198.51.100.1", 100).check(&office).0);
+    }
 
     #[test]
     fn cidrs() {

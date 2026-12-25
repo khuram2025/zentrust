@@ -1,0 +1,14 @@
+[Unit]
+Description=ZenTrust maintenance job
+ConditionPathExists=|/etc/zentrust/connector.json
+ConditionPathExists=|/etc/zentrust/directory-enabled
+
+[Service]
+ExecStart=/usr/bin/python3 -IB /usr/share/zentrust/appliance/managed/maintenance.py
+StandardInput=socket
+StandardOutput=socket
+StandardError=journal
+UMask=0077
+Environment=DEBIAN_FRONTEND=noninteractive
+Environment=LC_ALL=C
+TimeoutStopSec=300

@@ -58,6 +58,9 @@ enum Cmd {
         /// Enrol a server with a setup key.
         #[arg(long, conflicts_with = "user")]
         setup_key: Option<String>,
+        /// Read a one-time key from the input stream instead of the command line.
+        #[arg(long,conflicts_with_all=["setup_key","user"])]
+        setup_key_stdin: bool,
         /// Enrol as this user (prompts for password and code). Without
         /// --setup-key or --user, the device shows a code to enter in the
         /// console, where you can sign in with SSO or a passkey.
@@ -67,6 +70,16 @@ enum Cmd {
         #[arg(long)]
         name: Option<String>,
     },
+    /// Request network membership from the enrolled controller.
+    Join { network_id: String },
+    /// Join with an ID or a private invitation read from standard input.
+    Connect {
+        /// Verify an ID through the managed loopback bridge, using the directory pin.
+        #[arg(long)]
+        bridge_pin: Option<String>,
+        #[arg(long, requires = "bridge_pin")]
+        bridge_port: Option<u16>,
+    },
     /// Join the mesh.
     Up {
         /// Local UDP port (0 picks one).
@@ -75,6 +88,9 @@ enum Cmd {
         /// TUN interface name (macOS: utunN, or empty for the next free one).
         #[arg(long, default_value = DEFAULT_TUN)]
         tun_name: String,
+        /// Bind Windows Connect to the approved membership NICs only.
+        #[arg(long)]
+        primary_network: Option<String>,
         /// Status JSON written every second. Defaults to status.json in the
         /// state directory.
         #[arg(long)]
@@ -148,6 +164,11 @@ enum Cmd {
     /// Install the staged client update after checking its signature,
     /// version and file again (run as root by zentrust-update.service).
     ApplyUpdate,
+    /// Read one Connect feed object over the enrolled, pinned mTLS session.
+    ConnectFeed {
+        #[arg(value_parser = ["release.json", "release.sig", "agent.msi"])]
+        file: String,
+    },
 }
 
 #[derive(Subcommand, Debug)]
@@ -242,6 +263,7 @@ fn os_description() -> String {
 }
 
 struct UpOpts {
+    primary_network: Option<String>,
     port: u16,
     tun_name: String,
     status_file: Option<PathBuf>,
@@ -266,8 +288,196 @@ const NEEDS: &str = if cfg!(windows) {
     "needs ip, nft and CAP_NET_ADMIN"
 };
 
+// A name alone cannot prove that an adapter belongs to this running node.
+// Hold its native handle during route reconciliation, never between passes.
+type OwnedAdapters =
+    Arc<std::sync::Mutex<std::collections::BTreeMap<String, std::sync::Weak<tun_rs::AsyncDevice>>>>;
+type NicRoutes = std::collections::BTreeMap<String, Vec<zt_policy::Ipv4Net>>;
+
+#[cfg(windows)]
+fn reconcile_memberships(
+    owned: &OwnedAdapters,
+    mut actual: NicRoutes,
+    goal: NicRoutes,
+) -> NicRoutes {
+    let Ok(mut handles) = owned.lock() else {
+        return actual;
+    };
+    handles.retain(|_, dev| dev.strong_count() > 0);
+    let live: std::collections::BTreeMap<_, _> = handles
+        .iter()
+        .filter_map(|(name, ptr)| {
+            let dev = ptr.upgrade()?;
+            let index = dev.if_index().ok()?;
+            Some((name.clone(), (dev, index)))
+        })
+        .collect();
+    drop(handles);
+    let Ok(table) = zt_winsys::net::routes(false) else {
+        return actual;
+    };
+    // An adapter that disappeared also lost its active-store routes.
+    // Remove withdrawals before assigning a prefix to a different interface.
+    actual.retain(|name, prefixes| {
+        let Some((_, index)) = live.get(name) else {
+            return false;
+        };
+        prefixes.retain(|net| {
+            table.iter().any(|r| {
+                r.if_index == *index
+                    && r.prefix_len == net.prefix_len()
+                    && r.prefix == std::net::IpAddr::V4(net.addr())
+            })
+        });
+        let keep: Vec<_> = prefixes
+            .iter()
+            .copied()
+            .filter(|p| goal.get(name).is_some_and(|ns| ns.contains(p)))
+            .collect();
+        if keep != *prefixes {
+            *prefixes = os::sync_routes(&index.to_string(), prefixes, &keep);
+        }
+        goal.contains_key(name) || !prefixes.is_empty()
+    });
+    for (name, prefixes) in goal {
+        let Some((_, index)) = live.get(&name) else {
+            continue;
+        };
+        let wanted: Vec<_> = prefixes
+            .into_iter()
+            .filter(|net| {
+                !table.iter().any(|r| {
+                    if r.if_index == *index || r.prefix_len == 0 {
+                        return false;
+                    }
+                    match r.prefix {
+                        std::net::IpAddr::V4(addr) => zt_policy::Ipv4Net::new(addr, r.prefix_len)
+                            .is_some_and(|other| net.overlaps(&other)),
+                        _ => false,
+                    }
+                })
+            })
+            .collect();
+        let installed = actual.entry(name).or_default();
+        if *installed != wanted {
+            *installed = os::sync_routes(&index.to_string(), installed, &wanted);
+        }
+    }
+    actual
+}
+
+#[cfg(not(windows))]
+fn reconcile_memberships(_: &OwnedAdapters, _: NicRoutes, _: NicRoutes) -> NicRoutes {
+    NicRoutes::new()
+}
+
+/// The mesh interface, or the virtual adapter of one network.
+struct Adapter {
+    device: Arc<tun_rs::AsyncDevice>,
+    /// Reads what the system sends to a network's adapter.
+    reader: Option<tokio::task::JoinHandle<()>>,
+}
+
+impl Drop for Adapter {
+    fn drop(&mut self) {
+        if let Some(r) = &self.reader {
+            r.abort();
+        }
+    }
+}
+
+impl zt_node::deliver::Port for Adapter {
+    async fn send(&self, pkt: &[u8]) -> std::io::Result<()> {
+        self.device.send(pkt).await.map(|_| ())
+    }
+
+    fn stopped(&self) -> bool {
+        self.reader.as_ref().is_some_and(|r| r.is_finished())
+    }
+
+    async fn close(mut self) {
+        // the reader holds the device too: the adapter is gone only once
+        // both let go of it
+        if let Some(r) = self.reader.take() {
+            r.abort();
+            let _ = r.await;
+        }
+        let _ = tokio::task::spawn_blocking(move || drop(self)).await;
+    }
+}
+
+/// Opens the virtual adapter of network `id`. What the system sends to it
+/// goes to `uplink`.
+async fn open_adapter(
+    id: String,
+    (addr, net): zt_node::deliver::Lease,
+    uplink: tokio::sync::mpsc::Sender<Vec<u8>>,
+    native: bool,
+    owned: OwnedAdapters,
+) -> Result<Adapter> {
+    anyhow::ensure!(
+        net.contains(addr)
+            && addr.is_private()
+            && (16..=29).contains(&net.prefix_len())
+            && id.len() == 16
+            && id.bytes().all(|v| v.is_ascii_hexdigit()),
+        "invalid lease"
+    );
+    let name = format!("{}{}", node::ADAPTER_PREFIX, &id[..12]);
+    // creating an adapter blocks, on Windows for up to seconds
+    let runtime = tokio::runtime::Handle::current();
+    let device = tokio::task::spawn_blocking(move || -> Result<_> {
+        let _runtime = runtime.enter();
+        #[cfg(windows)]
+        {
+            let routes = zt_node::deliver::system_routes().context("reading connected networks")?;
+            if let Some(route) = zt_node::deliver::conflict(net, routes) {
+                anyhow::bail!("local route conflict with {route}");
+            }
+        }
+        Ok(tun_rs::DeviceBuilder::new()
+            .name(&name)
+            .ipv4(addr, net.prefix_len(), None)
+            .mtu(OVERLAY_MTU)
+            .build_async()?)
+    })
+    .await??;
+    let device = Arc::new(device);
+    if native {
+        owned
+            .lock()
+            .map_err(|_| anyhow::anyhow!("adapter registry unavailable"))?
+            .insert(
+                format!("{}{}", node::ADAPTER_PREFIX, &id[..12]),
+                Arc::downgrade(&device),
+            );
+    }
+    let input = device.clone();
+    let reader = tokio::spawn(async move {
+        let mut buf = vec![0u8; 65536];
+        while let Ok(n) = input.recv(&mut buf).await {
+            if n < 20
+                || buf[0] >> 4 != 4
+                || buf[12..16] != addr.octets()
+                || (!native
+                    && !net.contains(std::net::Ipv4Addr::new(buf[16], buf[17], buf[18], buf[19])))
+            {
+                continue;
+            }
+            if uplink.send(buf[..n].to_vec()).await.is_err() {
+                break;
+            }
+        }
+    });
+    Ok(Adapter {
+        device,
+        reader: Some(reader),
+    })
+}
+
 async fn run_up(args: &Args, o: UpOpts, stop: impl std::future::Future<Output = ()>) -> Result<()> {
     let UpOpts {
+        primary_network,
         port,
         tun_name,
         status_file,
@@ -284,6 +494,13 @@ async fn run_up(args: &Args, o: UpOpts, stop: impl std::future::Future<Output = 
     let enr = Enrolment::load(&args.state_dir)?;
     let overlay_net = enr.overlay_net;
     let keys = load_keys(&args.state_dir.join("node.key"), args.tpm.as_deref())?;
+    let reach = Arc::new(zt_node::reach::Reach::for_enrolment(&enr, &args.state_dir));
+    #[cfg(windows)]
+    tokio::spawn(control::report_inventory(
+        enr.clone(),
+        keys.identity_secret,
+        reach.clone(),
+    ));
     if (lan_lockdown || kill_switch) && !cfg!(any(target_os = "linux", windows)) {
         anyhow::bail!("--lan-lockdown and --kill-switch are only supported on Linux and Windows");
     }
@@ -307,24 +524,48 @@ async fn run_up(args: &Args, o: UpOpts, stop: impl std::future::Future<Output = 
         // administrator requires it, so a restart opens no gap.
         lockdown::KillSwitch::load(&state_dir)
     };
-    let mut builder = tun_rs::DeviceBuilder::new();
-    if !tun_name.is_empty() {
-        builder = builder.name(&tun_name);
+    let native = primary_network.is_some();
+    if let Some(id) = primary_network.as_deref() {
+        anyhow::ensure!(
+            cfg!(windows)
+                && id.len() == 16
+                && id.bytes().all(|b| b.is_ascii_hexdigit())
+                && !lan_lockdown
+                && !kill_switch
+                && kill.is_none()
+                && no_dns
+                && exit_node.is_none()
+                && advertise_routes.is_empty(),
+            "membership mode requires a Windows Connect endpoint without gateway or lockdown settings"
+        );
     }
-    let dev = builder
-        .ipv4(enr.overlay_ip, enr.overlay_net.prefix_len(), None)
-        .mtu(OVERLAY_MTU)
-        .build_async()
-        .context("creating TUN device (needs root or CAP_NET_ADMIN)")?;
-    let tun_name = dev.name().unwrap_or(tun_name);
+    let dev = if native {
+        None
+    } else {
+        let mut builder = tun_rs::DeviceBuilder::new();
+        if !tun_name.is_empty() {
+            builder = builder.name(&tun_name);
+        }
+        let dev = builder
+            .ipv4(enr.overlay_ip, enr.overlay_net.prefix_len(), None)
+            .mtu(OVERLAY_MTU)
+            .build_async()
+            .context("creating TUN device (needs root or CAP_NET_ADMIN)")?;
+        Some(Arc::new(dev))
+    };
+    let tun_name = dev.as_ref().and_then(|d| d.name().ok()).unwrap_or(tun_name);
     let tun_name = tun_name.as_str();
-    let dev = Arc::new(dev);
-    info!(name = %tun_name, ip = %enr.overlay_ip, "TUN device up");
+    zt_node::probe::set_tunnel(tun_name);
+    if !native {
+        info!(name = %tun_name, ip = %enr.overlay_ip, "TUN device up");
+    }
     // Windows: pin the node's own sockets to the physical network before it
     // opens them, and follow the default route as it moves (see `bypass`).
     #[cfg(windows)]
     let bypass_task = if exit_node.is_some() {
         let index = dev
+            .as_ref()
+            .context("exit requires mesh interface")?
             .if_index()
             .context("reading the tunnel's interface index")?;
         if !zt_node::bypass::start(index) {
@@ -355,7 +596,20 @@ async fn run_up(args: &Args, o: UpOpts, stop: impl std::future::Future<Output = 
         // the LAN lockdown is reported once it is in place, below
         lockdown: lockdown::in_force(false, kill_switch),
     };
-    let mut handle = node::spawn(cfg).await?;
+    let managed = std::env::var_os("ZT_APPLIANCE_ROUTED").is_some();
+    let plan = match std::env::var("ZT_APPLIANCE_ROUTED") {
+        Ok(json) => zt_node::routed::Routes::parse(&json, &advertise_routes, overlay_net)?,
+        Err(std::env::VarError::NotPresent) => Default::default(),
+        Err(e) => return Err(e.into()),
+    };
+    let gateway = !advertise_routes.is_empty();
+    if gateway {
+        anyhow::ensure!(
+            os::enable_gateway(tun_name, overlay_net, &advertise_routes, &plan) || !managed,
+            "could not configure gateway forwarding or return routes"
+        );
+    }
+    let handle = node::spawn_profile(cfg, plan, primary_network).await?;
     let udp_port = handle.status.borrow().local_addr.map_or(port, |a| a.port());
     if lan_lockdown {
         if !lockdown::lan_on(tun_name, udp_port) {
@@ -382,19 +636,23 @@ async fn run_up(args: &Args, o: UpOpts, stop: impl std::future::Future<Output = 
         keys.identity_secret,
         handle.want_stream.clone(),
         handle.stream.clone(),
+        reach.clone(),
     ));
     // copies an earlier update left for its installer (Windows)
     zt_node::updater::tidy(&args.state_dir.join("updates"));
-    let control = tokio::spawn(control::run(
+    let control = tokio::spawn(control::run_with_flows(
         enr,
         keys.identity_secret,
         handle.candidates.clone(),
+        handle.links.clone(),
+        handle.flows.clone(),
         handle.control.clone(),
         Some(args.state_dir.join("map.json")),
         advertise_routes.clone(),
         (!no_auto_update).then(|| {
             zt_node::updater::UpdaterConfig::for_this_build(args.state_dir.join("updates"))
         }),
+        reach,
     ));
 
     if exit_node.is_some() && !os::set_exit(tun_name, true) {
@@ -406,12 +664,9 @@ async fn run_up(args: &Args, o: UpOpts, stop: impl std::future::Future<Output = 
              (Linux and Windows only, needs CAP_NET_ADMIN or an administrator); not starting"
         );
     }
-    let gateway = !advertise_routes.is_empty();
-    if gateway {
-        os::enable_gateway(tun_name, overlay_net, &advertise_routes);
-    }
     // keep operating system routes and split DNS in step with the map
     let mut routes_rx = handle.routes.clone();
+    let mut native_routes = handle.membership.clone();
     let mut dns_rx = handle.dns_domain.clone();
     let mut lockdown_rx = handle.map_lockdown.clone();
     let tun_os = tun_name.to_string();
@@ -440,11 +695,15 @@ async fn run_up(args: &Args, o: UpOpts, stop: impl std::future::Future<Output = 
     // asks the task to stop between steps, so a stop never races a change
     // that is half done (a blocking call cannot be aborted)
     let (os_stop_tx, mut os_stop_rx) = tokio::sync::watch::channel(false);
+    let offered = advertise_routes.clone();
+    let owned = OwnedAdapters::default();
+    let route_handles = owned.clone();
     let os_task = tokio::spawn(async move {
         let mut current: Vec<zt_policy::Ipv4Net> = Vec::new();
+        let mut by_nic = std::collections::BTreeMap::<String, Vec<zt_policy::Ipv4Net>>::new();
         let mut domain: Option<String> = None;
         loop {
-            let want = routes_rx.borrow_and_update().clone();
+            let want = os::mesh_routes(&routes_rx.borrow_and_update(), &offered);
             let required = lockdown_rx.borrow_and_update().clone();
             let (routes, mut p, mut s) = (want.clone(), protect, sys);
             let Ok((p, s, retry)) = tokio::task::spawn_blocking(move || {
@@ -464,10 +723,30 @@ async fn run_up(args: &Args, o: UpOpts, stop: impl std::future::Future<Output = 
                 *v = now;
                 changed
             });
-            if want != current {
+            if native {
+                let desired = native_routes.borrow_and_update().by_interface();
+                let goal = desired.clone();
+                let handles = route_handles.clone();
+                let Ok(updated) = tokio::task::spawn_blocking(move || {
+                    reconcile_memberships(&handles, by_nic, goal)
+                })
+                .await
+                else {
+                    break;
+                };
+                by_nic = updated;
+                if by_nic == desired {
+                    current = want.clone()
+                } else {
+                    current.clear()
+                }
+            } else if want != current {
                 let (t, old, new) = (tun_os.clone(), current.clone(), want.clone());
-                let _ = tokio::task::spawn_blocking(move || os::sync_routes(&t, &old, &new)).await;
-                current = want;
+                if let Ok(applied) =
+                    tokio::task::spawn_blocking(move || os::sync_routes(&t, &old, &new)).await
+                {
+                    current = applied;
+                }
             }
             let d = if no_dns {
                 None
@@ -480,41 +759,48 @@ async fn run_up(args: &Args, o: UpOpts, stop: impl std::future::Future<Output = 
                 domain = d;
             }
             tokio::select! {
+                r = native_routes.changed(), if native => if r.is_err() { break },
                 r = routes_rx.changed() => if r.is_err() { break },
                 r = dns_rx.changed() => if r.is_err() { break },
                 r = lockdown_rx.changed() => if r.is_err() { break },
                 _ = tokio::time::sleep(LOCKDOWN_RETRY), if retry => {}
+                _ = tokio::time::sleep(std::time::Duration::from_secs(2)), if native || current != want => {}
                 _ = os_stop_rx.changed() => break,
             }
         }
     });
 
-    let reader = dev.clone();
-    let from_os = handle.from_os.clone();
-    tokio::spawn(async move {
-        let mut buf = vec![0u8; 65536];
-        loop {
-            match reader.recv(&mut buf).await {
-                Ok(n) => {
-                    if from_os.send(buf[..n].to_vec()).await.is_err() {
+    if let Some(reader) = dev.clone() {
+        let from_os = handle.from_os.clone();
+        tokio::spawn(async move {
+            let mut buf = vec![0u8; 65536];
+            loop {
+                match reader.recv(&mut buf).await {
+                    Ok(n) => {
+                        if from_os.send(buf[..n].to_vec()).await.is_err() {
+                            return;
+                        }
+                    }
+                    Err(e) => {
+                        warn!(error = %e, "TUN read failed");
                         return;
                     }
                 }
-                Err(e) => {
-                    warn!(error = %e, "TUN read failed");
-                    return;
-                }
             }
-        }
+        });
+    }
+    let mesh = dev.map(|device| Adapter {
+        device,
+        reader: None,
     });
-    let writer = dev.clone();
-    tokio::spawn(async move {
-        while let Some(pkt) = handle.to_os.recv().await {
-            if let Err(e) = writer.send(&pkt).await {
-                warn!(error = %e, "TUN write failed");
-            }
-        }
-    });
+    let uplink = handle.from_os.clone();
+    // Keep ownership of each adapter only during its signed lease.
+    tokio::spawn(zt_node::deliver::run(
+        handle.to_os,
+        handle.adapters.clone(),
+        mesh,
+        move |id, lease| open_adapter(id, lease, uplink.clone(), native, owned.clone()),
+    ));
 
     let result = tokio::select! {
         r = control => {
@@ -570,6 +856,7 @@ fn log_filter() -> tracing_subscriber::EnvFilter {
 fn up_opts(cmd: &Cmd) -> Option<UpOpts> {
     match cmd {
         Cmd::Up {
+            primary_network,
             port,
             tun_name,
             status_file,
@@ -584,6 +871,7 @@ fn up_opts(cmd: &Cmd) -> Option<UpOpts> {
             kill_switch,
             windows_service: _,
         } => Some(UpOpts {
+            primary_network: primary_network.clone(),
             port: *port,
             tun_name: tun_name.clone(),
             status_file: status_file.clone(),
@@ -675,6 +963,7 @@ async fn cli(args: Args) -> Result<()> {
             controller,
             pin,
             setup_key,
+            setup_key_stdin,
             user,
             name,
         } => {
@@ -690,7 +979,14 @@ async fn cli(args: Args) -> Result<()> {
                 use std::os::unix::fs::PermissionsExt;
                 std::fs::set_permissions(&args.state_dir, std::fs::Permissions::from_mode(0o700))?;
             }
-            let auth = match (setup_key, user) {
+            let input_key = if *setup_key_stdin {
+                let mut line = String::new();
+                std::io::stdin().lock().read_line(&mut line)?;
+                Some(line.trim().to_owned())
+            } else {
+                None
+            };
+            let auth = match (input_key.as_ref().or(setup_key.as_ref()), user) {
                 (Some(k), None) => EnrolMethod::SetupKey { key: k.clone() },
                 (None, Some(u)) => {
                     let password = rpassword::prompt_password(format!("Password for {u}: "))?;
@@ -796,6 +1092,32 @@ async fn cli(args: Args) -> Result<()> {
                 Ok(())
             }
         },
+        Cmd::ConnectFeed { file } => {
+            let enr = Enrolment::load(&args.state_dir)?;
+            let key = args.state_dir.join("node.key");
+            anyhow::ensure!(key.is_file(), "missing enrolled key");
+            let keys = load_keys(&key, args.tpm.as_deref())?;
+            let limit = match file.as_str() {
+                "agent.msi" => 64 * 1024 * 1024,
+                "release.sig" => 1024,
+                _ => 8192,
+            };
+            let path = format!("/v1/connect-feed/{file}");
+            let data = tokio::time::timeout(
+                std::time::Duration::from_secs(60),
+                control::get_bytes(
+                    &enr.controller,
+                    &enr.pin,
+                    &keys.identity_secret,
+                    &path,
+                    limit,
+                ),
+            )
+            .await??;
+            anyhow::ensure!(data.len() as u64 <= limit, "oversized feed object");
+            std::io::stdout().lock().write_all(&data)?;
+            Ok(())
+        }
         Cmd::ApplyUpdate => {
             let m = zt_node::updater::apply(
                 &args.state_dir.join("updates"),
@@ -803,6 +1125,98 @@ async fn cli(args: Args) -> Result<()> {
                 env!("CARGO_PKG_VERSION"),
             )?;
             println!("installed {} {}", m.product, m.version);
+            Ok(())
+        }
+        Cmd::Connect {
+            bridge_pin,
+            bridge_port,
+        } => {
+            let mut line = String::new();
+            std::io::stdin().lock().read_line(&mut line)?;
+            let raw = line
+                .trim()
+                .strip_prefix("zentrust://join/")
+                .unwrap_or(line.trim());
+            let (id, invitation) = raw
+                .split_once('#')
+                .map_or((raw, None), |(id, t)| (id, Some(t.to_owned())));
+            anyhow::ensure!(
+                id.len() == 16
+                    && id.bytes().all(|b| b.is_ascii_hexdigit())
+                    && invitation
+                        .as_ref()
+                        .is_none_or(|t| t.len() == 64 && t.bytes().all(|b| b.is_ascii_hexdigit())),
+                "Check the network ID or invitation."
+            );
+            let network_id = id.to_ascii_lowercase();
+            std::fs::create_dir_all(&args.state_dir)?;
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                std::fs::set_permissions(&args.state_dir, std::fs::Permissions::from_mode(0o700))?;
+            }
+            let keys = load_keys(&args.state_dir.join("node.key"), args.tpm.as_deref())?;
+            if args.state_dir.join("enrolment.json").exists() {
+                let enr = Enrolment::load(&args.state_dir)?;
+                let approved = control::redeem(
+                    &enr,
+                    &keys.identity_secret,
+                    &network_id,
+                    invitation.as_deref(),
+                )
+                .await?;
+                println!(
+                    "{}",
+                    if approved {
+                        "Membership approved. Syncing network policy."
+                    } else {
+                        "Request sent. Waiting for network approval."
+                    }
+                );
+            } else {
+                let (url, pin) = if let Some(pin) = bridge_pin {
+                    anyhow::ensure!(
+                        pin.starts_with("sha256/") && pin.len() <= 100,
+                        "Invalid bridge pin"
+                    );
+                    (
+                        format!("https://127.0.0.1:{}", bridge_port.unwrap_or(41843)),
+                        pin.clone(),
+                    )
+                } else {
+                    control::resolve(&keys.identity_secret, &network_id).await?
+                };
+                let auth = EnrolMethod::Network {
+                    network_id,
+                    invitation,
+                };
+                let enr = control::enrol(
+                    &url,
+                    &pin,
+                    &keys,
+                    &hostname(),
+                    &os_description(),
+                    auth,
+                    |_| {},
+                )
+                .await?;
+                enr.save(&args.state_dir)?;
+                println!("Controller verified. Waiting for device approval.");
+            }
+            Ok(())
+        }
+        Cmd::Join { network_id } => {
+            let enr = Enrolment::load(&args.state_dir)?;
+            let keys = load_keys(&args.state_dir.join("node.key"), args.tpm.as_deref())?;
+            let approved = control::join_network(&enr, &keys.identity_secret, network_id).await?;
+            println!(
+                "{}",
+                if approved {
+                    "Already a member"
+                } else {
+                    "Request sent. Waiting for administrator approval."
+                }
+            );
             Ok(())
         }
         Cmd::Status { text } => {

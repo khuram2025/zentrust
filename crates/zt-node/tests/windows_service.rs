@@ -196,11 +196,13 @@ async fn responder(
         keys.identity_secret,
         h.want_stream.clone(),
         h.stream.clone(),
+        Arc::new(zt_node::reach::Reach::enrolled()),
     ));
     tokio::spawn(control::run(
         enr.clone(),
         keys.identity_secret,
         h.candidates.clone(),
+        h.links.clone(),
         h.control.clone(),
         None,
         routes,
@@ -249,6 +251,7 @@ async fn controller_on(ip: Ipv4Addr, db: String) -> zt_controller::Running {
         overlay_net: "100.64.0.0/10".parse().unwrap(),
         tpm: None,
         release_keys: Vec::new(),
+        appliance_dir: zt_controller::testing::temp_dir("appliance"),
     })
     .await
     .expect("controller starts")

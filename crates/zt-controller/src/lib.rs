@@ -11,6 +11,7 @@
 //! PostgreSQL holds all state. The controller's own keys live in its state
 //! directory (see [`keys`]).
 
+mod access_tests;
 pub mod admin_api;
 pub mod admin_zt;
 pub mod audit;
@@ -19,26 +20,55 @@ pub mod backup;
 pub mod changes;
 pub mod db;
 pub mod device_api;
+pub mod direct;
 pub mod error;
+pub mod events;
+pub mod fabric;
+pub mod firewall;
+pub mod firewall_api;
+pub mod health;
+pub mod health_api;
 pub mod httpc;
 pub mod hub;
+mod installer;
 pub mod keys;
 pub mod ldap;
+pub mod lifecycle;
+mod local_access;
 pub mod lock;
 pub mod metrics;
+pub mod networks;
+pub mod notices;
+pub mod objects;
 pub mod oidc;
+mod operations;
+pub mod overview_history;
+pub mod path_history;
+pub mod path_tests;
+mod paths;
 pub mod policy;
 pub mod ratelimit;
+pub mod route_auto;
+pub mod route_checks;
+mod route_path;
+mod route_review;
+pub mod routing;
+pub mod rule_sets;
 pub mod saml;
 pub mod schedule;
 pub mod scim;
+mod security;
 pub mod server;
 pub mod siem;
 pub mod signals;
+pub mod smtp;
 pub mod testing;
+pub mod tiers;
 pub mod tokens;
 pub mod updates;
+pub mod upkeep;
 pub mod util;
+pub mod verification;
 pub mod webauthn;
 pub mod xmldsig;
 
@@ -84,10 +114,14 @@ pub struct Config {
     /// Release keys whose signed client updates this controller accepts
     /// ([`zt_wire::update::release_keys`] in production builds).
     pub release_keys: Vec<zt_wire::Key32>,
+    /// Where the appliance's own services publish their state
+    /// ([`upkeep::DIR`]).
+    pub appliance_dir: PathBuf,
 }
 
 /// Shared state.
 pub struct App {
+    pub(crate) windows_installer: Option<installer::Installer>,
     pub db: PgPool,
     pub keys: keys::Keys,
     pub cfg: Config,
@@ -102,6 +136,26 @@ pub struct App {
     pub relay: Option<Arc<zt_edge::Relay>>,
     pub metrics: metrics::Metrics,
     pub ldap: ldap::SyncState,
+    /// Which gateways may carry routes now (heartbeat and hold-down).
+    pub route_health: routing::Health,
+    /// Whether gateways reach the targets behind their routes.
+    pub route_checks: route_checks::Checks,
+    /// Connection tests between devices, started from the console.
+    pub path_tests: path_tests::Tests,
+    /// How the channels for notices did.
+    pub channels: notices::Channels,
+    /// Flow reports: the policy they are attributed to, rate limits.
+    pub firewall: firewall::State,
+    /// Port of the device API as bound.
+    pub(crate) device_port: u16,
+    /// A device that says nothing for this many milliseconds is gone.
+    pub(crate) device_silence: std::sync::atomic::AtomicU64,
+    /// The port the router forwards to the device API, if wanted.
+    pub(crate) router_port: tokio::sync::watch::Sender<direct::RouterPort>,
+    /// The owner changed the direct access settings.
+    pub(crate) direct_changed: tokio::sync::Notify,
+    /// Only [`testing::publish_endpoints`] sets this.
+    pub(crate) test_endpoints: std::sync::Mutex<Option<Vec<zt_wire::control::ControllerEndpoint>>>,
 }
 
 /// A running controller.
@@ -213,6 +267,7 @@ async fn start_inner(cfg: Config, bound_edge: Option<UdpSocket>) -> Result<Runni
     info!(%device_addr, %admin_addr, edge = ?edge_addr, pin = %keys.pin, map_key = %map_pub, "controller listening");
 
     let app = Arc::new(App {
+        windows_installer: installer::Installer::load(&cfg.state_dir),
         db,
         keys,
         cfg,
@@ -224,11 +279,28 @@ async fn start_inner(cfg: Config, bound_edge: Option<UdpSocket>) -> Result<Runni
         relay: edge.as_ref().map(|_| zt_edge::Relay::new(map_pub)),
         metrics: metrics::Metrics::default(),
         ldap: ldap::SyncState::default(),
+        route_health: routing::Health::default(),
+        route_checks: Default::default(),
+        path_tests: Default::default(),
+        channels: Default::default(),
+        firewall: firewall::State::default(),
+        device_port: device_addr.port(),
+        device_silence: 90_000.into(),
+        router_port: Default::default(),
+        direct_changed: Default::default(),
+        test_endpoints: Default::default(),
     });
     let mut tasks = vec![
         tokio::spawn(hub::run(app.clone())),
+        tokio::spawn(direct::run(app.clone())),
+        tokio::spawn(events::run(app.clone())),
         tokio::spawn(siem::run(app.clone())),
         tokio::spawn(ldap::run_loop(app.clone())),
+        tokio::spawn(firewall::run(app.clone())),
+        tokio::spawn(path_history::run(app.clone())),
+        tokio::spawn(lifecycle::run(app.clone())),
+        tokio::spawn(notices::run(app.clone())),
+        tokio::spawn(overview_history::run(app.clone())),
         tokio::spawn(server::serve(
             device_l,
             device_tls,
@@ -454,41 +526,48 @@ pub async fn cli_add_rule(
     src: Vec<String>,
     dst: Vec<String>,
     ports: Vec<String>,
+    require_posture: Vec<String>,
 ) -> Result<uuid::Uuid> {
-    anyhow::ensure!(util::valid_display_name(name), "bad name");
-    anyhow::ensure!(
-        !src.is_empty() && !dst.is_empty() && !ports.is_empty(),
-        "a rule needs sources, destinations and ports"
-    );
-    for s in src.iter().chain(&dst) {
-        s.parse::<zt_policy::Selector>()
-            .map_err(|e| anyhow::anyhow!(e))?;
-    }
-    for p in &ports {
-        p.parse::<zt_policy::Port>()
-            .map_err(|e| anyhow::anyhow!(e))?;
-    }
-    let db = db::connect(database_url).await?;
     let id = uuid::Uuid::new_v4();
-    let t = util::now();
-    sqlx::query(
-        "INSERT INTO rules (id, name, src, dst, ports, created_at, updated_at) VALUES ($1, $2, $3, $4, $5, $6, $6)",
-    )
-    .bind(id)
-    .bind(name)
-    .bind(&src)
-    .bind(&dst)
-    .bind(&ports)
-    .bind(t)
-    .execute(&db)
-    .await?;
-    audit::record(
-        &db,
-        &audit::Actor::System,
-        "rule.create",
-        &id.to_string(),
-        serde_json::json!({ "name": name, "src": src, "dst": dst, "ports": ports, "via": "command line" }),
-    )
-    .await?;
+    let rule = serde_json::from_value(
+        serde_json::json!({"name":name,"src":src,"dst":dst,"ports":ports,"require_posture":require_posture}),
+    )?;
+    cli_policy(database_url, changes::Change::RuleCreate { id, rule }).await?;
     Ok(id)
+}
+
+pub async fn cli_add_check(database_url: &str, check: db::PostureRow, update: bool) -> Result<()> {
+    cli_policy(
+        database_url,
+        if update {
+            changes::Change::CheckUpdate { check }
+        } else {
+            changes::Change::CheckCreate { check }
+        },
+    )
+    .await
+}
+
+pub async fn cli_remove_rule(database_url: &str, id: uuid::Uuid) -> Result<()> {
+    cli_policy(database_url, changes::Change::RuleDelete { id }).await
+}
+
+async fn cli_policy(database_url: &str, mut change: changes::Change) -> Result<()> {
+    use changes::Change;
+    let db = db::connect(database_url).await?;
+    anyhow::ensure!(
+        !db::settings(&db).await?.two_person_approval,
+        "Two-person approval is enabled. Submit the change through the console."
+    );
+    let valid = match &mut change {
+        Change::RuleCreate { rule, .. } => admin_zt::check_rule(&db, rule).await,
+        Change::CheckCreate { check } => admin_zt::validate_posture(&db, check).await,
+        Change::CheckUpdate { check } => admin_zt::validate_check_update(&db, check).await,
+        Change::RuleDelete { .. } => Ok(()),
+        _ => anyhow::bail!("unsupported provisioning operation"),
+    };
+    valid.map_err(|e| anyhow::anyhow!(e.message))?;
+    admin_zt::persist_policy(&db, &audit::Actor::System, &change)
+        .await
+        .map_err(|e| anyhow::anyhow!(e.message))
 }

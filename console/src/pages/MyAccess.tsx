@@ -1,3 +1,5 @@
+import { VerifyDevice } from "./Authentication";
+import { RecordTable } from "../recordTable";
 import { useState } from "react";
 import { AccessRequest, api, Me, MfaRules, minutesText, Requestable, requestState, when } from "../api";
 import { act, Badge, Err, Page, useLoad } from "../ui";
@@ -23,6 +25,7 @@ export default function MyAccess() {
 
   return (
     <Page title="Request access">
+      <VerifyDevice />
       <RecentMfa />
       <p className="muted">
         Some access opens only when you ask for it. Pick what you need, say why and for how long, and an administrator approves it. It
@@ -59,7 +62,7 @@ export default function MyAccess() {
         </form>
       )}
       <h2>Available on request</h2>
-      <table>
+      <RecordTable id="available-access" label="Available access">
         <thead><tr><th>Access</th><th>To</th><th>Longest</th><th /></tr></thead>
         <tbody>
           {(options.data ?? []).map((r) => (
@@ -71,10 +74,10 @@ export default function MyAccess() {
             </tr>
           ))}
         </tbody>
-      </table>
+      </RecordTable>
       {options.data && options.data.length === 0 && <p className="muted">Nothing you can request.</p>}
       <h2>Your requests</h2>
-      <table>
+      <RecordTable id="my-requests" label="My requests">
         <thead><tr><th>Access</th><th>Asked</th><th>State</th><th /></tr></thead>
         <tbody>
           {(mine.data ?? []).map((r) => {
@@ -82,7 +85,7 @@ export default function MyAccess() {
             return (
               <tr key={r.id}>
                 <td>{r.rule_name}<div className="muted small">{r.reason}</div></td>
-                <td>{when(r.created_at)} for {r.minutes} min</td>
+                <td data-sort={r.created_at}>{when(r.created_at)} for {r.minutes} min</td>
                 <td>
                   <Badge kind={s === "approved" ? "approved" : s === "pending" ? "pending" : "revoked"}>{s}</Badge>
                   {s === "approved" && r.expires_at && <div className="muted small">until {when(r.expires_at)}</div>}
@@ -98,7 +101,7 @@ export default function MyAccess() {
             );
           })}
         </tbody>
-      </table>
+      </RecordTable>
     </Page>
   );
 }
@@ -127,7 +130,7 @@ function RecentMfa() {
       </p>
       <Err msg={mfa.error ?? err} />
       {done && !err && <div className="ok">Verified. Your access is open again.</div>}
-      <table>
+      <RecordTable id="mfa-access" label="Access needing MFA">
         <thead><tr><th>Access</th><th>To</th><th>Needs MFA within</th><th>State</th></tr></thead>
         <tbody>
           {rules.map((r) => (
@@ -145,7 +148,7 @@ function RecentMfa() {
             </tr>
           ))}
         </tbody>
-      </table>
+      </RecordTable>
       {me.data?.totp_enabled ? (
         <form
           className="row"

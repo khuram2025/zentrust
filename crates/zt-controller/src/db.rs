@@ -6,7 +6,7 @@ use sqlx::PgPool;
 use std::collections::{BTreeMap, BTreeSet};
 use std::net::Ipv4Addr;
 use uuid::Uuid;
-use zt_policy::{Action, Ipv4Net, Rule};
+use zt_policy::{Action, HealthStatus, Ipv4Net, Rule, When};
 use zt_wire::Key32;
 
 /// Embedded schema migrations.
@@ -42,12 +42,24 @@ pub struct DeviceRow {
     pub approved_routes: Vec<String>,
     pub platform: String,
     pub lock_sig: Option<serde_json::Value>,
-    /// Source address of the latest control connection, as the
-    /// controller's own socket saw it.
-    pub last_addr: Option<String>,
+    /// When the device's access ends (Unix seconds), if it does.
+    pub access_until: Option<i64>,
+    /// An administrator decided that it does not end.
+    pub access_unlimited: bool,
+    /// Removed once it has been offline for a while.
+    pub temporary: bool,
 }
 
+/// The state policy sees for an approved device whose access has ended. It is
+/// never stored.
+pub const ENDED: &str = "ended";
+
 impl DeviceRow {
+    /// Whether the device is approved but its access has ended.
+    pub fn access_ended(&self, now: i64) -> bool {
+        self.state == "approved" && self.access_until.is_some_and(|t| t <= now)
+    }
+
     pub fn ip(&self) -> Ipv4Addr {
         ip_from_db(self.overlay_ip)
     }
@@ -109,7 +121,7 @@ pub async fn connect(url: &str) -> anyhow::Result<PgPool> {
 #[macro_export]
 macro_rules! device_cols {
     () => {
-        "id, name, user_id, os, wg_key, disco_key, identity_key, overlay_ip, tags, state, setup_key_id, created_at, approved_at, last_seen, quarantined, quarantine_reason, posture, posture_at, client_version, advertised_routes, approved_routes, platform, lock_sig, last_addr"
+        "id, name, user_id, os, wg_key, disco_key, identity_key, overlay_ip, tags, state, setup_key_id, created_at, approved_at, last_seen, quarantined, quarantine_reason, posture, posture_at, client_version, advertised_routes, approved_routes, platform, lock_sig, access_until, access_unlimited, temporary"
     };
 }
 
@@ -176,7 +188,7 @@ pub async fn user(db: &PgPool, id: Uuid) -> sqlx::Result<Option<UserRow>> {
 }
 
 /// A rule as stored.
-#[derive(Clone, Debug, sqlx::FromRow, serde::Serialize)]
+#[derive(Clone, Debug, sqlx::FromRow, serde::Serialize, serde::Deserialize)]
 pub struct RuleRow {
     pub id: Uuid,
     pub name: String,
@@ -195,13 +207,34 @@ pub struct RuleRow {
     pub max_request_minutes: i32,
     /// Source users must have completed MFA within this many minutes.
     pub mfa_max_age_minutes: Option<i32>,
+    /// The network whose firewall rule set holds the rule; `None` for the
+    /// global section.
+    #[serde(default, alias = "network")]
+    pub network_id: Option<String>,
+    /// Connections the rule decides go to the flow log.
+    #[serde(default)]
+    pub log: bool,
+    /// `healthy` or `at_risk`: the least health a source needs in the
+    /// rule's network.
+    #[serde(default)]
+    pub min_health: Option<String>,
+    /// What source and destination devices must meet ([`When`] as JSON).
+    #[serde(default)]
+    pub src_when: Option<serde_json::Value>,
+    #[serde(default)]
+    pub dst_when: Option<serde_json::Value>,
+}
+
+/// A stored condition. One that cannot be read admits nobody.
+fn stored_when(v: &serde_json::Value) -> When {
+    serde_json::from_value(v.clone()).unwrap_or_else(|_| When::never())
 }
 
 /// Column list matching [`RuleRow`].
 #[macro_export]
 macro_rules! rule_cols {
     () => {
-        "id, name, enabled, position, src, dst, ports, action, schedule, valid_from, valid_until, require_posture, remediation, requestable, max_request_minutes, mfa_max_age_minutes"
+        "id, name, enabled, position, src, dst, ports, action, schedule, valid_from, valid_until, require_posture, remediation, requestable, max_request_minutes, mfa_max_age_minutes, network_id, log, min_health, src_when, dst_when"
     };
 }
 
@@ -210,6 +243,11 @@ impl RuleRow {
     /// validated on write; anything that no longer parses is skipped rather
     /// than widening access (a rule left with no sources grants nothing).
     pub fn to_policy(&self) -> Rule {
+        let action = match self.action.as_str() {
+            "isolate" => Action::Isolate,
+            "deny" => Action::Deny,
+            _ => Action::Allow,
+        };
         Rule {
             id: self.id,
             name: self.name.clone(),
@@ -217,16 +255,40 @@ impl RuleRow {
             src: self.src.iter().filter_map(|s| s.parse().ok()).collect(),
             dst: self.dst.iter().filter_map(|s| s.parse().ok()).collect(),
             ports: self.ports.iter().filter_map(|s| s.parse().ok()).collect(),
-            action: if self.action == "isolate" {
-                Action::Isolate
-            } else {
-                Action::Allow
-            },
+            action,
             until: None,
             require_posture: self.require_posture.clone(),
             remediation: self.remediation,
             for_user: None,
+            network: self.network_id.clone(),
+            log: self.log,
+            // a condition that cannot be read admits nobody
+            min_health: self.min_health.as_deref().map(|h| match h {
+                "healthy" => HealthStatus::Healthy,
+                "at_risk" => HealthStatus::AtRisk,
+                _ => HealthStatus::Unknown,
+            }),
+            src_when: self.src_when.as_ref().map(stored_when),
+            dst_when: self.dst_when.as_ref().map(stored_when),
         }
+    }
+
+    /// The posture checks the rule asks a source or destination to pass.
+    pub fn posture_needed(&self) -> (Vec<String>, Vec<String>) {
+        let named = |w: &Option<serde_json::Value>| -> Vec<String> {
+            w.as_ref()
+                .map(stored_when)
+                .iter()
+                .flat_map(When::tests)
+                .filter_map(|t| match t {
+                    When::Posture { check } => Some(check.clone()),
+                    _ => None,
+                })
+                .collect()
+        };
+        let mut src = self.require_posture.clone();
+        src.extend(named(&self.src_when));
+        (src, named(&self.dst_when))
     }
 
     pub fn schedule(&self) -> Option<Result<Schedule, String>> {
@@ -250,6 +312,10 @@ pub async fn rules<'e, E: sqlx::PgExecutor<'e>>(db: E) -> sqlx::Result<Vec<RuleR
 /// A posture check as stored.
 #[derive(Clone, Debug, sqlx::FromRow, serde::Serialize, serde::Deserialize)]
 pub struct PostureRow {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub network_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub device_id: Option<Uuid>,
     pub name: String,
     #[serde(default)]
     pub description: String,
@@ -262,7 +328,7 @@ pub struct PostureRow {
 
 pub async fn posture_checks<'e, E: sqlx::PgExecutor<'e>>(db: E) -> sqlx::Result<Vec<PostureRow>> {
     sqlx::query_as(
-        "SELECT name, description, platforms, spec, required FROM posture_checks ORDER BY name",
+        "SELECT name, description, platforms, spec, required, device_id, network_id FROM posture_checks ORDER BY name",
     )
     .fetch_all(db)
     .await
@@ -277,7 +343,9 @@ pub struct ActiveGrant {
 }
 
 /// Everything policy compilation needs, read in one transaction.
+#[derive(Default)]
 pub struct Snapshot {
+    pub verification: crate::verification::Context,
     pub devices: BTreeMap<Uuid, DeviceRow>,
     pub groups_of: BTreeMap<Uuid, BTreeSet<String>>,
     pub rules: Vec<RuleRow>,
@@ -287,6 +355,22 @@ pub struct Snapshot {
     pub mfa_at: BTreeMap<Uuid, i64>,
     /// What outside systems last reported about each device.
     pub signals: crate::signals::Signals,
+    /// Supplied only by App::live_snapshot for this process and connection.
+    pub control_peers: BTreeMap<Uuid, crate::signals::ControlPeer>,
+    pub networks: BTreeMap<Uuid, BTreeMap<String, String>>,
+    pub adapters: crate::fabric::Adapters,
+    pub split_dns: BTreeMap<String, crate::networks::Resolvers>,
+    /// Dedicated gateways have an explicit list of active prefixes. Empty scope means global.
+    pub appliance_routes: BTreeMap<Uuid, BTreeMap<String, String>>,
+    /// Route priorities, network scopes and gateway health (`crate::routing`).
+    pub routing: crate::routing::Routing,
+    /// Health profiles, network health requirements and failure starts.
+    pub health: crate::health::Config,
+    /// Networks whose members may reach each other by default
+    /// (`crate::firewall::network_default`).
+    pub members_reach: BTreeSet<String>,
+    /// Reusable objects; `rules` have their members in place already.
+    pub objects: crate::objects::Objects,
 }
 
 pub async fn snapshot(db: &PgPool) -> sqlx::Result<Snapshot> {
@@ -305,7 +389,31 @@ pub async fn snapshot(db: &PgPool) -> sqlx::Result<Snapshot> {
     let disabled: Vec<Uuid> = sqlx::query_scalar("SELECT id FROM users WHERE disabled")
         .fetch_all(&mut *tx)
         .await?;
-    let rules = rules(&mut *tx).await?;
+    let appliance_routes = sqlx::query_scalar::<
+        _,
+        sqlx::types::Json<BTreeMap<Uuid, BTreeMap<String, String>>>,
+    >("SELECT value FROM settings WHERE key = 'appliance_routes'")
+    .fetch_optional(&mut *tx)
+    .await?
+    .map(|v| v.0)
+    .unwrap_or_default();
+    let split_dns = sqlx::query_as::<_, (String, sqlx::types::Json<crate::networks::Resolvers>)>(
+        "SELECT n.id,s.value FROM mesh_networks n JOIN settings s ON s.key='network_dns:'||n.id",
+    )
+    .fetch_all(&mut *tx)
+    .await?
+    .into_iter()
+    .map(|(id, rules)| (id, rules.0))
+    .collect();
+    let memberships: Vec<(Uuid, String,String,String,Option<String>)> =
+        sqlx::query_as("SELECT m.device_id,m.network_id,n.name,n.pool,m.address FROM mesh_members m JOIN mesh_networks n ON n.id=m.network_id WHERE m.approved")
+            .fetch_all(&mut *tx)
+            .await?;
+    let objects = crate::objects::Objects::load(&mut *tx).await?;
+    let mut rules = rules(&mut *tx).await?;
+    for r in &mut rules {
+        objects.apply(r);
+    }
     let posture = posture_checks(&mut *tx).await?;
     let grants: Vec<ActiveGrant> = sqlx::query_as(
         "SELECT rule_id, user_id, expires_at FROM access_requests WHERE state = 'approved' AND expires_at > $1",
@@ -321,7 +429,14 @@ pub async fn snapshot(db: &PgPool) -> sqlx::Result<Snapshot> {
         sqlx::query_as("SELECT device_id, attribute, value, source, at FROM device_signals")
             .fetch_all(&mut *tx)
             .await?;
-    tx.commit().await?;
+    let routing = crate::routing::Routing::load(&mut *tx).await?;
+    let health = crate::health::load(&mut tx).await?;
+    let members_reach: BTreeSet<String> =
+        sqlx::query_scalar("SELECT id FROM mesh_networks WHERE members_reach")
+            .fetch_all(&mut *tx)
+            .await?
+            .into_iter()
+            .collect();
     let mut signals = crate::signals::Signals::new();
     for (d, attribute, value, source, at) in signal_rows {
         signals.entry(d).or_default().push(crate::signals::Signal {
@@ -335,13 +450,44 @@ pub async fn snapshot(db: &PgPool) -> sqlx::Result<Snapshot> {
     for (g, u) in members {
         groups_of.entry(u).or_default().insert(g);
     }
-    let devices = devices
+    let mut devices: BTreeMap<Uuid, DeviceRow> = devices
         .into_iter()
         // a disabled user's devices drop out of the mesh
         .filter(|d| !d.user_id.is_some_and(|u| disabled.contains(&u)))
         .map(|d| (d.id, d))
         .collect();
-    Ok(Snapshot {
+    // This projection is local to the policy snapshot. Never persist
+    // membership as a tag that can be assigned via the tags API.
+    let at = now();
+    for dev in devices.values_mut() {
+        // out of the mesh until it is renewed
+        if dev.access_ended(at) {
+            dev.state = ENDED.into();
+        }
+        dev.tags.retain(|tag| !tag.starts_with("network:"));
+    }
+    let mut networks: BTreeMap<Uuid, BTreeMap<String, String>> = BTreeMap::new();
+    let mut adapters = crate::fabric::Adapters::new();
+    for (id, network, name, pool, address) in memberships {
+        if let Some(dev) = devices.get_mut(&id) {
+            if let Some(addr) = address.and_then(|a| a.parse().ok())
+                && let Ok(pool) = pool.parse()
+                && zt_wire::update::compare_versions(&dev.client_version, "0.0.30")
+                    .is_some_and(|o| !o.is_lt())
+            {
+                adapters
+                    .entry(id)
+                    .or_default()
+                    .insert(network.clone(), (addr, pool));
+            }
+            dev.tags.push(format!("network:{network}"));
+            networks.entry(id).or_default().insert(network, name);
+        }
+    }
+    let mut snapshot = Snapshot {
+        verification: Default::default(),
+        control_peers: BTreeMap::new(),
+        split_dns,
         devices,
         groups_of,
         rules,
@@ -349,7 +495,17 @@ pub async fn snapshot(db: &PgPool) -> sqlx::Result<Snapshot> {
         grants,
         mfa_at: mfa_at.into_iter().collect(),
         signals,
-    })
+        networks,
+        appliance_routes,
+        adapters,
+        routing,
+        health,
+        members_reach,
+        objects,
+    };
+    crate::verification::load(&mut tx, &mut snapshot).await?;
+    tx.commit().await?;
+    Ok(snapshot)
 }
 
 /// Records that the user has just completed MFA, so rules that need
@@ -404,6 +560,9 @@ use crate::auth as auth_defaults;
 pub struct Settings {
     /// Devices that users enrol wait for an administrator.
     pub require_device_approval: bool,
+    /// Days until a device a user enrolls has to be renewed; 0: never.
+    /// Devices without a user, such as servers, have no end.
+    pub device_access_days: u32,
     /// Users must have TOTP before they can enrol a device.
     pub require_mfa_for_enrolment: bool,
     /// Console sign-in needs a second factor (authenticator code, passkey
@@ -454,6 +613,7 @@ impl Default for Settings {
     fn default() -> Self {
         Self {
             require_device_approval: false,
+            device_access_days: 180,
             require_mfa_for_enrolment: true,
             require_mfa_for_console: true,
             min_password_length: auth_defaults::MIN_PASSWORD_LEN,

@@ -7,8 +7,9 @@ use hyper::StatusCode;
 use hyper_util::rt::{TokioExecutor, TokioIo};
 use std::net::SocketAddr;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tokio::net::TcpListener;
+use tokio::sync::Notify;
 use tokio_rustls::TlsAcceptor;
 use tower::ServiceExt;
 use tracing::debug;
@@ -22,6 +23,33 @@ pub struct PeerIdentity(pub Option<Key32>);
 #[derive(Clone, Copy, Debug)]
 pub struct RemoteAddr(pub SocketAddr);
 
+/// The connection a request came in on.
+#[derive(Clone, Debug)]
+pub struct Connection {
+    opened: Instant,
+    retired: Arc<Notify>,
+}
+
+impl Connection {
+    fn new() -> Self {
+        Self {
+            opened: Instant::now(),
+            retired: Arc::new(Notify::new()),
+        }
+    }
+
+    /// How long ago it was accepted.
+    pub fn age(&self) -> Duration {
+        self.opened.elapsed()
+    }
+
+    /// Lets the requests it carries finish, then ends it. The client opens a
+    /// new connection for its next request.
+    pub fn retire(&self) {
+        self.retired.notify_one();
+    }
+}
+
 /// The most a request body may hold: axum's default extractor limit, which
 /// every handler already relies on.
 pub const MAX_BODY: usize = 2 * 1024 * 1024;
@@ -31,7 +59,7 @@ pub const MAX_BODY: usize = 2 * 1024 * 1024;
 pub const BODY_TIMEOUT: Duration = Duration::from_secs(20);
 
 /// Accepts TLS connections on `listener` and serves `router` on each, with
-/// [`PeerIdentity`] and [`RemoteAddr`] in every request's extensions.
+/// [`PeerIdentity`], [`RemoteAddr`] and [`Connection`] in every request's extensions.
 ///
 /// Every request body is read in full before the handler runs, also when
 /// the handler takes none. Otherwise a handler could answer before the body
@@ -53,6 +81,7 @@ pub async fn serve(
                 continue;
             }
         };
+        let connection = Connection::new();
         let acceptor = acceptor.clone();
         let router = router.clone();
         tokio::spawn(async move {
@@ -75,10 +104,12 @@ pub async fn serve(
                 .peer_certificates()
                 .and_then(|c| c.first())
                 .and_then(zt_tls::ed25519_key_of);
+            let retired = connection.retired.clone();
             let svc = hyper::service::service_fn(
                 move |mut req: hyper::Request<hyper::body::Incoming>| {
                     req.extensions_mut().insert(PeerIdentity(identity));
                     req.extensions_mut().insert(RemoteAddr(remote));
+                    req.extensions_mut().insert(connection.clone());
                     let router = router.clone();
                     async move {
                         let (parts, body) = req.into_parts();
@@ -102,10 +133,16 @@ pub async fn serve(
                 .http1()
                 .header_read_timeout(Duration::from_secs(15))
                 .timer(hyper_util::rt::TokioTimer::new());
-            if let Err(e) = builder
-                .serve_connection_with_upgrades(TokioIo::new(tls), svc)
-                .await
-            {
+            let conn = builder.serve_connection_with_upgrades(TokioIo::new(tls), svc);
+            tokio::pin!(conn);
+            let ended = tokio::select! {
+                ended = conn.as_mut() => ended,
+                () = retired.notified() => {
+                    conn.as_mut().graceful_shutdown();
+                    conn.await
+                }
+            };
+            if let Err(e) = ended {
                 debug!(%remote, error = %e, "connection ended with an error");
             }
         });

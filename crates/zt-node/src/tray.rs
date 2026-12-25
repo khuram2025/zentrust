@@ -65,6 +65,10 @@ pub fn summarize(status: Result<&Status, &str>) -> Summary {
             Health::Attention,
             "not connected (no recent word from the controller)".to_string(),
         ),
+        MeshState::AccessEnded => (
+            Health::Attention,
+            "access ended; renew this device in the console".to_string(),
+        ),
         MeshState::Revoked => (
             Health::Disconnected,
             "removed by an administrator".to_string(),
@@ -132,9 +136,11 @@ mod tests {
             overlay_ip: "100.64.0.9".parse().unwrap(),
             path: path.into(),
             handshake_age_secs: Some(3),
+            direct_rtt_us: None,
             tx_bytes: 0,
             rx_bytes: 0,
             post_quantum: true,
+            relay_reason: None,
         }
     }
 
@@ -177,6 +183,7 @@ mod tests {
             ),
             (MeshState::PendingApproval, Health::Attention, "approve"),
             (MeshState::MapExpired, Health::Attention, "not connected"),
+            (MeshState::AccessEnded, Health::Attention, "renew"),
             (MeshState::Revoked, Health::Disconnected, "removed"),
         ] {
             let s = Status {

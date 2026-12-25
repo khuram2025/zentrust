@@ -14,6 +14,11 @@ Nothing here is a production deployment. Packages in the lab are built with a
 **lab** release key so that signed updates can be tested; they are not
 signed release artifacts.
 
+`lab/linux-lab.py` tests a release candidate on one Linux machine: upgrades of
+the database and the clients from earlier packages, and gateway checks with
+failover. It is **simulated** in the sense above; the packages are unpacked,
+not installed, so the installer and the signed update are not part of it.
+
 ## 1. Acceptance lab (real packages, disposable VM)
 
 How it is built ([lab/acceptance](../../lab/acceptance)):

@@ -28,6 +28,9 @@ profile zt-controller /usr/bin/zt-controller flags=(enforce, attach_disconnected
   /etc/zentrust/** r,
   owner /var/lib/zentrust/ rw,
   owner /var/lib/zentrust/** rwk,
+  # Installer payloads are provisioned by root, never written by the service.
+  /var/lib/zentrust/installers/windows-x64.json r,
+  /var/lib/zentrust/installers/windows-x64.msi r,
 
   # encrypted backups (zentrust-backup.service, and restore from them);
   # the backup passphrase arrives as a systemd credential
@@ -45,6 +48,10 @@ profile zt-controller /usr/bin/zt-controller flags=(enforce, attach_disconnected
   /usr/share/zentrust/console/ r,
   /usr/share/zentrust/console/** r,
 
+  # Optional local question classifier
+  /run/zentrust-ai/model.sock rw,
+  /{,var/}run/zt-maintenance.sock rw,
+
   # PostgreSQL over its local socket
   /{,var/}run/postgresql/.s.PGSQL.* rw,
 
@@ -58,6 +65,8 @@ profile zt-controller /usr/bin/zt-controller flags=(enforce, attach_disconnected
   @{PROC}/@{pid}/cgroup r,
   @{PROC}/@{pid}/mountinfo r,
   @{PROC}/sys/kernel/random/uuid r,
+  # the default route: which router to ask for a port, if an owner wants that
+  @{PROC}/@{pid}/net/route r,
   /sys/fs/cgroup/** r,
   /sys/devices/system/cpu/** r,
 

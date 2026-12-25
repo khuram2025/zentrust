@@ -61,6 +61,7 @@ struct Meta {
     /// non-first fragments and protocols without ports.
     ports: Option<(u16, u16)>,
     tcp_fin_or_rst: bool,
+    echo_request: bool,
     /// For ICMP errors: the flow key of the packet that caused the error,
     /// seen from the side that sent that packet.
     icmp_error_of: Option<FlowKey>,
@@ -85,6 +86,7 @@ fn parse(p: &[u8]) -> Option<Meta> {
         dst,
         ports: None,
         tcp_fin_or_rst: false,
+        echo_request: false,
         icmp_error_of: None,
     };
     if frag_offset != 0 {
@@ -114,6 +116,7 @@ fn parse(p: &[u8]) -> Option<Meta> {
                 // echo request / reply: the identifier pairs them
                 0 | 8 => {
                     let id = u16::from_be_bytes([l4[4], l4[5]]);
+                    m.echo_request = l4[0] == 8;
                     m.ports = Some((id, id));
                 }
                 // destination unreachable, time exceeded: carry the header
@@ -153,12 +156,51 @@ fn allowed(acl: &[(Ipv4Net, Vec<Port>)], m: &Meta) -> bool {
     })
 }
 
+/// Most flow events held between two [`PacketFilter::take_events`] calls;
+/// later ones are only counted.
+pub const MAX_EVENTS: usize = 4096;
+
+/// A connection the filter opened or a packet it refused, for the flow
+/// log. Packets of a flow that is already open are not events.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FlowEvent<K> {
+    /// The peer the packet goes to or comes from.
+    pub peer: K,
+    /// This device sends it.
+    pub outbound: bool,
+    /// Protocol.
+    pub proto: Proto,
+    /// Source address.
+    pub src: Ipv4Addr,
+    /// Destination address.
+    pub dst: Ipv4Addr,
+    /// Destination port (TCP and UDP).
+    pub port: Option<u16>,
+    /// Let through (a new flow) or refused.
+    pub allowed: bool,
+}
+
+/// Protocol, source, destination and destination port of an IPv4 packet,
+/// as the filter reads them.
+pub fn describe(pkt: &[u8]) -> Option<(Proto, Ipv4Addr, Ipv4Addr, Option<u16>)> {
+    let m = parse(pkt)?;
+    let port = match m.proto {
+        Proto::Tcp | Proto::Udp => m.ports.map(|(_, d)| d),
+        _ => None,
+    };
+    Some((m.proto, m.src, m.dst, port))
+}
+
 /// The per-device packet filter.
 #[derive(Debug)]
 pub struct PacketFilter<K> {
     acl: HashMap<K, PeerAcl>,
     flows: HashMap<(K, FlowKey), Instant>,
     last_sweep: Option<Instant>,
+    /// Flow events since the last take, while recording.
+    events: Option<Vec<FlowEvent<K>>>,
+    /// Events not kept because the buffer was full.
+    events_lost: u64,
 }
 
 impl<K: Hash + Eq + Clone> Default for PacketFilter<K> {
@@ -174,7 +216,52 @@ impl<K: Hash + Eq + Clone> PacketFilter<K> {
             acl: HashMap::new(),
             flows: HashMap::new(),
             last_sweep: None,
+            events: None,
+            events_lost: 0,
         }
+    }
+
+    /// Starts or stops recording flow events. Off by default.
+    pub fn record_flows(&mut self, on: bool) {
+        match (on, self.events.is_some()) {
+            (true, false) => self.events = Some(Vec::new()),
+            (false, true) => {
+                self.events = None;
+                self.events_lost = 0;
+            }
+            _ => {}
+        }
+    }
+
+    /// Flow events since the last call, and how many were not kept.
+    pub fn take_events(&mut self) -> (Vec<FlowEvent<K>>, u64) {
+        let lost = std::mem::take(&mut self.events_lost);
+        (
+            self.events.as_mut().map(std::mem::take).unwrap_or_default(),
+            lost,
+        )
+    }
+
+    fn event(&mut self, peer: &K, out: bool, m: &Meta, allowed: bool) {
+        let Some(ev) = self.events.as_mut() else {
+            return;
+        };
+        if ev.len() >= MAX_EVENTS {
+            self.events_lost += 1;
+            return;
+        }
+        ev.push(FlowEvent {
+            peer: peer.clone(),
+            outbound: out,
+            proto: m.proto,
+            src: m.src,
+            dst: m.dst,
+            port: match m.proto {
+                Proto::Tcp | Proto::Udp => m.ports.map(|(_, d)| d),
+                _ => None,
+            },
+            allowed,
+        });
     }
 
     /// Replaces the access lists, for example after a new network map.
@@ -193,6 +280,7 @@ impl<K: Hash + Eq + Clone> PacketFilter<K> {
                 dst: k.remote,
                 ports: Some((k.local_port, k.remote_port)),
                 tcp_fin_or_rst: false,
+                echo_request: false,
                 icmp_error_of: None,
             };
             let rev = Meta {
@@ -208,6 +296,14 @@ impl<K: Hash + Eq + Clone> PacketFilter<K> {
     /// Number of open flows.
     pub fn flow_count(&self) -> usize {
         self.flows.len()
+    }
+
+    /// Whether the rules let this device open what `pkt` opens to `peer`.
+    /// Opens and records nothing.
+    pub fn permits(&self, peer: &K, pkt: &[u8]) -> bool {
+        parse(pkt)
+            .zip(self.acl.get(peer))
+            .is_some_and(|(m, acl)| allowed(&acl.outbound, &m))
     }
 
     /// Checks a packet this device wants to send to `peer`.
@@ -275,16 +371,22 @@ impl<K: Hash + Eq + Clone> PacketFilter<K> {
             };
         }
 
-        if m.ports.is_some()
+        // Each echo request must be authorized in its own direction. An
+        // established echo flow admits replies, never a new reverse request.
+        if !m.echo_request
+            && m.ports.is_some()
             && let Some(exp) = self.flows.get_mut(&(peer.clone(), key))
             && *exp > now
         {
             *exp = now + ttl(&m);
             return Ok(());
         }
-        let acl = self.acl.get(peer).ok_or(Drop::NotAllowed)?;
-        let list = if out { &acl.outbound } else { &acl.inbound };
-        if !allowed(list, &m) {
+        let permitted = self.acl.get(peer).is_some_and(|acl| {
+            let list = if out { &acl.outbound } else { &acl.inbound };
+            allowed(list, &m)
+        });
+        if !permitted {
+            self.event(peer, out, &m, false);
             return Err(Drop::NotAllowed);
         }
         if m.ports.is_some() && !m.tcp_fin_or_rst {
@@ -292,7 +394,14 @@ impl<K: Hash + Eq + Clone> PacketFilter<K> {
             if self.flows.len() >= MAX_FLOWS && !self.flows.contains_key(&k) {
                 return Err(Drop::TableFull);
             }
-            self.flows.insert(k, now + ttl(&m));
+            // a flow that had expired but was not swept yet opens anew
+            if self
+                .flows
+                .insert(k, now + ttl(&m))
+                .is_none_or(|exp| exp <= now)
+            {
+                self.event(peer, out, &m, true);
+            }
         }
         Ok(())
     }
@@ -426,6 +535,23 @@ mod tests {
         f.outbound(&7, &echo(ME, PEER, false, 77), now).unwrap();
         assert_eq!(f.inbound(&7, &echo(PEER, ME, true, 77), now), Ok(()));
         assert_eq!(
+            f.inbound(&7, &echo(PEER, ME, false, 77), now),
+            Err(Drop::NotAllowed)
+        );
+        let mut receiving = filter(&[], &["icmp"]);
+        assert_eq!(
+            receiving.inbound(&7, &echo(PEER, ME, false, 77), now),
+            Ok(())
+        );
+        assert_eq!(
+            receiving.outbound(&7, &echo(ME, PEER, true, 77), now),
+            Ok(())
+        );
+        assert_eq!(
+            receiving.outbound(&7, &echo(ME, PEER, false, 77), now),
+            Err(Drop::NotAllowed)
+        );
+        assert_eq!(
             f.inbound(&7, &echo(PEER, ME, false, 78), now),
             Err(Drop::NotAllowed),
             "peer may not ping us"
@@ -485,6 +611,55 @@ mod tests {
         assert_eq!(
             f.inbound(&7, &tcp(PEER, 22, ME, 40000, 0x12), now),
             Err(Drop::NotAllowed)
+        );
+    }
+
+    #[test]
+    fn flow_events_count_new_flows_and_refusals_only() {
+        let now = Instant::now();
+        let mut f = filter(&["tcp:22"], &[]);
+        // not recording: nothing is kept
+        f.outbound(&7, &tcp(ME, 40000, PEER, 22, 0x02), now)
+            .unwrap();
+        assert_eq!(f.take_events(), (vec![], 0));
+        f.record_flows(true);
+        f.outbound(&7, &tcp(ME, 40001, PEER, 22, 0x02), now)
+            .unwrap();
+        // the reply and later packets ride on the open flow
+        f.inbound(&7, &tcp(PEER, 22, ME, 40001, 0x12), now).unwrap();
+        f.outbound(&7, &tcp(ME, 40001, PEER, 22, 0x10), now)
+            .unwrap();
+        let _ = f.outbound(&7, &tcp(ME, 40002, PEER, 23, 0x02), now);
+        let _ = f.inbound(&9, &udp(PEER, 5, ME, 53), now);
+        let (ev, lost) = f.take_events();
+        assert_eq!(lost, 0);
+        assert_eq!(
+            ev.iter()
+                .map(|e| (e.peer, e.outbound, e.port, e.allowed))
+                .collect::<Vec<_>>(),
+            vec![
+                (7, true, Some(22), true),
+                (7, true, Some(23), false),
+                (9, false, Some(53), false)
+            ]
+        );
+        assert_eq!(ev[0].dst, PEER);
+        // asking what is allowed opens and records nothing
+        let open = f.flow_count();
+        assert!(f.permits(&7, &tcp(ME, 40003, PEER, 22, 0x02)));
+        assert!(!f.permits(&7, &tcp(ME, 40003, PEER, 23, 0x02)));
+        assert!(!f.permits(&9, &tcp(ME, 40003, PEER, 22, 0x02)));
+        assert_eq!(f.flow_count(), open);
+        assert!(f.take_events().0.is_empty(), "taking empties the buffer");
+        // the buffer is bounded; the rest is counted
+        for i in 0..(MAX_EVENTS as u16 + 10) {
+            let _ = f.outbound(&7, &tcp(ME, 1000 + i, PEER, 80, 0x02), now);
+        }
+        let (ev, lost) = f.take_events();
+        assert_eq!((ev.len(), lost), (MAX_EVENTS, 10));
+        assert_eq!(
+            describe(&udp(ME, 1, PEER, 53)),
+            Some((Proto::Udp, ME, PEER, Some(53)))
         );
     }
 

@@ -64,7 +64,7 @@ export default function Login({ onSignedIn }: { onSignedIn: (m: Me) => void }) {
         </label>
         <label>
           Authenticator code
-          <input inputMode="numeric" autoComplete="one-time-code" placeholder="leave blank on first sign-in" value={totp} onChange={(e) => setTotp(e.target.value)} />
+          <input type="password" autoComplete="one-time-code" placeholder="Authenticator or recovery code" value={totp} onChange={(e) => setTotp(e.target.value)} />
         </label>
         <Err msg={error} />
         <button disabled={busy || !username || !password}>Sign in</button>
